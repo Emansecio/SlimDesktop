@@ -764,7 +764,7 @@ mod tests {
         app.store.session_mut(used).unwrap().agent_session_kind = Some(AgentKind::Legacy);
         assert!(app.swarm_on_send(used, "/swarm outra tarefa").is_some());
         // O erro pode vir antes da linha de fim: o erro do turno é achado mesmo assim.
-        let user = |t: &str| Msg::User { text: t.into(), at_ms: 0 };
+        let user = |t: &str| Msg::User { text: t.into(), at_ms: 0, model: String::new() };
         let status = |t: &str, e: bool| Msg::Status { text: t.into(), is_error: e, at_ms: 0 };
         let quota = "You've hit your usage limit. Try again in 3 hours.";
         assert_eq!(turn_error(&[user("a"), status(quota, true), status("Concluído", false)]).as_deref(), Some(quota));

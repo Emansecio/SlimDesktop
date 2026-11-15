@@ -38,7 +38,13 @@ pub struct Project {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Msg {
-    User { text: String, at_ms: u64 },
+    User {
+        text: String,
+        at_ms: u64,
+        /// Nome do modelo que respondeu a este turno ("GPT-5.6 Sol"); vazio nas conversas antigas.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model: String,
+    },
     Assistant { text: String },
     Thinking {
         text: String,

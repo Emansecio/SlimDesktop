@@ -2401,7 +2401,7 @@ mod tests {
         let mut st = Store::default();
         let pid = st.add_project("demo", std::env::temp_dir(), AgentKind::Mock, Autonomy::Edit);
         let sid = st.add_session(pid);
-        st.session_mut(sid).unwrap().messages = vec![Msg::User { text: "/swarm audite o login".into(), at_ms: 1 }, Msg::Assistant { text: "Dividi o trabalho.".into() }];
+        st.session_mut(sid).unwrap().messages = vec![Msg::User { text: "/swarm audite o login".into(), at_ms: 1, model: String::new() }, Msg::Assistant { text: "Dividi o trabalho.".into() }];
         st.selected_session = Some(sid);
         let mut app = App::new(st, None, None);
         let id = app.demo_swarm(root.clone(), tab).expect("swarm de exemplo");
