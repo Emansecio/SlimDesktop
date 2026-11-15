@@ -597,7 +597,7 @@ fn demo_store() -> Store {
     st.session_mut(pin).unwrap().pinned = true;
     let s = st.session_mut(main).unwrap();
     s.messages = vec![
-        Msg::User { text: "Adicione um modo escuro na tela de configurações e lembre a escolha.".into(), at_ms: now },
+        Msg::User { text: "Adicione um modo escuro na tela de configurações e lembre a escolha.".into(), at_ms: now, model: "GPT-5.6 Sol".into() },
         Msg::Assistant { text: "Vou ver como o tema é aplicado hoje em `src/theme.rs` antes de mexer.".into() },
         Msg::Tool { id: "1".into(), name: "Read".into(), input: "{\"file_path\":\"src/theme.rs\"}".into(), output: Some("…".into()), is_error: false, started_ms: now - 48_000, ended_ms: now - 44_000 },
         Msg::Tool {
@@ -622,7 +622,7 @@ fn demo_store() -> Store {
         Msg::Assistant {
             text: "Pronto. O que mudou:\n- Um seletor **Sistema / Claro / Escuro** em Configurações\n- A escolha fica salva e volta quando o app abre\n\n```bash\ncargo test   # 24 testes passaram\n```".into(),
         },
-        Msg::Status { text: "Concluído: 48 s, 9 passos".into(), is_error: false, at_ms: now - 120_000 },
+        Msg::Status { text: "Concluído: 18.240 tokens de entrada, 1.120 de saída".into(), is_error: false, at_ms: now - 120_000 },
     ];
     st.selected_session = Some(main);
     st

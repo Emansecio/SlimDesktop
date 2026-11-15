@@ -224,6 +224,112 @@ pub fn run_shell(dir: &Path, command: &str) -> std::io::Result<TermRun> {
     Ok(TermRun { rx })
 }
 
+/// Branch atual do repositório git que contém `dir`: o nome curto, ou os 7 primeiros caracteres
+/// do commit com o HEAD solto. Lê os arquivos do `.git` direto (também o `.git` em arquivo das
+/// worktrees), sem rodar o git, então dá para chamar a cada poucos segundos. None fora de um repositório.
+pub fn git_branch(dir: &Path) -> Option<String> {
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        let dot = d.join(".git");
+        let git_dir = if dot.is_dir() {
+            dot
+        } else if dot.is_file() {
+            let link = std::fs::read_to_string(&dot).ok()?;
+            let target = Path::new(link.trim().strip_prefix("gitdir:")?.trim());
+            if target.is_absolute() { target.to_path_buf() } else { d.join(target) }
+        } else {
+            at = d.parent();
+            continue;
+        };
+        return head_name(&std::fs::read_to_string(git_dir.join("HEAD")).ok()?);
+    }
+    None
+}
+
+/// O nome que o arquivo HEAD do git aponta ("ref: refs/heads/main" vira "main").
+pub fn head_name(head: &str) -> Option<String> {
+    let head = head.trim();
+    if let Some(r) = head.strip_prefix("ref:") {
+        let r = r.trim();
+        return (!r.is_empty()).then(|| r.strip_prefix("refs/heads/").unwrap_or(r).to_string());
+    }
+    (head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit())).then(|| head[..7].to_string())
+}
+
+/// Arquivos do projeto para citar com "@", com caminhos relativos à pasta e no máximo `limit`:
+/// num repositório, os que o git conhece e os novos não ignorados (respeita o .gitignore); fora
+/// dele, uma varredura que pula pastas ocultas e as de build mais comuns.
+pub fn project_files(dir: &Path, limit: usize) -> Vec<String> {
+    let git = Command::new("git")
+        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(out) = git
+        && out.status.success()
+    {
+        return out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).take(limit).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            if out.len() >= limit {
+                return out;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let Ok(ft) = e.file_type() else { continue };
+            if name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref()) {
+                continue;
+            }
+            if ft.is_dir() && depth < 12 {
+                stack.push((e.path(), depth + 1));
+            } else if ft.is_file()
+                && let Ok(rel) = e.path().strip_prefix(dir)
+            {
+                out.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Até `n` arquivos que casam com `q`, sem diferenciar maiúsculas: primeiro os de nome que começa
+/// com `q`, depois os que têm `q` no nome e, por fim, no caminho; dentro de cada grupo, os
+/// caminhos mais curtos. Com `q` vazio, os mais curtos.
+pub fn match_files(files: &[String], q: &str, n: usize) -> Vec<String> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let q = q.to_lowercase();
+    let mut hits: Vec<(u8, usize, &str)> = files
+        .iter()
+        .filter_map(|f| {
+            let lower = f.to_lowercase();
+            let name = lower.rsplit('/').next().unwrap_or(&lower);
+            let rank = if name.starts_with(&q) {
+                0
+            } else if name.contains(&q) {
+                1
+            } else if lower.contains(&q) {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, f.len(), f.as_str()))
+        })
+        .collect();
+    if hits.len() > n {
+        hits.select_nth_unstable(n - 1);
+        hits.truncate(n);
+    }
+    hits.sort_unstable();
+    hits.into_iter().map(|(_, _, f)| f.to_string()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +381,61 @@ mod tests {
         let (out, code) = r.rx.recv().unwrap();
         assert!(out.contains("ola"));
         assert_eq!(code, Some(3));
+    }
+
+    #[test]
+    fn head_names_branches_and_detached_commits() {
+        assert_eq!(head_name("ref: refs/heads/main\n"), Some("main".into()));
+        assert_eq!(head_name("ref: refs/heads/feat/x"), Some("feat/x".into()));
+        assert_eq!(head_name("ref: refs/remotes/o/y"), Some("refs/remotes/o/y".into()));
+        assert_eq!(head_name("0123456789abcdef0123456789abcdef01234567\n"), Some("0123456".into()));
+        assert_eq!(head_name("ref:"), None);
+        assert_eq!(head_name("lixo"), None);
+        assert_eq!(head_name(""), None);
+    }
+
+    #[test]
+    fn git_branch_walks_up_and_follows_worktree_links() {
+        let root = std::env::temp_dir().join(format!("slim-desktop-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("repo/app/src");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        std::fs::write(root.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(git_branch(&sub), Some("main".into()), "a pasta do projeto pode ser uma subpasta");
+        // Worktree: `.git` é um arquivo que aponta para a pasta de verdade.
+        std::fs::create_dir_all(root.join("wt")).unwrap();
+        std::fs::create_dir_all(root.join("repo/.git/worktrees/wt")).unwrap();
+        std::fs::write(root.join("repo/.git/worktrees/wt/HEAD"), "ref: refs/heads/outro\n").unwrap();
+        std::fs::write(root.join("wt/.git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+        assert_eq!(git_branch(&root.join("wt")), Some("outro".into()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mention_matches_rank_names_before_paths() {
+        let files: Vec<String> = ["src/app.rs", "src/app/providers.rs", "docs/mapa.md", "Cargo.toml", "tests/APP_test.rs"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(match_files(&files, "app", 10), ["src/app.rs", "tests/APP_test.rs", "src/app/providers.rs"], "nome que começa, depois caminho; sem diferenciar maiúsculas");
+        assert_eq!(match_files(&files, "ma", 10), ["docs/mapa.md"]);
+        assert_eq!(match_files(&files, "", 2), ["Cargo.toml", "src/app.rs"], "sem busca, os mais curtos (no empate, pelo caminho)");
+        assert!(match_files(&files, "xyz", 10).is_empty());
+        assert!(match_files(&files, "a", 0).is_empty());
+    }
+
+    #[test]
+    fn project_files_outside_git_skip_hidden_and_build_folders() {
+        let root = std::env::temp_dir().join(format!("slim-desktop-arquivos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["src", "target/debug", ".hidden", "node_modules/x"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ["src/a.rs", "README.md", "target/debug/b", ".hidden/c", "node_modules/x/d.js", ".env"] {
+            std::fs::write(root.join(f), "").unwrap();
+        }
+        let mut got = project_files(&root, 100);
+        got.sort();
+        assert_eq!(got, ["README.md", "src/a.rs"]);
+        assert_eq!(project_files(&root, 1).len(), 1, "o limite vale");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

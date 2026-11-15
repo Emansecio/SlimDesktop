@@ -640,6 +640,15 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(2.0);
                 let indent = if q.is_empty() { NEST } else { 0.0 };
+                // O provedor é do Slim todo: escolher daqui troca também o do Slim no terminal.
+                if !active {
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent + MENU_PAD);
+                        let note = format!("Escolher um modelo daqui passa o Slim para {}, também no terminal.", m.name);
+                        ui.add(egui::Label::new(RichText::new(note).size(theme::FS_CAPTION).color(p.text3)).wrap());
+                    });
+                    ui.add_space(2.0);
+                }
                 if q.is_empty() {
                     let row = MenuRow { title: "Modelo padrão", trailing: &default_name, selected: mine == Some(""), indent, ..MenuRow::default() };
                     if nav_row(ui, &p, nav, row).0 {
