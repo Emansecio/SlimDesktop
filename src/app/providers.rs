@@ -1,0 +1,911 @@
+//! Aba "Provedores" das Configurações: o login do Slim com logo, estado e ações por provedor.
+
+use super::*;
+use crate::accounts::{self, Accounts, Meta, Method, PROVIDERS, PULSE, Stage};
+use slim_tui::api::LoginProvider;
+
+/// Logos dos provedores (máscaras de 96 px; a cor vem do tema). Ver CREDITS.md.
+const LOGO_FILES: [(&str, &[u8]); 7] = [
+    ("anthropic", include_bytes!("../../assets/logos/anthropic.png")),
+    ("openai", include_bytes!("../../assets/logos/openai.png")),
+    ("xai", include_bytes!("../../assets/logos/xai.png")),
+    ("opencode", include_bytes!("../../assets/logos/opencode.png")),
+    ("cline", include_bytes!("../../assets/logos/cline.png")),
+    ("commandcode", include_bytes!("../../assets/logos/commandcode.png")),
+    ("devin", include_bytes!("../../assets/logos/devin.png")),
+];
+
+/// Lado do quadro do logo, do logo dentro dele e o recuo dos painéis sob a linha.
+const TILE: f32 = 36.0;
+const LOGO: f32 = 20.0;
+const PANEL_INDENT: f32 = TILE + 12.0;
+/// Tempo (s) para um painel abrir ou fechar sob a linha do provedor.
+const REVEAL_S: f32 = theme::MOTION_MOVE;
+/// Quanto tempo o botão "Confirmar" fica no lugar de "Desconectar".
+const CONFIRM_FOR: Duration = Duration::from_secs(4);
+const MODEL_ROW: f32 = 28.0;
+/// Quanto tempo (s) "Conferir logins" mostra "Conferido".
+const CHECKED_FOR: f64 = 1.5;
+
+/// Lê um logo como máscara: só a transparência importa, a cor é aplicada ao desenhar.
+fn decode_mask(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let step = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::GrayscaleAlpha => 2,
+        _ => return None,
+    };
+    let rgba: Vec<u8> = buf[..info.buffer_size()].chunks_exact(step).flat_map(|px| [255, 255, 255, px[step - 1]]).collect();
+    Some(egui::ColorImage::from_rgba_unmultiplied([info.width as usize, info.height as usize], &rgba))
+}
+
+/// Logo carregado e o recorte quadrado (em coordenadas de textura) em volta da parte pintada:
+/// cada arquivo tem margens próprias, e o recorte faz todos ocuparem a mesma caixa na tela.
+#[derive(Clone)]
+pub(crate) struct Logo {
+    pub tex: egui::TextureHandle,
+    pub uv: egui::Rect,
+}
+
+/// Quadrado em volta dos pontos com tinta (alfa > 24), centrado neles e com 4% de folga.
+/// Sem tinta nenhuma, a imagem inteira.
+fn ink_square(image: &egui::ColorImage) -> egui::Rect {
+    let [w, h] = image.size;
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for (i, c) in image.pixels.iter().enumerate() {
+        if c.a() > 24 {
+            let (x, y) = (i % w, i / w);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    }
+    let side = (x1 - x0).max(y1 - y0) as f32 * 1.04;
+    let c = egui::pos2((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+    let r = egui::Rect::from_center_size(c, Vec2::splat(side));
+    egui::Rect::from_min_max(egui::pos2(r.min.x / w as f32, r.min.y / h as f32), egui::pos2(r.max.x / w as f32, r.max.y / h as f32))
+}
+
+/// Chave do logo na memória do egui: os desenhos sem acesso ao `App` (botões, chips) acham o
+/// logo do Codex e do OpenCode por aqui.
+pub(super) fn logo_key(name: &str) -> Id {
+    Id::unique(("provider-logo", name))
+}
+
+/// O que a pessoa pediu neste quadro; aplicado depois de desenhar.
+enum Act {
+    Recheck,
+    Connect(LoginProvider),
+    Cancel,
+    SaveKey,
+    AskDisconnect(LoginProvider),
+    Disconnect(LoginProvider),
+    Use(LoginProvider),
+    Refresh(LoginProvider),
+    Open(String),
+    Copy(String, &'static str),
+}
+
+struct RowCx<'a> {
+    p: Palette,
+    acc: &'a Accounts,
+    logos: &'a HashMap<&'static str, Logo>,
+    /// Texto do formulário de chave aberto (editado aqui, devolvido ao fim do quadro).
+    key: &'a mut Option<(LoginProvider, String)>,
+    focus_key: &'a mut bool,
+    ask: Option<(LoginProvider, Instant)>,
+    acts: Vec<Act>,
+}
+
+/// Só endereços da web saem para o navegador.
+fn is_web_url(url: &str) -> bool {
+    ["https://", "http://"].iter().any(|scheme| url.strip_prefix(scheme).is_some_and(|rest| !rest.is_empty() && !rest.contains(char::is_whitespace)))
+}
+
+fn open_url(url: &str) {
+    if !is_web_url(url) {
+        return;
+    }
+    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(program).arg(url).spawn();
+}
+
+/// Marca padrão dos provedores sem logo: uma centelha de quatro pontas.
+fn spark_parts(r: egui::Rect) -> [Vec<egui::Pos2>; 5] {
+    let c = r.center();
+    let outer = r.width().min(r.height()) / 2.0;
+    let inner = outer * 0.26;
+    let tip = |k: usize| c + egui::emath::Rot2::from_angle(k as f32 * std::f32::consts::FRAC_PI_2) * Vec2::new(0.0, -outer);
+    let waist = |k: usize| c + egui::emath::Rot2::from_angle((k as f32 + 0.5) * std::f32::consts::FRAC_PI_2) * Vec2::new(0.0, -inner * std::f32::consts::SQRT_2);
+    let arm = |k: usize| vec![waist((k + 3) % 4), tip(k), waist(k)];
+    [arm(0), arm(1), arm(2), arm(3), vec![waist(0), waist(1), waist(2), waist(3)]]
+}
+
+pub(super) fn paint_provider_logo(painter: &egui::Painter, r: egui::Rect, m: &Meta, logos: &HashMap<&'static str, Logo>, color: Color32) {
+    match m.logo.and_then(|name| logos.get(name)) {
+        Some(logo) => {
+            painter.image(logo.tex.id(), r, logo.uv, color);
+        }
+        None => {
+            for part in spark_parts(r.shrink(1.0)) {
+                painter.add(egui::Shape::convex_polygon(part, color, Stroke::NONE));
+            }
+        }
+    }
+}
+
+/// Quadro arredondado com o logo; `pulse` (1→0) é o destaque de quem acabou de conectar.
+fn provider_tile(ui: &Ui, r: egui::Rect, m: &Meta, cx: &RowCx, pulse: f32) {
+    let p = &cx.p;
+    ui.painter().rect(r, CornerRadius::same(theme::BUTTON_RADIUS), p.raised, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    paint_provider_logo(ui.painter(), egui::Rect::from_center_size(r.center(), Vec2::splat(LOGO)), m, cx.logos, p.ink);
+    if pulse > 0.0 {
+        ui.painter().rect_stroke(
+            r.expand(2.0 + 3.0 * (1.0 - pulse)),
+            CornerRadius::same(theme::BUTTON_RADIUS + 3),
+            Stroke::new(1.5, p.success.gamma_multiply(pulse)),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+/// Etiqueta pequena ("Em uso", "padrão"); `t` é a opacidade.
+pub(super) fn pill(ui: &mut Ui, text: &str, color: Color32, t: f32) {
+    let w = tag_width(ui.painter(), text);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, TAG_H), Sense::hover());
+    paint_tag(ui.painter(), r.left_center(), text, color.gamma_multiply(t), color.gamma_multiply(0.14 * t));
+}
+
+/// Recuo dos modelos sob o provedor: o nome do modelo começa na vertical do nome do provedor.
+const NEST: f32 = ICON + 9.0;
+
+/// Fundo de uma linha de menu desenhada à mão, com o destaque do teclado (`hot`).
+fn row_fill(ui: &Ui, p: &Palette, r: egui::Rect, resp: &egui::Response, hot: bool) -> f32 {
+    let lit = anim(ui, resp.id.with("hover"), hot);
+    let fill = if resp.is_pointer_button_down_on() { p.border } else { p.hover.gamma_multiply(lit) };
+    ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), fill);
+    lit
+}
+
+/// Logo do provedor na vertical dos ícones das linhas de menu.
+fn row_logo(ui: &Ui, r: egui::Rect, left: f32, size: f32, m: &Meta, logos: &HashMap<&'static str, Logo>, color: Color32) {
+    let c = egui::pos2(left + MENU_PAD + ICON / 2.0, r.center().y);
+    paint_provider_logo(ui.painter(), egui::Rect::from_center_size(c, Vec2::splat(size)), m, logos, color);
+}
+
+/// Linha de um provedor conectado: logo, nome, "em uso" e a seta que abre os modelos.
+#[allow(clippy::too_many_arguments)]
+fn provider_header(ui: &mut Ui, p: &Palette, m: &Meta, logos: &HashMap<&'static str, Logo>, active: bool, loading: bool, open: bool, hot: bool) -> egui::Response {
+    let (r, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), theme::ROW_H), Sense::click());
+    row.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, m.name));
+    let lit = row_fill(ui, p, r, &row, hot);
+    row_logo(ui, r, r.left(), 15.0, m, logos, p.ink);
+    let x = r.left() + MENU_PAD + NEST;
+    let name = paint_elided(ui.painter(), egui::pos2(x, r.center().y), m.name, theme::medium(theme::FS_UI), p.ink, r.width() - 150.0);
+    if active {
+        paint_tag(ui.painter(), egui::pos2(name.right() + 8.0, r.center().y), "em uso", p.success, p.success.gamma_multiply(0.14));
+    }
+    let c = egui::pos2(r.right() - MENU_PAD - 4.0, r.center().y);
+    if loading {
+        spinner(ui, c, 4.5, p.text2);
+    } else {
+        let t = anim(ui, row.id.with("open"), open);
+        paint_chevron(ui.painter(), c, t, p.text3.lerp_to_gamma(p.ink, lit));
+    }
+    focus_ring(ui, &row, r, theme::ROW_RADIUS, p);
+    row
+}
+
+/// Rótulo do grupo na busca: o provedor de onde vêm os modelos que casaram.
+fn group_label(ui: &mut Ui, p: &Palette, m: &Meta, logos: &HashMap<&'static str, Logo>) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+    row_logo(ui, r, r.left(), 12.0, m, logos, p.text3);
+    paint_elided(ui.painter(), egui::pos2(r.left() + MENU_PAD + NEST, r.center().y), m.name, theme::medium(theme::FS_SMALL), p.text3, r.width() - 40.0);
+}
+
+/// "Conectar outro provedor" com quantos são e a seta do grupo recolhido.
+fn more_header(ui: &mut Ui, p: &Palette, n: usize, open: bool, hot: bool) -> egui::Response {
+    let (r, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), theme::ROW_H), Sense::click());
+    row.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, "Conectar outro provedor"));
+    let lit = row_fill(ui, p, r, &row, hot);
+    paint_icon(ui.painter(), egui::pos2(r.left() + MENU_PAD + ICON / 2.0, r.center().y), "plug", ICON, p.text3.lerp_to_gamma(p.text2, lit));
+    let x = r.left() + MENU_PAD + NEST;
+    let label = paint_elided(ui.painter(), egui::pos2(x, r.center().y), "Conectar outro provedor", FontId::proportional(theme::FS_UI), p.text2.lerp_to_gamma(p.ink, lit), r.width() - 120.0);
+    paint_tag(ui.painter(), egui::pos2(label.right() + 8.0, r.center().y), &n.to_string(), p.text3, p.hover.gamma_multiply(1.8));
+    let t = anim(ui, row.id.with("open"), open);
+    paint_chevron(ui.painter(), egui::pos2(r.right() - MENU_PAD - 4.0, r.center().y), t, p.text3.lerp_to_gamma(p.ink, lit));
+    focus_ring(ui, &row, r, theme::ROW_RADIUS, p);
+    row
+}
+
+/// Provedor ainda não conectado: logo e nome apagados; com o destaque, aparece "Conectar".
+fn connect_row(ui: &mut Ui, p: &Palette, m: &Meta, logos: &HashMap<&'static str, Logo>, hot: bool) -> egui::Response {
+    let (r, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), theme::ROW_H), Sense::click());
+    row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Conectar {}", m.name)));
+    let shape = egui::Rect::from_min_max(egui::pos2(r.left() + NEST, r.top()), r.max);
+    let lit = row_fill(ui, p, shape, &row, hot);
+    row_logo(ui, r, shape.left(), 14.0, m, logos, p.text3.lerp_to_gamma(p.text2, lit));
+    paint_elided(ui.painter(), egui::pos2(shape.left() + MENU_PAD + NEST, r.center().y), m.name, FontId::proportional(theme::FS_UI), p.text2.lerp_to_gamma(p.ink, lit), shape.width() - 120.0);
+    if lit > 0.0 {
+        let g = ui.painter().layout_no_wrap("Conectar".to_owned(), FontId::proportional(theme::FS_CAPTION), p.ink);
+        let br = egui::Rect::from_min_size(egui::pos2(r.right() - 6.0 - g.size().x - 16.0, r.center().y - 11.0), Vec2::new(g.size().x + 16.0, 22.0));
+        ui.painter().rect(br, CornerRadius::same(theme::RADIUS_S), p.raised.gamma_multiply(lit), Stroke::new(1.0, p.border_strong.gamma_multiply(lit)), egui::StrokeKind::Inside);
+        ui.painter().galley(br.center() - g.size() / 2.0, g, p.ink.gamma_multiply(lit));
+    }
+    focus_ring(ui, &row, shape, theme::ROW_RADIUS, p);
+    row
+}
+
+/// Abre e fecha o conteúdo com altura e opacidade animadas. Fechando, o espaço encolhe vazio.
+pub(super) fn reveal(ui: &mut Ui, id: Id, open: bool, add: impl FnOnce(&mut Ui)) {
+    let t = ui.ctx().animate_bool_with_time(id, open, motion(ui.ctx(), REVEAL_S));
+    if t <= 0.0 {
+        return;
+    }
+    let eased = egui::emath::easing::cubic_out(t);
+    let known: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let top = ui.cursor().min;
+    let width = ui.available_width();
+    if !open {
+        ui.allocate_space(Vec2::new(width, known * eased));
+        return;
+    }
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(top, Vec2::new(width, f32::INFINITY))));
+    if t < 1.0 {
+        child.set_clip_rect(egui::Rect::from_min_size(top, Vec2::new(width, known * eased)).intersect(ui.clip_rect()));
+        child.set_opacity(eased);
+    }
+    add(&mut child);
+    let full = child.min_rect().height();
+    ui.data_mut(|d| d.insert_temp(id, full));
+    ui.allocate_space(Vec2::new(width, if t < 1.0 { known * eased } else { full }));
+}
+
+/// Caixa interna dos painéis (login em andamento, formulário de chave, modelos).
+fn inset(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        // Um tom diferente do cartão: no claro o cartão é branco, então a caixa fica cinza.
+        .fill(if p.dark { p.page } else { p.surface })
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(theme::BUTTON_RADIUS))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+pub(super) fn hairline(ui: &mut Ui, p: &Palette) {
+    ui.add_space(4.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::ZERO, p.border);
+    ui.add_space(4.0);
+}
+
+/// Ponto de estado (verde conectado, vermelho desconectado) ou o spinner de "em andamento".
+pub(super) fn status_mark(ui: &mut Ui, ok: bool, color: Color32, busy: bool, p: &Palette) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+    if busy {
+        spinner(ui, r.center(), 4.5, p.text2);
+    } else if ok || color == p.danger {
+        paint_icon(ui.painter(), r.center(), if ok { "ok" } else { "fail" }, 13.5, color);
+    } else {
+        // Ainda não ligado (não é erro): só um anel vazio.
+        ui.painter().circle_stroke(r.center(), 5.0, Stroke::new(1.3, color));
+    }
+}
+
+fn provider_row(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
+    let p = cx.p;
+    let pr = m.login;
+    let id = Id::unique(("provedor", m.store_key));
+    let connected = cx.acc.is_connected(pr);
+    let active = cx.acc.active == Some(pr);
+    let flow = cx.acc.flow.as_ref().filter(|f| f.provider == pr);
+    let form = cx.key.as_ref().is_some_and(|(k, _)| *k == pr);
+    let error = cx.acc.error.as_ref().filter(|(e, _)| *e == pr).map(|(_, text)| text.as_str());
+    let pulse = cx.acc.pulse.filter(|(q, _)| *q == pr).map_or(0.0, |(_, t)| 1.0 - (t.elapsed().as_secs_f32() / PULSE.as_secs_f32()).min(1.0));
+
+    let glow = ui.painter().add(egui::Shape::Noop);
+    let row = ui.horizontal(|ui| {
+        ui.set_min_height(48.0);
+        let (tile, _) = ui.allocate_exact_size(Vec2::splat(TILE), Sense::hover());
+        provider_tile(ui, tile, m, cx, pulse);
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(m.name).font(theme::medium(theme::FS_UI)));
+                let t = anim(ui, id.with("em-uso"), active);
+                if t > 0.0 {
+                    pill(ui, "Em uso", p.success, t);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                // Não conectado não é erro: fica em cinza. Como em Agentes, só o ícone ganha o
+                // verde; o texto de "tudo certo" fica neutro.
+                let on = anim(ui, id.with("conectado"), connected);
+                let color = p.text3.lerp_to_gamma(p.success, on);
+                let word_color = p.text3.lerp_to_gamma(p.text2, on);
+                let (word, word_color) = match flow.map(|f| &f.stage) {
+                    Some(Stage::Saving) => ("Guardando a chave…", p.text2),
+                    Some(_) => ("Conectando…", p.text2),
+                    None if connected => ("Conectado", word_color),
+                    None => ("Não conectado", word_color),
+                };
+                status_mark(ui, connected, color, flow.is_some(), &p);
+                ui.label(RichText::new(word).size(theme::FS_SMALL).color(word_color));
+                ui.add_space(8.0);
+                ui.label(RichText::new(m.plan).size(theme::FS_SMALL).color(p.text3));
+            });
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(f) = flow {
+                if f.stage != Stage::Saving && Btn::new("Cancelar", Kind::Ghost).small().show(ui, &p).clicked() {
+                    cx.acts.push(Act::Cancel);
+                }
+            } else if form {
+                // As ações ficam no formulário logo abaixo.
+            } else if connected {
+                let left = cx.ask.filter(|(q, _)| *q == pr).and_then(|(_, t)| CONFIRM_FOR.checked_sub(t.elapsed()));
+                if let Some(left) = left {
+                    ui.ctx().request_repaint_after(left);
+                    if Btn::new("Confirmar", Kind::Danger).small().show(ui, &p).on_hover_text("Apaga o login guardado deste provedor").clicked() {
+                        cx.acts.push(Act::Disconnect(pr));
+                    }
+                } else {
+                    // Desconectar é raro e apaga o login: fica no "⋯", e ainda pede confirmação.
+                    let dots = icon_button(ui, "⋯", "Mais opções", &p);
+                    egui::Popup::menu(&dots).show(|ui| {
+                        ui.set_width(200.0);
+                        if menu_danger(ui, &p, "plug", "Desconectar").on_hover_text("Pede confirmação antes de apagar o login").clicked() {
+                            cx.acts.push(Act::AskDisconnect(pr));
+                        }
+                    });
+                }
+                if !active && Btn::new("Usar", Kind::Ghost).small().show(ui, &p).on_hover_text("Usar este provedor nas conversas do Slim").clicked() {
+                    cx.acts.push(Act::Use(pr));
+                }
+            } else if Btn::new("Conectar", Kind::Secondary).small().show(ui, &p).clicked() {
+                cx.acts.push(Act::Connect(pr));
+            }
+        });
+    });
+    if pulse > 0.0 {
+        let r = row.response.rect.expand2(Vec2::new(8.0, 3.0));
+        ui.painter().set(glow, egui::Shape::rect_filled(r, CornerRadius::same(theme::BUTTON_RADIUS), p.success.gamma_multiply(0.10 * pulse)));
+    }
+
+    let models = active && connected && flow.is_none() && !form;
+    reveal(ui, id.with("painel"), flow.is_some() || form || error.is_some() || models, |ui| {
+        ui.horizontal(|ui| {
+            ui.add_space(PANEL_INDENT);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.add_space(2.0);
+                if let Some(f) = flow.filter(|f| f.stage != Stage::Saving) {
+                    browser_panel(ui, cx, m, f);
+                }
+                if form {
+                    key_panel(ui, cx, m, flow.is_some());
+                }
+                if let Some(text) = error {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new(ic("ⓘ").to_string()).size(theme::FS_UI).color(p.danger));
+                        ui.add(egui::Label::new(RichText::new(text).size(theme::FS_SMALL).color(p.danger)).wrap());
+                    });
+                }
+                if models {
+                    models_panel(ui, cx, m);
+                }
+                ui.add_space(4.0);
+            });
+        });
+    });
+}
+
+fn browser_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta, flow: &accounts::Flow) {
+    let p = cx.p;
+    inset(ui, &p, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let (title, detail) = match &flow.stage {
+            Stage::Browser { .. } => ("Conclua o login no navegador", format!("Uma página de {} foi aberta. Quando você confirmar por lá, esta tela atualiza sozinha.", m.name)),
+            _ => ("Abrindo o navegador…", "O Slim está preparando o endereço de login.".to_string()),
+        };
+        ui.label(RichText::new(title).font(theme::medium(theme::FS_UI)));
+        ui.add(egui::Label::new(RichText::new(detail).size(theme::FS_SMALL).color(p.text3)).wrap());
+        if !flow.note.is_empty() {
+            ui.add(egui::Label::new(RichText::new(&flow.note).size(theme::FS_SMALL).color(p.text3).italics()).wrap());
+        }
+        if let Stage::Browser { url, code } = &flow.stage {
+            if let Some(code) = code {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Código para digitar:").size(theme::FS_SMALL).color(p.text2));
+                    kbd(ui, code, &p);
+                    if icon_button(ui, "⧉", "Copiar o código", &p).clicked() {
+                        cx.acts.push(Act::Copy(code.clone(), "Código copiado."));
+                    }
+                });
+            }
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if Btn::new("Abrir de novo", Kind::Secondary).small().show(ui, &p).on_hover_text("Abre a página de login outra vez").clicked() {
+                    cx.acts.push(Act::Open(url.clone()));
+                }
+                if Btn::new("Copiar link", Kind::Ghost).small().show(ui, &p).clicked() {
+                    cx.acts.push(Act::Copy(url.clone(), "Link de login copiado."));
+                }
+            });
+        }
+    });
+}
+
+fn key_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta, saving: bool) {
+    let p = cx.p;
+    inset(ui, &p, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.label(RichText::new(format!("Chave de API de {}", m.name)).font(theme::medium(theme::FS_UI)));
+        ui.horizontal(|ui| {
+            let save = Btn::new(if saving { "Guardando…" } else { "Salvar" }, Kind::Primary).small();
+            let cancel = Btn::new("Cancelar", Kind::Ghost).small();
+            let field_w = (ui.available_width() - save.width(ui, &p) - cancel.width(ui, &p) - 2.0 * ui.spacing().item_spacing.x).max(120.0);
+            let Some((_, text)) = cx.key.as_mut() else { return };
+            // Moldura própria: sobre o fundo do painel, o campo padrão ficaria sem contorno.
+            let field_id = Id::unique(("chave-api", m.store_key));
+            let focused = anim(ui, field_id.with("foco"), ui.memory(|mem| mem.has_focus(field_id)));
+            let field = egui::Frame::new()
+                .fill(p.raised)
+                .stroke(Stroke::new(1.0, p.border.lerp_to_gamma(p.accent, focused)))
+                .corner_radius(CornerRadius::same(theme::ROW_RADIUS))
+                .inner_margin(Margin::symmetric(8, 0))
+                .show(ui, |ui| {
+                    ui.add_enabled(
+                        !saving,
+                        TextEdit::singleline(text)
+                            .id(field_id)
+                            .password(true)
+                            .frame(egui::Frame::NONE)
+                            .desired_width(field_w - 18.0)
+                            .min_size(Vec2::new(0.0, theme::BUTTON_HEIGHT_SM - 2.0))
+                            .hint_text("Cole a chave aqui")
+                            .align(egui::Align2::LEFT_CENTER),
+                    )
+                })
+                .inner;
+            if std::mem::take(cx.focus_key) {
+                field.request_focus();
+            }
+            let ready = !text.trim().is_empty() && !saving;
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let clicked = ui.add_enabled_ui(ready, |ui| save.show(ui, &p).clicked()).inner;
+            if ready && (clicked || enter) {
+                cx.acts.push(Act::SaveKey);
+            }
+            if cancel.show(ui, &p).clicked() {
+                cx.acts.push(Act::Cancel);
+            }
+        });
+        ui.label(RichText::new("Fica guardada só neste computador, no arquivo de login do Slim.").size(theme::FS_SMALL).color(p.text3));
+    });
+}
+
+fn models_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
+    let p = cx.p;
+    let pr = m.login;
+    let default = cx.acc.default_model.as_deref();
+    if !m.catalog {
+        let text = match default {
+            Some(d) => format!("Aceita qualquer modelo do provedor: escreva o nome no seletor de modelo do projeto. Sem escolha, o Slim usa {d}."),
+            None => "Aceita qualquer modelo do provedor: escreva o nome no seletor de modelo do projeto.".to_string(),
+        };
+        ui.add(egui::Label::new(RichText::new(text).size(theme::FS_SMALL).color(p.text3)).wrap());
+        return;
+    }
+    let loading = cx.acc.loading.is_some_and(|(l, _)| l == pr);
+    let catalog = cx.acc.catalog(pr);
+    inset(ui, &p, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Modelos").font(theme::medium(theme::FS_UI)));
+            let count = |n: usize| if n == 1 { "1 modelo".to_string() } else { format!("{n} modelos") };
+            let summary = match (catalog, loading) {
+                (Some(c), true) => format!("{}, atualizando…", count(c.models.len())),
+                (Some(c), false) => format!("{}, {}", count(c.models.len()), c.source.label()),
+                (None, true) => "carregando…".to_string(),
+                (None, false) => "lista ainda não carregada".to_string(),
+            };
+            ui.label(RichText::new(summary).size(theme::FS_SMALL).color(p.text3));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if loading {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                    spinner(ui, r.center(), 6.0, p.text2);
+                } else if text_link(ui, "Recarregar a lista", 12.5, &p).on_hover_text("Busca os modelos do provedor de novo").clicked() {
+                    cx.acts.push(Act::Refresh(pr));
+                }
+            });
+        });
+        let Some(catalog) = catalog.filter(|c| !c.models.is_empty()) else { return };
+        let out = egui::ScrollArea::vertical().id_salt(("modelos", m.store_key)).max_height(MODEL_ROW * 6.0).min_scrolled_height(MODEL_ROW * 6.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for model in &catalog.models {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), MODEL_ROW), Sense::hover());
+                if !ui.is_rect_visible(r) {
+                    continue;
+                }
+                let ctx_label = accounts::context_label(model.context_tokens);
+                let right = ui.painter().text(r.right_center(), egui::Align2::RIGHT_CENTER, &ctx_label, FontId::proportional(theme::FS_SMALL), p.text3);
+                let max_w = right.left() - r.left() - 12.0;
+                let name = paint_elided(ui.painter(), r.left_center(), &model.name, FontId::proportional(theme::FS_UI), p.ink, max_w * 0.6);
+                let mut x = name.right() + 10.0;
+                if default == Some(model.id.as_str()) {
+                    // Mesma etiqueta do "Padrão" dos agentes (verde), desenhada direto na linha.
+                    let tag = paint_tag(ui.painter(), egui::pos2(x, r.center().y), "Padrão", p.success, p.success.gamma_multiply(0.14));
+                    x = tag.right() + 10.0;
+                }
+                if model.id != model.name && right.left() - x > 40.0 {
+                    paint_elided(ui.painter(), egui::pos2(x, r.center().y), &model.id, FontId::monospace(theme::MONO_SMALL), p.text3, right.left() - x - 12.0);
+                }
+            }
+        });
+        scroll_fades(ui, &out, p.raised);
+    });
+}
+
+impl App {
+    pub(super) fn ensure_logos(&mut self, ctx: &egui::Context) {
+        if !self.logos.is_empty() {
+            return;
+        }
+        let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+        for (name, bytes) in LOGO_FILES {
+            if let Some(image) = decode_mask(bytes) {
+                let uv = ink_square(&image);
+                let tex = ctx.load_texture(format!("logo-{name}"), image, options);
+                ctx.data_mut(|d| d.insert_temp(logo_key(name), (tex.id(), uv)));
+                self.logos.insert(name, Logo { tex, uv });
+            }
+        }
+    }
+
+    /// Abre as Configurações direto na aba de provedores.
+    pub fn open_providers(&mut self) {
+        self.settings_tab = SettingsTab::Providers;
+        self.open_settings();
+    }
+
+    /// Só para a foto de conferência: estados de exemplo, sem tocar no login de verdade.
+    pub fn demo_providers(&mut self, view: &str) {
+        self.accounts = Accounts::demo(view);
+        self.open_providers();
+    }
+
+    /// Dentro do menu "agente modelo": os provedores do Slim. O que está em uso vem primeiro, depois
+    /// os outros conectados (clicar abre os modelos deles); os não conectados ficam recolhidos em
+    /// "Conectar outro provedor". Com busca (`q`, em minúsculas), aparecem só os modelos que casam,
+    /// agrupados pelo provedor. `chosen` é o (provedor, modelo) do projeto, marcado na lista.
+    /// Devolve o provedor e o modelo escolhidos; `exact` avisa se a busca é um id e `found` se
+    /// algum modelo casou.
+    pub(super) fn slim_model_list(&mut self, ui: &mut Ui, q: &str, chosen: Option<(Option<LoginProvider>, &str)>, exact: &mut bool, found: &mut bool) -> Option<(Option<LoginProvider>, String)> {
+        let p = self.palette;
+        self.accounts.ensure_status();
+        self.accounts.load_missing_catalogs();
+        self.ensure_logos(ui.ctx());
+        if self.accounts.busy() {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+        let mut pick = None;
+        let mut refresh = None;
+        let mut connected: Vec<&'static Meta> = PROVIDERS.iter().filter(|m| self.accounts.is_connected(m.login)).collect();
+        connected.sort_by_key(|m| self.accounts.active != Some(m.login));
+        let others: Vec<&'static Meta> = PROVIDERS.iter().filter(|m| !self.accounts.is_connected(m.login)).collect();
+        for m in &connected {
+            let prov = m.login;
+            let active = self.accounts.active == Some(prov);
+            let loading = self.accounts.loading.is_some_and(|(l, _)| l == prov);
+            let matches: Vec<accounts::Model> = self
+                .accounts
+                .catalog(prov)
+                .map(|c| c.models.iter().filter(|x| q.is_empty() || x.name.to_lowercase().contains(q) || x.id.to_lowercase().contains(q)).cloned().collect())
+                .unwrap_or_default();
+            if !q.is_empty() && matches.is_empty() {
+                continue;
+            }
+            *found |= !q.is_empty();
+            let open = !q.is_empty() || self.model_open == Some(prov);
+            // O modelo do projeto, se ele vem deste provedor.
+            let mine = chosen.filter(|(cp, _)| *cp == Some(prov)).map(|(_, id)| id);
+            if q.is_empty() {
+                let (i, hot) = self.model_nav.row();
+                let row = provider_header(ui, &p, m, &self.logos, active, loading, open, hot);
+                if self.model_nav.track(ui, i, &row) {
+                    self.model_open = if open { None } else { Some(prov) };
+                }
+            } else {
+                group_label(ui, &p, m, &self.logos);
+            }
+            // O padrão do provedor em uso tem nome: o modelo que o Slim usa quando nada foi escolhido.
+            let default_name = if active { self.accounts.default_model.as_deref().map(|d| self.slim_model_name(Some(prov), d).unwrap_or_else(|| d.to_string())).unwrap_or_default() } else { String::new() };
+            let nav = &mut self.model_nav;
+            reveal(ui, Id::unique(("modelos-do-provedor", m.store_key)), open, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(2.0);
+                let indent = if q.is_empty() { NEST } else { 0.0 };
+                if q.is_empty() {
+                    let row = MenuRow { title: "Modelo padrão", trailing: &default_name, selected: mine == Some(""), indent, ..MenuRow::default() };
+                    if nav_row(ui, &p, nav, row).0 {
+                        pick = Some((Some(prov), String::new()));
+                    }
+                }
+                for model in &matches {
+                    let shown = if model.name.is_empty() { &model.id } else { &model.name };
+                    *exact |= model.id.to_lowercase() == q;
+                    let ctx = accounts::context_label(model.context_tokens);
+                    let row = MenuRow { title: shown, trailing: &ctx, selected: mine == Some(model.id.as_str()), indent, ..MenuRow::default() };
+                    let (hit, resp) = nav_row(ui, &p, nav, row);
+                    if shown != &model.id {
+                        resp.on_hover_text(&model.id);
+                    }
+                    if hit {
+                        pick = Some((Some(prov), model.id.clone()));
+                    }
+                }
+                if q.is_empty() && matches.is_empty() && !loading {
+                    ui.horizontal(|ui| {
+                        ui.add_space(NEST + MENU_PAD);
+                        ui.add(egui::Label::new(RichText::new("Não foi possível carregar os modelos.").size(theme::FS_SMALL).color(p.text3)).wrap());
+                    });
+                }
+                // O Codex só responde à consulta quando está em uso; fora disso fica a lista embutida.
+                if q.is_empty() && m.catalog && !loading && (active || prov != LoginProvider::OpenAiCodex) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(NEST + MENU_PAD);
+                        if text_link(ui, "Recarregar a lista", 12.0, &p).clicked() {
+                            refresh = Some(prov);
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+            });
+        }
+        if let Some(prov) = refresh {
+            self.accounts.refresh_models(prov);
+        }
+        if !q.is_empty() || others.is_empty() {
+            return pick;
+        }
+        if connected.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(MENU_PAD);
+                ui.add(egui::Label::new(RichText::new("Nenhum provedor conectado. Conecte um para o Slim responder.").size(theme::FS_SMALL).color(p.text3)).wrap());
+            });
+            ui.add_space(4.0);
+        }
+        let more_open = self.model_more || connected.is_empty();
+        let (i, hot) = self.model_nav.row();
+        let row = more_header(ui, &p, others.len(), more_open, hot);
+        if self.model_nav.track(ui, i, &row) {
+            self.model_more = !more_open;
+        }
+        let mut connect = false;
+        let nav = &mut self.model_nav;
+        let logos = &self.logos;
+        reveal(ui, Id::unique("conectar-outro-provedor"), more_open, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_space(2.0);
+            for m in &others {
+                let (i, hot) = nav.row();
+                let row = connect_row(ui, &p, m, logos, hot);
+                connect |= nav.track(ui, i, &row);
+            }
+        });
+        if connect {
+            self.open_providers();
+            ui.close();
+        }
+        pick
+    }
+
+    pub(super) fn settings_providers(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        self.accounts.ensure_status();
+        self.accounts.models_for_picker();
+        self.ensure_logos(ui.ctx());
+        if std::mem::take(&mut self.accounts.call_back) {
+            // A pessoa estava no navegador: traz o Slim Desktop de volta para ela ver o resultado.
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.accounts.busy() {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+        let mut key = self.accounts.key_form.clone();
+        let mut cx = RowCx { p, acc: &self.accounts, logos: &self.logos, key: &mut key, focus_key: &mut self.focus_key, ask: self.ask_disconnect, acts: Vec::new() };
+
+        let mut recheck = false;
+        // Depois de conferir, o botão diz "Conferido" com um ✓ por um instante (a conferência é
+        // rápida e acontece no mesmo quadro do clique).
+        let checked_id = Id::unique("logins-conferidos");
+        let now = ui.input(|i| i.time);
+        let fresh = ui.data(|d| d.get_temp::<f64>(checked_id)).is_some_and(|at| now - at < CHECKED_FOR);
+        if fresh {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        page_header(ui, &p, "Provedores", "Contas que o Slim usa para falar com os modelos. É o mesmo login do Slim no terminal.", |ui| {
+            let (label, icon) = if fresh { ("Conferido", ("✓", p.success)) } else { ("Conferir logins", ("↻", p.text2)) };
+            recheck = Btn::new(label, Kind::Ghost).small().icon(icon.0, icon.1).show(ui, &p).on_hover_text("Confere de novo quais contas estão conectadas").clicked();
+        });
+        if recheck {
+            cx.acts.push(Act::Recheck);
+        }
+        if let Some(text) = &cx.acc.trouble {
+            card(ui, &p, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).size(theme::FS_SMALL).color(p.danger)).wrap());
+            });
+            ui.add_space(12.0);
+        } else if cx.acc.active.is_none() && cx.acc.flow.is_none() {
+            card(ui, &p, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(ic("ⓘ").to_string()).size(theme::FS_UI).color(p.text2));
+                    ui.add(egui::Label::new(RichText::new("Nenhum provedor em uso. Conecte um abaixo para o Slim poder responder.").size(theme::FS_SMALL).color(p.text2)).wrap());
+                });
+            });
+            ui.add_space(12.0);
+        }
+        // Em cima, as contas da pessoa (conectadas ou sendo conectadas agora); os outros
+        // provedores ficam num grupo recolhido, abertos de saída só quando não há nenhuma.
+        let (mine, others): (Vec<&'static Meta>, Vec<&'static Meta>) = PROVIDERS.iter().partition(|m| {
+            let pr = m.login;
+            cx.acc.is_connected(pr)
+                || cx.acc.flow.as_ref().is_some_and(|f| f.provider == pr)
+                || cx.key.as_ref().is_some_and(|(k, _)| *k == pr)
+                || cx.acc.error.as_ref().is_some_and(|(e, _)| *e == pr)
+        });
+        if !mine.is_empty() {
+            settings_group(ui, &p, "Suas contas");
+            card(ui, &p, |ui| {
+                for (n, m) in mine.iter().enumerate() {
+                    if n > 0 {
+                        hairline(ui, &p);
+                    }
+                    provider_row(ui, &mut cx, m);
+                }
+            });
+            ui.add_space(GROUP_GAP);
+        }
+        if !others.is_empty() {
+            let open_id = Id::unique("outros-provedores");
+            let open = mine.is_empty() || ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+            settings_group(ui, &p, "Outros provedores");
+            card(ui, &p, |ui| {
+                if more_header(ui, &p, others.len(), open, false).clicked() && !mine.is_empty() {
+                    ui.data_mut(|d| d.insert_temp(open_id, !open));
+                }
+                reveal(ui, open_id.with("conteudo"), open, |ui| {
+                    for (title, method) in [("Entrar pelo navegador", Method::Browser), ("Chave de API", Method::ApiKey)] {
+                        let group: Vec<&&Meta> = others.iter().filter(|m| m.method == method).collect();
+                        if group.is_empty() {
+                            continue;
+                        }
+                        hairline(ui, &p);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(MENU_PAD);
+                            ui.label(RichText::new(title).size(theme::FS_SMALL).color(p.text3));
+                        });
+                        for (n, m) in group.into_iter().enumerate() {
+                            if n > 0 {
+                                hairline(ui, &p);
+                            }
+                            provider_row(ui, &mut cx, m);
+                        }
+                    }
+                });
+            });
+        }
+
+        let acts = std::mem::take(&mut cx.acts);
+        if key != self.accounts.key_form && self.accounts.key_form.is_some() {
+            self.accounts.key_form = key;
+        }
+        for act in acts {
+            self.ask_disconnect = None;
+            match act {
+                Act::Recheck => {
+                    self.accounts.refresh_status();
+                    if self.accounts.trouble.is_none() {
+                        ui.data_mut(|d| d.insert_temp(checked_id, ui.input(|i| i.time)));
+                    }
+                }
+                Act::Connect(pr) => {
+                    self.accounts.connect(pr);
+                    self.focus_key = self.accounts.key_form.is_some();
+                }
+                Act::Cancel => self.accounts.cancel(),
+                Act::SaveKey => self.accounts.save_key(),
+                Act::AskDisconnect(pr) => self.ask_disconnect = Some((pr, Instant::now())),
+                Act::Disconnect(pr) => self.accounts.disconnect(pr),
+                Act::Use(pr) => self.accounts.use_provider(pr),
+                Act::Refresh(pr) => self.accounts.refresh_models(pr),
+                Act::Open(url) => open_url(&url),
+                Act::Copy(text, said) => {
+                    ui.ctx().copy_text(text);
+                    self.toast_with(said, ToastIcon::Ok, None);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_embedded_logo_decodes_to_a_square_mask_with_ink() {
+        for (name, bytes) in LOGO_FILES {
+            let image = decode_mask(bytes).unwrap_or_else(|| panic!("{name} não decodificou"));
+            assert_eq!(image.size, [96, 96], "{name}");
+            let inked = image.pixels.iter().filter(|c| c.a() > 128).count();
+            assert!(inked > 96 * 96 / 20 && inked < 96 * 96, "{name}: {inked} pontos pintados");
+        }
+        for m in PROVIDERS.iter() {
+            if let Some(logo) = m.logo {
+                assert!(LOGO_FILES.iter().any(|(n, _)| *n == logo), "{} aponta para um logo que não existe", m.name);
+            }
+        }
+    }
+
+    #[test]
+    fn default_mark_is_five_clockwise_convex_pieces_inside_its_box() {
+        let r = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), Vec2::splat(18.0));
+        for part in spark_parts(r) {
+            assert!(part.iter().all(|q| r.expand(0.01).contains(*q)), "{part:?}");
+            let n = part.len();
+            let turns: Vec<f32> = (0..n)
+                .map(|i| {
+                    let (a, b, c) = (part[i], part[(i + 1) % n], part[(i + 2) % n]);
+                    (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+                })
+                .collect();
+            assert!(turns.iter().all(|t| *t > 0.0), "peça convexa e no sentido horário: {turns:?}");
+        }
+    }
+
+    #[test]
+    fn ink_square_frames_the_painted_part_and_stays_square() {
+        let mut image = egui::ColorImage::filled([100, 100], Color32::TRANSPARENT);
+        for y in 40..60 {
+            for x in 10..90 {
+                image.pixels[y * 100 + x] = Color32::WHITE;
+            }
+        }
+        let uv = ink_square(&image);
+        assert!((uv.width() - uv.height()).abs() < 1e-4, "{uv:?}");
+        assert!((uv.width() - 0.832).abs() < 1e-3, "lado = maior medida da tinta + 4%: {uv:?}");
+        assert!((uv.center().x - 0.5).abs() < 1e-4 && (uv.center().y - 0.5).abs() < 1e-4, "{uv:?}");
+        let empty = egui::ColorImage::filled([8, 8], Color32::TRANSPARENT);
+        assert_eq!(ink_square(&empty), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)));
+        for (name, bytes) in LOGO_FILES {
+            let uv = ink_square(&decode_mask(bytes).unwrap());
+            assert!(uv.width() > 0.2 && uv.width() <= 1.1, "{name}: {uv:?}");
+        }
+    }
+
+    #[test]
+    fn only_web_addresses_would_be_opened() {
+        assert!(is_web_url("https://auth.openai.com/oauth/authorize?x=1"));
+        assert!(is_web_url("http://localhost:1455/callback"));
+        for bad in ["", "https://", "file:///etc/passwd", "javascript:alert(1)", "-a Calculator", "https://a b", " https://a"] {
+            assert!(!is_web_url(bad), "{bad:?}");
+        }
+    }
+}

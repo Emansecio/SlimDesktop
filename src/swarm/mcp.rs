@@ -1,0 +1,77 @@
+//! Servidor MCP mínimo por stdio: JSON-RPC 2.0, uma mensagem por linha. Só ferramentas
+//! (`initialize`, `tools/list`, `tools/call`, `ping`); o que cada ferramenta faz fica em
+//! `tools.rs`, atrás de `ToolHost`, para o protocolo ser testado sem quadro nem agente.
+
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+
+/// Versão do protocolo usada quando o cliente não pede uma.
+const PROTOCOL: &str = "2025-06-18";
+
+pub trait ToolHost {
+    /// A lista para `tools/list`: `[{name, description, inputSchema}]`.
+    fn tools(&self) -> Value;
+    /// Executa; `Ok` vira texto de resultado, `Err` vira resultado com `isError` (o modelo lê e
+    /// corrige), não erro de protocolo.
+    fn call(&mut self, name: &str, args: &Value) -> Result<String, String>;
+    /// Texto de `instructions` do `initialize`.
+    fn instructions(&self) -> String;
+}
+
+/// Atende até a entrada fechar (o agente saiu).
+pub fn serve(input: impl BufRead, mut output: impl Write, host: &mut dyn ToolHost) -> std::io::Result<()> {
+    // Em bytes: uma linha com UTF-8 inválido vira erro de parse, não derruba o servidor.
+    for line in input.split(b'\n') {
+        let line = String::from_utf8_lossy(&line?).into_owned();
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(reply) = handle(&line, host) {
+            serde_json::to_writer(&mut output, &reply)?;
+            output.write_all(b"\n")?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+/// A resposta a uma linha; `None` para notificações (sem `id`).
+pub fn handle(line: &str, host: &mut dyn ToolHost) -> Option<Value> {
+    let Ok(msg) = serde_json::from_str::<Value>(line) else {
+        return Some(error(Value::Null, -32700, "parse error"));
+    };
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    // Notificação (initialized, cancelled…) ou resposta a algo que não pedimos: nada a dizer.
+    let id = id?;
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let result = match method {
+        "initialize" => {
+            let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL);
+            json!({
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": "slim-swarm", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": host.instructions(),
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": host.tools()}),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(error(id, -32602, "tools/call needs a tool name"));
+            };
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match host.call(name, &args) {
+                Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
+                Err(text) => json!({"content": [{"type": "text", "text": text}], "isError": true}),
+            }
+        }
+        _ => return Some(error(id, -32601, &format!("method not found: {method}"))),
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
