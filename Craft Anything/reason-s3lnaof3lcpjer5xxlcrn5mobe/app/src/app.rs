@@ -4625,11 +4625,16 @@ impl App {
                         ui.memory_mut(|m| m.request_focus(ids[next]));
                     }
                 }
-                // Um só fundo de seleção, que desliza até a aba escolhida.
+                // Um só fundo de seleção, que desliza até a aba escolhida, com um filete na cor de
+                // destaque na ponta esquerda.
                 if let Some(r) = active {
                     let y = top + ease_to(ui.ctx(), Id::unique("settings-tab-marker"), r.top() - top, theme::MOTION_MOVE);
                     let mark = egui::Rect::from_min_size(egui::pos2(r.left(), y), r.size());
-                    ui.painter().set(slot, egui::Shape::rect_filled(mark, CornerRadius::same(theme::ROW_RADIUS), p.highlight));
+                    let bar = egui::Rect::from_center_size(egui::pos2(mark.left() + 4.5, mark.center().y), Vec2::new(3.0, 14.0));
+                    ui.painter().set(slot, egui::Shape::Vec(vec![
+                        egui::Shape::rect_filled(mark, CornerRadius::same(theme::ROW_RADIUS), settings_tab_fill(&p)),
+                        egui::Shape::rect_filled(bar, CornerRadius::same(2), p.accent),
+                    ]));
                 }
                 // Embaixo da coluna: como fechar pelo teclado.
                 if !narrow {
@@ -4699,7 +4704,7 @@ impl App {
                             providers::hairline(ui, &p);
                             info_row(ui, &p, "Onde roda", "Só no seu computador, nas pastas dos seus projetos. Sem VM e sem nuvem própria.");
                             providers::hairline(ui, &p);
-                            info_row(ui, &p, "Custo", "O uso de IA é cobrado só pela conta que você conecta: o provedor do Slim ou o agente instalado (Claude Code, Codex, OpenCode).");
+                            info_row(ui, &p, "Custo", "O uso de IA é cobrado só pela conta do provedor que você conecta ao Slim (Anthropic, OpenAI, OpenCode, Devin e outros).");
                         });
                         ui.add_space(GROUP_GAP);
                         settings_group(ui, &p, "Seus dados e suporte");
@@ -4714,7 +4719,7 @@ impl App {
                                 });
                                 providers::hairline(ui, &p);
                             }
-                            setting_row(ui, &p, "Informações para suporte", "Versão, sistema e agentes encontrados. Sem conversas nem contas.", 170.0, |ui| {
+                            setting_row(ui, &p, "Informações para suporte", "Versão, sistema e quantos projetos e sessões há. Sem conversas nem contas.", 170.0, |ui| {
                                 if Btn::new("Copiar", Kind::Secondary).small().show(ui, &p).clicked() {
                                     ui.ctx().copy_text(self.support_info());
                                     copied = true;
@@ -5320,21 +5325,31 @@ fn settings_group(ui: &mut Ui, p: &Palette, title: &str) {
 const SWITCH_W: f32 = 36.0;
 const SWITCH_H: f32 = 20.0;
 
-/// Interruptor liga/desliga: trilha na cor do texto quando ligado, bolinha que desliza.
-/// Devolve a resposta; quem chama inverte o valor no clique.
+/// Trilha do interruptor (`t`: 0 desligado → 1 ligado; `h`: mouse em cima). Desligado é neutra e
+/// escurece com o mouse; ligado é a cor de destaque, que ganha contraste com o mouse.
+fn switch_track(p: &Palette, t: f32, h: f32) -> Color32 {
+    let off = p.border_strong.lerp_to_gamma(p.text3, 0.35 * h);
+    let on = p.accent.lerp_to_gamma(p.ink, 0.12 * h);
+    off.lerp_to_gamma(on, t)
+}
+
+/// Interruptor liga/desliga: trilha na cor de destaque quando ligado e bolinha branca que desliza;
+/// pressionada, a bolinha estica para o lado para onde vai. Devolve a resposta; quem chama inverte
+/// o valor no clique.
 fn switch(ui: &mut Ui, p: &Palette, on: bool, label: &str) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(SWITCH_W, SWITCH_H), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
     let t = ui.ctx().animate_bool_with_time_and_easing(resp.id.with("on"), on, motion(ui.ctx(), theme::MOTION_MOVE), egui::emath::easing::cubic_out);
     let h = anim(ui, resp.id.with("hover"), resp.hovered());
-    let off = p.border_strong.lerp_to_gamma(p.text3, 0.35 * h);
-    let on_fill = p.ink.lerp_to_gamma(p.page, if resp.is_pointer_button_down_on() { 0.2 } else { 0.08 * h });
-    let radius = CornerRadius::same((SWITCH_H / 2.0) as u8);
-    ui.painter().rect_filled(r, radius, off.lerp_to_gamma(on_fill, t));
+    let down = anim(ui, resp.id.with("down"), resp.is_pointer_button_down_on());
+    ui.painter().rect_filled(r, CornerRadius::same((SWITCH_H / 2.0) as u8), switch_track(p, t, h));
     let knob_r = SWITCH_H / 2.0 - 2.0;
-    let x = egui::lerp((r.left() + SWITCH_H / 2.0)..=(r.right() - SWITCH_H / 2.0), t);
-    let knob = if p.dark { Color32::WHITE.lerp_to_gamma(p.page, t) } else { Color32::WHITE };
-    ui.painter().circle(egui::pos2(x, r.center().y), knob_r, knob, Stroke::new(0.5, p.border));
+    let stretch = 4.0 * down;
+    let x = egui::lerp((r.left() + SWITCH_H / 2.0)..=(r.right() - SWITCH_H / 2.0), t) + stretch / 2.0 * (1.0 - 2.0 * t);
+    let knob = egui::Rect::from_center_size(egui::pos2(x, r.center().y), Vec2::new(2.0 * knob_r + stretch, 2.0 * knob_r));
+    let round = CornerRadius::same(knob_r as u8);
+    ui.painter().add(egui::epaint::Shadow { offset: [0, 1], blur: 3, spread: 0, color: Color32::from_black_alpha(0x30) }.as_shape(knob, round));
+    ui.painter().rect_filled(knob, round, Color32::WHITE);
     focus_ring(ui, &resp, r, (SWITCH_H / 2.0) as u8, p);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -6462,6 +6477,41 @@ fn tab_enter<R>(ui: &mut Ui, id: Id, tab: usize, add: impl FnOnce(&mut Ui) -> R)
     .inner
 }
 
+/// Fundo de uma opção não escolhida com o mouse em cima (`h`) ou pressionada: uma pastilha
+/// fantasma que mostra onde o clique vai cair.
+fn seg_ghost(p: &Palette, h: f32, down: bool) -> Color32 {
+    if down { p.border_strong.gamma_multiply(0.7) } else { p.border.gamma_multiply(h) }
+}
+
+/// Ícone neutro (na cor do texto) ou colorido (o âmbar do "Acesso total").
+fn seg_neutral(p: &Palette, c: Color32) -> bool {
+    c == p.ink || c == p.text2
+}
+
+/// Cor do ícone de uma opção: na escolhida, o ícone neutro ganha a cor de destaque e o colorido
+/// fica na própria cor; nas outras, apagado até o mouse chegar.
+fn seg_icon_color(p: &Palette, c: Color32, on: bool, h: f32) -> Color32 {
+    match (on, seg_neutral(p, c)) {
+        (true, true) => p.accent,
+        (true, false) => c,
+        (false, _) => c.gamma_multiply(0.6 + 0.4 * h),
+    }
+}
+
+/// Pastilha da escolhida: acima da trilha e, com ícone colorido, puxando de leve para a cor dele.
+fn seg_pill_fill(p: &Palette, icon: Option<Color32>) -> Color32 {
+    let base = if p.dark { p.raised.lerp_to_gamma(p.ink, 0.08) } else { p.raised };
+    match icon {
+        Some(c) if !seg_neutral(p, c) => base.lerp_to_gamma(c, if p.dark { 0.12 } else { 0.10 }),
+        _ => base,
+    }
+}
+
+/// Sombra curta da pastilha escolhida: ela parece estar por cima da trilha.
+fn seg_pill_shadow(p: &Palette, r: egui::Rect, radius: u8) -> egui::Shape {
+    egui::epaint::Shadow { offset: [0, 1], blur: 3, spread: 0, color: Color32::from_black_alpha(if p.dark { 0x48 } else { 0x16 }) }.as_shape(r, CornerRadius::same(radius)).into()
+}
+
 /// Controle segmentado: uma trilha com as opções lado a lado e uma pastilha que desliza até a
 /// escolhida. Cada segmento tem o tamanho do texto, com a sobra da trilha dividida por igual.
 /// `items` são o texto e, se houver, um ícone. Devolve o índice clicado.
@@ -6480,14 +6530,22 @@ fn segmented(ui: &mut Ui, p: &Palette, id: Id, width: f32, items: &[(&str, Optio
         })
         .collect();
     let rect = |(left, w): (f32, f32)| egui::Rect::from_min_size(track.min + Vec2::new(left, SEG_INSET), Vec2::new(w, track.height() - 2.0 * SEG_INSET));
-    ui.painter().rect_filled(track, CornerRadius::same(theme::BUTTON_RADIUS), p.highlight);
-    if let Some(&(left, w)) = spans.get(selected.min(spans.len().saturating_sub(1))) {
+    let radius = theme::BUTTON_RADIUS - 3;
+    // No escuro a trilha fica mais funda que o cartão, com borda: senão some nele.
+    let (well, edge) = if p.dark { (p.page, p.border) } else { (p.highlight, Color32::TRANSPARENT) };
+    ui.painter().rect(track, CornerRadius::same(theme::BUTTON_RADIUS), well, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    // As pastilhas fantasmas (mouse em cima) ficam embaixo da escolhida.
+    let ghosts = ui.painter().add(egui::Shape::Noop);
+    let sel = selected.min(spans.len().saturating_sub(1));
+    if let Some(&(left, w)) = spans.get(sel) {
         let left = ease_to(ui.ctx(), id.with("l"), left, theme::MOTION_MOVE);
         let w = ease_to(ui.ctx(), id.with("w"), w, theme::MOTION_MOVE);
-        let pill_fill = if p.dark { p.raised.lerp_to_gamma(p.ink, 0.08) } else { p.raised };
-        ui.painter().rect(rect((left, w)), CornerRadius::same(theme::BUTTON_RADIUS - 3), pill_fill, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        let pill = rect((left, w));
+        ui.painter().add(seg_pill_shadow(p, pill, radius));
+        ui.painter().rect(pill, CornerRadius::same(radius), seg_pill_fill(p, items[sel].1.map(|(_, c)| c)), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
     }
     let mut clicked = None;
+    let mut under = Vec::new();
     for (i, (label, dot)) in items.iter().enumerate() {
         let r = rect(spans[i]);
         let resp = ui.interact(r, id.with(i), Sense::click());
@@ -6497,17 +6555,27 @@ fn segmented(ui: &mut Ui, p: &Palette, id: Id, width: f32, items: &[(&str, Optio
             clicked = Some(i);
         }
         let h = anim(ui, resp.id.with("hover"), resp.hovered());
+        if !on {
+            let fill = seg_ghost(p, h, resp.is_pointer_button_down_on());
+            if fill.a() > 0 {
+                under.push(egui::Shape::rect_filled(pressed(ui, &resp, r), CornerRadius::same(radius), fill));
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
         let font = if on { theme::medium(theme::FS_UI) } else { FontId::proportional(theme::FS_UI) };
         let galley = ui.painter().layout_no_wrap((*label).to_owned(), font, Color32::PLACEHOLDER);
         let content = galley.size().x + if dot.is_some() { ICON + ICON_GAP } else { 0.0 };
         let mut at = r.center().x - content / 2.0;
         if let Some((glyph, c)) = dot {
-            paint_icon(ui.painter(), egui::pos2(at + ICON / 2.0, r.center().y), glyph, ICON, if on { *c } else { c.gamma_multiply(0.6) });
+            paint_icon(ui.painter(), egui::pos2(at + ICON / 2.0, r.center().y), glyph, ICON, seg_icon_color(p, *c, on, h));
             at += ICON + ICON_GAP;
         }
         ui.painter().galley(egui::pos2(at, r.center().y - galley.size().y / 2.0), galley, if on { p.ink } else { p.text2.lerp_to_gamma(p.ink, h) });
-        focus_ring(ui, &resp, r, theme::BUTTON_RADIUS - 3, p);
+        focus_ring(ui, &resp, r, radius, p);
     }
+    ui.painter().set(ghosts, egui::Shape::Vec(under));
     clicked
 }
 
@@ -6535,14 +6603,17 @@ fn fit_segmented(ui: &mut Ui, p: &Palette, id: Id, labels: &[&str], selected: us
         .collect();
     let well = if p.dark { p.surface } else { p.highlight };
     ui.painter().rect_filled(track, CornerRadius::same(theme::ROW_RADIUS), well);
+    let ghosts = ui.painter().add(egui::Shape::Noop);
     let sel = selected.min(rects.len().saturating_sub(1));
     let target = rects.get(sel)?;
     let left = track.left() + ease_to(ui.ctx(), id.with("l"), target.left() - track.left(), theme::MOTION_MOVE);
     let width = ease_to(ui.ctx(), id.with("w"), target.width(), theme::MOTION_MOVE);
     let pill = egui::Rect::from_min_size(egui::pos2(left, target.top()), Vec2::new(width, target.height()));
-    let pill_fill = if p.dark { p.raised.lerp_to_gamma(p.ink, 0.07) } else { p.raised };
-    ui.painter().rect(pill, CornerRadius::same(theme::ROW_RADIUS - 2), pill_fill, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    let radius = theme::ROW_RADIUS - 2;
+    ui.painter().add(seg_pill_shadow(p, pill, radius));
+    ui.painter().rect(pill, CornerRadius::same(radius), seg_pill_fill(p, None), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
     let mut clicked = None;
+    let mut under = Vec::new();
     for (i, galley) in galleys.into_iter().enumerate() {
         let r = rects[i];
         let resp = ui.interact(r, id.with(i), Sense::click());
@@ -6552,6 +6623,12 @@ fn fit_segmented(ui: &mut Ui, p: &Palette, id: Id, labels: &[&str], selected: us
             clicked = Some(i);
         }
         let h = anim(ui, resp.id.with("hover"), resp.hovered());
+        if !on {
+            let fill = seg_ghost(p, h, resp.is_pointer_button_down_on());
+            if fill.a() > 0 {
+                under.push(egui::Shape::rect_filled(pressed(ui, &resp, r), CornerRadius::same(radius), fill));
+            }
+        }
         let color = if on { p.ink } else { p.text2.lerp_to_gamma(p.ink, h) };
         let mut at = r.center().x - contents[i] / 2.0;
         if mark_w > 0.0 {
@@ -6559,8 +6636,9 @@ fn fit_segmented(ui: &mut Ui, p: &Palette, id: Id, labels: &[&str], selected: us
             at += lead;
         }
         ui.painter().galley(egui::pos2(at, r.center().y - galley.size().y / 2.0), galley, color);
-        focus_ring(ui, &resp, r, theme::ROW_RADIUS - 2, p);
+        focus_ring(ui, &resp, r, radius, p);
     }
+    ui.painter().set(ghosts, egui::Shape::Vec(under));
     clicked
 }
 
@@ -6852,6 +6930,13 @@ fn filter_chip(ui: &mut Ui, label: &str, on: bool, p: &Palette) -> egui::Respons
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Fundo da aba escolhida das Configurações: um pouco acima do diálogo e puxado de leve para a
+/// cor de destaque, combinando com o filete.
+fn settings_tab_fill(p: &Palette) -> Color32 {
+    let base = if p.dark { p.raised.lerp_to_gamma(p.ink, 0.06) } else { p.highlight };
+    base.lerp_to_gamma(p.accent, if p.dark { 0.10 } else { 0.07 })
+}
+
 fn sidebar_action(ui: &mut Ui, glyph: &str, label: &str, p: &Palette, active: bool) -> egui::Response {
     sidebar_item(ui, glyph, label, p, active, true)
 }
@@ -6869,14 +6954,19 @@ fn sidebar_item(ui: &mut Ui, glyph: &str, label: &str, p: &Palette, active: bool
     } else if sel_bg {
         p.hover.gamma_multiply(h).lerp_to_gamma(p.highlight, sel)
     } else {
-        p.hover.gamma_multiply(h * (1.0 - sel))
+        // Sobre o fundo do diálogo, o cinza de passar o mouse do app quase não aparece.
+        p.border.gamma_multiply(0.8 * h * (1.0 - sel))
     };
     if bg.a() > 0 {
         ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), bg);
     }
     let ir = egui::Rect::from_center_size(r.left_center() + Vec2::new(ROW_PAD + 7.0, 0.0), Vec2::splat(18.0));
-    paint_glyph(ui.painter(), ir, glyph, p.text2.lerp_to_gamma(p.ink, h.max(sel)));
-    ui.painter().text(r.left_center() + Vec2::new(ROW_PAD + 22.0, 0.0), egui::Align2::LEFT_CENTER, label, FontId::proportional(theme::FS_UI), p.ink);
+    // Com o marcador deslizante (abas das Configurações), a aba escolhida ganha o ícone na cor de
+    // destaque e o nome em peso médio.
+    let icon = p.text2.lerp_to_gamma(p.ink, h.max(sel));
+    let (icon, font) = if sel_bg { (icon, FontId::proportional(theme::FS_UI)) } else { (icon.lerp_to_gamma(p.accent, sel), if active { theme::medium(theme::FS_UI) } else { FontId::proportional(theme::FS_UI) }) };
+    paint_glyph(ui.painter(), ir, glyph, icon);
+    ui.painter().text(r.left_center() + Vec2::new(ROW_PAD + 22.0, 0.0), egui::Align2::LEFT_CENTER, label, font, p.ink);
     focus_ring(ui, &resp, r, theme::ROW_RADIUS, p);
     resp
 }
@@ -7039,7 +7129,9 @@ impl<'a> Btn<'a> {
                 } else if down {
                     p.border
                 } else {
-                    p.hover.gamma_multiply(h)
+                    // Mais forte que o cinza de passar o mouse das linhas: sobre os cartões, o
+                    // botão precisa mostrar que vai responder.
+                    p.border.gamma_multiply(0.75 * h)
                 };
                 let stroke = if self.kind == Kind::Ghost { Color32::TRANSPARENT } else { p.border.lerp_to_gamma(p.border_strong, h) };
                 // Secundário com texto cheio (não parece desligado); o fantasma fica mais apagado.
@@ -8691,6 +8783,34 @@ mod tests {
         assert_eq!(tab.colors(&p, 0.0, false).0.a(), 0, "sem fundo em repouso");
         assert_eq!(tab.selected(true).colors(&p, 0.0, false), (p.highlight, p.border, p.ink));
         assert_eq!(Btn::new("x", Kind::Ghost).colors(&p, 1.0, false).1, Color32::TRANSPARENT, "ghost não tem contorno");
+        assert!(tab.colors(&p, 1.0, false).0.a() > p.hover.a(), "o mouse deixa um fundo mais forte que o das linhas");
+    }
+
+    #[test]
+    fn settings_controls_light_up_when_chosen_or_hovered() {
+        for p in [theme::LIGHT, theme::DARK] {
+            // Interruptor: neutro desligado, a cor de destaque ligado; o mouse muda os dois.
+            assert_eq!(switch_track(&p, 1.0, 0.0), p.accent);
+            assert_ne!(switch_track(&p, 0.0, 0.0), p.accent);
+            assert_ne!(switch_track(&p, 0.0, 1.0), switch_track(&p, 0.0, 0.0), "desligado responde ao mouse");
+            assert_ne!(switch_track(&p, 1.0, 1.0), p.accent, "ligado responde ao mouse");
+            // Segmentado: a opção sob o mouse ganha fundo; pressionada, um fundo mais forte.
+            assert_eq!(seg_ghost(&p, 0.0, false).a(), 0, "sem mouse, sem fundo");
+            assert!(seg_ghost(&p, 1.0, false).a() > 0);
+            assert!(seg_ghost(&p, 0.0, true).a() > seg_ghost(&p, 1.0, false).a());
+            // Ícone: o neutro escolhido fica na cor de destaque; o colorido mantém a cor.
+            assert_eq!(seg_icon_color(&p, p.ink, true, 0.0), p.accent);
+            assert_eq!(seg_icon_color(&p, p.text2, true, 0.0), p.accent);
+            assert_eq!(seg_icon_color(&p, p.warning, true, 0.0), p.warning);
+            assert_ne!(seg_icon_color(&p, p.ink, false, 0.0), seg_icon_color(&p, p.ink, false, 1.0), "o mouse acende o ícone");
+            // Pastilha: só o ícone colorido tinge.
+            assert_eq!(seg_pill_fill(&p, None), seg_pill_fill(&p, Some(p.ink)));
+            assert_ne!(seg_pill_fill(&p, Some(p.warning)), seg_pill_fill(&p, None));
+            // Aba escolhida: puxa para o destaque, sem virar a cor dele.
+            let tab = settings_tab_fill(&p);
+            assert_ne!(tab, p.highlight);
+            assert_ne!(tab, p.accent);
+        }
     }
 
     /// Contexto do egui sem janela, com as fontes e o tema do app.
@@ -8849,18 +8969,18 @@ mod tests {
         let ctx = headless();
         let items = [("a", None), ("Mais recentes", None)];
         let mut w = 0.0;
-        let _ = ctx.run_ui(input(0.0, vec![]), |ui| {
+        ctx.run_ui(input(0.0, vec![]), |ui| {
             let c = seg_contents(ui, &items);
             w = seg_fit_width(ui, &items);
             assert!((w - (c[0] + c[1] + 4.0 * SEG_PAD + 2.0 * SEG_INSET)).abs() <= 1.0, "{w} {c:?}");
             assert!(c[1] > 3.0 * c[0]);
-        });
+        }).textures_delta.clear();
         let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         let run = |at: egui::Pos2, show: &mut dyn FnMut(&mut Ui) -> bool| {
             let ctx = headless();
             let mut hit = false;
             for (k, events) in [vec![egui::Event::PointerMoved(at)], vec![press(at, true)], vec![press(at, false)], vec![]].into_iter().enumerate() {
-                let _ = ctx.run_ui(input(k as f64 * 0.03, events), |ui| hit |= show(ui));
+                ctx.run_ui(input(k as f64 * 0.03, events), |ui| hit |= show(ui)).textures_delta.clear();
             }
             hit
         };
@@ -8878,9 +8998,9 @@ mod tests {
         let mut app = App::new(Store::default(), None, None);
         let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
         let frame = |app: &mut App, t: f64, events: Vec<egui::Event>| {
-            let _ = ctx.run_ui(input(t, events), |ui| {
+            ctx.run_ui(input(t, events), |ui| {
                 app.settings_ui(ui);
-            });
+            }).textures_delta.clear();
         };
         frame(&mut app, 0.0, vec![key(Key::Num2, egui::Modifiers::COMMAND)]);
         assert!(app.settings_tab == SettingsTab::Providers);
