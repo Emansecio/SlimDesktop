@@ -1,0 +1,943 @@
+//! Contas do Slim dentro do Slim Desktop: quem está conectado, qual provedor está em uso, o login
+//! (navegador ou chave de API) e o catálogo de modelos. O login é o do próprio Slim — o mesmo
+//! motor e o mesmo arquivo (`~/.slim/auth.json`) do Slim no terminal; aqui só há a tela.
+
+use slim_cli::TuiRuntimeHandle;
+use slim_cli::oauth::{OAuthProvider, OAuthService};
+use slim_core::provider::ProviderKind;
+use slim_tui::api::{LoginProvider, OpenCodeModelView, UiChannels, UiCommand, UiEvent};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// Quanto se espera pelo catálogo ao vivo antes de desistir.
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
+/// Lista de modelos da conta Anthropic (o Slim não tem catálogo dela; o app consulta direto).
+const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models?limit=1000";
+/// Maior resposta aceita da lista da Anthropic.
+const MAX_ANTHROPIC_CATALOG: u64 = 1024 * 1024;
+/// Modelos da Anthropic mostrados antes (ou no lugar) da consulta ao vivo: (id, nome).
+const ANTHROPIC_BUNDLED: [(&str, &str); 5] = [
+    ("claude-opus-5-5", "Claude Opus 5.5"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    ("claude-haiku-5-5", "Claude Haiku 5.5"),
+    ("claude-fable-5-2", "Claude Fable 5.2"),
+    ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+];
+/// Por quanto tempo a linha recém-conectada fica destacada.
+pub const PULSE: Duration = Duration::from_millis(1600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    /// Entra pelo navegador (assinatura ou conta).
+    Browser,
+    /// Cola uma chave de API.
+    ApiKey,
+}
+
+pub struct Meta {
+    pub login: LoginProvider,
+    pub kind: ProviderKind,
+    pub name: &'static str,
+    /// O que a conta dá acesso, em poucas palavras.
+    pub plan: &'static str,
+    pub method: Method,
+    /// Login OAuth guardado pelo Slim (os demais guardam chave).
+    pub oauth: Option<OAuthProvider>,
+    /// Nome do provedor no arquivo de login do Slim.
+    pub store_key: &'static str,
+    /// Arquivo do logo em assets/logos; sem logo, a interface usa a marca padrão.
+    pub logo: Option<&'static str>,
+    /// Tem lista de modelos que dá para recarregar.
+    pub catalog: bool,
+}
+
+/// Na mesma ordem do `/login` do Slim.
+pub const PROVIDERS: [Meta; 9] = [
+    Meta { login: LoginProvider::Anthropic, kind: ProviderKind::Anthropic, name: "Anthropic", plan: "Claude Pro ou Max", method: Method::Browser, oauth: Some(OAuthProvider::Anthropic), store_key: "anthropic", logo: Some("anthropic"), catalog: true },
+    Meta { login: LoginProvider::OpenAiCodex, kind: ProviderKind::OpenAiCodex, name: "OpenAI Codex", plan: "ChatGPT Plus ou Pro", method: Method::Browser, oauth: Some(OAuthProvider::OpenAiCodex), store_key: "openai-codex", logo: Some("openai"), catalog: true },
+    Meta { login: LoginProvider::OpenCodeGo, kind: ProviderKind::OpenCodeGo, name: "OpenCode Go", plan: "Chave de API", method: Method::ApiKey, oauth: None, store_key: "opencode-go", logo: Some("opencode"), catalog: true },
+    Meta { login: LoginProvider::OpenCodeZen, kind: ProviderKind::OpenCodeZen, name: "OpenCode Zen", plan: "Chave de API (há modelos gratuitos)", method: Method::ApiKey, oauth: None, store_key: "opencode-zen", logo: Some("opencode"), catalog: true },
+    Meta { login: LoginProvider::ClinePass, kind: ProviderKind::ClinePass, name: "ClinePass", plan: "Chave de API", method: Method::ApiKey, oauth: None, store_key: "clinepass", logo: Some("cline"), catalog: true },
+    Meta { login: LoginProvider::CommandCode, kind: ProviderKind::CommandCode, name: "Command Code", plan: "Chave de API", method: Method::ApiKey, oauth: None, store_key: "command-code", logo: Some("commandcode"), catalog: true },
+    Meta { login: LoginProvider::Xai, kind: ProviderKind::Xai, name: "xAI", plan: "Assinatura Grok ou X", method: Method::Browser, oauth: Some(OAuthProvider::Xai), store_key: "xai", logo: Some("xai"), catalog: false },
+    Meta { login: LoginProvider::OpenDesign, kind: ProviderKind::OpenDesign, name: "Open Design", plan: "Chave de API", method: Method::ApiKey, oauth: None, store_key: "open-design", logo: None, catalog: true },
+    Meta { login: LoginProvider::Devin, kind: ProviderKind::Devin, name: "Devin", plan: "Conta da Cognition", method: Method::Browser, oauth: None, store_key: "devin", logo: Some("devin"), catalog: true },
+];
+
+pub fn index(p: LoginProvider) -> usize {
+    PROVIDERS.iter().position(|m| m.login == p).expect("todo provedor do Slim está na tabela")
+}
+
+pub fn meta(p: LoginProvider) -> &'static Meta {
+    &PROVIDERS[index(p)]
+}
+
+/// Provedor pelo nome guardado no projeto (o mesmo do arquivo de login do Slim).
+pub fn by_key(key: &str) -> Option<LoginProvider> {
+    PROVIDERS.iter().find(|m| m.store_key == key).map(|m| m.login)
+}
+
+/// Lista que vem com o app, para o provedor ter modelos à mostra mesmo sem consulta ao vivo:
+/// a da Anthropic (o Slim não tem catálogo dela) e as embutidas no Slim para Codex e xAI.
+fn bundled(p: LoginProvider) -> Option<Catalog> {
+    use slim_core::provider as sp;
+    let models: Vec<Model> = match p {
+        LoginProvider::Anthropic => ANTHROPIC_BUNDLED.iter().map(|(id, name)| Model { id: (*id).into(), name: (*name).into(), context_tokens: sp::claude_context_window(id).unwrap_or(0), efforts: Vec::new() }).collect(),
+        LoginProvider::OpenAiCodex => sp::codex_models().iter().map(|m| Model { id: m.id.into(), name: m.name.into(), context_tokens: m.context_window, efforts: m.reasoning_levels.to_vec() }).collect(),
+        LoginProvider::Xai => sp::xai_models().iter().map(|m| Model { id: m.id.into(), name: m.name.into(), context_tokens: m.context_window, efforts: m.reasoning_levels.to_vec() }).collect(),
+        _ => return None,
+    };
+    Some(Catalog { models, source: Source::Bundled })
+}
+
+/// Lê a resposta de `GET /v1/models` da Anthropic: `data[]` com `id` e `display_name`.
+fn parse_anthropic_models(bytes: &[u8]) -> Result<Vec<Model>, String> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "a resposta da Anthropic não é JSON".to_string())?;
+    let data = v.get("data").and_then(|d| d.as_array()).ok_or_else(|| "a resposta da Anthropic não tem a lista de modelos".to_string())?;
+    let models: Vec<Model> = data
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id")?.as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = m.get("display_name").and_then(|n| n.as_str()).unwrap_or("").trim();
+            Some(Model { id: id.into(), name: name.into(), context_tokens: slim_core::provider::claude_context_window(id).unwrap_or(0), efforts: Vec::new() })
+        })
+        .collect();
+    if models.is_empty() { Err("a Anthropic devolveu a lista vazia".into()) } else { Ok(models) }
+}
+
+/// Consulta ao vivo os modelos da conta Anthropic com o login guardado pelo Slim. Roda fora
+/// da tela; a chave nunca aparece nas mensagens de erro.
+fn fetch_anthropic_models() -> Result<Vec<Model>, String> {
+    let credential = slim_cli::resolve_provider_credential(ProviderKind::Anthropic)
+        .map_err(|e| format!("não consegui ler o login: {e}"))?
+        .ok_or_else(|| "não há login da Anthropic guardado".to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    runtime.block_on(async move {
+        // O token da assinatura vence em horas: renova como o Slim faz antes de cada uso (e
+        // guarda o novo no mesmo arquivo de login).
+        let access = if credential.oauth {
+            let service = OAuthService::production().map_err(|e| e.to_string())?;
+            let stored = service.credential(OAuthProvider::Anthropic).map_err(|e| e.to_string())?.ok_or_else(|| "não há login da Anthropic guardado".to_string())?;
+            let fresh = service.fresh_credential(OAuthProvider::Anthropic, stored).await.map_err(|e| format!("não consegui renovar o login: {e}"));
+            service.shutdown().await;
+            fresh?.credential.access
+        } else {
+            credential.access
+        };
+        let client = reqwest::Client::builder().timeout(CATALOG_TIMEOUT).build().map_err(|e| e.to_string())?;
+        let request = client.get(ANTHROPIC_MODELS_URL).header("anthropic-version", "2023-06-01");
+        // Login da assinatura (OAuth) vai como Bearer com o beta do OAuth; chave de API, no cabeçalho dela.
+        let request = if credential.oauth { request.bearer_auth(&access).header("anthropic-beta", "oauth-2025-04-20") } else { request.header("x-api-key", &access) };
+        let mut response = request.send().await.map_err(|e| format!("sem resposta da Anthropic: {}", e.without_url()))?;
+        if !response.status().is_success() {
+            return Err(format!("a Anthropic recusou a consulta ({})", response.status().as_u16()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| format!("a resposta da Anthropic parou no meio: {}", e.without_url()))? {
+            if (bytes.len() + chunk.len()) as u64 > MAX_ANTHROPIC_CATALOG {
+                return Err("a lista da Anthropic passou do tamanho aceito".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        parse_anthropic_models(&bytes)
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Pedido enviado ao Slim; ainda sem endereço de login.
+    Starting,
+    /// O navegador foi aberto neste endereço; `code` é o código a digitar, quando há.
+    Browser { url: String, code: Option<String> },
+    /// Guardando a chave de API.
+    Saving,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Flow {
+    pub provider: LoginProvider,
+    pub stage: Stage,
+    /// Última mensagem de andamento do Slim.
+    pub note: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Live,
+    Cache,
+    Bundled,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Live => "atualizado agora",
+            Source::Cache => "da última consulta",
+            Source::Bundled => "lista embutida",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    pub context_tokens: u64,
+    /// Níveis de esforço que o modelo aceita (ids do Slim); vazio = o catálogo não diz.
+    pub efforts: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Catalog {
+    pub models: Vec<Model>,
+    pub source: Source,
+}
+
+pub struct Accounts {
+    pub connected: [bool; 9],
+    /// Provedor que o Slim usa nas conversas.
+    pub active: Option<LoginProvider>,
+    pub flow: Option<Flow>,
+    /// Formulário de chave aberto: provedor e o que foi digitado.
+    pub key_form: Option<(LoginProvider, String)>,
+    /// Último erro, mostrado na linha do provedor.
+    pub error: Option<(LoginProvider, String)>,
+    pub catalogs: [Option<Catalog>; 9],
+    /// Catálogo sendo consultado ao vivo, e desde quando.
+    pub loading: Option<(LoginProvider, Instant)>,
+    /// Modelo que o Slim usa quando o projeto não escolhe um.
+    pub default_model: Option<String>,
+    /// Linha recém-conectada (destaque passageiro).
+    pub pulse: Option<(LoginProvider, Instant)>,
+    /// Avisos para a pessoa (viram toasts).
+    /// Avisos para a tela: (deu certo, texto).
+    pub notices: Vec<(bool, String)>,
+    /// Falha geral (motor ou arquivo de login), mostrada no topo da tela.
+    pub trouble: Option<String>,
+    /// O login pelo navegador terminou: a janela do Slim Desktop deve voltar para a frente.
+    pub call_back: bool,
+    status_loaded: bool,
+    /// Catálogos já pedidos nesta abertura (para não repetir o pedido a cada quadro).
+    catalog_tried: [bool; 9],
+    /// Sem tocar no login de verdade nem iniciar o motor (testes e fotos de conferência).
+    offline: bool,
+    runtime: Option<(TuiRuntimeHandle, UiChannels)>,
+    service: Option<OAuthService>,
+    /// Respostas das consultas feitas pelo próprio app (hoje, só a da Anthropic).
+    fetched: (Sender<(LoginProvider, Result<Vec<Model>, String>)>, Receiver<(LoginProvider, Result<Vec<Model>, String>)>),
+}
+
+impl Accounts {
+    pub fn new(offline: bool) -> Self {
+        Accounts {
+            connected: [false; 9],
+            active: None,
+            flow: None,
+            key_form: None,
+            error: None,
+            catalogs: std::array::from_fn(|i| bundled(PROVIDERS[i].login)),
+            loading: None,
+            default_model: None,
+            pulse: None,
+            notices: Vec::new(),
+            trouble: None,
+            call_back: false,
+            status_loaded: false,
+            catalog_tried: [false; 9],
+            offline,
+            runtime: None,
+            service: None,
+            fetched: channel(),
+        }
+    }
+
+    /// Estado de exemplo para as fotos de conferência: nada vem do login de verdade.
+    pub fn demo(view: &str) -> Self {
+        let mut a = Accounts::new(true);
+        a.status_loaded = true;
+        for p in [LoginProvider::Anthropic, LoginProvider::OpenAiCodex, LoginProvider::OpenCodeGo] {
+            a.connected[index(p)] = true;
+        }
+        a.active = Some(LoginProvider::OpenAiCodex);
+        a.default_model = Some("gpt-5.6-sol".into());
+        let model = |id: &str, name: &str, ctx| Model { id: id.into(), name: name.into(), context_tokens: ctx, efforts: vec!["low", "medium", "high", "xhigh", "max"] };
+        a.catalogs[index(LoginProvider::OpenAiCodex)] = Some(Catalog {
+            models: vec![model("gpt-5.6-sol", "GPT-5.6 Sol", 400_000), model("gpt-5.6-terra", "GPT-5.6 Terra", 400_000), model("gpt-5.6-luna", "GPT-5.6 Luna", 272_000)],
+            source: Source::Live,
+        });
+        match view {
+            "providers-login" => {
+                a.flow = Some(Flow {
+                    provider: LoginProvider::Xai,
+                    stage: Stage::Browser { url: "https://accounts.x.ai/oauth2/auth?client_id=…".into(), code: Some("WXYZ-1234".into()) },
+                    note: "Aguardando a confirmação no navegador".into(),
+                });
+            }
+            "providers-key" => {
+                a.key_form = Some((LoginProvider::ClinePass, String::new()));
+                a.error = Some((LoginProvider::ClinePass, "A chave não foi aceita pelo provedor.".into()));
+            }
+            "providers-loading" => a.loading = Some((LoginProvider::OpenAiCodex, Instant::now())),
+            _ => {}
+        }
+        a
+    }
+
+    pub fn is_connected(&self, p: LoginProvider) -> bool {
+        self.connected[index(p)]
+    }
+
+    pub fn catalog(&self, p: LoginProvider) -> Option<&Catalog> {
+        self.catalogs[index(p)].as_ref()
+    }
+
+    /// Há algo em andamento que muda sozinho (login, catálogo, destaque): a tela precisa redesenhar.
+    pub fn busy(&self) -> bool {
+        self.flow.is_some() || self.loading.is_some() || self.pulse.is_some_and(|(_, t)| t.elapsed() < PULSE)
+    }
+
+    fn service(&mut self) -> Result<&OAuthService, String> {
+        if self.service.is_none() {
+            self.service = Some(OAuthService::production().map_err(|e| e.to_string())?);
+        }
+        Ok(self.service.as_ref().expect("criado acima"))
+    }
+
+    /// Lê do arquivo de login do Slim quem está conectado e qual provedor está em uso.
+    pub fn refresh_status(&mut self) {
+        self.status_loaded = true;
+        if self.offline {
+            return;
+        }
+        self.trouble = None;
+        for (i, m) in PROVIDERS.iter().enumerate() {
+            match slim_cli::resolve_provider_credential(m.kind) {
+                Ok(found) => self.connected[i] = found.is_some(),
+                Err(e) => {
+                    self.connected[i] = false;
+                    self.trouble = Some(format!("Não consegui ler o login do Slim: {e}"));
+                }
+            }
+        }
+        match self.service().and_then(|s| s.active_provider_key().map_err(|e| e.to_string())) {
+            Ok(key) => self.active = key.and_then(|k| PROVIDERS.iter().find(|m| m.store_key == k)).map(|m| m.login).filter(|p| self.connected[index(*p)]),
+            Err(e) => self.trouble = Some(format!("Não consegui ler o login do Slim: {e}")),
+        }
+    }
+
+    /// Primeira leitura do estado, na primeira vez em que alguma tela precisa dele.
+    pub fn ensure_status(&mut self) {
+        if !self.status_loaded {
+            self.refresh_status();
+        }
+    }
+
+    fn ensure_runtime(&mut self) -> bool {
+        if self.offline {
+            return false;
+        }
+        if self.runtime.is_some() {
+            return true;
+        }
+        // O motor precisa de uma pasta de trabalho; nada é escrito nela sem uma conversa.
+        let workspace: PathBuf = std::env::temp_dir().join("slim-desktop-contas");
+        let started = std::fs::create_dir_all(&workspace)
+            .map_err(|e| e.to_string())
+            .and_then(|()| slim_cli::spawn_embedded_runtime(Vec::new(), workspace).map_err(|e| e.to_string()));
+        match started {
+            Ok(rt) => {
+                self.runtime = Some(rt);
+                true
+            }
+            Err(e) => {
+                self.trouble = Some(format!("O motor do Slim não iniciou: {e}"));
+                false
+            }
+        }
+    }
+
+    fn send(&mut self, command: UiCommand) -> bool {
+        self.ensure_runtime() && self.runtime.as_ref().is_some_and(|(_, ch)| ch.commands.send(command).is_ok())
+    }
+
+    /// Depois de mexer no arquivo de login por fora do motor: ele relê tudo ao reabrir.
+    fn restart_runtime(&mut self) {
+        self.runtime = None;
+        self.refresh_status();
+    }
+
+    /// Botão "Conectar": abre o navegador ou o campo da chave, conforme o provedor.
+    pub fn connect(&mut self, p: LoginProvider) {
+        self.cancel();
+        self.error = None;
+        match meta(p).method {
+            Method::ApiKey => self.key_form = Some((p, String::new())),
+            Method::Browser => {
+                self.flow = Some(Flow { provider: p, stage: Stage::Starting, note: String::new() });
+                if !self.offline && !self.send(UiCommand::StartLogin(p)) {
+                    self.fail(p, "O motor do Slim não está disponível.".into());
+                }
+            }
+        }
+    }
+
+    /// Guarda a chave digitada no formulário aberto.
+    pub fn save_key(&mut self) {
+        let Some((p, key)) = self.key_form.clone() else { return };
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        self.error = None;
+        self.flow = Some(Flow { provider: p, stage: Stage::Saving, note: String::new() });
+        if !self.offline && !self.send(UiCommand::SaveApiKey { provider: p, api_key: key.into() }) {
+            self.fail(p, "O motor do Slim não está disponível.".into());
+        }
+    }
+
+    /// Fecha o login ou o formulário em andamento.
+    pub fn cancel(&mut self) {
+        if let Some(flow) = self.flow.take()
+            && matches!(flow.stage, Stage::Starting | Stage::Browser { .. })
+            && let Some((_, ch)) = &self.runtime
+        {
+            let _ = ch.commands.send(UiCommand::CancelLogin);
+        }
+        self.key_form = None;
+    }
+
+    fn fail(&mut self, p: LoginProvider, message: String) {
+        self.flow = None;
+        self.error = Some((p, message));
+    }
+
+    /// Apaga o login guardado do provedor.
+    pub fn disconnect(&mut self, p: LoginProvider) {
+        let m = meta(p);
+        self.error = None;
+        if self.flow.as_ref().is_some_and(|f| f.provider == p) || self.key_form.as_ref().is_some_and(|(k, _)| *k == p) {
+            self.cancel();
+        }
+        if self.offline {
+            self.connected[index(p)] = false;
+            if self.active == Some(p) {
+                self.active = None;
+            }
+        } else {
+            let removed = self.service().and_then(|s| {
+                if let Some(o) = m.oauth {
+                    s.logout(o).map_err(|e| e.to_string())?;
+                }
+                // xAI pode ter os dois; os demais com OAuth não guardam chave.
+                if m.oauth.is_none() || m.oauth == Some(OAuthProvider::Xai) {
+                    s.remove_api_key(m.store_key).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            });
+            if let Err(e) = removed {
+                self.error = Some((p, format!("Não consegui desconectar: {e}")));
+                return;
+            }
+            self.restart_runtime();
+        }
+        self.catalogs[index(p)] = bundled(p);
+        if self.loading.is_some_and(|(l, _)| l == p) {
+            self.loading = None;
+        }
+        self.notices.push((false, if self.is_connected(p) { format!("{}: o login guardado foi apagado, mas há uma chave numa variável de ambiente.", m.name) } else { format!("Desconectado: {}", m.name) }));
+    }
+
+    /// Passa a usar um provedor já conectado nas conversas do Slim.
+    pub fn use_provider(&mut self, p: LoginProvider) {
+        let m = meta(p);
+        self.error = None;
+        if !self.offline {
+            let activated = self.service().and_then(|s| {
+                if let Some(o) = m.oauth
+                    && let Some(credential) = s.credential(o).map_err(|e| e.to_string())?
+                {
+                    return s.activate(o, &credential).map_err(|e| e.to_string());
+                }
+                match s.activate_api_key(m.store_key).map_err(|e| e.to_string())? {
+                    Some(_) => Ok(()),
+                    None => Err("não há login guardado; conecte de novo".to_string()),
+                }
+            });
+            if let Err(e) = activated {
+                self.error = Some((p, format!("Não consegui trocar de provedor: {e}")));
+                return;
+            }
+            self.restart_runtime();
+        }
+        self.active = Some(p);
+        self.catalog_tried[index(p)] = false;
+        self.default_model = None;
+        self.notices.push((true, format!("Em uso: {}", m.name)));
+        self.refresh_models(p);
+    }
+
+    /// Recarrega a lista de modelos do provedor em uso.
+    pub fn refresh_models(&mut self, p: LoginProvider) {
+        if !meta(p).catalog {
+            return;
+        }
+        if self.error.as_ref().is_some_and(|(e, _)| *e == p) {
+            self.error = None;
+        }
+        if p == LoginProvider::Anthropic {
+            // O Slim não tem catálogo da Anthropic: o app consulta direto, numa thread.
+            self.loading = Some((p, Instant::now()));
+            if !self.offline {
+                let tx = self.fetched.0.clone();
+                let started = std::thread::Builder::new().name("modelos-anthropic".into()).spawn(move || {
+                    let _ = tx.send((p, fetch_anthropic_models()));
+                    crate::agent::wake();
+                });
+                if started.is_err() {
+                    self.loading = None;
+                }
+            }
+            return;
+        }
+        let command = match p {
+            LoginProvider::OpenAiCodex => UiCommand::RefreshCodexModels,
+            LoginProvider::OpenCodeGo => UiCommand::RefreshOpenCodeModels,
+            LoginProvider::OpenCodeZen => UiCommand::RefreshZenModels,
+            LoginProvider::ClinePass => UiCommand::RefreshClinePassModels,
+            LoginProvider::CommandCode => UiCommand::RefreshCommandCodeModels,
+            LoginProvider::OpenDesign => UiCommand::RefreshOpenDesignModels,
+            LoginProvider::Devin => UiCommand::RefreshDevinModels,
+            LoginProvider::Anthropic | LoginProvider::Xai => return,
+        };
+        self.loading = Some((p, Instant::now()));
+        if !self.offline && !self.send(command) {
+            self.loading = None;
+        }
+    }
+
+    /// Ainda sem a lista da conta (nenhuma, ou só a embutida no app).
+    fn lacks_account_list(&self, p: LoginProvider) -> bool {
+        self.catalogs[index(p)].as_ref().is_none_or(|c| c.source == Source::Bundled)
+    }
+
+    /// Próximo provedor conectado sem a lista da conta, marcando-o como já pedido. O Codex só
+    /// responde quando está em uso; fora disso fica com a lista embutida.
+    fn next_missing_catalog(&mut self) -> Option<LoginProvider> {
+        for (i, m) in PROVIDERS.iter().enumerate() {
+            if !m.catalog || !self.connected[i] || !self.lacks_account_list(m.login) || self.catalog_tried[i] {
+                continue;
+            }
+            self.catalog_tried[i] = true;
+            if m.login != LoginProvider::OpenAiCodex || self.active == Some(m.login) {
+                return Some(m.login);
+            }
+        }
+        None
+    }
+
+    /// Pede, um por vez, a lista de modelos dos provedores conectados que ainda não têm uma
+    /// (para a busca do seletor achar modelos de todos).
+    pub fn load_missing_catalogs(&mut self) {
+        if self.offline || self.loading.is_some() {
+            return;
+        }
+        if let Some(p) = self.next_missing_catalog() {
+            self.refresh_models(p);
+        }
+    }
+
+    /// Modelos para o seletor do projeto: os do provedor em uso, pedindo a lista na primeira vez.
+    pub fn models_for_picker(&mut self) -> Option<LoginProvider> {
+        self.ensure_status();
+        let p = self.active?;
+        if meta(p).catalog && !self.catalog_tried[index(p)] && self.lacks_account_list(p) && self.loading.is_none() && !self.error.as_ref().is_some_and(|(e, _)| *e == p) {
+            self.catalog_tried[index(p)] = true;
+            self.refresh_models(p);
+        }
+        Some(p)
+    }
+
+    /// Recebe o que o motor do Slim produziu desde o último quadro.
+    pub fn pump(&mut self) {
+        let mut events = Vec::new();
+        let mut gone = false;
+        if let Some((_, ch)) = &self.runtime {
+            loop {
+                match ch.events.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+            while let Ok(ev) = ch.events_data.try_recv() {
+                events.push(ev);
+            }
+            ch.lane_space.notify();
+        }
+        for ev in events {
+            self.apply(ev);
+        }
+        while let Ok((p, result)) = self.fetched.1.try_recv() {
+            if self.loading.is_some_and(|(l, _)| l == p) {
+                self.loading = None;
+            }
+            match result {
+                Ok(models) => self.catalogs[index(p)] = Some(Catalog { models, source: Source::Live }),
+                Err(e) => self.error = Some((p, format!("Não consegui atualizar a lista agora; mostrando a anterior ({e})."))),
+            }
+        }
+        if gone {
+            self.runtime = None;
+            if let Some(flow) = self.flow.take() {
+                self.error = Some((flow.provider, "O motor do Slim encerrou no meio do login.".into()));
+            }
+            self.loading = None;
+        }
+        if let Some((p, since)) = self.loading
+            && since.elapsed() > CATALOG_TIMEOUT
+        {
+            self.loading = None;
+            self.error = Some((p, "O provedor não respondeu ao pedido da lista de modelos.".into()));
+        }
+        if self.pulse.is_some_and(|(_, t)| t.elapsed() >= PULSE) {
+            self.pulse = None;
+        }
+    }
+
+    fn set_catalog(&mut self, p: LoginProvider, models: Vec<OpenCodeModelView>, source: Source) {
+        let models = models.into_iter().map(|m| Model { id: m.id, name: m.name, context_tokens: m.context_window_tokens, efforts: m.reasoning_levels.iter().map(|l| l.id()).collect() }).collect();
+        self.catalogs[index(p)] = Some(Catalog { models, source });
+        // A consulta ao vivo fecha o carregamento; cache e lista embutida chegam antes dela.
+        if source == Source::Live && self.loading.is_some_and(|(l, _)| l == p) {
+            self.loading = None;
+        }
+    }
+
+    /// Aplica um evento do motor do Slim ao estado da tela.
+    pub fn apply(&mut self, ev: UiEvent) {
+        use slim_tui::api as t;
+        match ev {
+            UiEvent::LoginProgress { message } => {
+                if let Some(flow) = &mut self.flow {
+                    flow.note = message;
+                }
+            }
+            UiEvent::LoginUrl { url, user_code } => {
+                if let Some(flow) = &mut self.flow {
+                    flow.stage = Stage::Browser { url: url.expose().to_string(), code: user_code.map(|c| c.expose().to_string()) };
+                }
+            }
+            UiEvent::LoginFailed { message } | UiEvent::RunFailed { run_id: None, message } => {
+                if let Some(flow) = self.flow.take() {
+                    self.error = Some((flow.provider, message));
+                }
+            }
+            UiEvent::AuthStateChanged { provider: Some(p), authenticated: true } => {
+                self.active = Some(p);
+                self.connected[index(p)] = true;
+                if self.flow.as_ref().is_some_and(|f| f.provider == p) {
+                    self.call_back = meta(p).method == Method::Browser;
+                    self.flow = None;
+                    self.key_form = None;
+                    self.error = None;
+                    self.pulse = Some((p, Instant::now()));
+                    self.notices.push((true, format!("Conectado: {}", meta(p).name)));
+                    self.refresh_models(p);
+                }
+            }
+            UiEvent::AuthStateChanged { .. } => {
+                if self.flow.is_none() {
+                    self.active = None;
+                }
+            }
+            UiEvent::ModelChanged { model } => self.default_model = Some(model),
+            UiEvent::Notification { message } => {
+                // O Slim avisa assim quando a consulta ao vivo falha; a lista anterior continua valendo.
+                if message.contains("live catalog unavailable")
+                    && let Some((p, _)) = self.loading.take()
+                {
+                    self.error = Some((p, "Não consegui atualizar a lista agora; mostrando a anterior.".into()));
+                } else if let Some(flow) = &mut self.flow {
+                    flow.note = message;
+                }
+            }
+            UiEvent::CodexCatalogLoaded { models, source } => self.set_catalog(
+                LoginProvider::OpenAiCodex,
+                models,
+                match source {
+                    t::CodexCatalogSource::Live => Source::Live,
+                    t::CodexCatalogSource::Cache => Source::Cache,
+                    t::CodexCatalogSource::Fallback => Source::Bundled,
+                },
+            ),
+            UiEvent::OpenCodeCatalogLoaded { models, source } => self.set_catalog(
+                LoginProvider::OpenCodeGo,
+                models,
+                match source {
+                    t::OpenCodeCatalogSource::Live => Source::Live,
+                    t::OpenCodeCatalogSource::Cache => Source::Cache,
+                    t::OpenCodeCatalogSource::Fallback => Source::Bundled,
+                },
+            ),
+            UiEvent::ZenCatalogLoaded { models, source } => self.set_catalog(
+                LoginProvider::OpenCodeZen,
+                models,
+                match source {
+                    t::ZenCatalogSource::Live => Source::Live,
+                    t::ZenCatalogSource::Cache => Source::Cache,
+                    t::ZenCatalogSource::Fallback => Source::Bundled,
+                },
+            ),
+            UiEvent::ClinePassCatalogLoaded { models, source } => self.set_catalog(
+                LoginProvider::ClinePass,
+                models,
+                match source {
+                    t::ClinePassCatalogSource::Live => Source::Live,
+                    t::ClinePassCatalogSource::Cache => Source::Cache,
+                },
+            ),
+            UiEvent::CommandCodeCatalogLoaded { models, source } => self.set_catalog(
+                LoginProvider::CommandCode,
+                models,
+                match source {
+                    t::CommandCodeCatalogSource::Live => Source::Live,
+                    t::CommandCodeCatalogSource::Cache => Source::Cache,
+                    t::CommandCodeCatalogSource::Fallback => Source::Bundled,
+                },
+            ),
+            UiEvent::OpenDesignCatalogLoaded { models, source } => self.set_catalog(
+                LoginProvider::OpenDesign,
+                models,
+                match source {
+                    t::OpenDesignCatalogSource::Live => Source::Live,
+                    t::OpenDesignCatalogSource::Cache => Source::Cache,
+                    t::OpenDesignCatalogSource::Fallback => Source::Bundled,
+                },
+            ),
+            UiEvent::DevinCatalogLoaded { models, source } => self.set_catalog(
+                LoginProvider::Devin,
+                models,
+                match source {
+                    t::DevinCatalogSource::Live => Source::Live,
+                    t::DevinCatalogSource::Cache => Source::Cache,
+                    t::DevinCatalogSource::Fallback => Source::Bundled,
+                },
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// "400 k", "1 M": tamanho da janela de contexto em poucas letras.
+pub fn context_label(tokens: u64) -> String {
+    match tokens {
+        0 => String::new(),
+        t if t >= 1_000_000 => {
+            let m = t as f64 / 1_000_000.0;
+            if (m - m.round()).abs() < 0.05 { format!("{} M", m.round() as u64) } else { format!("{m:.1} M").replace('.', ",") }
+        }
+        t if t >= 1_000 => format!("{} k", t / 1_000),
+        t => t.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(id: &str, ctx: u64) -> OpenCodeModelView {
+        OpenCodeModelView { id: id.into(), name: id.to_uppercase(), context_window_tokens: ctx, max_output_tokens: 0, reasoning_levels: vec![], accepts_images: false }
+    }
+
+    #[test]
+    fn table_covers_every_slim_provider_once() {
+        for (i, m) in PROVIDERS.iter().enumerate() {
+            assert_eq!(index(m.login), i);
+            assert_eq!(PROVIDERS.iter().filter(|o| o.store_key == m.store_key).count(), 1, "{}", m.name);
+            if let Some(o) = m.oauth {
+                assert_eq!(o.key(), m.store_key);
+                assert_eq!(m.method, Method::Browser);
+            }
+        }
+    }
+
+    #[test]
+    fn browser_login_goes_from_start_to_connected() {
+        let mut a = Accounts::new(true);
+        a.connect(LoginProvider::Anthropic);
+        assert_eq!(a.flow.as_ref().map(|f| &f.stage), Some(&Stage::Starting));
+        a.apply(UiEvent::LoginProgress { message: "Opening browser".into() });
+        a.apply(UiEvent::LoginUrl { url: "https://x/y".to_string().into(), user_code: Some("AB-12".to_string().into()) });
+        let flow = a.flow.clone().unwrap();
+        assert_eq!(flow.note, "Opening browser");
+        assert_eq!(flow.stage, Stage::Browser { url: "https://x/y".into(), code: Some("AB-12".into()) });
+        assert!(a.busy() && !a.is_connected(LoginProvider::Anthropic));
+        a.apply(UiEvent::AuthStateChanged { provider: Some(LoginProvider::Anthropic), authenticated: true });
+        assert!(a.flow.is_none() && a.is_connected(LoginProvider::Anthropic));
+        assert_eq!(a.active, Some(LoginProvider::Anthropic));
+        assert_eq!(a.notices, [(true, "Conectado: Anthropic".to_string())]);
+        assert!(a.pulse.is_some() && a.loading.is_some_and(|(p, _)| p == LoginProvider::Anthropic), "pede a lista de modelos da Anthropic ao conectar");
+        assert!(a.call_back, "quem estava no navegador é trazido de volta");
+    }
+
+    #[test]
+    fn failed_login_keeps_the_reason_on_the_provider() {
+        let mut a = Accounts::new(true);
+        a.connect(LoginProvider::Xai);
+        a.apply(UiEvent::LoginFailed { message: "denied".into() });
+        assert!(a.flow.is_none());
+        assert_eq!(a.error, Some((LoginProvider::Xai, "denied".into())));
+        // Sem login em andamento, uma falha de outra coisa não vira erro de provedor.
+        a.error = None;
+        a.apply(UiEvent::RunFailed { run_id: None, message: "x".into() });
+        assert!(a.error.is_none());
+    }
+
+    #[test]
+    fn key_form_saves_trimmed_and_ignores_empty() {
+        let mut a = Accounts::new(true);
+        a.connect(LoginProvider::ClinePass);
+        assert_eq!(a.key_form, Some((LoginProvider::ClinePass, String::new())));
+        a.save_key();
+        assert!(a.flow.is_none(), "chave vazia não é enviada");
+        a.key_form = Some((LoginProvider::ClinePass, "  sk-1  ".into()));
+        a.save_key();
+        assert_eq!(a.flow.as_ref().map(|f| &f.stage), Some(&Stage::Saving));
+        a.apply(UiEvent::LoginFailed { message: "bad key".into() });
+        assert!(a.key_form.is_some(), "o formulário continua aberto para corrigir");
+        a.save_key();
+        a.apply(UiEvent::AuthStateChanged { provider: Some(LoginProvider::ClinePass), authenticated: true });
+        assert!(a.key_form.is_none() && a.error.is_none() && a.is_connected(LoginProvider::ClinePass));
+        assert!(!a.call_back, "com chave a pessoa nunca saiu do Slim Desktop");
+        assert!(a.loading.is_some_and(|(p, _)| p == LoginProvider::ClinePass), "pede a lista de modelos ao conectar");
+    }
+
+    #[test]
+    fn startup_announcement_sets_the_active_provider_without_fanfare() {
+        let mut a = Accounts::new(true);
+        a.apply(UiEvent::AuthStateChanged { provider: Some(LoginProvider::OpenAiCodex), authenticated: true });
+        assert_eq!(a.active, Some(LoginProvider::OpenAiCodex));
+        assert!(a.notices.is_empty() && a.pulse.is_none());
+        a.apply(UiEvent::AuthStateChanged { provider: None, authenticated: false });
+        assert_eq!(a.active, None);
+    }
+
+    #[test]
+    fn catalog_stays_loading_until_the_live_answer_or_its_failure() {
+        let mut a = Accounts::new(true);
+        let p = LoginProvider::OpenAiCodex;
+        a.refresh_models(p);
+        a.apply(UiEvent::CodexCatalogLoaded { models: vec![view("a", 400_000)], source: slim_tui::api::CodexCatalogSource::Cache });
+        assert!(a.loading.is_some());
+        assert_eq!(a.catalog(p).unwrap().source, Source::Cache);
+        a.apply(UiEvent::CodexCatalogLoaded { models: vec![view("a", 400_000), view("b", 0)], source: slim_tui::api::CodexCatalogSource::Live });
+        assert!(a.loading.is_none());
+        assert_eq!(a.catalog(p).unwrap().models.len(), 2);
+        a.refresh_models(p);
+        a.apply(UiEvent::Notification { message: "OpenAI Codex live catalog unavailable; using cache/fallback: 503".into() });
+        assert!(a.loading.is_none() && a.catalog(p).is_some());
+        assert!(matches!(&a.error, Some((e, _)) if *e == p));
+        // Provedor sem catálogo para recarregar (xAI: só a lista embutida) não entra em carregamento.
+        a.refresh_models(LoginProvider::Xai);
+        assert!(a.loading.is_none());
+    }
+
+    #[test]
+    fn disconnect_and_use_update_the_rows() {
+        let mut a = Accounts::demo("");
+        a.use_provider(LoginProvider::OpenCodeGo);
+        assert_eq!(a.active, Some(LoginProvider::OpenCodeGo));
+        a.disconnect(LoginProvider::OpenCodeGo);
+        assert!(!a.is_connected(LoginProvider::OpenCodeGo) && a.active.is_none() && a.loading.is_none());
+        assert_eq!(a.notices, [(true, "Em uso: OpenCode Go".to_string()), (false, "Desconectado: OpenCode Go".to_string())]);
+        a.connect(LoginProvider::Xai);
+        a.cancel();
+        assert!(a.flow.is_none() && a.key_form.is_none());
+    }
+
+    #[test]
+    fn missing_catalogs_are_asked_once_and_codex_only_when_in_use() {
+        let mut a = Accounts::demo("");
+        // Demo: Anthropic (só a lista embutida), Codex (já carregado) e OpenCode Go (faltando).
+        assert_eq!(a.next_missing_catalog(), Some(LoginProvider::Anthropic), "a embutida não basta: pede a da conta");
+        assert_eq!(a.next_missing_catalog(), Some(LoginProvider::OpenCodeGo));
+        assert_eq!(a.next_missing_catalog(), None, "não repete o pedido");
+        let mut b = Accounts::demo("");
+        b.catalogs[index(LoginProvider::OpenAiCodex)] = bundled(LoginProvider::OpenAiCodex);
+        b.active = Some(LoginProvider::OpenCodeGo);
+        b.catalogs[index(LoginProvider::Anthropic)] = Some(Catalog { models: Vec::new(), source: Source::Live });
+        b.catalogs[index(LoginProvider::OpenCodeGo)] = Some(Catalog { models: Vec::new(), source: Source::Live });
+        assert_eq!(b.next_missing_catalog(), None, "Codex fora de uso não responde: fica com a embutida");
+        assert!(!b.catalog(LoginProvider::OpenAiCodex).unwrap().models.is_empty(), "mesmo assim há modelos do Codex à mostra");
+    }
+
+    #[test]
+    fn providers_without_a_slim_catalog_still_list_models() {
+        let a = Accounts::new(true);
+        for p in [LoginProvider::Anthropic, LoginProvider::OpenAiCodex, LoginProvider::Xai] {
+            let c = a.catalog(p).unwrap_or_else(|| panic!("{} sem lista", meta(p).name));
+            assert_eq!(c.source, Source::Bundled);
+            assert!(!c.models.is_empty() && c.models.iter().all(|m| !m.id.is_empty() && !m.name.is_empty()), "{}", meta(p).name);
+        }
+        // Os outros vêm do Slim (cache ou embutida dele) quando a lista é pedida.
+        assert!(a.catalog(LoginProvider::Devin).is_none() && a.catalog(LoginProvider::OpenDesign).is_none());
+        let anthropic = &a.catalog(LoginProvider::Anthropic).unwrap().models;
+        assert!(anthropic.iter().all(|m| m.id.starts_with("claude-") && m.context_tokens > 0));
+        assert_eq!(by_key("anthropic"), Some(LoginProvider::Anthropic));
+        assert_eq!(by_key("openai-codex"), Some(LoginProvider::OpenAiCodex));
+        assert_eq!(by_key(""), None);
+        assert_eq!(by_key("claude"), None, "só o nome guardado, não apelidos");
+    }
+
+    #[test]
+    fn anthropic_model_list_is_read_from_the_api_answer() {
+        let body = br#"{"data":[{"type":"model","id":"claude-opus-5-5","display_name":"Claude Opus 5.5"},{"id":"claude-x-9"},{"id":"  "},{"display_name":"sem id"}],"has_more":false}"#;
+        let models = parse_anthropic_models(body).unwrap();
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-opus-5-5", "claude-x-9"]);
+        assert_eq!(models[0].name, "Claude Opus 5.5");
+        assert_eq!(models[0].context_tokens, 1_000_000);
+        assert_eq!(models[1].name, "", "sem nome: o seletor mostra o id");
+        assert!(parse_anthropic_models(br#"{"data":[]}"#).is_err());
+        assert!(parse_anthropic_models(br#"{"error":{"type":"authentication_error"}}"#).is_err());
+        assert!(parse_anthropic_models(b"<html>").is_err());
+    }
+
+    #[test]
+    fn anthropic_answer_replaces_the_bundled_list_or_keeps_it_on_failure() {
+        let p = LoginProvider::Anthropic;
+        let mut a = Accounts::new(true);
+        a.refresh_models(p);
+        assert!(a.loading.is_some_and(|(l, _)| l == p));
+        let live = vec![Model { id: "claude-z".into(), name: "Z".into(), context_tokens: 0, efforts: Vec::new() }];
+        a.fetched.0.send((p, Ok(live.clone()))).unwrap();
+        a.pump();
+        assert!(a.loading.is_none() && a.error.is_none());
+        assert_eq!(a.catalog(p), Some(&Catalog { models: live.clone(), source: Source::Live }));
+        a.refresh_models(p);
+        a.fetched.0.send((p, Err("a Anthropic recusou a consulta (401)".into()))).unwrap();
+        a.pump();
+        assert!(a.loading.is_none());
+        assert_eq!(a.catalog(p).unwrap().models, live, "a lista anterior continua");
+        assert!(matches!(&a.error, Some((e, m)) if *e == p && m.contains("401")));
+        // Desconectar volta para a lista embutida, não para nada.
+        a.connected[index(p)] = true;
+        a.disconnect(p);
+        assert_eq!(a.catalog(p), bundled(p).as_ref());
+    }
+
+    #[test]
+    fn context_sizes_read_short() {
+        assert_eq!(context_label(0), "");
+        assert_eq!(context_label(900), "900");
+        assert_eq!(context_label(272_000), "272 k");
+        assert_eq!(context_label(1_000_000), "1 M");
+        assert_eq!(context_label(1_500_000), "1,5 M");
+    }
+}

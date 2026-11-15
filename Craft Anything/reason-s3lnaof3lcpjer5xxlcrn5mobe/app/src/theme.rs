@@ -1,0 +1,291 @@
+//! Paleta "papel" clara e escura, com os valores lidos do CSS da interface original
+//! (tokens --theme-*; ver MECHANICS.md).
+
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub dark: bool,
+    pub page: Color32,
+    pub sidebar: Color32,
+    pub ink: Color32,
+    pub text2: Color32,
+    pub text3: Color32,
+    pub border: Color32,
+    pub border_strong: Color32,
+    pub highlight: Color32,
+    pub hover: Color32,
+    pub raised: Color32,
+    pub menu: Color32,
+    pub surface: Color32,
+    pub accent: Color32,
+    pub danger: Color32,
+    /// Estados deliberados que pedem atenção sem serem erro (modo "Acesso total").
+    pub warning: Color32,
+    pub success: Color32,
+    pub code_bg: Color32,
+}
+
+/// Paleta no meio do caminho entre `a` e `b` (troca de tema suave). `dark` já é o de destino.
+pub fn mix(a: &Palette, b: &Palette, t: f32) -> Palette {
+    let m = |x: Color32, y: Color32| x.lerp_to_gamma(y, t);
+    Palette {
+        dark: b.dark,
+        page: m(a.page, b.page),
+        sidebar: m(a.sidebar, b.sidebar),
+        ink: m(a.ink, b.ink),
+        text2: m(a.text2, b.text2),
+        text3: m(a.text3, b.text3),
+        border: m(a.border, b.border),
+        border_strong: m(a.border_strong, b.border_strong),
+        highlight: m(a.highlight, b.highlight),
+        hover: m(a.hover, b.hover),
+        raised: m(a.raised, b.raised),
+        menu: m(a.menu, b.menu),
+        surface: m(a.surface, b.surface),
+        accent: m(a.accent, b.accent),
+        danger: m(a.danger, b.danger),
+        warning: m(a.warning, b.warning),
+        success: m(a.success, b.success),
+        code_bg: m(a.code_bg, b.code_bg),
+    }
+}
+
+const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied_const(r, g, b, a)
+}
+
+pub const LIGHT: Palette = Palette {
+    dark: false,
+    page: Color32::from_rgb(0xfc, 0xfc, 0xfc),
+    sidebar: Color32::from_rgb(0xf5, 0xf5, 0xf5),
+    ink: Color32::from_rgb(0x1c, 0x1c, 0x1c),
+    text2: rgba(0x1c, 0x1c, 0x1c, 0xaf),
+    text3: rgba(0x1c, 0x1c, 0x1c, 0x9a),
+    border: rgba(0x1c, 0x1c, 0x1c, 0x1f),
+    border_strong: rgba(0x1c, 0x1c, 0x1c, 0x3d),
+    highlight: Color32::from_rgb(0xef, 0xef, 0xef),
+    hover: rgba(0x1c, 0x1c, 0x1c, 0x0d),
+    raised: Color32::WHITE,
+    menu: Color32::WHITE,
+    surface: Color32::from_rgb(0xf7, 0xf7, 0xf5),
+    accent: Color32::from_rgb(0x0b, 0x6d, 0xd3),
+    danger: Color32::from_rgb(0xd1, 0x3b, 0x3b),
+    warning: Color32::from_rgb(0xb4, 0x5f, 0x06),
+    success: Color32::from_rgb(0x1f, 0x8a, 0x4c),
+    code_bg: Color32::from_rgb(0xf3, 0xf3, 0xf1),
+};
+
+/// Escuro conferido com as fotos do original em reference/ (página e sidebar #141414,
+/// linha escolhida #202020, campo de mensagem #2f2f2f, menu #232323).
+pub const DARK: Palette = Palette {
+    dark: true,
+    page: Color32::from_rgb(0x14, 0x14, 0x14),
+    sidebar: Color32::from_rgb(0x14, 0x14, 0x14),
+    ink: Color32::from_rgb(0xf5, 0xf5, 0xf5),
+    text2: rgba(0xf5, 0xf5, 0xf5, 0xa8),
+    text3: rgba(0xf5, 0xf5, 0xf5, 0x8a),
+    border: rgba(0xf5, 0xf5, 0xf5, 0x1a),
+    border_strong: rgba(0xf5, 0xf5, 0xf5, 0x38),
+    highlight: Color32::from_rgb(0x20, 0x20, 0x20),
+    hover: rgba(0xf5, 0xf5, 0xf5, 0x0a),
+    raised: Color32::from_rgb(0x2f, 0x2f, 0x2f),
+    menu: Color32::from_rgb(0x23, 0x23, 0x23),
+    surface: Color32::from_rgb(0x1b, 0x1b, 0x1b),
+    accent: Color32::from_rgb(0x4d, 0x9b, 0xff),
+    danger: Color32::from_rgb(0xff, 0x6b, 0x6b),
+    warning: Color32::from_rgb(0xf2, 0xb3, 0x4b),
+    success: Color32::from_rgb(0x4c, 0xc3, 0x7a),
+    code_bg: Color32::from_rgb(0x19, 0x19, 0x19),
+};
+
+/// Cores dos marcadores de projeto na sidebar.
+pub const PROJECT_COLORS: [Color32; 8] = [
+    Color32::from_rgb(0x0b, 0x6d, 0xd3),
+    Color32::from_rgb(0xce, 0x5e, 0x25),
+    Color32::from_rgb(0x1f, 0x8a, 0x4c),
+    Color32::from_rgb(0x8a, 0x4f, 0xd1),
+    Color32::from_rgb(0xd1, 0x3b, 0x7a),
+    Color32::from_rgb(0x4c, 0x6d, 0x96),
+    Color32::from_rgb(0xb5, 0x8a, 0x10),
+    Color32::from_rgb(0x2a, 0x9d, 0xa8),
+];
+
+pub const SIDEBAR_WIDTH: f32 = 296.0;
+/// No macOS o conteúdo ocupa a janela inteira e a barra de título fica transparente por cima:
+/// a faixa do alto (em pixels da tela) e a largura dos botões de fechar, minimizar e ampliar.
+pub const TITLEBAR_PX: f32 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
+pub const TRAFFIC_LIGHTS_PX: f32 = if cfg!(target_os = "macos") { 78.0 } else { 0.0 };
+pub const CHAT_WIDTH: f32 = 420.0;
+pub const TRANSCRIPT_MAX: f32 = 760.0;
+/// Escala de raios (só estes quatro): S para peças miúdas (teclas, ícones, etiquetas), M para
+/// linhas, botões e campos, L para cartões, menus e avisos, XL para o campo de mensagem e as
+/// janelas. Peça dentro de peça usa o raio de fora menos o vão entre elas.
+/// Teclas e código no meio do texto: o raio pequeno de "objeto de texto".
+pub const RADIUS_XS: u8 = 4;
+pub const RADIUS_S: u8 = 6;
+pub const RADIUS_M: u8 = 10;
+pub const RADIUS_L: u8 = 14;
+pub const RADIUS_XL: u8 = 18;
+pub const BUTTON_RADIUS: u8 = RADIUS_M;
+pub const BUTTON_HEIGHT: f32 = 36.0;
+pub const BUTTON_HEIGHT_SM: f32 = 28.0;
+/// Cartões e avisos na página (nível plano: só a borda).
+pub const CARD_RADIUS: u8 = RADIUS_L;
+pub const ROW_RADIUS: u8 = RADIUS_M;
+/// Raios em cascata: menus 14 (com 4 px de margem) → linhas 10.
+pub const COMPOSER_RADIUS: u8 = RADIUS_XL;
+pub const MENU_RADIUS: u8 = RADIUS_L;
+pub const MENU_MARGIN: i8 = 4;
+/// Largura comum dos menus do campo de mensagem (modo e modelo).
+pub const MENU_WIDTH: f32 = 360.0;
+/// Alturas fixas das linhas de menu: simples e com descrição.
+pub const ROW_H: f32 = 32.0;
+pub const ROW_H_DESC: f32 = 48.0;
+/// Três alturas de controle: 28 (botão pequeno e de ícone), 32 (barra do campo de mensagem e
+/// linhas de menu) e 36 (campo, botão e seletor segmentado).
+pub const ICON_BUTTON: f32 = 28.0;
+/// Altura dos controles da barra do campo de mensagem (anexar, chips, enviar).
+pub const CONTROL_H: f32 = 32.0;
+
+/// Elevação em três níveis. Plano (cartões, blocos): só a borda. Flutuante (menus, avisos,
+/// campo de mensagem): borda leve e esta sombra. Janela (diálogos): só a sombra maior.
+pub fn shadow_float(p: &Palette) -> egui::epaint::Shadow {
+    egui::epaint::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if p.dark { 0x50 } else { 0x16 }) }
+}
+
+pub fn shadow_modal(p: &Palette) -> egui::epaint::Shadow {
+    egui::epaint::Shadow { offset: [0, 18], blur: 48, spread: 0, color: Color32::from_black_alpha(if p.dark { 0x66 } else { 0x26 }) }
+}
+
+pub fn apply(ctx: &egui::Context, p: &Palette) {
+    let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
+    v.panel_fill = p.page;
+    v.window_fill = p.menu;
+    v.extreme_bg_color = if p.dark { p.highlight } else { p.raised };
+    v.faint_bg_color = p.sidebar;
+    v.code_bg_color = p.code_bg;
+    v.window_stroke = Stroke::new(1.0, p.border);
+    v.window_corner_radius = CornerRadius::same(RADIUS_XL);
+    v.menu_corner_radius = CornerRadius::same(MENU_RADIUS);
+    v.selection.bg_fill = p.accent.gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0, p.accent);
+    v.hyperlink_color = p.accent;
+    v.override_text_color = Some(p.ink);
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.corner_radius = CornerRadius::same(ROW_RADIUS);
+    }
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.ink);
+    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    v.widgets.inactive.bg_fill = p.highlight;
+    // Contorno fino em campos de texto, caixas de escolha e bolinhas: sem ele somem sobre o cartão.
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.ink);
+    v.widgets.hovered.weak_bg_fill = p.hover;
+    v.widgets.hovered.bg_fill = p.highlight;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.ink);
+    v.widgets.active.weak_bg_fill = p.highlight;
+    v.widgets.active.bg_fill = p.highlight;
+    v.widgets.active.bg_stroke = Stroke::new(1.0, p.border_strong);
+    v.widgets.active.fg_stroke = Stroke::new(1.0, p.ink);
+    v.widgets.open.weak_bg_fill = p.highlight;
+    v.popup_shadow = shadow_float(p);
+    v.window_shadow = shadow_modal(p);
+    ctx.set_visuals(v);
+
+    let mut style = (*ctx.global_style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size.y = 28.0;
+    style.spacing.menu_margin = egui::Margin::same(MENU_MARGIN);
+    // Dicas estreitas, que esperam um pouco menos e passam direto de um botão ao vizinho.
+    style.spacing.tooltip_width = 280.0;
+    style.interaction.tooltip_delay = 0.35;
+    style.interaction.tooltip_grace_time = 0.4;
+    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(13.5));
+    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
+    style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
+    ctx.set_global_style(style);
+}
+
+/// Fontes que vão junto com o app (licença OFL/ISC, ver CREDITS.md): Figtree em pesos fixos
+/// (a fonte variável do sistema saía inclinada no egui), JetBrains Mono para código e um recorte
+/// dos ícones Lucide. A fonte do sistema fica só como reserva para símbolos (⌘, ⇧…).
+const FIGTREE_400: &[u8] = include_bytes!("../assets/fonts/Figtree-400.ttf");
+const FIGTREE_500: &[u8] = include_bytes!("../assets/fonts/Figtree-500.ttf");
+const FIGTREE_600: &[u8] = include_bytes!("../assets/fonts/Figtree-600.ttf");
+const MONO_400: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-400.ttf");
+const ICONS: &[u8] = include_bytes!("../assets/fonts/lucide-subset.ttf");
+
+pub fn medium(size: f32) -> egui::FontId {
+    egui::FontId::new(size, FontFamily::Name("medium".into()))
+}
+
+pub fn semibold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+pub fn icons(size: f32) -> egui::FontId {
+    egui::FontId::new(size, FontFamily::Name("icons".into()))
+}
+
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let mut add = |name: &str, bytes: &'static [u8]| {
+        fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
+    };
+    add("figtree", FIGTREE_400);
+    add("figtree-medium", FIGTREE_500);
+    add("figtree-semibold", FIGTREE_600);
+    add("mono", MONO_400);
+    add("icons", ICONS);
+    let symbols = std::fs::read("/System/Library/Fonts/SFNS.ttf").ok().map(|b| {
+        fonts.font_data.insert("system-symbols".into(), Arc::new(FontData::from_owned(b)));
+        "system-symbols".to_string()
+    });
+    let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mono_defaults = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
+    let chain = |first: &str| -> Vec<String> {
+        let mut v = vec![first.to_string()];
+        if first != "figtree" {
+            v.push("figtree".into());
+        }
+        v.extend(symbols.clone());
+        v.extend(defaults.iter().cloned());
+        // Ícones Lucide ficam em códigos de uso privado (U+E0xx): dá para pô-los no meio do texto.
+        v.push("icons".into());
+        v
+    };
+    fonts.families.insert(FontFamily::Proportional, chain("figtree"));
+    fonts.families.insert(FontFamily::Name("medium".into()), chain("figtree-medium"));
+    fonts.families.insert(FontFamily::Name("semibold".into()), chain("figtree-semibold"));
+    let mut mono = vec!["mono".to_string()];
+    mono.extend(mono_defaults);
+    fonts.families.insert(FontFamily::Monospace, mono);
+    fonts.families.insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
+    ctx.set_fonts(fonts);
+}
+
+/// Escala de texto: seis tamanhos para o app inteiro.
+pub const FS_CAPTION: f32 = 11.5;
+pub const FS_SMALL: f32 = 12.5;
+pub const FS_UI: f32 = 13.5;
+pub const FS_READ: f32 = 14.5;
+pub const FS_TITLE: f32 = 16.0;
+pub const FS_PAGE: f32 = 20.0;
+/// Dois tamanhos de fonte fixa: código e metadados (caminhos, apelidos, durações).
+pub const MONO: f32 = 12.5;
+pub const MONO_SMALL: f32 = 11.5;
+/// Espaço entre letras: textos pequenos abrem um pouco, títulos grandes fecham um pouco.
+pub const TRACK_SMALL: f32 = 0.2;
+pub const TRACK_PAGE: f32 = -0.2;
+/// Três durações (s) para o app inteiro: resposta ao mouse, algo que se move ou abre, e a
+/// entrada de uma página (ou a troca de tema).
+pub const MOTION_FAST: f32 = 0.12;
+pub const MOTION_MOVE: f32 = 0.18;
+pub const MOTION_PAGE: f32 = 0.24;

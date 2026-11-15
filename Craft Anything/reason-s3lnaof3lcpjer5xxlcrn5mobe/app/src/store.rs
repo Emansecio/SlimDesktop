@@ -1,0 +1,797 @@
+//! Projetos, sessões e configurações, salvos em um único arquivo JSON local.
+
+use crate::agent::{AgentKind, Autonomy};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Project {
+    pub id: u64,
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub agent: AgentKind,
+    #[serde(default)]
+    pub model: String,
+    /// Provedor do Slim de onde vem o modelo (nome do arquivo de login, como "anthropic");
+    /// vazio = o provedor em uso no Slim.
+    #[serde(default)]
+    pub provider: String,
+    /// Esforço de raciocínio escolhido no campo de mensagem ("" = padrão do agente).
+    #[serde(default)]
+    pub effort: String,
+    #[serde(default)]
+    pub autonomy: Autonomy,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub color: usize,
+    #[serde(default)]
+    pub created_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Msg {
+    User { text: String, at_ms: u64 },
+    Assistant { text: String },
+    Thinking {
+        text: String,
+        #[serde(default)]
+        at_ms: u64,
+    },
+    Tool {
+        id: String,
+        name: String,
+        input: String,
+        output: Option<String>,
+        is_error: bool,
+        #[serde(default)]
+        started_ms: u64,
+        #[serde(default)]
+        ended_ms: u64,
+    },
+    Status {
+        text: String,
+        is_error: bool,
+        /// Quando a linha apareceu (0 nas conversas salvas antes deste campo existir).
+        #[serde(default)]
+        at_ms: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    pub id: u64,
+    pub project_id: u64,
+    pub title: String,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    /// Id da conversa no próprio agente, para continuar de onde parou.
+    #[serde(default)]
+    pub agent_session: Option<String>,
+    /// Agente que criou `agent_session` (trocar de agente começa uma conversa nova nele).
+    #[serde(default)]
+    pub agent_session_kind: Option<AgentKind>,
+    #[serde(default)]
+    pub messages: Vec<Msg>,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    /// Quanto do contexto do modelo a conversa usava na última resposta: (tokens, limite).
+    /// (0, 0) quando o agente não informa.
+    #[serde(default)]
+    pub context: (u64, u64),
+    /// Agente de um swarm (ver `swarm/`): de qual swarm e com que nome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<SwarmLink>,
+    /// Modelo e autonomia desta sessão quando diferem dos do projeto (agentes de um swarm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_override: Option<Autonomy>,
+    /// Pasta de trabalho própria do agente de swarm (cópia ou clone do projeto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<crate::swarm::worktree::Work>,
+    /// Onde o agente roda quando não é a pasta do projeto: a cópia dele ou a de outro agente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+}
+
+fn is_worker(r: &crate::swarm::roster::Role) -> bool {
+    *r == crate::swarm::roster::Role::Worker
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmLink {
+    /// Papel do agente (decide as instruções e as permissões de cada execução).
+    #[serde(default, skip_serializing_if = "is_worker")]
+    pub role: crate::swarm::roster::Role,
+    pub id: String,
+    pub member: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemePref {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SortOrder {
+    #[default]
+    Recent,
+    Alphabetical,
+    /// A ordem em que a pessoa arrumou (Mover para cima/baixo).
+    Manual,
+}
+
+impl SortOrder {
+    pub const ALL: [SortOrder; 3] = [SortOrder::Recent, SortOrder::Alphabetical, SortOrder::Manual];
+    pub fn label(self) -> &'static str {
+        match self {
+            SortOrder::Recent => "Mais recentes",
+            SortOrder::Alphabetical => "Alfabética",
+            SortOrder::Manual => "Manual",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub theme: ThemePref,
+    #[serde(default)]
+    pub default_autonomy: Autonomy,
+    #[serde(default)]
+    pub sort: SortOrder,
+    #[serde(default)]
+    pub show_workspace: bool,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default = "default_true")]
+    pub two_line_rows: bool,
+    /// Menos movimento: sem brilho no "Pensando…", sem cursor piscando e sem rolagem suave.
+    #[serde(default)]
+    pub reduce_motion: bool,
+    /// Tamanho do texto e da interface (1.0 = 100%). Também muda com ⌘ + e ⌘ −.
+    #[serde(default = "default_scale")]
+    pub text_scale: f32,
+    /// Pede atenção (o ícone pula no Dock) quando um agente termina com a janela em segundo plano.
+    #[serde(default = "default_true")]
+    pub notify_done: bool,
+    /// Quantas mensagens a pessoa já mandou: as dicas de teclado da tela inicial somem depois de algumas.
+    #[serde(default)]
+    pub sent_count: u32,
+}
+
+fn default_scale() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            theme: ThemePref::System,
+            default_autonomy: Autonomy::Edit,
+            sort: SortOrder::Recent,
+            show_workspace: false,
+            sidebar_collapsed: false,
+            two_line_rows: true,
+            reduce_motion: false,
+            text_scale: 1.0,
+            notify_done: true,
+            sent_count: 0,
+        }
+    }
+}
+
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Store {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub next_id: u64,
+    #[serde(default)]
+    pub projects: Vec<Project>,
+    #[serde(default)]
+    pub sessions: Vec<Session>,
+    #[serde(default)]
+    pub settings: Settings,
+    #[serde(default)]
+    pub selected_session: Option<u64>,
+}
+
+pub const PROJECT_COLORS: usize = 8;
+
+impl Store {
+    pub fn new_id(&mut self) -> u64 {
+        self.next_id = self.next_id.max(1) + 1;
+        self.next_id
+    }
+
+    pub fn project(&self, id: u64) -> Option<&Project> {
+        self.projects.iter().find(|p| p.id == id)
+    }
+    pub fn project_mut(&mut self, id: u64) -> Option<&mut Project> {
+        self.projects.iter_mut().find(|p| p.id == id)
+    }
+    pub fn session(&self, id: u64) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+    pub fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    /// O Slim é o único harness: projetos que rodavam num programa de fora (Claude Code, Codex,
+    /// OpenCode) passam a rodar no Slim. O modelo volta ao padrão (os apelidos desses programas
+    /// não valem no Slim, nem os escolhidos para agentes de swarm) e as conversas deles não
+    /// continuam: a próxima mensagem abre uma nova.
+    pub fn migrate_to_slim(&mut self) -> bool {
+        let mut moved = HashSet::new();
+        for p in self.projects.iter_mut().filter(|p| p.agent == AgentKind::Legacy) {
+            p.agent = AgentKind::Slim;
+            p.model.clear();
+            p.provider.clear();
+            moved.insert(p.id);
+        }
+        for s in self.sessions.iter_mut().filter(|s| moved.contains(&s.project_id)) {
+            s.model_override = None;
+        }
+        !moved.is_empty()
+    }
+
+    pub fn add_project(&mut self, name: &str, path: PathBuf, agent: AgentKind, autonomy: Autonomy) -> u64 {
+        let id = self.new_id();
+        let name = if name.trim().is_empty() { folder_name(&path) } else { name.trim().to_string() };
+        let color = self.projects.len() % PROJECT_COLORS;
+        self.projects.push(Project {
+            id,
+            name,
+            path,
+            agent,
+            model: String::new(),
+            provider: String::new(),
+            effort: String::new(),
+            autonomy,
+            collapsed: false,
+            color,
+            created_ms: now_ms(),
+        });
+        id
+    }
+
+    pub fn add_session(&mut self, project_id: u64) -> u64 {
+        let id = self.new_id();
+        let t = now_ms();
+        self.sessions.push(Session {
+            id,
+            project_id,
+            title: "Nova sessão".into(),
+            created_ms: t,
+            updated_ms: t,
+            agent_session: None,
+            agent_session_kind: None,
+            messages: Vec::new(),
+            unread: false,
+            pinned: false,
+            archived: false,
+            context: (0, 0),
+            swarm: None,
+            model_override: None,
+            autonomy_override: None,
+            work: None,
+            cwd: None,
+        });
+        if let Some(p) = self.project_mut(project_id) {
+            p.collapsed = false;
+        }
+        id
+    }
+
+    /// Remove o projeto da lista e as sessões dele; a pasta no disco não é tocada.
+    pub fn remove_project(&mut self, id: u64) {
+        self.projects.retain(|p| p.id != id);
+        self.sessions.retain(|s| s.project_id != id);
+        if self.selected_session.is_some_and(|s| self.session(s).is_none()) {
+            self.selected_session = None;
+        }
+    }
+
+    pub fn remove_session(&mut self, id: u64) {
+        self.sessions.retain(|s| s.id != id);
+        if self.selected_session == Some(id) {
+            self.selected_session = None;
+        }
+    }
+
+    /// Sessões visíveis de um projeto, na ordem escolhida e filtradas pela busca.
+    pub fn project_sessions(&self, project_id: u64, query: &str, archived: bool) -> Vec<&Session> {
+        let q = query.trim().to_lowercase();
+        let mut v: Vec<&Session> = self
+            .sessions
+            .iter()
+            // Fixadas aparecem na seção própria; arquivadas só na lista de arquivadas.
+            .filter(|s| s.project_id == project_id && s.archived == archived && (archived || !s.pinned))
+            .filter(|s| q.is_empty() || session_matches(s, &q))
+            .collect();
+        match self.settings.sort {
+            SortOrder::Recent => v.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms)),
+            SortOrder::Alphabetical => v.sort_by_key(|s| s.title.to_lowercase()),
+            SortOrder::Manual => v.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms)),
+        }
+        v
+    }
+
+    pub fn sorted_projects(&self) -> Vec<&Project> {
+        let mut v: Vec<&Project> = self.projects.iter().collect();
+        match self.settings.sort {
+            SortOrder::Recent => {
+                let last = |p: &Project| {
+                    self.sessions.iter().filter(|s| s.project_id == p.id).map(|s| s.updated_ms).max().unwrap_or(p.created_ms)
+                };
+                // Uma conta por projeto (não uma por comparação).
+                v.sort_by_cached_key(|p| std::cmp::Reverse(last(p)));
+            }
+            SortOrder::Alphabetical => v.sort_by_key(|p| p.name.to_lowercase()),
+            SortOrder::Manual => {}
+        }
+        v
+    }
+
+    pub fn move_project(&mut self, id: u64, delta: isize) {
+        let Some(i) = self.projects.iter().position(|p| p.id == id) else { return };
+        let j = i as isize + delta;
+        if j >= 0 && (j as usize) < self.projects.len() {
+            self.projects.swap(i, j as usize);
+        }
+    }
+}
+
+pub fn session_matches(s: &Session, q_lower: &str) -> bool {
+    session_match(s, q_lower).is_some()
+}
+
+/// Onde a sessão bate com a busca (`q_lower` já em minúsculas): `Some(None)` no título,
+/// `Some(Some(trecho))` numa mensagem (o trecho em volta do achado), `None` em nenhum lugar.
+pub fn session_match(s: &Session, q_lower: &str) -> Option<Option<String>> {
+    if s.title.to_lowercase().contains(q_lower) {
+        return Some(None);
+    }
+    s.messages.iter().find_map(|m| match m {
+        Msg::User { text, .. } | Msg::Assistant { text } => snippet(text, q_lower).map(Some),
+        _ => None,
+    })
+}
+
+/// Quantas letras o trecho mostra antes do achado.
+const SNIPPET_LEAD: usize = 24;
+/// Tamanho máximo do trecho, em letras.
+const SNIPPET_MAX: usize = 90;
+
+/// O trecho de `text` em volta da primeira ocorrência de `q_lower`, numa linha só, com "…"
+/// onde corta. `None` se não houver ocorrência.
+pub fn snippet(text: &str, q_lower: &str) -> Option<String> {
+    if q_lower.is_empty() {
+        return None;
+    }
+    // Sem achado, sai cedo e sem alocar (é o caso de quase todas as mensagens).
+    if !text.to_lowercase().contains(q_lower) {
+        return None;
+    }
+    // Compara letra a letra em minúsculas: `to_lowercase` do texto inteiro pode mudar o
+    // tamanho em bytes (İ, ẞ) e desalinhar a posição achada.
+    let chars: Vec<char> = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let lower: Vec<char> = chars.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let q: Vec<char> = q_lower.chars().collect();
+    let at = lower.windows(q.len()).position(|w| w == q.as_slice()).unwrap_or(0);
+    let start = at.saturating_sub(SNIPPET_LEAD);
+    let end = (start + SNIPPET_MAX).min(chars.len());
+    let body: String = chars[start..end].iter().collect();
+    let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.push_str(&body);
+    if end < chars.len() {
+        out.push('…');
+    }
+    Some(out)
+}
+
+pub fn folder_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+}
+
+/// Título curto a partir da primeira mensagem.
+pub fn title_from(text: &str) -> String {
+    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let mut t: String = first.chars().take(60).collect();
+    if first.chars().count() > 60 {
+        t.push('…');
+    }
+    if t.is_empty() { "Nova sessão".into() } else { t }
+}
+
+pub fn relative_time(ms: u64, now: u64) -> String {
+    let d = now.saturating_sub(ms) / 1000;
+    match d {
+        0..=59 => "agora".into(),
+        60..=3599 => format!("{} min", d / 60),
+        3600..=86_399 => format!("{} h", d / 3600),
+        86_400..=604_799 => format!("{} d", d / 86_400),
+        _ => format!("{} sem", d / 604_800),
+    }
+}
+
+/// Diferença do fuso local para o UTC, em segundos (lida uma vez, de `date +%z`).
+pub fn local_offset_s() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        let out = std::process::Command::new("/bin/date").arg("+%z").output().ok();
+        out.and_then(|o| parse_offset(String::from_utf8_lossy(&o.stdout).trim())).unwrap_or(0)
+    })
+}
+
+/// "-0300" → -10800. None se não estiver no formato ±HHMM.
+pub fn parse_offset(s: &str) -> Option<i64> {
+    let (sign, rest) = match s.as_bytes().first()? {
+        b'+' => (1, &s[1..]),
+        b'-' => (-1, &s[1..]),
+        _ => return None,
+    };
+    if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (h, m): (i64, i64) = (rest[..2].parse().ok()?, rest[2..].parse().ok()?);
+    Some(sign * (h * 3600 + m * 60))
+}
+
+/// Dia local (dias desde 1970) de um instante em ms.
+pub fn local_day(ms: u64, offset_s: i64) -> i64 {
+    (ms as i64 / 1000 + offset_s).div_euclid(86_400)
+}
+
+/// Hora local "14:05".
+pub fn clock(ms: u64, offset_s: i64) -> String {
+    let s = (ms as i64 / 1000 + offset_s).rem_euclid(86_400);
+    format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
+}
+
+/// Ano, mês e dia de um dia contado desde 1970 (algoritmo de Howard Hinnant).
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// Nome do dia para separar a conversa: "Hoje", "Ontem", "12 de nov." (com o ano se for outro).
+pub fn day_label(ms: u64, now: u64, offset_s: i64) -> String {
+    const MONTHS: [&str; 12] = ["jan.", "fev.", "mar.", "abr.", "maio", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez."];
+    let (day, today) = (local_day(ms, offset_s), local_day(now, offset_s));
+    match today - day {
+        0 => "Hoje".into(),
+        1 => "Ontem".into(),
+        _ => {
+            let (y, m, d) = civil(day);
+            let year = if civil(today).0 == y { String::new() } else { format!(" de {y}") };
+            format!("{d} de {}{year}", MONTHS[m as usize - 1])
+        }
+    }
+}
+
+/// Pasta de dados do app (macOS: ~/Library/Application Support/Slim Desktop).
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("SLIM_DESKTOP_HOME") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let (base, name, old) = if cfg!(target_os = "macos") {
+        (home.join("Library/Application Support"), "Slim Desktop", "Bancada")
+    } else if cfg!(windows) {
+        (std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or(home), "Slim Desktop", "Bancada")
+    } else {
+        (std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")), "slim-desktop", "bancada")
+    };
+    adopt_legacy_dir(base.join(old), base.join(name))
+}
+
+/// O app se chamava Bancada. Na primeira abertura com o nome novo, a pasta antiga vira a nova;
+/// se não der para mover, o app continua na antiga em vez de abrir vazio.
+fn adopt_legacy_dir(old: PathBuf, new: PathBuf) -> PathBuf {
+    if new.exists() || !old.is_dir() {
+        return new;
+    }
+    match std::fs::rename(&old, &new) {
+        Ok(()) => new,
+        Err(e) => {
+            eprintln!("não consegui mover {} para {}: {e}", old.display(), new.display());
+            old
+        }
+    }
+}
+
+pub enum LoadOutcome {
+    Fresh,
+    Loaded,
+    /// O arquivo estava ilegível; foi guardado com este nome e o app começou do zero.
+    Recovered(PathBuf),
+}
+
+pub fn load(path: &Path) -> (Store, LoadOutcome) {
+    match std::fs::read(path) {
+        Err(_) => (Store { version: 1, ..Default::default() }, LoadOutcome::Fresh),
+        Ok(bytes) => match serde_json::from_slice::<Store>(&bytes) {
+            Ok(mut s) => {
+                s.migrate_to_slim();
+                // Garante que ids novos nunca colidam com os antigos.
+                let max = s.projects.iter().map(|p| p.id).chain(s.sessions.iter().map(|x| x.id)).max().unwrap_or(0);
+                s.next_id = s.next_id.max(max);
+                s.version = 1;
+                (s, LoadOutcome::Loaded)
+            }
+            Err(_) => {
+                let backup = path.with_extension(format!("json.ilegivel-{}", now_ms()));
+                let _ = std::fs::rename(path, &backup);
+                (Store { version: 1, ..Default::default() }, LoadOutcome::Recovered(backup))
+            }
+        },
+    }
+}
+
+/// Grava em arquivo temporário e troca de nome: uma queda no meio não corrompe o arquivo.
+pub fn save(path: &Path, store: &Store) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(store).map_err(std::io::Error::other)?;
+    write_atomic(path, &bytes)
+}
+
+/// A parte de `save` que mexe no disco (pode rodar fora da tela).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("slim-desktop-test-{tag}-{}", now_ms()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn snippets_show_the_text_around_the_match() {
+        assert_eq!(snippet("curto e direto", "direto").as_deref(), Some("curto e direto"));
+        assert_eq!(snippet("nada aqui", "outra"), None);
+        assert_eq!(snippet("qualquer", ""), None);
+        // Começo cortado (mais de 24 letras antes) e fim cortado (mais de 90 no total).
+        let long = format!("{} o parser quebrou {}", "a".repeat(40), "b".repeat(100));
+        let s = snippet(&long, "parser").unwrap();
+        assert!(s.starts_with('…') && s.ends_with('…'), "{s}");
+        assert!(s.contains("o parser quebrou"), "{s}");
+        assert_eq!(s.chars().count(), 92);
+        // Quebras de linha viram espaço; maiúsculas e acentos não atrapalham.
+        assert_eq!(snippet("Erro no\nPARSER de ação", "parser de ação").as_deref(), Some("Erro no PARSER de ação"));
+        // Letra que muda de tamanho em minúscula (İ) antes do achado não desalinha.
+        assert_eq!(snippet("İİ parser", "parser").as_deref(), Some("İİ parser"));
+        let mut s: Session = serde_json::from_str(r#"{"id":1,"project_id":1,"title":"Título do parser","created_ms":0,"updated_ms":0}"#).unwrap();
+        assert_eq!(session_match(&s, "parser"), Some(None));
+        s.title = "Outra".into();
+        s.messages.push(Msg::Assistant { text: "achei o parser".into() });
+        assert_eq!(session_match(&s, "parser"), Some(Some("achei o parser".into())));
+        assert_eq!(session_match(&s, "nada"), None);
+    }
+
+    #[test]
+    fn days_and_clock_follow_the_local_offset() {
+        assert_eq!(parse_offset("-0300"), Some(-10_800));
+        assert_eq!(parse_offset("+0530"), Some(19_800));
+        assert_eq!(parse_offset("0300"), None);
+        assert_eq!(parse_offset("-03"), None);
+        // 2026-11-14 01:30 UTC é 13/11 22:30 em São Paulo.
+        let ms = 1_794_619_800_000;
+        assert_eq!(clock(ms, -10_800), "22:30");
+        assert_eq!(clock(ms, 0), "01:30");
+        assert_eq!(civil(local_day(ms, 0)), (2026, 11, 14));
+        assert_eq!(civil(local_day(ms, -10_800)), (2026, 11, 13));
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(11_016), (2000, 2, 29));
+        let day = 86_400_000;
+        assert_eq!(day_label(ms, ms + 1000, 0), "Hoje");
+        assert_eq!(day_label(ms, ms + day, 0), "Ontem");
+        assert_eq!(day_label(ms, ms + 3 * day, 0), "14 de nov.");
+        assert_eq!(day_label(ms, ms + 60 * day, 0), "14 de nov. de 2026");
+    }
+
+    #[test]
+    fn ids_are_unique_and_project_name_defaults_to_folder() {
+        let mut s = Store::default();
+        let p = s.add_project("  ", PathBuf::from("/x/meu-app"), AgentKind::Slim, Autonomy::Full);
+        let a = s.add_session(p);
+        let b = s.add_session(p);
+        assert!(p != a && a != b);
+        assert_eq!(s.project(p).unwrap().name, "meu-app");
+    }
+
+    #[test]
+    fn remove_project_drops_its_sessions_and_selection() {
+        let mut s = Store::default();
+        let p = s.add_project("A", "/a".into(), AgentKind::Slim, Autonomy::Edit);
+        let q = s.add_project("B", "/b".into(), AgentKind::Slim, Autonomy::Edit);
+        let sa = s.add_session(p);
+        let sb = s.add_session(q);
+        s.selected_session = Some(sa);
+        s.remove_project(p);
+        assert!(s.session(sa).is_none());
+        assert!(s.session(sb).is_some());
+        assert_eq!(s.selected_session, None);
+    }
+
+    #[test]
+    fn sessions_filter_sort_and_exclude_pinned_or_archived() {
+        let mut s = Store::default();
+        let p = s.add_project("A", "/a".into(), AgentKind::Slim, Autonomy::Edit);
+        let a = s.add_session(p);
+        let b = s.add_session(p);
+        let c = s.add_session(p);
+        s.session_mut(a).unwrap().title = "zebra".into();
+        s.session_mut(a).unwrap().updated_ms = 10;
+        s.session_mut(b).unwrap().title = "alfa".into();
+        s.session_mut(b).unwrap().updated_ms = 5;
+        s.session_mut(c).unwrap().archived = true;
+        assert_eq!(s.project_sessions(p, "", false).iter().map(|x| x.id).collect::<Vec<_>>(), vec![a, b]);
+        s.settings.sort = SortOrder::Alphabetical;
+        assert_eq!(s.project_sessions(p, "", false)[0].id, b);
+        assert_eq!(s.project_sessions(p, "ZEB", false).len(), 1);
+        assert_eq!(s.project_sessions(p, "", true).iter().map(|x| x.id).collect::<Vec<_>>(), vec![c]);
+        s.session_mut(a).unwrap().pinned = true;
+        assert_eq!(s.project_sessions(p, "", false).len(), 1);
+    }
+
+    #[test]
+    fn search_looks_inside_messages() {
+        let mut s = Store::default();
+        let p = s.add_project("A", "/a".into(), AgentKind::Slim, Autonomy::Edit);
+        let a = s.add_session(p);
+        s.session_mut(a).unwrap().messages.push(Msg::Assistant { text: "Corrigi o Login".into() });
+        assert_eq!(s.project_sessions(p, "login", false).len(), 1);
+    }
+
+    #[test]
+    fn save_and_load_round_trip_and_recover_from_garbage() {
+        let d = tmpdir("store");
+        let f = d.join("state.json");
+        let mut s = Store::default();
+        let p = s.add_project("A", "/a".into(), AgentKind::Slim, Autonomy::ReadOnly);
+        s.add_session(p);
+        save(&f, &s).unwrap();
+        let (l, out) = load(&f);
+        assert!(matches!(out, LoadOutcome::Loaded));
+        assert_eq!(l.projects[0].agent, AgentKind::Slim);
+        assert!(l.next_id >= 3);
+        std::fs::write(&f, b"{quebrado").unwrap();
+        let (l, out) = load(&f);
+        assert!(l.projects.is_empty());
+        let LoadOutcome::Recovered(b) = out else { panic!("esperava recuperação") };
+        assert!(b.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn titles_and_times() {
+        assert_eq!(title_from("\n  corrigir bug\nmais"), "corrigir bug");
+        assert_eq!(title_from(""), "Nova sessão");
+        assert!(title_from(&"a".repeat(80)).ends_with('…'));
+        assert_eq!(relative_time(0, 30_000), "agora");
+        assert_eq!(relative_time(0, 7_200_000), "2 h");
+    }
+
+    #[test]
+    fn move_project_stays_in_bounds() {
+        let mut s = Store::default();
+        let a = s.add_project("A", "/a".into(), AgentKind::Slim, Autonomy::Edit);
+        let b = s.add_project("B", "/b".into(), AgentKind::Slim, Autonomy::Edit);
+        s.move_project(a, -1);
+        assert_eq!(s.projects[0].id, a);
+        s.move_project(a, 1);
+        assert_eq!(s.projects[0].id, b);
+    }
+
+    #[test]
+    fn sessions_saved_before_swarms_load_and_swarm_fields_round_trip() {
+        let old = r#"{"id":7,"project_id":1,"title":"t","created_ms":1,"updated_ms":2}"#;
+        let s: Session = serde_json::from_str(old).unwrap();
+        assert!(s.swarm.is_none() && s.model_override.is_none() && s.autonomy_override.is_none());
+        let plain = serde_json::to_string(&s).unwrap();
+        assert!(!plain.contains("swarm") && !plain.contains("override"), "sem campos vazios no arquivo: {plain}");
+        let member = Session { swarm: Some(SwarmLink { id: "ab-7".into(), member: "backend".into(), role: Default::default() }), model_override: Some("haiku".into()), autonomy_override: Some(Autonomy::ReadOnly), ..s };
+        let back: Session = serde_json::from_str(&serde_json::to_string(&member).unwrap()).unwrap();
+        assert_eq!(back.swarm, member.swarm);
+        assert_eq!(back.model_override.as_deref(), Some("haiku"));
+        assert_eq!(back.autonomy_override, Some(Autonomy::ReadOnly));
+    }
+
+    #[test]
+    fn old_data_folder_is_adopted_once_and_never_overwrites() {
+        let base = std::env::temp_dir().join(format!("slim-desktop-test-adota-{}", now_ms()));
+        let (old, new) = (base.join("Bancada"), base.join("Slim Desktop"));
+        // Sem pasta antiga: usa a nova, sem criar nada.
+        assert_eq!(adopt_legacy_dir(old.clone(), new.clone()), new);
+        assert!(!new.exists());
+        // Pasta antiga com dados: passa a ser a nova.
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("state.json"), "antigo").unwrap();
+        assert_eq!(adopt_legacy_dir(old.clone(), new.clone()), new);
+        assert!(!old.exists());
+        assert_eq!(std::fs::read_to_string(new.join("state.json")).unwrap(), "antigo");
+        // As duas existem: a nova vale e a antiga fica intacta.
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("state.json"), "resto").unwrap();
+        assert_eq!(adopt_legacy_dir(old.clone(), new.clone()), new);
+        assert_eq!(std::fs::read_to_string(new.join("state.json")).unwrap(), "antigo");
+        assert_eq!(std::fs::read_to_string(old.join("state.json")).unwrap(), "resto");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn old_projects_on_outside_programs_move_to_slim() {
+        let d = tmpdir("migra");
+        let f = d.join("state.json");
+        // Arquivo de uma versão anterior: agente de fora, apelido do Claude Code e agente padrão.
+        let old = r#"{"version":1,"next_id":3,"projects":[
+            {"id":1,"name":"a","path":"/a","agent":"Claude","model":"opus","effort":"high","autonomy":"Edit"},
+            {"id":2,"name":"b","path":"/b","agent":"Slim","model":"gpt-5.6-luna","provider":"openai-codex"},
+            {"id":3,"name":"c","path":"/c","agent":"OpenCode"},
+            {"id":4,"name":"d","path":"/d"}],
+            "sessions":[{"id":5,"project_id":1,"title":"@backend","created_ms":1,"updated_ms":1,"agent_session":"c-1","agent_session_kind":"Claude",
+                "model_override":"haiku","fork_pending":true,"swarm":{"id":"s1","member":"backend"}}],
+            "settings":{"default_agent":"Codex","claude_path":"/x/claude","codex_path":"/x/codex"}}"#;
+        std::fs::write(&f, old).unwrap();
+        let (l, out) = load(&f);
+        assert!(matches!(out, LoadOutcome::Loaded), "campos que sumiram não impedem a leitura");
+        assert!(l.projects.iter().all(|p| p.agent == AgentKind::Slim), "{:?}", l.projects.iter().map(|p| p.agent).collect::<Vec<_>>());
+        let a = &l.projects[0];
+        assert_eq!((a.model.as_str(), a.effort.as_str(), a.autonomy), ("", "high", Autonomy::Edit), "apelido some; esforço e modo ficam");
+        let b = &l.projects[1];
+        assert_eq!((b.model.as_str(), b.provider.as_str()), ("gpt-5.6-luna", "openai-codex"), "quem já era Slim não muda");
+        // A sessão de swarm antiga abre: o modelo do programa de fora sai; a conversa dele fica
+        // marcada como de outro agente (não é retomada no Slim).
+        let s = &l.sessions[0];
+        assert_eq!((s.model_override.as_deref(), s.agent_session_kind), (None, Some(AgentKind::Legacy)));
+        assert!(s.swarm.is_some());
+        let mut again = l.clone();
+        assert!(!again.migrate_to_slim(), "migrar de novo não muda nada");
+        // O agente de teste do autoteste não é programa de fora.
+        let mut m = Store::default();
+        m.add_project("t", "/t".into(), AgentKind::Mock, Autonomy::Edit);
+        assert!(!m.migrate_to_slim() && m.projects[0].agent == AgentKind::Mock);
+    }
+}

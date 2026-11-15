@@ -1,0 +1,148 @@
+//! Vigia de agente parado. Segue as regras do vigia nativo do original
+//! (`reason-hang-recovery`, Swift), lidas do código de máquina; endereços em MECHANICS.md:
+//! - confere uma vez por segundo (`ReasonHangRecovery.main`, timer de 1,0 s em 0x100010b5c);
+//! - avisa a partir de 30 s parado (`RecoveryState.stillHung`, 0x100001c98), só com a pessoa
+//!   olhando para o app (`Attention.watching`, 0x100004498);
+//! - "Esperar" adia o aviso por 120 s (`RecoveryState.deferPrompt`, 0x100001cdc);
+//! - um salto de relógio acima de 10 s (computador dormiu) não conta como parado
+//!   (`RecoveryState.health`, 0x100001b24);
+//! - o aviso some sozinho quando o sinal volta (abortModal no timer, 0x100005880).
+//!
+//! Aqui o "sinal" é qualquer saída do agente, em vez das batidas do processo da interface.
+
+pub const TICK_S: f64 = 1.0;
+pub const PROMPT_S: f64 = 30.0;
+pub const POSTPONE_S: f64 = 120.0;
+pub const SLEEP_GAP_S: f64 = 10.0;
+
+#[derive(Clone, Debug)]
+pub struct Watch {
+    last_beat: f64,
+    last_tick: f64,
+    postpone_until: f64,
+    prompt: bool,
+}
+
+impl Watch {
+    pub fn new(now: f64) -> Self {
+        Self { last_beat: now, last_tick: now, postpone_until: f64::NEG_INFINITY, prompt: false }
+    }
+
+    /// O agente mandou algo: está vivo.
+    pub fn beat(&mut self, now: f64) {
+        self.last_beat = now;
+        self.prompt = false;
+    }
+
+    /// Segundos sem nada do agente (nunca negativo).
+    pub fn stall(&self, now: f64) -> f64 {
+        (now - self.last_beat).max(0.0)
+    }
+
+    pub fn prompt_open(&self) -> bool {
+        self.prompt
+    }
+
+    /// Uma conferência do relógio. Só age a cada `TICK_S`; devolve true quando o aviso abriu ou fechou.
+    pub fn tick(&mut self, now: f64, watching: bool) -> bool {
+        let gap = now - self.last_tick;
+        if gap < TICK_S {
+            return false;
+        }
+        if gap > SLEEP_GAP_S {
+            // O relógio pulou (o computador dormiu ou o app ficou parado): esse tempo não conta.
+            self.last_beat = (self.last_beat + gap).min(now);
+        }
+        self.last_tick = now;
+        let before = self.prompt;
+        let stall = self.stall(now);
+        if self.prompt {
+            if stall < PROMPT_S {
+                self.prompt = false;
+            }
+        } else if stall >= PROMPT_S && now >= self.postpone_until && watching {
+            self.prompt = true;
+        }
+        before != self.prompt
+    }
+
+    /// "Esperar": fecha o aviso e só volta a avisar depois de `POSTPONE_S`.
+    pub fn defer(&mut self, now: f64) {
+        self.postpone_until = now + POSTPONE_S;
+        self.prompt = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(w: &mut Watch, from: f64, to: f64, watching: bool) {
+        let mut t = from;
+        while t <= to {
+            w.tick(t, watching);
+            t += 1.0;
+        }
+    }
+
+    #[test]
+    fn prompts_after_thirty_seconds_only_when_watching() {
+        let mut w = Watch::new(0.0);
+        run(&mut w, 1.0, 29.0, true);
+        assert!(!w.prompt_open());
+        assert_eq!(w.stall(29.0), 29.0);
+        run(&mut w, 30.0, 40.0, false);
+        assert!(!w.prompt_open(), "sem a pessoa olhando não avisa");
+        assert!(w.tick(41.0, true));
+        assert!(w.prompt_open());
+    }
+
+    #[test]
+    fn output_closes_the_prompt() {
+        let mut w = Watch::new(0.0);
+        run(&mut w, 1.0, 31.0, true);
+        assert!(w.prompt_open());
+        w.beat(31.5);
+        assert!(!w.prompt_open());
+    }
+
+    #[test]
+    fn wait_postpones_for_two_minutes() {
+        let mut w = Watch::new(0.0);
+        run(&mut w, 1.0, 30.0, true);
+        assert!(w.prompt_open());
+        w.defer(30.0);
+        run(&mut w, 31.0, 149.0, true);
+        assert!(!w.prompt_open());
+        run(&mut w, 150.0, 150.0, true);
+        assert!(w.prompt_open());
+    }
+
+    #[test]
+    fn clock_jump_is_not_counted() {
+        let mut w = Watch::new(0.0);
+        w.tick(1.0, true);
+        // Dormiu 10 min: ao acordar não está "parado há 10 min".
+        w.tick(601.0, true);
+        assert!(!w.prompt_open());
+        assert!(w.stall(601.0) < 1.0 + f64::EPSILON);
+        // Um atraso de 9 s ainda conta.
+        let mut v = Watch::new(0.0);
+        v.tick(9.0, true);
+        assert!((v.stall(9.0) - 9.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn works_with_any_clock_origin() {
+        let mut w = Watch::new(-100.0);
+        run(&mut w, -99.0, -70.0, true);
+        assert!(w.prompt_open());
+    }
+
+    #[test]
+    fn ticks_faster_than_a_second_are_ignored() {
+        let mut w = Watch::new(0.0);
+        assert!(!w.tick(0.5, true));
+        assert_eq!(w.last_tick, 0.0);
+    }
+}
