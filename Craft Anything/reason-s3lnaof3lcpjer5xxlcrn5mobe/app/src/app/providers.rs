@@ -211,15 +211,22 @@ fn group_label(ui: &mut Ui, p: &Palette, m: &Meta, logos: &HashMap<&'static str,
     paint_elided(ui.painter(), egui::pos2(r.left() + MENU_PAD + NEST, r.center().y), m.name, theme::medium(theme::FS_SMALL), p.text3, r.width() - 40.0);
 }
 
-/// "Conectar outro provedor" com quantos são e a seta do grupo recolhido.
-fn more_header(ui: &mut Ui, p: &Palette, n: usize, open: bool, hot: bool) -> egui::Response {
+/// "Conectar outro provedor" com quantos são, prévia opcional e a seta do grupo recolhido.
+fn more_header(ui: &mut Ui, p: &Palette, n: usize, preview: &str, open: bool, hot: bool) -> egui::Response {
     let (r, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), theme::ROW_H), Sense::click());
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, "Conectar outro provedor"));
     let lit = row_fill(ui, p, r, &row, hot);
     paint_icon(ui.painter(), egui::pos2(r.left() + MENU_PAD + ICON / 2.0, r.center().y), "plug", ICON, p.text3.lerp_to_gamma(p.text2, lit));
     let x = r.left() + MENU_PAD + NEST;
     let label = paint_elided(ui.painter(), egui::pos2(x, r.center().y), "Conectar outro provedor", FontId::proportional(theme::FS_UI), p.text2.lerp_to_gamma(p.ink, lit), r.width() - 120.0);
-    paint_tag(ui.painter(), egui::pos2(label.right() + 8.0, r.center().y), &n.to_string(), p.text3, p.hover.gamma_multiply(1.8));
+    let tag = paint_tag(ui.painter(), egui::pos2(label.right() + 8.0, r.center().y), &n.to_string(), p.text3, p.hover.gamma_multiply(1.8));
+    if !open && !preview.is_empty() {
+        let px = tag.right() + 10.0;
+        let max_w = r.right() - MENU_PAD - 18.0 - px;
+        if max_w > 40.0 {
+            paint_elided(ui.painter(), egui::pos2(px, r.center().y), preview, FontId::proportional(theme::FS_SMALL), p.text3, max_w);
+        }
+    }
     let t = anim(ui, row.id.with("open"), open);
     paint_chevron(ui.painter(), egui::pos2(r.right() - MENU_PAD - 4.0, r.center().y), t, p.text3.lerp_to_gamma(p.ink, lit));
     focus_ring(ui, &row, r, theme::ROW_RADIUS, p);
@@ -546,22 +553,30 @@ fn models_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
         let out = egui::ScrollArea::vertical().id_salt(("modelos", m.store_key)).max_height(MODEL_ROW * 6.0).min_scrolled_height(MODEL_ROW * 6.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for model in &catalog.models {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), MODEL_ROW), Sense::hover());
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), MODEL_ROW), Sense::click());
                 if !ui.is_rect_visible(r) {
                     continue;
                 }
+                let h = anim(ui, resp.id.with("hover"), resp.hovered());
+                if h > 0.0 {
+                    ui.painter().rect_filled(r, CornerRadius::same(theme::RADIUS_S), p.hover.gamma_multiply(h));
+                }
                 let ctx_label = accounts::context_label(model.context_tokens);
-                let right = ui.painter().text(r.right_center(), egui::Align2::RIGHT_CENTER, &ctx_label, FontId::proportional(theme::FS_SMALL), p.text3);
-                let max_w = right.left() - r.left() - 12.0;
-                let name = paint_elided(ui.painter(), r.left_center(), &model.name, FontId::proportional(theme::FS_UI), p.ink, max_w * 0.6);
+                let right = ui.painter().text(egui::pos2(r.right() - 6.0, r.center().y), egui::Align2::RIGHT_CENTER, &ctx_label, FontId::proportional(theme::FS_SMALL), p.text3);
+                let max_w = right.left() - r.left() - 16.0;
+                let name = paint_elided(ui.painter(), egui::pos2(r.left() + 4.0, r.center().y), &model.name, FontId::proportional(theme::FS_UI), p.ink, max_w * 0.6);
                 let mut x = name.right() + 10.0;
                 if default == Some(model.id.as_str()) {
-                    // Mesma etiqueta do "Padrão" dos agentes (verde), desenhada direto na linha.
+                    // Mesma etiqueta do "Padrão" dos agentes, desenhada direto na linha.
                     let tag = paint_tag(ui.painter(), egui::pos2(x, r.center().y), "Padrão", p.text2, p.border);
                     x = tag.right() + 10.0;
                 }
                 if model.id != model.name && right.left() - x > 40.0 {
                     paint_elided(ui.painter(), egui::pos2(x, r.center().y), &model.id, FontId::monospace(theme::MONO_SMALL), p.text3, right.left() - x - 12.0);
+                }
+                focus_ring(ui, &resp, r, theme::RADIUS_S, &p);
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{}\nClique para copiar o ID do modelo", model.id)).clicked() {
+                    cx.acts.push(Act::Copy(model.id.clone(), "ID do modelo copiado."));
                 }
             }
         });
@@ -709,7 +724,7 @@ impl App {
         }
         let more_open = self.model_more || connected.is_empty();
         let (i, hot) = self.model_nav.row();
-        let row = more_header(ui, &p, others.len(), more_open, hot);
+        let row = more_header(ui, &p, others.len(), "", more_open, hot);
         if self.model_nav.track(ui, i, &row) {
             self.model_more = !more_open;
         }
@@ -799,9 +814,13 @@ impl App {
         if !others.is_empty() {
             let open_id = Id::unique("outros-provedores");
             let open = mine.is_empty() || ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+            let mut preview = others.iter().take(3).map(|m| m.name).collect::<Vec<_>>().join(", ");
+            if others.len() > 3 {
+                preview.push('…');
+            }
             settings_group(ui, &p, "Outros provedores");
             card(ui, &p, |ui| {
-                if more_header(ui, &p, others.len(), open, false).clicked() && !mine.is_empty() {
+                if more_header(ui, &p, others.len(), &preview, open, false).clicked() && !mine.is_empty() {
                     ui.data_mut(|d| d.insert_temp(open_id, !open));
                 }
                 reveal(ui, open_id.with("conteudo"), open, |ui| {

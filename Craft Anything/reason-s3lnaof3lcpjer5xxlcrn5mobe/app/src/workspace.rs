@@ -195,11 +195,20 @@ pub fn parse_diff(text: &str) -> Option<Diff> {
 /// (stdout e stderr juntos) e o código de saída (None quando o comando nem chegou a rodar).
 pub struct TermRun {
     pub rx: Receiver<(String, Option<i32>)>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TermRun {
+    /// Pede o encerramento do comando em execução.
+    pub fn stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub fn run_shell(dir: &Path, command: &str) -> std::io::Result<TermRun> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let child = Command::new(shell)
+    let mut child = Command::new(shell)
         .args(["-lc", command])
         .current_dir(dir)
         .env("PATH", crate::agent::child_path_env())
@@ -207,21 +216,88 @@ pub fn run_shell(dir: &Path, command: &str) -> std::io::Result<TermRun> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let out = child.wait_with_output();
-        let res = match out {
-            Ok(o) => {
-                let mut t = String::from_utf8_lossy(&o.stdout).to_string();
-                t.push_str(&String::from_utf8_lossy(&o.stderr));
-                (crate::agent::clip(&t, MAX_PREVIEW), o.status.code())
+        let cap = 4 * MAX_PREVIEW;
+        let t_out = read_pipe_capped(stdout, cap);
+        let t_err = read_pipe_capped(stderr, cap);
+        let status = loop {
+            if stop_flag.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                break child.wait();
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(30)),
+                Err(e) => break Err(e),
+            }
+        };
+        let out_b = t_out.join().unwrap_or_default();
+        let err_b = t_err.join().unwrap_or_default();
+        let res = match status {
+            Ok(st) => {
+                let mut t = String::from_utf8_lossy(&out_b).to_string();
+                t.push_str(&String::from_utf8_lossy(&err_b));
+                if stop_flag.load(Ordering::Relaxed) && !st.success() {
+                    if !t.is_empty() && !t.ends_with('\n') {
+                        t.push('\n');
+                    }
+                    t.push_str("(comando interrompido)");
+                }
+                (crate::agent::clip(&t, MAX_PREVIEW), st.code())
             }
             Err(e) => (format!("Erro: {e}"), None),
         };
         let _ = tx.send(res);
         crate::agent::wake();
     });
-    Ok(TermRun { rx })
+    Ok(TermRun { rx, stop })
+}
+
+/// Lê um pipe de saída até o fim para não travar o processo filho, retendo no máximo `cap` bytes
+/// (primeira metade + fim mais recente) para evitar pico de memória.
+fn read_pipe_capped(pipe: Option<impl std::io::Read + Send + 'static>, cap: usize) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let Some(p) = pipe else {
+            return Vec::new();
+        };
+        read_capped(p, cap)
+    })
+}
+
+fn read_capped(mut p: impl std::io::Read, cap: usize) -> Vec<u8> {
+    let half = cap / 2;
+    let mut head = Vec::new();
+    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+    let mut dropped = false;
+    let mut chunk = [0u8; 8192];
+    while let Ok(n) = p.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let mut rest = &chunk[..n];
+        if !dropped && head.len() < half {
+            let take = (half - head.len()).min(rest.len());
+            head.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+        }
+        if !rest.is_empty() {
+            tail.extend(rest);
+            while tail.len() > half {
+                tail.pop_front();
+                dropped = true;
+            }
+        }
+    }
+    if dropped {
+        head.extend_from_slice(b"\n...\n");
+    }
+    head.extend(tail);
+    head
 }
 
 /// Branch atual do repositório git que contém `dir`: o nome curto, ou os 7 primeiros caracteres
@@ -437,5 +513,16 @@ mod tests {
         assert_eq!(got, ["README.md", "src/a.rs"]);
         assert_eq!(project_files(&root, 1).len(), 1, "o limite vale");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_capped_preserves_small_streams_and_bounds_large_ones() {
+        let small = b"ola mundo";
+        assert_eq!(read_capped(&small[..], 100), small);
+        let big: Vec<u8> = (0..5000).map(|i| b'a' + (i % 26) as u8).collect();
+        let got = read_capped(&big[..], 200);
+        assert!(got.len() <= 210);
+        assert!(got.starts_with(&big[..100]));
+        assert!(got.ends_with(&big[big.len() - 100..]));
     }
 }

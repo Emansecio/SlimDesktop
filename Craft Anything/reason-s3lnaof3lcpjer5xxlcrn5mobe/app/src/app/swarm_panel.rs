@@ -169,6 +169,7 @@ pub(super) struct SwarmUi {
     /// Post cujas chamadas correm pelas setas do grafo (o mais novo, ou o do replay) e desde quando.
     edge_pulse: Option<(u64, f64)>,
     data_roster: bool,
+    data_roster_lines: Option<((String, usize, usize, bool, u64), Rc<[String]>)>,
     summary: Option<(String, u64, Result<Option<View>, String>)>,
     /// Lista "N agentes rodando" aberta sob a conversa do coordenador.
     footer_open: bool,
@@ -265,6 +266,7 @@ impl Default for SwarmUi {
             graph: None,
             edge_pulse: None,
             data_roster: false,
+            data_roster_lines: None,
             summary: None,
             footer_open: false,
             scroll_to: None,
@@ -1023,7 +1025,7 @@ impl App {
             }
             let counts = st.chan_counts.as_ref().map(|x| x.3.clone()).unwrap_or_else(|| Rc::from(Vec::new()));
             let mut pick: Option<Option<String>> = None;
-            egui::ScrollArea::horizontal().id_salt(("swarm-chips", &id)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            let out = egui::ScrollArea::horizontal().id_salt(("swarm-chips", &id)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if filter_chip(ui, "Tudo", st.channel.is_none() && st.agent.is_none(), &p).clicked() {
@@ -1043,6 +1045,7 @@ impl App {
                     }
                 });
             });
+            scroll_fades_x(ui, &out, p.sidebar);
             if let Some(c) = pick {
                 st.channel = c;
                 st.agent = None;
@@ -1571,10 +1574,19 @@ impl App {
                         ui.multiply_opacity(enter);
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                         paint_plate(ui.painter(), r, name, &p, None, p.raised);
-                        let what = match &ask {
-                            Some((AskKind::Approval, t)) => format!("@{name} pede permissão: {}", agent::clip(t.lines().next().unwrap_or(""), 120)),
-                            Some((_, t)) => format!("@{name} pergunta: {}", agent::clip(t.lines().next().unwrap_or(""), 120)),
-                            None => format!("@{name} quer integrar o trabalho na sua pasta"),
+                        let (what, full_what) = match &ask {
+                            Some((AskKind::Approval, t)) => (
+                                format!("@{name} pede permissão: {}", agent::clip(t.lines().next().unwrap_or(""), 120)),
+                                format!("@{name} pede permissão:\n{}", agent::clip(t, ASK_SHOWN_MAX)),
+                            ),
+                            Some((_, t)) => (
+                                format!("@{name} pergunta: {}", agent::clip(t.lines().next().unwrap_or(""), 120)),
+                                format!("@{name} pergunta:\n{}", agent::clip(t, ASK_SHOWN_MAX)),
+                            ),
+                            None => {
+                                let msg = format!("@{name} quer integrar o trabalho na sua pasta");
+                                (msg.clone(), msg)
+                            }
                         };
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             match &ask {
@@ -1603,7 +1615,7 @@ impl App {
                                 }
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(egui::Label::new(RichText::new(&what).size(theme::FS_SMALL).color(p.text2)).truncate()).on_hover_text(&what);
+                                ui.add(egui::Label::new(RichText::new(&what).size(theme::FS_SMALL).color(p.text2)).truncate()).on_hover_text(&full_what);
                             });
                         });
                     });
@@ -2026,23 +2038,26 @@ impl App {
         let mut x = lr.left() + 2.0;
         let word = |painter: &egui::Painter, x: &mut f32, text: &str| {
             let r = painter.text(egui::pos2(*x, y), egui::Align2::LEFT_CENTER, text, font.clone(), p.text3);
-            *x = r.right() + 14.0;
+            *x = r.right() + 10.0;
         };
-        painter.circle_filled(egui::pos2(x + 4.0, y), 3.6, p.ink);
-        x += 13.0;
-        word(&painter, &mut x, "trabalhando");
-        painter.circle_stroke(egui::pos2(x + 4.0, y), 3.0, Stroke::new(1.3, p.text3));
-        x += 13.0;
+        painter.circle_filled(egui::pos2(x + 3.5, y), 3.4, p.ink);
+        x += 10.0;
+        word(&painter, &mut x, "ativo");
+        painter.circle_filled(egui::pos2(x + 3.5, y), 3.4, p.warning);
+        x += 10.0;
+        word(&painter, &mut x, "pedindo você");
+        painter.circle_stroke(egui::pos2(x + 3.5, y), 2.8, Stroke::new(1.3, p.text3));
+        x += 10.0;
         word(&painter, &mut x, "esperando");
-        painter.line_segment([egui::pos2(x, y), egui::pos2(x + 18.0, y)], Stroke::new(1.6, p.text2));
-        x += 23.0;
+        painter.line_segment([egui::pos2(x, y), egui::pos2(x + 14.0, y)], Stroke::new(1.6, p.text2));
+        x += 18.0;
         word(&painter, &mut x, "chamada");
-        painter.extend(egui::Shape::dashed_line(&[egui::pos2(x, y), egui::pos2(x + 18.0, y)], Stroke::new(1.3, p.text3), 5.0, 4.0));
-        x += 23.0;
+        painter.extend(egui::Shape::dashed_line(&[egui::pos2(x, y), egui::pos2(x + 14.0, y)], Stroke::new(1.3, p.text3), 4.0, 3.0));
+        x += 18.0;
         word(&painter, &mut x, "@all");
-        painter.extend(egui::Shape::dashed_line(&[egui::pos2(x, y), egui::pos2(x + 18.0, y)], Stroke::new(1.3, p.border_strong), 2.0, 3.0));
-        x += 23.0;
-        word(&painter, &mut x, "postou sem chamar");
+        painter.extend(egui::Shape::dashed_line(&[egui::pos2(x, y), egui::pos2(x + 14.0, y)], Stroke::new(1.3, p.border_strong), 2.0, 3.0));
+        x += 18.0;
+        word(&painter, &mut x, "sem chamar");
     }
 
     // ---------- Resumo ----------
@@ -2178,23 +2193,47 @@ impl App {
     fn swarm_data(&mut self, ui: &mut Ui, e: &Engine) {
         let p = self.palette;
         let roster = self.swarm_ui.data_roster;
-        let lines: Vec<String> = if roster {
-            let members: Vec<serde_json::Value> = e
+        let lines: Rc<[String]> = if roster {
+            let sig = e
                 .roster
                 .members
                 .iter()
                 .map(|m| {
-                    serde_json::json!({
-                        "name": m.spec.name, "role": m.spec.role.word(), "role_line": m.spec.role_line, "session": m.spec.session_id, "model": m.spec.model,
-                        "created_by": m.spec.created_by, "workspace": format!("{:?}", m.spec.workspace).to_lowercase(), "with": m.spec.with, "readonly": m.spec.readonly,
-                        "added_at": m.added_n, "brief": m.brief_n, "posts": m.posts, "last_post": m.last_post_n, "removed": m.removed, "paused": m.paused,
-                    })
+                    m.last_post_n
+                        .wrapping_add(u64::from(m.posts))
+                        .wrapping_add(u64::from(m.removed))
+                        .wrapping_add(u64::from(m.paused))
                 })
-                .collect();
-            let all = serde_json::json!({"swarm": e.id(), "title": e.title(), "head": e.roster.head, "stopped": e.meta.stopped, "budget_tokens": e.meta.budget_tokens, "members": members});
-            serde_json::to_string_pretty(&all).unwrap_or_default().lines().map(str::to_string).collect()
+                .fold(e.title().len() as u64, u64::wrapping_add);
+            let key = (e.id().to_string(), e.roster.members.len(), e.entries.len(), e.meta.stopped, sig);
+            if let Some((cached_key, cached)) = &self.swarm_ui.data_roster_lines
+                && cached_key == &key
+            {
+                Rc::clone(cached)
+            } else {
+                let members: Vec<serde_json::Value> = e
+                    .roster
+                    .members
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "name": m.spec.name, "role": m.spec.role.word(), "role_line": m.spec.role_line, "session": m.spec.session_id, "model": m.spec.model,
+                            "created_by": m.spec.created_by, "workspace": format!("{:?}", m.spec.workspace).to_lowercase(), "with": m.spec.with, "readonly": m.spec.readonly,
+                            "added_at": m.added_n, "brief": m.brief_n, "posts": m.posts, "last_post": m.last_post_n, "removed": m.removed, "paused": m.paused,
+                        })
+                    })
+                    .collect();
+                let all = serde_json::json!({"swarm": e.id(), "title": e.title(), "head": e.roster.head, "stopped": e.meta.stopped, "budget_tokens": e.meta.budget_tokens, "members": members});
+                let built: Rc<[String]> = serde_json::to_string_pretty(&all)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+                self.swarm_ui.data_roster_lines = Some((key, Rc::clone(&built)));
+                built
+            }
         } else {
-            Vec::new()
+            Rc::from([])
         };
         let total = if roster { lines.len() } else { e.entries.len() };
         ui.horizontal(|ui| {
@@ -2214,7 +2253,7 @@ impl App {
         });
         ui.add_space(8.0);
         let mut copied = false;
-        egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::ROW_RADIUS)).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
+        egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::ROW_RADIUS)).inner_margin(Margin::symmetric(8, 8)).show(ui, |ui| {
             let out = egui::ScrollArea::vertical().id_salt(("swarm-data", e.id(), roster)).auto_shrink([false, false]).stick_to_bottom(!roster).show_rows(ui, CODE_ROW_H, total, |ui, range| {
                 ui.set_width(ui.available_width() - SCROLL_GUTTER);
                 for i in range {
@@ -2227,7 +2266,12 @@ impl App {
                         ui.painter().rect_filled(r, CornerRadius::same(theme::RADIUS_XS), p.hover.gamma_multiply(h));
                     }
                     paint_elided(ui.painter(), egui::pos2(r.left() + 4.0, r.center().y), &line, FontId::monospace(theme::MONO_SMALL), p.text2.lerp_to_gamma(p.ink, h), r.width() - 8.0);
-                    if resp.on_hover_text("Clique para copiar esta linha").clicked() {
+                    let tip = if !roster {
+                        serde_json::to_string_pretty(&e.entries[i]).map(|pretty| format!("{pretty}\n\nClique para copiar esta linha")).unwrap_or_else(|_| "Clique para copiar esta linha".into())
+                    } else {
+                        "Clique para copiar esta linha".into()
+                    };
+                    if resp.on_hover_text(tip).clicked() {
                         ui.ctx().copy_text(line);
                         copied = true;
                     }

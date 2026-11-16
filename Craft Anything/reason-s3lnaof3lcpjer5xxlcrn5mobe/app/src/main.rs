@@ -117,6 +117,9 @@ fn main() {
         .with_inner_size([1360.0, 860.0])
         .with_min_inner_size([900.0, 560.0])
         .with_drag_and_drop(true);
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     #[cfg(target_os = "macos")]
     {
         // Barra de título transparente por cima do conteúdo: os botões da janela ficam sobre a sidebar.
@@ -701,9 +704,36 @@ fn self_test_store() -> (Store, PathBuf, (u64, u64, u64)) {
     (st, dir, (p, a, b))
 }
 
+/// Ícone do aplicativo no Dock e na barra de título, embutido de `assets/icon.png`.
+fn app_icon() -> Option<egui::IconData> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/icon.png").as_slice()));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    Some(egui::IconData { rgba: buf, width: info.width, height: info.height })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_icon_decodes_valid_rgba() {
+        let icon = app_icon().expect("assets/icon.png decodifica em RGBA");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        // A logo: miolo branco e vazio, o anel preto perto da borda do quadrado, o canto transparente.
+        let px = |x: usize, y: usize| <[u8; 4]>::try_from(&icon.rgba[(y * 256 + x) * 4..][..4]).unwrap();
+        assert_eq!(px(128, 128), [255, 255, 255, 255], "miolo vazio");
+        let ring_y = 128 - (256.0 * 824.0 / 1024.0 * (0.425 - 0.065 / 2.0)) as usize;
+        assert!(px(128, ring_y)[..3].iter().all(|&c| c < 40) && px(128, ring_y)[3] == 255, "anel preto: {:?}", px(128, ring_y));
+        assert_eq!(px(0, 0)[3], 0, "canto fora do quadrado");
+    }
 
     #[test]
     fn shot_pointer_parses_two_finite_numbers_only() {
