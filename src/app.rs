@@ -2328,9 +2328,11 @@ impl App {
                     ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
                 }
                 let c = r.left_center() + Vec2::new(19.0, 0.0);
-                // Duas iniciais num disco neutro, um degrau acima da barra.
-                ui.painter().circle(c, 15.0, theme::raised_fill(&p), Stroke::new(1.0, p.border));
-                ui.painter().text(c, egui::Align2::CENTER_CENTER, &self.user_initials, theme::semibold(theme::FS_CAPTION), p.text2);
+                // Duas iniciais num disco no tom do nome (sempre o mesmo), um degrau acima da barra.
+                let tone = theme::hue(theme::tag_hue(&self.user_name), &p);
+                ui.painter().circle(c, 15.0, theme::raised_fill(&p), Stroke::NONE);
+                ui.painter().circle(c, 15.0, tone.gamma_multiply(0.2), Stroke::new(1.0, tone.gamma_multiply(0.35)));
+                ui.painter().text(c, egui::Align2::CENTER_CENTER, &self.user_initials, theme::semibold(theme::FS_CAPTION), tone);
                 let short = short_name(&self.user_name);
                 paint_elided(ui.painter(), r.left_center() + Vec2::new(42.0, 0.0), &short, FontId::proportional(theme::FS_UI), p.ink, r.width() - 42.0 - 28.0);
                 paint_icon(ui.painter(), r.right_center() - Vec2::new(14.0, 0.0), "updown", 14.0, p.text3.lerp_to_gamma(p.ink, h));
@@ -2582,10 +2584,11 @@ impl App {
             return;
         }
         let (rect, resp) = section_label(ui, "Projetos", &p);
-        // A ordem ativa fica discreta à vista; o "+" e o destaque total surgem ao passar o mouse.
+        // A ordem ativa fica discreta à vista, na coluna dos atalhos e dos pontos das sessões; o "+"
+        // e o destaque total surgem ao passar o mouse, ao lado dela.
         let ht = anim(ui, resp.id.with("hover"), ui.rect_contains_pointer(rect));
-        let plus = egui::Rect::from_center_size(rect.right_center() - Vec2::new(14.0, 0.0), Vec2::splat(22.0));
-        let sort = egui::Rect::from_center_size(rect.right_center() - Vec2::new(38.0, 0.0), Vec2::splat(22.0));
+        let sort = egui::Rect::from_center_size(rect.right_center() - Vec2::new(14.0, 0.0), Vec2::splat(22.0));
+        let plus = egui::Rect::from_center_size(rect.right_center() - Vec2::new(38.0, 0.0), Vec2::splat(22.0));
         let r_plus = ui.interact(plus, Id::unique("projects-plus"), Sense::click()).on_hover_text("Novo projeto");
         let (g, tip, next) = match self.store.settings.sort {
             SortOrder::Recent => ("⏱", "Ordem: mais recentes (clique para alfabética)", SortOrder::Alphabetical),
@@ -2753,10 +2756,12 @@ impl App {
             ui.painter().rect_filled(rect, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(ht));
         }
         let painter = ui.painter();
-        // O projeto é um título de seção: só o nome, pequeno e cinza, alinhado aos títulos das
-        // sessões. Sem cor nem ícone: ele se reconhece pelo nome.
+        // O projeto é um título de seção: o nome, pequeno e cinza, depois de um ponto no tom do
+        // projeto (o mesmo no caminho do topo), que ajuda a achá-lo de relance.
         let name_color = p.text3.lerp_to_gamma(p.text2, ht);
-        let name_r = paint_elided(painter, rect.left_center() + Vec2::new(ROW_PAD, 0.0), &proj.name, FontId::proportional(theme::FS_SMALL), name_color, rect.width() - ROW_PAD - 72.0);
+        painter.circle_filled(rect.left_center() + Vec2::new(ROW_PAD + 3.5, 0.0), 3.5, project_tone(proj, &p));
+        let name_x = ROW_PAD + PROJECT_DOT_W;
+        let name_r = paint_elided(painter, rect.left_center() + Vec2::new(name_x, 0.0), &proj.name, FontId::proportional(theme::FS_SMALL), name_color, rect.width() - name_x - 72.0);
         // A seta fica sempre ao lado do nome e gira ao recolher/abrir.
         let open = anim(ui, resp.id.with("open"), !proj.collapsed);
         paint_chevron(painter, name_r.right_center() + Vec2::new(9.0, 0.5), open, name_color);
@@ -2772,7 +2777,7 @@ impl App {
                 ui.painter().circle_filled(egui::pos2(rx, rect.center().y), 3.0, p.warning.gamma_multiply(fade));
                 rx -= 12.0;
             } else if any_unread {
-                ui.painter().circle_filled(egui::pos2(rx, rect.center().y), 3.0, p.accent.gamma_multiply(fade));
+                ui.painter().circle_filled(egui::pos2(rx, rect.center().y), 3.0, p.info.gamma_multiply(fade));
                 rx -= 12.0;
             }
             if count > 0 {
@@ -2951,7 +2956,7 @@ impl App {
             if running {
                 spinner(ui, ind, 4.0, p.text2.gamma_multiply(1.0 - ht));
             } else if unread {
-                ui.painter().circle_filled(ind, 3.5, p.accent.gamma_multiply(1.0 - ht));
+                ui.painter().circle_filled(ind, 3.5, p.info.gamma_multiply(1.0 - ht));
             }
         }
         let dots = egui::Rect::from_center_size(ind, Vec2::splat(22.0));
@@ -3291,7 +3296,7 @@ impl App {
                         f.scroll = false;
                     }
                 });
-            scroll_fades(ui, &out, self.palette.page);
+            scroll_fades_h(ui, &out, self.palette.page, BIG_FADE);
             let hidden = out.content_size.y - out.state.clamped_offset().y - out.inner_rect.height();
             ui.data_mut(|d| d.insert_temp(follow_id, hidden < 40.0));
             // Longe do fim: um botão volta para lá e conta as mensagens que chegaram desde então.
@@ -3391,7 +3396,7 @@ impl App {
                     };
                     let btn = icon_button(ui, "▯", &tip, &p);
                     if n_attn > 0 || n_run > 0 || n_unread > 0 {
-                        let dot_c = if n_attn > 0 { p.warning } else if n_unread > 0 { p.accent } else { p.text2 };
+                        let dot_c = if n_attn > 0 { p.warning } else if n_unread > 0 { p.info } else { p.text2 };
                         let at = btn.rect.right_top() + Vec2::new(-5.0, 5.0);
                         ui.painter().circle(at, 3.0, dot_c, Stroke::new(1.5, p.page));
                     }
@@ -3412,18 +3417,22 @@ impl App {
                 let proj = self.store.project(s.project_id).cloned();
                 // À direita do título: o modelo que responde e os tokens somados da sessão, em cinza
                 // (somem se faltar espaço).
-                let info = proj.as_ref().map(|_| header_info(&self.turn_model(id), &s.messages)).unwrap_or_default();
+                let info = proj.as_ref().map(|_| header_info(&self.turn_model(id), &s.messages, ctx_pair.is_none())).unwrap_or_default();
+                // Com o anel, os tokens vão para a dica dele (sem o anel, `header_info` já os soma).
+                let tokens = if ctx_pair.is_some() { session_tokens(&s.messages) } else { 0 };
                 // Trilha: projeto › sessão. O projeto abre o menu dele; o título renomeia com dois cliques.
                 if let Some(pr) = &proj {
                     let galley = ui.painter().layout_no_wrap(elide_chars(&pr.name, 24), FontId::proportional(theme::FS_UI), Color32::PLACEHOLDER);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(8.0 + galley.size().x + 8.0, 28.0), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(8.0 + PROJECT_DOT_W + galley.size().x + 8.0, 28.0), Sense::click());
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Projeto: {}", pr.name)));
                     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
                     let h = anim(ui, resp.id.with("hover"), resp.hovered() || open);
                     if h > 0.0 {
                         ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
                     }
-                    ui.painter().galley(egui::pos2(r.left() + 8.0, r.center().y - galley.size().y / 2.0), galley, p.text2.lerp_to_gamma(p.ink, h));
+                    // O mesmo ponto do projeto na sidebar.
+                    ui.painter().circle_filled(egui::pos2(r.left() + 8.0 + 3.5, r.center().y), 3.5, project_tone(pr, &p));
+                    ui.painter().galley(egui::pos2(r.left() + 8.0 + PROJECT_DOT_W, r.center().y - galley.size().y / 2.0), galley, p.text2.lerp_to_gamma(p.ink, h));
                     focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
                     let resp = resp.on_hover_text(agent::short_path(&pr.path));
                     egui::Popup::menu(&resp).show(|ui| {
@@ -3483,7 +3492,8 @@ impl App {
                         let share = (used as f32 / window as f32).clamp(0.0, 1.0);
                         paint_ctx_ring(ui.painter(), egui::pos2(r.left() + 7.0, r.center().y), 5.0, share, color, p.border);
                         ui.painter().text(egui::pos2(r.left() + 17.0, r.center().y), egui::Align2::LEFT_CENTER, format!("{pct}%"), FontId::proportional(theme::FS_CAPTION), color);
-                        resp.on_hover_text(format!("Contexto da conversa: {} de {} tokens ({pct}%)", agent::int_br(used), agent::int_br(window)));
+                        let total = if tokens > 0 { format!("\nNesta sessão: {}", fmt_tokens(tokens)) } else { String::new() };
+                        resp.on_hover_text(format!("Contexto da conversa: {} de {} tokens ({pct}%){total}", agent::int_br(used), agent::int_br(window)));
                     }
                     if show_info && let Some(pr) = &proj {
                         ui.add_space(8.0);
@@ -3503,7 +3513,9 @@ impl App {
         ui.multiply_opacity(t);
         let w = (ui.available_width() - 64.0).min(668.0);
         let side = ((ui.available_width() - w) / 2.0).max(16.0);
-        ui.add_space((ui.available_height() * 0.36 - 60.0).max(24.0) + (1.0 - t) * PAGE_RISE_PX);
+        // O bloco (marca, campo, sugestões e recentes) fica no centro que o olho percebe, um
+        // pouco acima do meio da tela.
+        ui.add_space((ui.available_height() * 0.28 - 60.0).max(24.0) + (1.0 - t) * PAGE_RISE_PX);
         ui.horizontal(|ui| {
             ui.add_space(side);
             ui.vertical(|ui| {
@@ -3566,7 +3578,8 @@ impl App {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
             for (glyph, label, text) in items {
                 let tip = if text.starts_with(SWARM_COMMAND) { "Começa a mensagem com /swarm: descreva a tarefa e esta sessão vira o coordenador de uma equipe de agentes" } else { text };
-                if Btn::new(label, Kind::Secondary).small().icon(glyph, p.text2).show(ui, &p).on_hover_text(tip).clicked() {
+                // Sem contorno: as sugestões ficam um degrau abaixo do campo e só ganham fundo com o mouse.
+                if Btn::new(label, Kind::Ghost).small().icon(glyph, p.text3).show(ui, &p).on_hover_text(tip).clicked() {
                     self.composer = text.to_string();
                     focus_composer_at_end(ui.ctx(), text);
                 }
@@ -3630,7 +3643,7 @@ impl App {
                 paint_icon(ui.painter(), egui::pos2(right - 14.0, r.center().y), "alert", 13.0, p.danger);
                 right -= 24.0;
             } else if unread {
-                ui.painter().circle_filled(egui::pos2(right - 12.0, r.center().y), 3.5, p.accent);
+                ui.painter().circle_filled(egui::pos2(right - 12.0, r.center().y), 3.5, p.info);
                 right -= 22.0;
             }
             paint_elided(ui.painter(), r.left_center() + Vec2::new(ROW_PAD, 0.0), &title, FontId::proportional(theme::FS_UI), p.text2.lerp_to_gamma(p.ink, h), right - r.left() - ROW_PAD - 12.0);
@@ -4956,8 +4969,10 @@ impl App {
                                     let long_id = Id::unique(("msg-longa", sid, i));
                                     let open_long = ui.data(|d| d.get_temp::<bool>(long_id)).unwrap_or(false) || focus_hit == Some(i);
                                     let cut = user_preview(shown);
+                                    // Recolhida, o texto vai sumindo embaixo, até o "Mostrar tudo".
+                                    let fades = cut.is_some() && !open_long;
                                     let body = match cut {
-                                        Some(head) if !open_long => format!("{head}…"),
+                                        Some(head) if !open_long => head.to_owned(),
                                         _ => shown.to_owned(),
                                     };
                                     let draw = |ui: &mut Ui| {
@@ -4973,6 +4988,11 @@ impl App {
                                             let at = resp.rect.min.to_vec2();
                                             let shapes = find_match_rects(&galley, q).into_iter().map(|r| egui::Shape::rect_filled(r.translate(at), CornerRadius::same(theme::RADIUS_XS), search_mark(&p))).collect();
                                             ui.painter().set(slot, egui::Shape::Vec(shapes));
+                                        }
+                                        if fades {
+                                            let h = (theme::FS_READ * 1.5 * 1.6).min(resp.rect.height());
+                                            let r = egui::Rect::from_min_max(egui::pos2(resp.rect.left(), resp.rect.bottom() - h), resp.rect.right_bottom());
+                                            paint_fade(ui.painter(), r, p.highlight, false);
                                         }
                                     };
                                     if cut.is_some() {
@@ -5008,6 +5028,13 @@ impl App {
                     if !model.is_empty() {
                         let mark = egui::Rect::from_center_size(egui::pos2(row.left() + 7.0, row.center().y), Vec2::splat(14.0));
                         paint_agent_mark(ui.painter(), mark, AgentKind::Slim, p.text3);
+                        // Turno em andamento: um arco gira sobre o anel (parado com "Reduzir animações").
+                        let live = running && !msgs[i + 1..].iter().any(|m| matches!(m, Msg::User { .. }));
+                        if live && !reduce {
+                            let turn = (ui.input(|inp| inp.time) * LOGO_SPIN_HZ).fract() as f32;
+                            paint_logo_arc(ui.painter(), mark.center(), mark.width() * 0.5, turn, p.ink);
+                            ui.ctx().request_repaint();
+                        }
                         let max_w = (bubble.right() - row.left() - 90.0).max(60.0);
                         let label = format!("Slim · {model}");
                         let r = paint_elided(ui.painter(), egui::pos2(row.left() + 20.0, row.center().y), &label, FontId::proportional(theme::FS_SMALL), p.text3, max_w);
@@ -5190,7 +5217,8 @@ impl App {
                     if !*is_error && let Some(job) = job_notice(text) {
                         let target = format!("{} · {}", job.id, job.outcome);
                         let took = job.secs.map(fmt_secs).unwrap_or_default();
-                        let step = StepRow { glyph: ">_", verb: "Segundo plano", target: &target, prose: false, error: job.failed, running: false, took: &took, stats: None, enter: 1.0, flash: 0.0, indent: 0.0, note: None, share: 0.0, slow: false };
+                        // Recuado como os passos de um bloco (que ficam 8 px para dentro): o ícone cai na mesma coluna.
+                        let step = StepRow { glyph: ">_", verb: "Segundo plano", target: &target, prose: false, error: job.failed, running: false, took: &took, stats: None, enter: 1.0, flash: 0.0, indent: 8.0, note: None, share: 0.0, slow: false };
                         if tool_row(ui, &p, step).on_hover_text("Comando que o agente deixou em segundo plano. Clique para ver a saída.").clicked() {
                             job_out = Some(job.id.to_string());
                         }
@@ -5241,11 +5269,15 @@ impl App {
                     // Com arquivos mudados, o fim do turno vai no cabeçalho do cartão ("Concluído ·
                     // 1 arquivo alterado"), sem uma linha só para ele.
                     let in_card = !files.is_empty() && hosts_changes_card(&msgs, i, running);
+                    // O estado do git de cada arquivo (A, M, D), quando já se sabe.
+                    // Só perto da tela: o git não precisa ser lido para um cartão que ninguém vê.
+                    let near = ui.clip_rect().expand(400.0).contains(ui.cursor().min);
+                    let marks = if in_card && near { self.turn_file_marks(ui.ctx(), sid, &files) } else { Vec::new() };
                     let srow = if in_card && !*is_error {
                         let out = ui.scope(|ui| {
                             ui.multiply_opacity(enter);
                             let lead = CardLead { text: &shown, color: c, tip: &tip, toggles: work_start.is_some() };
-                            changes_card(ui, &p, Id::unique(("mudancas-do-turno", sid, i)), &files, Some(lead))
+                            changes_card(ui, &p, Id::unique(("mudancas-do-turno", sid, i)), &files, &marks, Some(lead))
                         });
                         let (pick, head) = out.inner;
                         match pick {
@@ -5283,12 +5315,14 @@ impl App {
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
-                                            // A saída que cada tipo de erro pede, antes de tentar de novo.
+                                            // A saída que cada tipo de erro pede, antes de tentar de novo. A
+                                            // primeira ação do cartão é a principal (fundo cheio); as outras, contorno.
+                                            let own_action = matches!(kind, ErrorKind::Login) || (matches!(kind, ErrorKind::Context) && can_retry);
                                             match kind {
-                                                ErrorKind::Login if Btn::new("Conectar provedor", Kind::Secondary).small().icon("plug", p.text2).show(ui, &p).on_hover_text("Abre Configurações → Provedores").clicked() => {
+                                                ErrorKind::Login if Btn::new("Conectar provedor", Kind::Primary).small().icon("plug", p.page).show(ui, &p).on_hover_text("Abre Configurações → Provedores").clicked() => {
                                                     open_providers = true;
                                                 }
-                                                ErrorKind::Context if can_retry && Btn::new("Resumir a conversa", Kind::Secondary).small().show(ui, &p).on_hover_text("Roda /compact: resume o histórico para caber na janela do modelo").clicked() => {
+                                                ErrorKind::Context if can_retry && Btn::new("Resumir a conversa", Kind::Primary).small().show(ui, &p).on_hover_text("Roda /compact: resume o histórico para caber na janela do modelo").clicked() => {
                                                     retry = Some(COMPACT_COMMAND.to_string());
                                                 }
                                                 _ => {}
@@ -5303,7 +5337,9 @@ impl App {
                                                 if wait > 0 {
                                                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                                                 }
-                                                let btn = Btn::new(&label, Kind::Secondary).small().icon("↻", p.text2).enabled(wait == 0);
+                                                // Esperando o tempo do limite, o principal fica desligado (fundo neutro): o ícone acompanha o texto apagado.
+                                                let (kind_btn, icon_c) = if own_action { (Kind::Secondary, p.text2) } else if wait > 0 { (Kind::Primary, p.text3) } else { (Kind::Primary, p.page) };
+                                                let btn = Btn::new(&label, kind_btn).small().icon("↻", icon_c).enabled(wait == 0);
                                                 if btn.show(ui, &p).on_hover_text("Manda a mesma mensagem outra vez").clicked()
                                                     && let Some(u) = turn_user
                                                     && let Msg::User { text: asked, .. } = &msgs[u]
@@ -5342,7 +5378,7 @@ impl App {
                     if *is_error && in_card {
                         let out = ui.scope(|ui| {
                             ui.multiply_opacity(enter);
-                            changes_card(ui, &p, Id::unique(("mudancas-do-turno", sid, i)), &files, None)
+                            changes_card(ui, &p, Id::unique(("mudancas-do-turno", sid, i)), &files, &marks, None)
                         });
                         match out.inner.0 {
                             Some(CardPick::File(f)) => open_file = Some(f),
@@ -5585,7 +5621,7 @@ impl App {
             let fail_g = (failed > 0).then(|| ui.painter().layout_no_wrap(format!(" · {}", plural(failed, "falhou", "falharam")), font.clone(), p.danger));
             let fail_w = fail_g.as_ref().map_or(0.0, |g| g.size().x);
             let file_g = summary.as_ref().and_then(|(_, f)| f.as_ref()).map(|f| ui.painter().layout_no_wrap(elide_middle(f, 32), small.clone(), Color32::PLACEHOLDER));
-            let extra = summary.as_ref().map_or(0.0, |(g, _)| 8.0 + g.len() as f32 * 18.0 + file_g.as_ref().map_or(0.0, |g| g.size().x + 4.0));
+            let extra = summary.as_ref().map_or(0.0, |(g, _)| 8.0 + g.len() as f32 * SUMMARY_ICON_STEP + file_g.as_ref().map_or(0.0, |g| g.size().x + 4.0));
             let (r, resp) = ui.allocate_exact_size(Vec2::new((text_w + fail_w + 36.0 + extra).min(ui.available_width()), 22.0), Sense::click());
             let said = if failed > 0 { format!("{title}, {}", plural(failed, "passo falhou", "passos falharam")) } else { title.clone() };
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, state.is_open(), &said));
@@ -5617,11 +5653,13 @@ impl App {
                 if let Some((glyphs, _)) = &summary
                     && shut > 0.0
                 {
+                    // Os ícones um tom abaixo do nome do arquivo e com mais ar entre eles: leem como
+                    // um resumo, não como uma fileira de botões.
                     let ink = p.text3.lerp_to_gamma(p.text2, h).gamma_multiply(shut);
                     let mut x = t_right + 8.0 + 9.0;
                     for g in glyphs {
-                        paint_icon(ui.painter(), egui::pos2(x, r.center().y), g, 13.0, ink);
-                        x += 18.0;
+                        paint_icon(ui.painter(), egui::pos2(x, r.center().y), g, 12.0, ink.gamma_multiply(0.75));
+                        x += SUMMARY_ICON_STEP;
                     }
                     if let Some(g) = file_g {
                         ui.painter().galley(egui::pos2(x - 5.0, r.center().y - g.size().y / 2.0), g, ink);
@@ -5983,7 +6021,8 @@ impl App {
                 // A linha-guia cresce até o passo novo em vez de saltar.
                 let end = top + ease_to(ui.ctx(), id.with("guia"), guide_end - top, theme::MOTION_MOVE);
                 if end > top {
-                    ui.painter().vline(x, top..=end, Stroke::new(1.0, p.border));
+                    // Um tom acima da borda dos cartões: no escuro, a borda comum quase some.
+                    ui.painter().vline(x, top..=end, Stroke::new(1.0, p.border.lerp_to_gamma(p.border_strong, 0.6)));
                 }
             });
         });
@@ -6014,6 +6053,28 @@ impl App {
         }
         let main = main_file(&edited).map(|f| Path::new(&f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into_owned()));
         (glyphs, main)
+    }
+
+    /// O estado do git de cada arquivo de um cartão de mudanças, quando já se sabe: o git é lido
+    /// fora da tela (a cada 4 s), o mesmo que marca a árvore do painel.
+    fn turn_file_marks(&mut self, ctx: &egui::Context, sid: u64, files: &[TurnFile]) -> Vec<Option<GitMark>> {
+        let Some(proj) = self.store.session(sid).and_then(|s| self.store.project(s.project_id)).cloned() else { return vec![None; files.len()] };
+        if self.ws.project != Some(proj.id) {
+            let tab = self.ws.tab;
+            self.ws = WsState { project: Some(proj.id), tab, ..Default::default() };
+        }
+        if proj.path.is_dir() {
+            self.poll_changes(ctx, &proj);
+        }
+        let p = self.palette;
+        files
+            .iter()
+            .map(|f| {
+                let path = Path::new(&f.path);
+                let abs = if path.is_absolute() { path.to_path_buf() } else { proj.path.join(f.path.trim_start_matches("./")) };
+                self.ws.changed.get(&abs).map(|code| change_mark(code, &p))
+            })
+            .collect()
     }
 
     /// Abre a aba Mudanças do painel com o diff do arquivo (o caminho como o agente escreveu).
@@ -6170,7 +6231,8 @@ impl App {
                     let selected = this.ws.file.as_ref() == Some(&full);
                     let change = this.ws.changed.get(&full).cloned();
                     let trail = if change.is_some() { 22.0 } else { 0.0 };
-                    let mut row = list_row_with(ui, &p, 0.0, Lead::Icon(ws_file_icon(&rel, false, false)), &rel, Some(&q), true, trail, selected, false);
+                    let tint = change.as_deref().map(|c| change_mark(c, &p).1);
+                    let mut row = list_row_with(ui, &p, 0.0, ws_file_lead(&rel, false, false, &p), &rel, Some(&q), true, trail, selected, tint);
                     if let Some(code) = &change {
                         let (letter, color, what) = change_mark(code, &p);
                         ui.painter().text(row.rect.right_center() - Vec2::new(12.0, 0.0), egui::Align2::CENTER_CENTER, letter, FontId::monospace(theme::MONO_SMALL), color);
@@ -6326,7 +6388,10 @@ impl App {
             let indent = depth as f32 * 14.0 + 14.0;
             let has_mark = if e.is_dir { self.ws.changed_dirs.contains(&e.path) } else { self.ws.changed.contains_key(&e.path) };
             let trail = if has_mark { 22.0 } else { 0.0 };
-            let mut row = list_row_with(ui, &p, indent, Lead::Icon(icon), &e.name, None, false, trail, selected, false);
+            // O arquivo mudado leva o nome na cor da letra do git (âmbar, verde ou vermelho).
+            let tint = if e.is_dir { None } else { self.ws.changed.get(&e.path).map(|c| change_mark(c, &p).1) };
+            let lead = if e.is_dir { Lead::Icon(icon) } else { ws_file_lead(&e.name, false, false, &p) };
+            let mut row = list_row_with(ui, &p, indent, lead, &e.name, None, false, trail, selected, tint);
             if e.is_dir {
                 let t = anim(ui, row.id.with("aberta"), open);
                 paint_chevron(ui.painter(), egui::pos2(row.rect.left() + 8.0 + indent - 6.0, row.rect.center().y), t, p.text3);
@@ -6367,7 +6432,14 @@ impl App {
                 }
             });
             if e.is_dir && open {
+                // Guia da pasta aberta: um fio da seta dela até o último item de dentro.
+                let x = row.rect.left() + 2.0 + indent;
+                let from = row.rect.bottom() + 2.0;
                 self.tree(ui, &e.path, depth + 1);
+                let to = ui.cursor().top() - ui.spacing().item_spacing.y - 4.0;
+                if to > from {
+                    ui.painter().vline(x, from..=to, Stroke::new(1.0, p.border));
+                }
             }
         }
         if let Some((path, kind)) = ctx_act {
@@ -6529,7 +6601,7 @@ impl App {
                     }
                     let (letter, color, what) = change_mark(&c.code, &p);
                     let sel = this.ws.diff_file.as_deref() == Some(c.path.as_str());
-                    if list_row_with(ui, &p, 0.0, Lead::Code(letter, color), &c.path, (!q.is_empty()).then_some(q.as_str()), true, 0.0, sel, false)
+                    if list_row_with(ui, &p, 0.0, Lead::Code(letter, color), &c.path, (!q.is_empty()).then_some(q.as_str()), true, 0.0, sel, None)
                         .on_hover_text(format!("{}\n{what}", c.path))
                         .clicked()
                         && !sel
@@ -7311,6 +7383,9 @@ impl App {
                 };
                 self.settings_shown = Some((self.settings_tab, since));
                 let t = if self.store.settings.reduce_motion { 1.0 } else { anim_progress(ui.ctx(), since, PAGE_ANIM_S) };
+                // Onde fica a área que rola (a página da aba lê isso para a barra de seções presa no alto).
+                let area = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), height));
+                ui.data_mut(|d| d.insert_temp(settings_area_id(), area));
                 // Cada aba guarda a própria rolagem.
                 let out = egui::ScrollArea::vertical().id_salt(("config", self.settings_tab as usize)).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                     // Folga para a barra de rolagem não encostar nos cartões, e respiro no fim da página.
@@ -7320,7 +7395,7 @@ impl App {
                     self.settings_page(ui);
                     ui.add_space(20.0);
                 });
-                scroll_fades(ui, &out, p.raised);
+                scroll_fades_h(ui, &out, p.raised, BIG_FADE);
             });
         });
         // Fechar: o "×" na linha do título da página, encostado na direita dos cartões. O
@@ -7589,23 +7664,32 @@ impl App {
     fn settings_general(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let jump_id = Id::unique("geral-pular");
+        let tops_id = jump_id.with("onde");
         let mut jump_to: Option<usize> = None;
         page_header(ui, &p, "Geral", "Aparência, avisos e atalhos do teclado.", |_| {});
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            for (idx, label) in [(0usize, "Aparência"), (1, "Projetos novos"), (2, "Avisos"), (3, "Atalhos")] {
-                if filter_chip(ui, label, false, &p).clicked() {
-                    jump_to = Some(idx);
-                    ui.data_mut(|d| d.insert_temp(jump_id, idx));
+        // As seções em links de texto; a que está à vista fica sublinhada (lida no quadro anterior).
+        let area = ui.data(|d| d.get_temp::<egui::Rect>(settings_area_id())).unwrap_or_else(|| ui.clip_rect());
+        let clip = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), area.y_range());
+        let tops: [f32; 5] = ui.data(|d| d.get_temp(tops_id)).unwrap_or([f32::MAX; 5]);
+        let current = section_in_view(&tops, clip.top(), clip.bottom());
+        let nav = ui
+            .horizontal(|ui| {
+                if let Some(k) = section_links(ui, &p, &GENERAL_SECTIONS, current) {
+                    jump_to = Some(k);
+                    ui.data_mut(|d| d.insert_temp(jump_id, k));
                 }
-            }
-        });
+            })
+            .response
+            .rect;
         ui.add_space(10.0);
         let want_jump = jump_to.or_else(|| ui.data_mut(|d| d.remove_temp::<usize>(jump_id)));
-        let anchor = |ui: &mut Ui, idx: usize| {
+        let mut seen = [0.0f32; 5];
+        // Ao pular, a seção para logo abaixo da barra de links presa no alto.
+        let mut anchor = |ui: &mut Ui, idx: usize| {
             let r = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover()).0;
+            seen[idx] = r.top();
             if want_jump == Some(idx) {
-                ui.scroll_to_rect(r, Some(Align::TOP));
+                ui.scroll_to_rect(r.translate(Vec2::new(0.0, -SECTION_BAR_H)), Some(Align::TOP));
             }
         };
         anchor(ui, 0);
@@ -7757,6 +7841,20 @@ impl App {
             });
             ui.add_space(2.0);
         });
+        seen[4] = ui.min_rect().bottom();
+        ui.data_mut(|d| d.insert_temp(tops_id, seen));
+        // Rolou para além dos links: uma cópia deles fica presa no alto da área, sobre a página.
+        if nav.top() < clip.top() {
+            let bar = egui::Rect::from_min_size(clip.left_top(), Vec2::new(clip.width(), SECTION_BAR_H));
+            ui.painter().rect_filled(bar, CornerRadius::ZERO, p.raised);
+            ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
+            // A barra segura o clique: o que está embaixo dela na página não responde.
+            ui.interact(bar, jump_id.with("barra"), Sense::click());
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
+            if let Some(k) = section_links(&mut row, &p, &GENERAL_SECTIONS, current) {
+                ui.data_mut(|d| d.insert_temp(jump_id, k));
+            }
+        }
     }
 
     /// Modo do projeto (segmentos com o ponto de cada modo), nos níveis que o Slim distingue.
@@ -8134,6 +8232,20 @@ fn paint_logo(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
     painter.circle_stroke(c, r - w / 2.0, Stroke::new(w, color));
 }
 
+/// Voltas por segundo do arco que gira sobre o anel enquanto o agente trabalha.
+const LOGO_SPIN_HZ: f64 = 0.9;
+
+/// Um arco de um quarto de volta sobre o anel do logo, começando em `turn` (0→1, uma volta).
+fn paint_logo_arc(painter: &egui::Painter, c: egui::Pos2, r: f32, turn: f32, color: Color32) {
+    let w = logo_ring_width(r);
+    let start = turn * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let pts: Vec<egui::Pos2> = (0..=12).map(|k| {
+        let a = start + std::f32::consts::FRAC_PI_2 * (k as f32 / 12.0);
+        c + Vec2::new(a.cos(), a.sin()) * (r - w / 2.0)
+    }).collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(w, color)));
+}
+
 fn logo_ring_width(r: f32) -> f32 {
     (r * LOGO_RING_W / LOGO_RING).max(1.3)
 }
@@ -8240,6 +8352,54 @@ fn page_header_with(ui: &mut Ui, p: &Palette, sub: &str, title: impl FnOnce(&mut
 fn settings_group(ui: &mut Ui, p: &Palette, title: &str) {
     ui.label(RichText::new(title).font(theme::medium(theme::FS_SMALL)).color(p.text2));
     ui.add_space(8.0);
+}
+
+/// Onde fica, na tela, a área que rola das Configurações (gravada a cada quadro).
+fn settings_area_id() -> Id {
+    Id::unique("configuracoes-area")
+}
+
+/// As seções da aba Geral, na ordem da página.
+const GENERAL_SECTIONS: [&str; 4] = ["Aparência", "Projetos novos", "Avisos", "Atalhos"];
+
+/// Altura da barra de links das seções quando ela fica presa no alto.
+const SECTION_BAR_H: f32 = 36.0;
+
+/// A seção à vista: a última cujo começo já passou do alto da área (`top`). No fim da página
+/// (o fim dela à vista, depois de rolar), a última que começa dentro da área, que talvez nunca
+/// chegue ao alto. `tops` traz o começo de cada seção e, por último, o fim da página.
+fn section_in_view(tops: &[f32], top: f32, bottom: f32) -> usize {
+    let (starts, end) = tops.split_at(tops.len().saturating_sub(1));
+    let passed = starts.iter().rposition(|&y| y <= top + SECTION_BAR_H + 12.0).unwrap_or(0);
+    let scrolled = starts.first().is_some_and(|&y| y < top);
+    if scrolled && end.first().is_some_and(|&e| e <= bottom + 1.0) {
+        return starts.iter().rposition(|&y| y < bottom).unwrap_or(passed).max(passed);
+    }
+    passed
+}
+
+/// Links de texto para as seções de uma página; a de `current` fica sublinhada, na cor do texto.
+fn section_links(ui: &mut Ui, p: &Palette, labels: &[&str], current: usize) -> Option<usize> {
+    let mut pick = None;
+    ui.spacing_mut().item_spacing.x = 16.0;
+    for (k, label) in labels.iter().enumerate() {
+        let galley = ui.painter().layout_no_wrap((*label).to_owned(), FontId::proportional(theme::FS_SMALL), Color32::PLACEHOLDER);
+        let (r, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(0.0, 8.0), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Link, true, k == current, *label));
+        let h = anim(ui, resp.id.with("hover"), resp.hovered());
+        let on = k == current;
+        let color = if on { p.ink } else { p.text3.lerp_to_gamma(p.ink, h) };
+        let text_r = egui::Rect::from_center_size(r.center(), galley.size());
+        ui.painter().galley(text_r.min, galley, color);
+        if on {
+            ui.painter().hline(text_r.x_range(), text_r.bottom() + 3.0, Stroke::new(1.5, p.ink));
+        }
+        focus_ring(ui, &resp, r.expand(2.0), theme::RADIUS_XS, p);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            pick = Some(k);
+        }
+    }
+    pick
 }
 
 /// Medidas do interruptor.
@@ -8513,17 +8673,22 @@ fn menu_rule(ui: &mut Ui, p: &Palette) {
 
 /// Esmaecimento em cima e embaixo de uma lista que rola, só do lado em que ainda há conteúdo.
 fn scroll_fades<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, bg: Color32) {
-    const H: f32 = 18.0;
+    scroll_fades_h(ui, out, bg, 18.0);
+}
+
+/// Como `scroll_fades`, com a altura do degradê: as áreas grandes (a conversa, as Configurações)
+/// pedem um mais longo, para o texto sumir aos poucos em vez de cortar.
+fn scroll_fades_h<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, bg: Color32, h: f32) {
     let r = out.inner_rect;
     let hidden_below = out.content_size.y - out.state.clamped_offset().y - r.height();
-    let top = (out.state.clamped_offset().y / H).clamp(0.0, 1.0);
-    let bottom = (hidden_below / H).clamp(0.0, 1.0);
+    let top = (out.state.clamped_offset().y / h).clamp(0.0, 1.0);
+    let bottom = (hidden_below / h).clamp(0.0, 1.0);
     let painter = ui.painter_at(r);
     if top > 0.0 {
-        paint_fade(&painter, egui::Rect::from_min_size(r.min, Vec2::new(r.width(), H)), bg.gamma_multiply(top), true);
+        paint_fade(&painter, egui::Rect::from_min_size(r.min, Vec2::new(r.width(), h)), bg.gamma_multiply(top), true);
     }
     if bottom > 0.0 {
-        paint_fade(&painter, egui::Rect::from_min_size(egui::pos2(r.left(), r.bottom() - H), Vec2::new(r.width(), H)), bg.gamma_multiply(bottom), false);
+        paint_fade(&painter, egui::Rect::from_min_size(egui::pos2(r.left(), r.bottom() - h), Vec2::new(r.width(), h)), bg.gamma_multiply(bottom), false);
     }
 }
 
@@ -10280,6 +10445,20 @@ fn ease_to(ctx: &egui::Context, id: Id, target: f32, dur: f32) -> f32 {
 /// Recuo do conteúdo das linhas da sidebar: tudo começa na mesma vertical.
 const ROW_PAD: f32 = 10.0;
 
+/// Passo entre os ícones do resumo de um bloco de passos fechado.
+const SUMMARY_ICON_STEP: f32 = 20.0;
+
+/// Altura do degradê nas pontas das áreas grandes que rolam.
+const BIG_FADE: f32 = 32.0;
+
+/// Vão do ponto de cor do projeto até o nome dele (o ponto mais o respiro).
+const PROJECT_DOT_W: f32 = 14.0;
+
+/// O tom do projeto: vem da pasta, que não muda quando o projeto é renomeado.
+fn project_tone(proj: &Project, p: &Palette) -> Color32 {
+    theme::hue(theme::tag_hue(&proj.path.to_string_lossy()), p)
+}
+
 /// Tempo (s) das respostas ao mouse: fundo, cor do ícone, giro das setas.
 const HOVER_ANIM_S: f32 = theme::MOTION_FAST;
 
@@ -10919,6 +11098,7 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
     const BAR_W: f32 = 28.0;
     const TIME_COL: f32 = 36.0;
     let ruler = share > 0.0 && !running && took_w > 0.0;
+    const RULER_MIN: f32 = 0.34;
     let took_room = if took_w > 0.0 { took_w.max(if ruler { TIME_COL } else { 0.0 }) + 10.0 + if ruler { BAR_W + 8.0 } else { 0.0 } } else { 0.0 };
     let note_g = note.map(|n| ui.painter().layout_no_wrap(format!("· {n}"), font.clone(), p.text3));
     let note_w = note_g.as_ref().map_or(0.0, |g| g.size().x + 8.0);
@@ -10948,10 +11128,11 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
             let c = if slow { p.text2 } else { p.text3.gamma_multiply(0.8) };
             ui.painter().text(pos, egui::Align2::LEFT_CENTER, took, font, c);
         }
-        // Antes do tempo, uma barra do tamanho do passo perto do mais demorado.
-        if ruler {
+        // Antes do tempo, uma barra do tamanho do passo perto do mais demorado. Abaixo de um terço dele
+        // ela viraria um tracinho que lê como hífen: a coluna fica vazia.
+        if ruler && (slow || share >= RULER_MIN) {
             let right = r.right() - 10.0 - TIME_COL - 8.0;
-            let w = (BAR_W * share.min(1.0)).max(3.0);
+            let w = BAR_W * share.min(1.0);
             let bar = egui::Rect::from_min_max(egui::pos2(right - w, r.center().y - 1.5), egui::pos2(right, r.center().y + 1.5));
             ui.painter().rect_filled(bar, CornerRadius::same(2), if slow { p.text3 } else { p.border_strong });
         }
@@ -11410,6 +11591,8 @@ fn text_link(ui: &mut Ui, text: &str, size: f32, p: &Palette) -> egui::Response 
 /// O que vem antes do nome numa linha de lista: um ícone ou o código do git colorido.
 enum Lead<'a> {
     Icon(&'a str),
+    /// Ícone na cor do tipo de arquivo.
+    Tinted(&'a str, Color32),
     Code(&'a str, Color32),
 }
 
@@ -11424,6 +11607,33 @@ fn ws_file_icon(name: &str, is_dir: bool, open: bool) -> &'static str {
         "sh" | "bash" | "zsh" | "fish" | "ps1" => ">_",
         "html" | "htm" | "css" | "scss" | "svg" => "🌐",
         _ => "📄",
+    }
+}
+
+/// O tom do tipo de arquivo (um dos oito da paleta), para o ícone dele no painel. None nos tipos
+/// sem tom próprio, que ficam na cor do texto.
+fn ws_file_tone(name: &str, p: &Palette) -> Option<Color32> {
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let n = match ext.as_str() {
+        "swift" | "kt" | "java" | "go" | "c" | "h" | "cpp" | "hpp" | "cs" | "rb" => 0,
+        "rs" => 1,
+        "json" | "jsonc" | "toml" | "yaml" | "yml" | "ini" | "env" | "lock" => 2,
+        "py" | "sh" | "bash" | "zsh" | "fish" | "ps1" => 3,
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => 4,
+        "md" | "mdx" | "txt" | "rst" => 5,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "icns" | "pdf" => 6,
+        "html" | "htm" | "css" | "scss" | "svg" | "vue" | "svelte" => 7,
+        _ => return None,
+    };
+    Some(theme::hue(n, p))
+}
+
+/// O que vem antes do nome de um arquivo no painel: o ícone, na cor do tipo quando ele tem uma.
+fn ws_file_lead<'a>(name: &str, is_dir: bool, open: bool, p: &Palette) -> Lead<'a> {
+    let icon = ws_file_icon(name, is_dir, open);
+    match (is_dir, ws_file_tone(name, p)) {
+        (false, Some(c)) => Lead::Tinted(icon, c),
+        _ => Lead::Icon(icon),
     }
 }
 
@@ -11489,8 +11699,9 @@ fn terminal_output_block(ui: &mut Ui, text: &str, failed: bool, p: &Palette) {
 
 /// Linha das listas do painel do projeto (arquivos, mudanças): reserva margem opcional à direita
 /// (`trail`) para marcadores git, opcionalmente destaca a busca (`query`) e corta caminhos no meio.
+/// `tint` pinta o nome (o arquivo mudado, na cor da letra do git).
 #[allow(clippy::too_many_arguments)]
-fn list_row_with(ui: &mut Ui, p: &Palette, indent: f32, lead: Lead, text: &str, query: Option<&str>, middle_path: bool, trail: f32, selected: bool, error: bool) -> egui::Response {
+fn list_row_with(ui: &mut Ui, p: &Palette, indent: f32, lead: Lead, text: &str, query: Option<&str>, middle_path: bool, trail: f32, selected: bool, tint: Option<Color32>) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, text));
     if !ui.is_rect_visible(r) {
@@ -11502,15 +11713,14 @@ fn list_row_with(ui: &mut Ui, p: &Palette, indent: f32, lead: Lead, text: &str, 
         ui.painter().rect_filled(r, CornerRadius::same(theme::RADIUS_S), bg);
     }
     let x = r.left() + 8.0 + indent;
-    let color = if error {
-        p.danger
-    } else if selected {
-        p.ink
-    } else {
-        p.text2.lerp_to_gamma(p.ink, h)
+    let color = match tint {
+        Some(c) => c,
+        None if selected => p.ink,
+        None => p.text2.lerp_to_gamma(p.ink, h),
     };
     match lead {
         Lead::Icon(g) => paint_glyph(ui.painter(), egui::Rect::from_center_size(egui::pos2(x + 8.0, r.center().y), Vec2::splat(16.0)), g, color),
+        Lead::Tinted(g, c) => paint_glyph(ui.painter(), egui::Rect::from_center_size(egui::pos2(x + 8.0, r.center().y), Vec2::splat(16.0)), g, c),
         Lead::Code(code, c) => {
             ui.painter().text(egui::pos2(x + 8.0, r.center().y), egui::Align2::CENTER_CENTER, code, FontId::monospace(theme::MONO), c);
         }
@@ -11742,10 +11952,23 @@ fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p: &Palette) {
             }
         }
         let mut job = code_job(&shown_text, lang, p);
+        // Bloco da resposta com 5 linhas ou mais: números numa calha à esquerda, fora da rolagem
+        // de lado e da seleção (copiar leva só o código). Quebrando linhas, a contagem não alinha.
+        let rows = shown_text.lines().count();
         if wrap {
             egui::Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
                 job.wrap.max_width = ui.available_width();
                 ui.add(egui::Label::new(job).wrap().selectable(true));
+            });
+        } else if copy.is_some() && rows >= CODE_NUMBERS_FROM {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                egui::Frame::new().inner_margin(Margin { left: 10, right: 0, top: 8, bottom: 8 }).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(line_numbers(rows)).font(FontId::monospace(theme::FS_SMALL)).color(p.text3.gamma_multiply(0.7))).selectable(false));
+                });
+                egui::ScrollArea::horizontal().id_salt(base_id.with("h")).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(Margin { left: 12, right: 10, top: 8, bottom: 8 }).show(ui, |ui| ui.add(egui::Label::new(job).extend().selectable(true)));
+                });
             });
         } else {
             egui::ScrollArea::horizontal().id_salt(base_id.with("h")).auto_shrink([false, true]).show(ui, |ui| {
@@ -11815,32 +12038,66 @@ fn shell_command(lang: &str, text: &str) -> Option<String> {
 /// Altura da faixa da linguagem no alto dos blocos de código.
 const CODE_BAR_H: f32 = 28.0;
 
+/// A partir de quantas linhas um bloco de código da resposta ganha os números.
+const CODE_NUMBERS_FROM: usize = 5;
+
+/// "1" a "n", um por linha, alinhados pela direita (" 9", "10").
+fn line_numbers(n: usize) -> String {
+    let w = n.to_string().len();
+    (1..=n).map(|k| format!("{k:>w$}")).collect::<Vec<_>>().join("\n")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Tok {
     Keyword,
     Str,
     Comment,
     Number,
+    /// Tipo: nome com inicial maiúscula e os primitivos (famílias do C e Python).
+    Type,
+    /// Função chamada (`nome(`, `macro!(`) e, no shell, o comando de cada linha.
+    Func,
 }
 
+/// Primitivos que leem como tipo nas famílias do C.
+const PRIMITIVES: &[&str] = &["bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize", "str", "u8", "u16", "u32", "u64", "u128", "usize", "int", "long", "short", "float", "double", "string", "number", "boolean", "any", "unknown"];
+
 /// Realce leve das linguagens comuns (famílias do C, do `#` e SQL): palavras-chave, textos entre
-/// aspas (até o fim da linha), números e comentários. Devolve só os trechos coloridos, em bytes;
-/// linguagem desconhecida não tem realce.
+/// aspas (até o fim da linha), números, comentários, tipos e funções (no shell, o comando).
+/// Devolve só os trechos coloridos, em bytes; linguagem desconhecida não tem realce.
 fn code_tokens(lang: &str, code: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
     const C: &[&str] = &["as", "async", "await", "break", "case", "catch", "class", "const", "continue", "default", "do", "else", "enum", "export", "extends", "false", "fn", "for", "from", "func", "function", "if", "impl", "import", "in", "interface", "let", "loop", "match", "mod", "mut", "new", "nil", "null", "package", "pub", "return", "self", "Self", "static", "struct", "super", "switch", "this", "throw", "trait", "true", "try", "type", "typeof", "use", "var", "void", "where", "while", "yield"];
     const HASH: &[&str] = &["and", "as", "case", "class", "def", "do", "done", "elif", "else", "esac", "except", "export", "false", "False", "fi", "finally", "for", "from", "function", "if", "import", "in", "is", "lambda", "local", "None", "not", "or", "pass", "raise", "return", "then", "true", "True", "try", "while", "with", "yield"];
     const SQL: &[&str] = &["and", "as", "by", "create", "delete", "from", "group", "having", "insert", "into", "join", "left", "limit", "not", "null", "on", "or", "order", "select", "set", "table", "update", "values", "where"];
     let lang = lang.trim().to_ascii_lowercase();
-    // (comentário de linha, tem /* */, aspas, palavras-chave)
-    let (line, block, quotes, words): (&str, bool, &str, &[&str]) = match lang.as_str() {
-        "rust" | "rs" => ("//", true, "\"", C),
-        "js" | "javascript" | "jsx" | "ts" | "typescript" | "tsx" | "c" | "h" | "cpp" | "c++" | "java" | "kotlin" | "kt" | "swift" | "go" | "cs" | "csharp" | "dart" | "scala" | "json" | "jsonc" => ("//", true, "\"'`", C),
-        "py" | "python" | "sh" | "bash" | "zsh" | "shell" | "console" | "toml" | "yaml" | "yml" | "ruby" | "rb" | "dockerfile" | "makefile" | "make" => ("#", false, "\"'`", HASH),
-        "sql" => ("--", false, "\"'", SQL),
+    // (comentário de linha, tem /* */, aspas, palavras-chave, a inicial maiúscula é tipo)
+    let (line, block, quotes, words, typed): (&str, bool, &str, &[&str], bool) = match lang.as_str() {
+        "rust" | "rs" => ("//", true, "\"", C, true),
+        "json" | "jsonc" => ("//", true, "\"'`", C, false),
+        "js" | "javascript" | "jsx" | "ts" | "typescript" | "tsx" | "c" | "h" | "cpp" | "c++" | "java" | "kotlin" | "kt" | "swift" | "go" | "cs" | "csharp" | "dart" | "scala" => ("//", true, "\"'`", C, true),
+        "py" | "python" => ("#", false, "\"'`", HASH, true),
+        "sh" | "bash" | "zsh" | "shell" | "console" | "toml" | "yaml" | "yml" | "ruby" | "rb" | "dockerfile" | "makefile" | "make" => ("#", false, "\"'`", HASH, false),
+        "sql" => ("--", false, "\"'", SQL, false),
         _ => return Vec::new(),
     };
+    let shell = matches!(lang.as_str(), "sh" | "bash" | "zsh" | "shell" | "console");
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let b = code.as_bytes();
+    // No shell, a palavra que abre um comando: no começo da linha (depois do "$ " do prompt) ou
+    // depois de `|`, `&`, `;` e `(`.
+    let opens_command = |at: usize| {
+        let mut j = at;
+        while j > 0 && matches!(b[j - 1], b' ' | b'\t') {
+            j -= 1;
+        }
+        if j > 0 && b[j - 1] == b'$' {
+            j -= 1;
+            while j > 0 && matches!(b[j - 1], b' ' | b'\t') {
+                j -= 1;
+            }
+        }
+        j == 0 || matches!(b[j - 1], b'\n' | b'|' | b'&' | b';' | b'(')
+    };
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
@@ -11869,10 +12126,15 @@ fn code_tokens(lang: &str, code: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
                 i += 1;
             }
             let w = &code[start..i];
+            let rest = &code[i..];
             if number {
                 Tok::Number
             } else if words.iter().any(|k| if lang == "sql" { k.eq_ignore_ascii_case(w) } else { *k == w }) {
                 Tok::Keyword
+            } else if rest.starts_with('(') || rest.starts_with("!(") || (shell && opens_command(start)) {
+                Tok::Func
+            } else if typed && (w.starts_with(|c: char| c.is_ascii_uppercase()) || PRIMITIVES.contains(&w)) {
+                Tok::Type
             } else {
                 continue;
             }
@@ -11887,6 +12149,19 @@ fn code_tokens(lang: &str, code: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
     out
 }
 
+/// A cor de cada tipo de trecho do realce (o comentário fica no cinza do texto).
+fn tok_color(tok: Tok, p: &Palette) -> Color32 {
+    let syn = theme::syntax(p);
+    match tok {
+        Tok::Keyword => syn.keyword,
+        Tok::Str => syn.string,
+        Tok::Comment => p.text3,
+        Tok::Number => syn.number,
+        Tok::Type => syn.ty,
+        Tok::Func => syn.func,
+    }
+}
+
 /// O código em monoespaçada, com as cores do realce.
 fn code_job(text: &str, lang: &str, p: &Palette) -> egui::text::LayoutJob {
     let fmt = |color| egui::TextFormat::simple(FontId::monospace(theme::FS_SMALL), color);
@@ -11894,13 +12169,7 @@ fn code_job(text: &str, lang: &str, p: &Palette) -> egui::text::LayoutJob {
     let mut at = 0;
     for (r, tok) in code_tokens(lang, text) {
         job.append(&text[at..r.start], 0.0, fmt(p.ink));
-        let color = match tok {
-            Tok::Keyword => p.accent,
-            Tok::Str => p.success,
-            Tok::Comment => p.text3,
-            Tok::Number => p.warning,
-        };
-        job.append(&text[r.clone()], 0.0, fmt(color));
+        job.append(&text[r.clone()], 0.0, fmt(tok_color(tok, p)));
         at = r.end;
     }
     job.append(&text[at..], 0.0, fmt(p.ink));
@@ -12131,7 +12400,8 @@ struct CardLead<'a> {
 /// Cartão no fim do turno com os arquivos que ele mudou: cada linha abre o diff do arquivo no
 /// painel; "Ver todas" abre a aba Mudanças.
 /// Devolve também o trecho livre do cabeçalho (antes de "Ver todas"), onde entram as ações da resposta.
-fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], lead: Option<CardLead>) -> (Option<CardPick>, egui::Rect) {
+/// `marks` traz o estado do git de cada arquivo (na mesma ordem), quando já se sabe.
+fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], marks: &[Option<GitMark>], lead: Option<CardLead>) -> (Option<CardPick>, egui::Rect) {
     let mut pick = None;
     let mut free = egui::Rect::NOTHING;
     egui::Frame::new().fill(p.raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::CARD_RADIUS)).inner_margin(Margin::same(4)).show(ui, |ui| {
@@ -12164,8 +12434,15 @@ fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], lead: Opti
         }
         let t = ui.painter().text(egui::pos2(x, head.center().y), egui::Align2::LEFT_CENTER, &title, theme::medium(theme::FS_SMALL), p.text2);
         if files.iter().all(|f| f.counted) {
+            // O total em números só com mais de um arquivo (com um, a linha dele já diz); a
+            // minibarra mostra de relance quanto foi acrescentado e quanto foi tirado.
             let (a, d) = files.iter().fold((0, 0), |(a, d), f| (a + f.added, d + f.removed));
-            paint_line_stats(ui.painter(), egui::pos2(t.right() + 8.0, head.center().y), a, d, &font, p);
+            let mut sx = t.right() + 8.0;
+            if files.len() > 1 {
+                sx += paint_line_stats(ui.painter(), egui::pos2(sx, head.center().y), a, d, &font, p) + 8.0;
+            }
+            let bar = paint_diffstat(ui.painter(), egui::pos2(sx, head.center().y), a, d, p);
+            ui.interact(bar, id.with("minibarra"), Sense::hover()).on_hover_text(format!("+{a} −{d} linhas"));
         }
         let mut link = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(Vec2::new(6.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
         let all = text_link(&mut link, "Ver todas", theme::FS_SMALL, p);
@@ -12181,7 +12458,14 @@ fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], lead: Opti
             if fill.a() > 0 {
                 ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), fill);
             }
-            paint_icon(ui.painter(), r.left_center() + Vec2::new(17.0, 0.0), "📄", 13.0, p.text3.lerp_to_gamma(p.text2, h));
+            // A letra do git (como na árvore do painel) quando já se sabe; antes disso, o ícone.
+            let mark = marks.get(k).copied().flatten();
+            match mark {
+                Some((letter, color, _)) => {
+                    ui.painter().text(r.left_center() + Vec2::new(17.0, 0.0), egui::Align2::CENTER_CENTER, letter, FontId::monospace(theme::MONO), color);
+                }
+                None => paint_icon(ui.painter(), r.left_center() + Vec2::new(17.0, 0.0), "📄", 13.0, p.text3.lerp_to_gamma(p.text2, h)),
+            }
             // As linhas à direita; o caminho corta no meio para manter o nome do arquivo.
             let stats_w = if f.counted { line_stats_width(ui.painter(), f.added, f.removed, &font) + 12.0 } else { 0.0 };
             let right = r.right() - 28.0;
@@ -12193,7 +12477,11 @@ fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], lead: Opti
             ui.painter().text(r.left_center() + Vec2::new(32.0, 0.0), egui::Align2::LEFT_CENTER, shown, font.clone(), p.text2.lerp_to_gamma(p.ink, h));
             paint_chevron(ui.painter(), egui::pos2(r.right() - 14.0, r.center().y), 0.0, p.text3.gamma_multiply(0.4 + 0.6 * h));
             focus_ring(ui, &resp, r, theme::ROW_RADIUS, p);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Ver o diff no painel do projeto").clicked() {
+            let tip = match mark {
+                Some((_, _, what)) => format!("{what}. Ver o diff no painel do projeto"),
+                None => "Ver o diff no painel do projeto".to_string(),
+            };
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
                 pick = Some(CardPick::File(f.path.clone()));
             }
         }
@@ -12209,6 +12497,41 @@ fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], lead: Opti
     });
     (pick, free)
 }
+
+/// Quantos dos 5 quadradinhos da minibarra ficam verdes e quantos vermelhos (os dois lados
+/// aparecem sempre que houver linha daquele lado). Sem linha nenhuma, nenhum se acende.
+fn diffstat_blocks(added: usize, removed: usize) -> (usize, usize) {
+    let total = added + removed;
+    if total == 0 {
+        return (0, 0);
+    }
+    let mut green = ((added as f64 / total as f64) * DIFFSTAT_BLOCKS as f64).round() as usize;
+    if added > 0 && green == 0 {
+        green = 1;
+    }
+    if removed > 0 && green == DIFFSTAT_BLOCKS {
+        green -= 1;
+    }
+    (green, DIFFSTAT_BLOCKS - green)
+}
+
+const DIFFSTAT_BLOCKS: usize = 5;
+
+/// A minibarra do diff (verdes, vermelhos, o resto apagado); devolve onde ela ficou.
+fn paint_diffstat(painter: &egui::Painter, left_center: egui::Pos2, added: usize, removed: usize, p: &Palette) -> egui::Rect {
+    const SIDE: f32 = 7.0;
+    const GAP: f32 = 2.0;
+    let (green, red) = diffstat_blocks(added, removed);
+    for k in 0..DIFFSTAT_BLOCKS {
+        let c = if k < green { p.success } else if k < green + red { p.danger } else { p.border_strong };
+        let r = egui::Rect::from_min_size(egui::pos2(left_center.x + k as f32 * (SIDE + GAP), left_center.y - SIDE / 2.0), Vec2::splat(SIDE));
+        painter.rect_filled(r, CornerRadius::same(2), c);
+    }
+    egui::Rect::from_min_size(egui::pos2(left_center.x, left_center.y - SIDE / 2.0), Vec2::new(DIFFSTAT_BLOCKS as f32 * (SIDE + GAP) - GAP, SIDE))
+}
+
+/// Letra, cor e nome de um estado do git (ver `change_mark`).
+type GitMark = (&'static str, Color32, &'static str);
 
 /// "+12 −3" com as cores do diff; devolve a largura.
 fn paint_line_stats(painter: &egui::Painter, left_center: egui::Pos2, added: usize, removed: usize, font: &FontId, p: &Palette) -> f32 {
@@ -12277,10 +12600,11 @@ fn session_tokens(msgs: &[Msg]) -> u64 {
 
 /// Texto do cabeçalho à direita do título: o modelo que responde e o que a sessão já gastou
 /// (tokens e, nas conversas dos CLIs antigos, o custo em US$).
-fn header_info(model: &str, msgs: &[Msg]) -> String {
+/// Com o anel de contexto à vista (`with_tokens` falso), os tokens vão para a dica dele.
+fn header_info(model: &str, msgs: &[Msg], with_tokens: bool) -> String {
     let mut out = if model.trim().is_empty() { "modelo padrão".to_string() } else { model.trim().to_string() };
     let tokens = session_tokens(msgs);
-    if tokens > 0 {
+    if with_tokens && tokens > 0 {
         out.push_str(&format!("  ·  {}", fmt_tokens(tokens)));
     }
     let cost = session_cost(msgs);
@@ -12602,13 +12926,7 @@ fn code_job_sized(text: &str, lang: &str, p: &Palette, size: f32, default_ink: C
     let mut at = 0;
     for (r, tok) in code_tokens(lang, text) {
         job.append(&text[at..r.start], 0.0, fmt(default_ink));
-        let color = match tok {
-            Tok::Keyword => p.accent,
-            Tok::Str => p.success,
-            Tok::Comment => p.text3,
-            Tok::Number => p.warning,
-        };
-        job.append(&text[r.clone()], 0.0, fmt(color));
+        job.append(&text[r.clone()], 0.0, fmt(tok_color(tok, p)));
         at = r.end;
     }
     job.append(&text[at..], 0.0, fmt(default_ink));
@@ -12621,9 +12939,9 @@ fn change_mark(code: &str, p: &Palette) -> (&'static str, Color32, &'static str)
         "??" | "A" | "AM" => ("A", p.success, "Novo"),
         "D" | "AD" | "MD" => ("D", p.danger, "Apagado"),
         c if c.starts_with('R') => ("R", p.accent, "Renomeado"),
-        // Conflito pede ação (vermelho); modificado é o caso comum e fica neutro.
+        // Conflito pede ação (vermelho); modificado fica em âmbar, entre o novo e o apagado.
         c if c.contains('U') => ("U", p.danger, "Em conflito"),
-        _ => ("M", p.text2, "Modificado"),
+        _ => ("M", p.warning, "Modificado"),
     }
 }
 
@@ -13034,11 +13352,18 @@ fn md_text(ui: &mut Ui, text: &str, p: &Palette, color: Color32) {
         return;
     }
     let ci = galley.cursor_from_pos(local.to_vec2()).index.0;
-    if let Some((_, url)) = links.iter().find(|(r, _)| r.contains(&ci)) {
+    if let Some((range, url)) = links.iter().find(|(r, _)| r.contains(&ci)) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         let clicked = resp.clicked();
         // Caminho de arquivo no `código`: abre no painel do projeto (quem desenha a conversa atende).
         if let Some(file) = url.strip_prefix(FILE_LINK) {
+            // O sublinhado aparece agora (com o caminho numa linha só; quebrado, basta a mãozinha).
+            let a = galley.pos_from_cursor(egui::text::CCursor::new(range.start));
+            let b = galley.pos_from_cursor(egui::text::CCursor::new(range.end));
+            if (a.center().y - b.center().y).abs() < 1.0 {
+                let y = at.y + a.center().y + theme::MONO * 0.6;
+                ui.painter().hline(at.x + a.left()..=at.x + b.left(), y, Stroke::new(1.0, p.text2));
+            }
             resp.on_hover_text(format!("Abrir {file} no painel"));
             if clicked {
                 ui.data_mut(|d| d.insert_temp(file_request_id(), file.to_string()));
@@ -13145,10 +13470,11 @@ fn inline_job(text: &str, p: &Palette, size: f32, color: Color32) -> (egui::text
         if is_code {
             let n = seg.chars().count();
             match file_ref(&seg) {
-                // Caminho de arquivo: sublinhado leve, abre no painel.
+                // Caminho de arquivo: abre no painel. O sublinhado só vem com o mouse em cima
+                // (`md_text`); parado, é código como os outros.
                 Some(path) => {
                     links.push((chars..chars + n, format!("{FILE_LINK}{path}")));
-                    job.append(&seg, pad, TextFormat { underline: Stroke::new(1.0, p.text3.gamma_multiply(0.6)), ..code.clone() });
+                    job.append(&seg, pad, code.clone());
                 }
                 None => job.append(&seg, pad, code.clone()),
             }
@@ -14708,11 +15034,16 @@ mod tests {
         let own = |v: &[(&str, Tok)]| -> Vec<(String, Tok)> { v.iter().map(|(s, t)| (s.to_string(), *t)).collect() };
         use Tok::*;
         assert_eq!(spans("Rust", "let x = \"a\\\"b\"; // fim\nfn f(n: u8) -> u8 { 1.5 + 0x1F + n.max(2) }"),
-            own(&[("let", Keyword), ("\"a\\\"b\"", Str), ("// fim", Comment), ("fn", Keyword), ("1.5", Number), ("0x1F", Number), ("2", Number)]));
+            own(&[("let", Keyword), ("\"a\\\"b\"", Str), ("// fim", Comment), ("fn", Keyword), ("f", Func), ("u8", Type), ("u8", Type), ("1.5", Number), ("0x1F", Number), ("max", Func), ("2", Number)]));
+        // Tipo pela inicial maiúscula, macro como função; no shell, o comando de cada trecho.
+        assert_eq!(spans("ts", "const a: Foo = bar(1)"), own(&[("const", Keyword), ("Foo", Type), ("bar", Func), ("1", Number)]));
+        assert_eq!(spans("rust", "println!(\"{}\", Vec::with_capacity(2))"), own(&[("println", Func), ("\"{}\"", Str), ("Vec", Type), ("with_capacity", Func), ("2", Number)]));
+        assert_eq!(spans("bash", "$ cargo test | grep ok && ls -la"), own(&[("cargo", Func), ("grep", Func), ("ls", Func)]));
+        assert_eq!(spans("yaml", "Name: Ana"), own(&[]), "no YAML, maiúscula não é tipo");
         // `'` não abre texto em Rust (tempo de vida); comentário de bloco atravessa linhas.
         assert_eq!(spans("rs", "fn f<'a>() /* um\ndois */ x2"), own(&[("fn", Keyword), ("/* um\ndois */", Comment)]));
         // Aspas sem fechar param no fim da linha; `$#` no shell não é comentário.
-        assert_eq!(spans("sh", "echo 'oi\nif [ $# -gt 0 ]; then # sim"), own(&[("'oi", Str), ("if", Keyword), ("0", Number), ("then", Keyword), ("# sim", Comment)]));
+        assert_eq!(spans("sh", "echo 'oi\nif [ $# -gt 0 ]; then # sim"), own(&[("echo", Func), ("'oi", Str), ("if", Keyword), ("0", Number), ("then", Keyword), ("# sim", Comment)]));
         assert_eq!(spans("SQL", "SELECT nome FROM t -- x"), own(&[("SELECT", Keyword), ("FROM", Keyword), ("-- x", Comment)]));
         // Escape no fim, texto não ASCII e linguagem desconhecida não quebram.
         assert_eq!(spans("py", "\"ç\\"), own(&[("\"ç\\", Str)]));
@@ -14873,10 +15204,48 @@ mod tests {
         assert_eq!(change_mark("R", &p).0, "R");
         assert_eq!(change_mark("UU", &p).0, "U");
         assert_eq!(change_mark("M", &p).0, "M");
-        // Cor só no que pede ação: conflito em vermelho; modificado neutro; nada em âmbar.
+        // Novo em verde, apagado e conflito em vermelho, modificado em âmbar (só ele).
         assert_eq!(change_mark("UU", &p).1, p.danger);
-        assert_eq!(change_mark("M", &p).1, p.text2);
-        assert!(["??", "D", "R", "UU", "M", "AM"].iter().all(|c| change_mark(c, &p).1 != p.warning));
+        assert_eq!(change_mark("M", &p).1, p.warning);
+        assert_eq!(change_mark("??", &p).1, p.success);
+        assert!(["??", "D", "R", "UU", "AM"].iter().all(|c| change_mark(c, &p).1 != p.warning));
+    }
+
+    #[test]
+    fn the_diffstat_bar_shows_both_sides_and_section_links_follow_the_scroll() {
+        assert_eq!(diffstat_blocks(0, 0), (0, 0), "sem linha nenhuma, nada aceso");
+        assert_eq!(diffstat_blocks(15, 3), (4, 1));
+        assert_eq!(diffstat_blocks(10, 0), (5, 0));
+        assert_eq!(diffstat_blocks(0, 7), (0, 5));
+        assert_eq!(diffstat_blocks(1, 99), (1, 4), "um lado pequeno ainda aparece");
+        assert_eq!(diffstat_blocks(99, 1), (4, 1));
+        // Começo de cada seção e, por último, o fim da página (em pontos da tela).
+        let tops = [100.0, 400.0, 700.0, 900.0, 1500.0];
+        assert_eq!(section_in_view(&tops, 100.0, 600.0), 0, "no alto, a primeira");
+        assert_eq!(section_in_view(&tops, 420.0, 920.0), 1, "a que já passou do alto (com a barra presa)");
+        assert_eq!(section_in_view(&tops, 380.0, 880.0), 1, "a que está logo abaixo da barra presa");
+        // No fim da página, a última que começa à vista (ela nunca chega ao alto).
+        assert_eq!(section_in_view(&[-300.0, 0.0, 300.0, 500.0, 760.0], 0.0, 800.0), 3);
+        // Página que cabe inteira: sem rolar, fica a primeira.
+        assert_eq!(section_in_view(&[0.0, 100.0, 200.0, 300.0, 400.0], 0.0, 800.0), 0);
+        assert_eq!(section_in_view(&[f32::MAX; 5], 0.0, 800.0), 0, "antes do primeiro quadro");
+    }
+
+    #[test]
+    fn names_get_a_steady_hue_and_files_a_tone_by_type() {
+        assert_eq!(theme::tag_hue("slim-desktop"), theme::tag_hue(" Slim-Desktop "), "mesmo nome, mesmo tom");
+        assert!(["a", "b", "site", "api-estoque", ""].iter().all(|n| theme::tag_hue(n) < 8));
+        let tones: HashSet<usize> = ["slim-desktop", "site-portfolio", "api-estoque", "outro", "mais um"].iter().map(|n| theme::tag_hue(n)).collect();
+        assert!(tones.len() >= 3, "nomes diferentes espalham pelos tons: {tones:?}");
+        let p = theme::DARK;
+        assert_eq!(ws_file_tone("main.rs", &p), Some(theme::hue(1, &p)));
+        assert_eq!(ws_file_tone("README.MD", &p), Some(theme::hue(5, &p)), "a extensão vale em maiúscula");
+        assert_eq!(ws_file_tone("Makefile", &p), None);
+        assert!(matches!(ws_file_lead("src", true, false, &p), Lead::Icon("📁")), "pasta fica neutra");
+        assert!(matches!(ws_file_lead("a.ts", false, false, &p), Lead::Tinted(_, _)));
+        assert_eq!(line_numbers(3), "1\n2\n3");
+        assert_eq!(line_numbers(10).lines().next(), Some(" 1"), "alinhados pela direita");
+        assert_eq!(line_numbers(10).lines().last(), Some("10"));
     }
 
     #[test]
@@ -15666,9 +16035,10 @@ mod tests {
         assert_eq!(session_tokens(&[status("Concluído: x.1 tokens de entrada, .. de saída")]), 0, "lixo não conta");
         assert_eq!(session_tokens(&[status("Concluído: 4 s, 2 passos, US$ 0,06")]), 0);
         assert_eq!(session_tokens(&[status("Erro: 5 tokens de entrada")]), 0, "só as linhas de fim de turno");
-        assert_eq!(header_info("", &msgs), "modelo padrão  ·  US$ 1,56");
-        assert_eq!(header_info(" GPT-5.6 Sol ", &[]), "GPT-5.6 Sol", "sem gasto, só o modelo");
-        assert_eq!(header_info("GPT-5.6 Sol", &codex), "GPT-5.6 Sol  ·  1,2 mi tokens");
+        assert_eq!(header_info("", &msgs, true), "modelo padrão  ·  US$ 1,56");
+        assert_eq!(header_info(" GPT-5.6 Sol ", &[], true), "GPT-5.6 Sol", "sem gasto, só o modelo");
+        assert_eq!(header_info("GPT-5.6 Sol", &codex, true), "GPT-5.6 Sol  ·  1,2 mi tokens");
+        assert_eq!(header_info("GPT-5.6 Sol", &codex, false), "GPT-5.6 Sol", "com o anel de contexto, os tokens vão para a dica dele");
         assert_eq!(fmt_tokens(0), "0 tokens");
         assert_eq!(fmt_tokens(999), "999 tokens");
         assert_eq!(fmt_tokens(1_000), "1 mil tokens");

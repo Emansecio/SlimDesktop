@@ -26,6 +26,8 @@ pub struct Palette {
     pub warning: Color32,
     pub success: Color32,
     pub code_bg: Color32,
+    /// O que chegou e ainda não foi visto (o ponto de não lida).
+    pub info: Color32,
 }
 
 /// Paleta no meio do caminho entre `a` e `b` (troca de tema suave). `dark` já é o de destino.
@@ -50,7 +52,74 @@ pub fn mix(a: &Palette, b: &Palette, t: f32) -> Palette {
         warning: m(a.warning, b.warning),
         success: m(a.success, b.success),
         code_bg: m(a.code_bg, b.code_bg),
+        info: m(a.info, b.info),
     }
+}
+
+/// Oito tons discretos, um degrau mais escuros no claro: marcam o projeto (o ponto antes do nome),
+/// a conta e o tipo de arquivo, sem disputar com o vermelho dos erros.
+const HUES_LIGHT: [Color32; 8] = [
+    Color32::from_rgb(0xb8, 0x5a, 0x56),
+    Color32::from_rgb(0xb5, 0x7a, 0x34),
+    Color32::from_rgb(0x8f, 0x85, 0x2c),
+    Color32::from_rgb(0x46, 0x8a, 0x5e),
+    Color32::from_rgb(0x35, 0x86, 0x88),
+    Color32::from_rgb(0x46, 0x72, 0xb8),
+    Color32::from_rgb(0x74, 0x60, 0xb8),
+    Color32::from_rgb(0xa8, 0x58, 0x92),
+];
+const HUES_DARK: [Color32; 8] = [
+    Color32::from_rgb(0xd6, 0x8d, 0x88),
+    Color32::from_rgb(0xd6, 0xa5, 0x6c),
+    Color32::from_rgb(0xc4, 0xbb, 0x6e),
+    Color32::from_rgb(0x84, 0xbf, 0x95),
+    Color32::from_rgb(0x74, 0xb9, 0xb9),
+    Color32::from_rgb(0x84, 0xa7, 0xe0),
+    Color32::from_rgb(0xa9, 0x95, 0xe0),
+    Color32::from_rgb(0xd1, 0x8e, 0xc0),
+];
+
+/// O tom `n` (0..8) da paleta, no tema dado.
+pub fn hue(n: usize, p: &Palette) -> Color32 {
+    let set = if p.dark { &HUES_DARK } else { &HUES_LIGHT };
+    set[n % set.len()]
+}
+
+/// O tom de um nome: sempre o mesmo para o mesmo nome (FNV-1a, sem acaso entre aberturas).
+pub fn tag_hue(name: &str) -> usize {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in name.trim().to_lowercase().bytes() {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    (h % 8) as usize
+}
+
+/// Cores do realce de código: palavra-chave, texto entre aspas, número, tipo e função.
+pub struct Syntax {
+    pub keyword: Color32,
+    pub string: Color32,
+    pub number: Color32,
+    pub ty: Color32,
+    pub func: Color32,
+}
+
+const SYNTAX_LIGHT: Syntax = Syntax {
+    keyword: Color32::from_rgb(0x7a, 0x4f, 0xb5),
+    string: Color32::from_rgb(0x3a, 0x7d, 0x4e),
+    number: Color32::from_rgb(0xa8, 0x62, 0x1f),
+    ty: Color32::from_rgb(0x2e, 0x74, 0x8c),
+    func: Color32::from_rgb(0x3d, 0x63, 0xb0),
+};
+const SYNTAX_DARK: Syntax = Syntax {
+    keyword: Color32::from_rgb(0xc0, 0x9c, 0xf0),
+    string: Color32::from_rgb(0x9c, 0xcf, 0xa4),
+    number: Color32::from_rgb(0xe3, 0xb0, 0x7c),
+    ty: Color32::from_rgb(0x82, 0xc6, 0xd6),
+    func: Color32::from_rgb(0x92, 0xb2, 0xf0),
+};
+
+pub fn syntax(p: &Palette) -> &'static Syntax {
+    if p.dark { &SYNTAX_DARK } else { &SYNTAX_LIGHT }
 }
 
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
@@ -76,6 +145,7 @@ pub const LIGHT: Palette = Palette {
     warning: Color32::from_rgb(0x8f, 0x6b, 0x24),
     success: Color32::from_rgb(0x2e, 0x76, 0x50),
     code_bg: Color32::from_rgb(0xf1, 0xf1, 0xf4),
+    info: Color32::from_rgb(0x3b, 0x6f, 0xc4),
 };
 
 /// Escuro em grafite: a barra lateral é a camada mais funda, a página um degrau acima e as peças
@@ -99,6 +169,7 @@ pub const DARK: Palette = Palette {
     warning: Color32::from_rgb(0xc4, 0xa4, 0x69),
     success: Color32::from_rgb(0x7d, 0xb8, 0x94),
     code_bg: Color32::from_rgb(0x17, 0x17, 0x1a),
+    info: Color32::from_rgb(0x7a, 0xa5, 0xe8),
 };
 
 pub const SIDEBAR_WIDTH: f32 = 296.0;
