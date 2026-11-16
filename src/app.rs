@@ -211,6 +211,10 @@ pub struct App {
     close_confirmed: bool,
     /// O que o agente faz agora ("Conectando ao provedor"), por sessão: passa, não é salvo.
     activity: HashMap<u64, String>,
+    /// As últimas linhas do comando que roda agora (o progresso do Slim), por sessão: passa, não é salvo.
+    live_tail: HashMap<u64, Vec<String>>,
+    /// Conversa aberta e onde começam as mensagens que a pessoa ainda não tinha visto nela.
+    new_from: Option<(u64, Option<usize>)>,
     /// Conexão com o provedor pausada esperando "Tentar de novo", com o motivo, por sessão.
     paused: HashMap<u64, String>,
     /// A primeira mensagem da fila leva anexo? (sessão, texto, resposta), para não ler o disco a
@@ -387,6 +391,8 @@ impl App {
             recover: HashMap::new(),
             close_confirmed: false,
             activity: HashMap::new(),
+            live_tail: HashMap::new(),
+            new_from: None,
             paused: HashMap::new(),
             head_attached: None,
             skills_index: None,
@@ -1668,10 +1674,24 @@ impl App {
             }
             // O que passa (atividade, conexão pausada) fica fora da conversa e não precisa ser salvo.
             let mut paused_now = false;
+            // O progresso do comando que roda ("shell: Compiling a") guarda as últimas linhas dele.
+            let running_tool = self.store.session(sid).and_then(|s| {
+                s.messages.iter().rev().find_map(|m| match m {
+                    Msg::Tool { name, output: None, .. } => Some(name.clone()),
+                    _ => None,
+                })
+            });
             events.retain(|e| match e {
                 AgentEvent::Activity(a) => {
+                    if let Some(line) = running_tool.as_deref().and_then(|t| a.strip_prefix(t)).and_then(|r| r.strip_prefix(": ")) {
+                        push_tail(self.live_tail.entry(sid).or_default(), line);
+                    }
                     self.activity.insert(sid, a.clone());
                     false
+                }
+                AgentEvent::ToolStart { .. } | AgentEvent::ToolEnd { .. } | AgentEvent::Done { .. } | AgentEvent::Exited { .. } => {
+                    self.live_tail.remove(&sid);
+                    true
                 }
                 AgentEvent::Paused(Some(why)) => {
                     self.paused.insert(sid, why.clone());
@@ -4797,8 +4817,28 @@ impl App {
             });
             return;
         }
+        // O que a pessoa já tinha visto desta conversa; daqui em diante, ela vê tudo.
+        let seen = std::mem::replace(&mut s.seen, s.messages.len());
         // Empresta as mensagens durante o desenho em vez de copiá-las a cada quadro.
         let msgs = std::mem::take(&mut s.messages);
+        // Ao abrir a conversa: "Novas mensagens" onde a pessoa tinha parado (some quando ela responde).
+        let new_from = match self.new_from {
+            Some((id, from)) if id == sid => from,
+            _ => {
+                let from = (seen > 0 && seen < msgs.len()).then_some(seen);
+                self.new_from = Some((sid, from));
+                from
+            }
+        };
+        let new_from = new_from.filter(|&f| f < msgs.len() && !msgs[f..].iter().any(|m| matches!(m, Msg::User { .. })));
+        let mut drew_new = false;
+        // Conversa compacta: menos espaço entre tudo (volta ao normal no fim, para o que vem depois).
+        let compact = self.store.settings.compact_chat;
+        let spacing_before = ui.spacing().item_spacing;
+        if compact {
+            ui.spacing_mut().item_spacing.y = 4.0;
+        }
+        let mut user_rects: Vec<egui::Rect> = Vec::new();
         self.drawn.messages = msgs.len();
         let running = self.busy(sid);
         let reduce = self.store.settings.reduce_motion;
@@ -4813,6 +4853,9 @@ impl App {
         let mut retry: Option<String> = None;
         let mut reply_copied = false;
         let mut open_changes = false;
+        let mut job_out: Option<String> = None;
+        let mut open_providers = false;
+        let mut error_copied = false;
         let offset = store::local_offset_s();
         let today = store::local_day(now, offset);
         // Busca na conversa: as mensagens que têm o texto, e a que está em foco.
@@ -4848,10 +4891,16 @@ impl App {
         let mut open_file: Option<String> = None;
         let mut i = 0;
         while i < msgs.len() {
+            if !drew_new && new_from.is_some_and(|f| starts_new(&msgs, i, f)) {
+                drew_new = true;
+                ui.add_space(6.0);
+                new_separator(ui, &p);
+                ui.add_space(6.0);
+            }
             match &msgs[i] {
                 Msg::User { text, at_ms, model } => {
                     // Cada turno novo ganha mais respiro: separa da resposta (e do status) anterior.
-                    ui.add_space(if i == 0 { 6.0 } else { 26.0 });
+                    ui.add_space(if i == 0 { 6.0 } else if compact { 16.0 } else { 26.0 });
                     // Turno de outro dia: o dia no meio da conversa ("Ontem", "12 de nov.").
                     if *at_ms > 0 {
                         let day = store::local_day(*at_ms, offset);
@@ -4865,6 +4914,11 @@ impl App {
                         }
                         last_day = Some(day);
                         last_at = Some(*at_ms);
+                    }
+                    // O modelo mudou desde o pedido anterior: uma marca entre os turnos.
+                    if let Some(m) = model_switch(&msgs, i) {
+                        day_separator(ui, &format!("Trocou para {m}"), &p);
+                        ui.add_space(14.0);
                     }
                     // A mensagem que acabou de ser enviada entra subindo e clareando.
                     let age = store::now_ms().saturating_sub(*at_ms) as f32 / 1000.0;
@@ -4898,18 +4952,40 @@ impl App {
                                         }
                                         None => text.as_str(),
                                     };
-                                    // O balão encosta à direita, mas as linhas dele começam à esquerda.
-                                    let mut job = egui::text::LayoutJob::simple(shown.to_owned(), FontId::proportional(theme::FS_READ), p.ink, ui.available_width());
-                                    for s in &mut job.sections {
-                                        s.format.line_height = Some(theme::FS_READ * 1.5);
-                                    }
-                                    let galley = ui.painter().layout_job(job);
-                                    let slot = ui.painter().add(egui::Shape::Noop);
-                                    let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
-                                    if let Some(q) = &find_q {
-                                        let at = resp.rect.min.to_vec2();
-                                        let shapes = find_match_rects(&galley, q).into_iter().map(|r| egui::Shape::rect_filled(r.translate(at), CornerRadius::same(theme::RADIUS_XS), search_mark(&p))).collect();
-                                        ui.painter().set(slot, egui::Shape::Vec(shapes));
+                                    // Mensagem longa: o começo e "Mostrar tudo" embaixo (abre sozinha num achado da busca).
+                                    let long_id = Id::unique(("msg-longa", sid, i));
+                                    let open_long = ui.data(|d| d.get_temp::<bool>(long_id)).unwrap_or(false) || focus_hit == Some(i);
+                                    let cut = user_preview(shown);
+                                    let body = match cut {
+                                        Some(head) if !open_long => format!("{head}…"),
+                                        _ => shown.to_owned(),
+                                    };
+                                    let draw = |ui: &mut Ui| {
+                                        // O balão encosta à direita, mas as linhas dele começam à esquerda.
+                                        let mut job = egui::text::LayoutJob::simple(body, FontId::proportional(theme::FS_READ), p.ink, ui.available_width());
+                                        for s in &mut job.sections {
+                                            s.format.line_height = Some(theme::FS_READ * 1.5);
+                                        }
+                                        let galley = ui.painter().layout_job(job);
+                                        let slot = ui.painter().add(egui::Shape::Noop);
+                                        let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
+                                        if let Some(q) = &find_q {
+                                            let at = resp.rect.min.to_vec2();
+                                            let shapes = find_match_rects(&galley, q).into_iter().map(|r| egui::Shape::rect_filled(r.translate(at), CornerRadius::same(theme::RADIUS_XS), search_mark(&p))).collect();
+                                            ui.painter().set(slot, egui::Shape::Vec(shapes));
+                                        }
+                                    };
+                                    if cut.is_some() {
+                                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                            draw(ui);
+                                            ui.add_space(2.0);
+                                            let label = if open_long { "Mostrar menos".to_string() } else { format!("Mostrar tudo ({})", plural(shown.lines().count(), "linha", "linhas")) };
+                                            if text_link(ui, &label, theme::FS_SMALL, &p).clicked() {
+                                                ui.data_mut(|d| d.insert_temp(long_id, !open_long));
+                                            }
+                                        });
+                                    } else {
+                                        draw(ui);
                                     }
                                 })
                                 .response
@@ -4917,6 +4993,7 @@ impl App {
                         })
                         .inner;
                     mark(ui, i, bubble);
+                    user_rects.push(bubble);
                     if *at_ms > 0 {
                         let when = if store::local_day(*at_ms, offset) == today { format!("Enviada às {}", store::clock(*at_ms, offset)) } else { format!("Enviada em {}, {}", store::day_label(*at_ms, now, offset), store::clock(*at_ms, offset)) };
                         ui.interact(bubble, Id::unique(("hora-msg", sid, i)), Sense::hover()).on_hover_text(when);
@@ -4954,7 +5031,6 @@ impl App {
                             copied = true;
                         }
                     }
-                    ui.add_space(4.0);
                     i += 1;
                 }
                 Msg::Assistant { text } => {
@@ -5007,6 +5083,59 @@ impl App {
                             ui.ctx().request_repaint_after(Duration::from_secs_f64(wait));
                         }
                     } else {
+                        // Resposta longa (a final do turno): os títulos dela num índice no alto e
+                        // "Recolher", que deixa só o começo.
+                        // Só as grandes passam pela conta (o texto curto nunca chega a 24 blocos).
+                        let parsed = (text.len() > 1200 && !is_narration(&msgs, i)).then(|| md_blocks_cached(&mut self.md_cache, text));
+                        let blocks: &[MdBlock] = parsed.as_deref().unwrap_or(&[]);
+                        let long = parsed.is_some() && long_reply(text, blocks);
+                        let fold_id = Id::unique(("resposta-recolhida", sid, i));
+                        let tops_id = Id::unique(("titulos-da-resposta", sid, i));
+                        let folded = long && focus_hit != Some(i) && ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false);
+                        let mut jump: Option<usize> = None;
+                        if long {
+                            let heads: Vec<&str> = blocks.iter().filter_map(|b| if let MdBlock::Heading(h) = b { Some(h.as_str()) } else { None }).collect();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
+                                if heads.len() >= 3 && !folded {
+                                    ui.label(RichText::new("Nesta resposta").size(theme::FS_SMALL).color(p.text3));
+                                    for (k, h) in heads.iter().enumerate() {
+                                        if text_link(ui, &elide_chars(h, 40), theme::FS_SMALL, &p).on_hover_text("Ir para esta parte").clicked() {
+                                            jump = Some(k);
+                                        }
+                                    }
+                                }
+                                let label = if folded { "Mostrar a resposta inteira" } else { "Recolher" };
+                                if text_link(ui, label, theme::FS_SMALL, &p).clicked() {
+                                    ui.data_mut(|d| d.insert_temp(fold_id, !folded));
+                                }
+                            });
+                            ui.add_space(2.0);
+                        }
+                        let md_top = ui.cursor().top();
+                        if let Some(k) = jump
+                            && let Some(off) = ui.data(|d| d.get_temp::<Vec<f32>>(tops_id)).and_then(|v| v.get(k).copied())
+                        {
+                            let at = egui::Rect::from_min_size(egui::pos2(ui.cursor().left(), md_top + off), Vec2::new(1.0, 28.0));
+                            ui.scroll_to_rect(at.expand(8.0), Some(Align::TOP));
+                        }
+                        if folded {
+                            let cut = fold_cut(blocks);
+                            let r = ui.scope(|ui| markdown_lite_blocks(ui, &blocks[..cut], &pal)).response.rect;
+                            ui.horizontal(|ui| {
+                                if text_link(ui, &format!("Mostrar o resto ({})", plural(blocks.len() - cut, "bloco", "blocos")), theme::FS_SMALL, &p).clicked() {
+                                    ui.data_mut(|d| d.insert_temp(fold_id, false));
+                                }
+                            });
+                            mark(ui, i, r);
+                            reply = Some((i, r));
+                            ui.add_space(4.0);
+                            i += 1;
+                            continue;
+                        }
+                        if long {
+                            ui.data_mut(|d| d.insert_temp(heading_sink_id(), Vec::<f32>::new()));
+                        }
                         let avail_w = ui.available_width();
                         let len = text.len();
                         let sig = text_sig(text);
@@ -5030,17 +5159,53 @@ impl App {
                             self.msg_heights.insert((sid, i), (len, sig, avail_w, rect.height()));
                             rect
                         };
+                        // Onde ficou cada título (para o índice), relativo ao começo da resposta.
+                        if long && let Some(tops) = ui.data_mut(|d| d.remove_temp::<Vec<f32>>(heading_sink_id())) && !tops.is_empty() {
+                            let offs: Vec<f32> = tops.iter().map(|t| t - md_top).collect();
+                            ui.data_mut(|d| d.insert_temp(tops_id, offs));
+                        }
                         mark(ui, i, r);
                         reply = Some((i, r));
                     }
-                    // Até o que vem embaixo (outro bloco de passos, a linha do fim): 16 px com os 6
-                    // entre itens, o mesmo que entre parágrafos e o dobro do bloco ao texto que ele abre.
-                    ui.add_space(10.0);
+                    // Até o que vem embaixo (outro bloco de passos, a linha do fim): 10 px com os 6
+                    // entre itens; o bloco fica a 2 px do texto que ele abre.
+                    ui.add_space(4.0);
                     i += 1;
                 }
                 Msg::Status { text, is_error, at_ms } => {
+                    // O que foi junto com a mensagem: etiquetas, uma por arquivo ou comando.
+                    if !*is_error && let Some(items) = attachment_items(text) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            ui.label(RichText::new("Anexos").size(theme::FS_SMALL).color(p.text3));
+                            for (name, tip, shell) in &items {
+                                attachment_chip(ui, &p, if *shell { ">_" } else { "📄" }, name).on_hover_text(tip);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        i += 1;
+                        continue;
+                    }
+                    // Aviso de um comando em segundo plano: uma linha de passo, nunca o fim do turno.
+                    if !*is_error && let Some(job) = job_notice(text) {
+                        let target = format!("{} · {}", job.id, job.outcome);
+                        let took = job.secs.map(fmt_secs).unwrap_or_default();
+                        let step = StepRow { glyph: ">_", verb: "Segundo plano", target: &target, prose: false, error: job.failed, running: false, took: &took, stats: None, enter: 1.0, flash: 0.0, indent: 0.0, note: None, share: 0.0, slow: false };
+                        if tool_row(ui, &p, step).on_hover_text("Comando que o agente deixou em segundo plano. Clique para ver a saída.").clicked() {
+                            job_out = Some(job.id.to_string());
+                        }
+                        ui.add_space(4.0);
+                        i += 1;
+                        continue;
+                    }
                     let c = if *is_error { p.danger } else { p.text3 };
-                    let last_of_turn = !matches!(msgs.get(i + 1), Some(m) if !matches!(m, Msg::User { .. }));
+                    // O mesmo erro repetido logo em seguida vira um cartão só, com a contagem.
+                    let reps = if *is_error { msgs[i + 1..].iter().take_while(|m| matches!(m, Msg::Status { text: t, is_error: true, .. } if t == text)).count() } else { 0 };
+                    // Os avisos de job que chegam depois não tiram do status o papel de fim do turno.
+                    let last_of_turn = msgs[i + 1 + reps..]
+                        .iter()
+                        .take_while(|m| !matches!(m, Msg::User { .. }))
+                        .all(|m| matches!(m, Msg::Status { text, is_error: false, .. } if is_aside(text)));
                     let ago = (*at_ms > 0).then(|| match store::relative_time(*at_ms, now).as_str() {
                         "agora" => "agora".to_string(),
                         t => format!("há {t}"),
@@ -5075,8 +5240,8 @@ impl App {
                     };
                     // Com arquivos mudados, o fim do turno vai no cabeçalho do cartão ("Concluído ·
                     // 1 arquivo alterado"), sem uma linha só para ele.
-                    let in_card = !*is_error && !files.is_empty();
-                    let srow = if in_card {
+                    let in_card = !files.is_empty() && hosts_changes_card(&msgs, i, running);
+                    let srow = if in_card && !*is_error {
                         let out = ui.scope(|ui| {
                             ui.multiply_opacity(enter);
                             let lead = CardLead { text: &shown, color: c, tip: &tip, toggles: work_start.is_some() };
@@ -5098,26 +5263,59 @@ impl App {
                                 // peça em cor), o título e há quanto tempo; embaixo, alinhados ao título,
                                 // o detalhe técnico e "Tentar de novo".
                                 let (title, detail) = error_parts(text);
+                                let kind = error_kind(text);
                                 let can_retry = last_of_turn && !running && turn_user.is_some();
+                                let turn_model = turn_user.and_then(|u| match &msgs[u] {
+                                    Msg::User { model, .. } => Some(model.as_str()),
+                                    _ => None,
+                                });
+                                let right = match (reps, &ago) {
+                                    (0, a) => a.clone(),
+                                    (n, Some(a)) => Some(format!("{}× · {a}", n + 1)),
+                                    (n, None) => Some(format!("{}×", n + 1)),
+                                };
                                 notice_card(ui, &p, |ui| {
-                                    notice_head(ui, &p, "alert", p.danger, &title, ago.as_deref());
-                                    if detail.is_empty() && !can_retry {
-                                        return;
-                                    }
+                                    notice_head(ui, &p, "alert", p.danger, &title, right.as_deref());
                                     notice_body(ui, |ui| {
                                         if !detail.is_empty() {
                                             notice_detail(ui, &p, &detail);
                                         }
-                                        if can_retry {
-                                            ui.add_space(6.0);
-                                            let btn = Btn::new("Tentar de novo", Kind::Secondary).small().icon("↻", p.text2);
-                                            if btn.show(ui, &p).on_hover_text("Manda a mesma mensagem outra vez").clicked()
-                                                && let Some(u) = turn_user
-                                                && let Msg::User { text: asked, .. } = &msgs[u]
-                                            {
-                                                retry = Some(asked.clone());
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            // A saída que cada tipo de erro pede, antes de tentar de novo.
+                                            match kind {
+                                                ErrorKind::Login if Btn::new("Conectar provedor", Kind::Secondary).small().icon("plug", p.text2).show(ui, &p).on_hover_text("Abre Configurações → Provedores").clicked() => {
+                                                    open_providers = true;
+                                                }
+                                                ErrorKind::Context if can_retry && Btn::new("Resumir a conversa", Kind::Secondary).small().show(ui, &p).on_hover_text("Roda /compact: resume o histórico para caber na janela do modelo").clicked() => {
+                                                    retry = Some(COMPACT_COMMAND.to_string());
+                                                }
+                                                _ => {}
                                             }
-                                        }
+                                            if can_retry {
+                                                // Limite de uso: o botão espera o tempo que o provedor pediu.
+                                                let wait = match kind {
+                                                    ErrorKind::Limit(secs) if *at_ms > 0 => (*at_ms + secs * 1000).saturating_sub(now),
+                                                    _ => 0,
+                                                };
+                                                let label = if wait > 0 { format!("Tentar de novo em {}", fmt_secs(wait.div_ceil(1000))) } else { "Tentar de novo".to_string() };
+                                                if wait > 0 {
+                                                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                                                }
+                                                let btn = Btn::new(&label, Kind::Secondary).small().icon("↻", p.text2).enabled(wait == 0);
+                                                if btn.show(ui, &p).on_hover_text("Manda a mesma mensagem outra vez").clicked()
+                                                    && let Some(u) = turn_user
+                                                    && let Msg::User { text: asked, .. } = &msgs[u]
+                                                {
+                                                    retry = Some(asked.clone());
+                                                }
+                                            }
+                                            if icon_link(ui, "⧉", "Copiar detalhes", &p).on_hover_text("Copia o erro com o modelo e a hora, para colar numa issue").clicked() {
+                                                ui.ctx().copy_text(error_report(text, turn_model.unwrap_or(""), *at_ms, now, offset));
+                                                error_copied = true;
+                                            }
+                                        });
                                     });
                                 });
                                 return;
@@ -5140,6 +5338,19 @@ impl App {
                         });
                         egui::Rect::from_min_size(row.response.rect.min, Vec2::new(row_w, row.response.rect.height()))
                     };
+                    // Turno que parou com erro depois de mudar arquivos: o cartão vem embaixo do erro.
+                    if *is_error && in_card {
+                        let out = ui.scope(|ui| {
+                            ui.multiply_opacity(enter);
+                            changes_card(ui, &p, Id::unique(("mudancas-do-turno", sid, i)), &files, None)
+                        });
+                        match out.inner.0 {
+                            Some(CardPick::File(f)) => open_file = Some(f),
+                            Some(CardPick::All) => open_changes = true,
+                            Some(CardPick::Lead) => toggle_work = work_start,
+                            None => {}
+                        }
+                    }
                     // Ações da resposta: aparecem ao passar o mouse pela resposta ou pelo status dela.
                     if let (false, true, false, Some((_, rr))) = (*is_error, last_of_turn, running, reply) {
                         let hover = anim(ui, Id::unique(("acoes-resposta", sid, i)), ui.rect_contains_pointer(rr.union(srow)));
@@ -5161,10 +5372,17 @@ impl App {
                                 bar.ctx().copy_text(answer.clone());
                                 reply_copied = true;
                             }
+                            // Quando a resposta chegou (a resposta não guarda a hora; vale o que veio logo depois).
+                            if let Some((ri, _)) = reply
+                                && let Some(at) = reply_time(&msgs, ri)
+                            {
+                                bar.add_space(6.0);
+                                bar.label(RichText::new(format!("Respondida {}", when_label(at, now, offset))).size(theme::FS_CAPTION).color(p.text3));
+                            }
                         }
                     }
-                    ui.add_space(if *is_error || in_card { 12.0 } else { 4.0 });
-                    i += 1;
+                    ui.add_space(if *is_error || in_card { if compact { 8.0 } else { 12.0 } } else { 4.0 });
+                    i += 1 + reps;
                 }
                 Msg::Tool { .. } | Msg::Thinking { .. } => {
                     // Passos seguidos viram um bloco "Trabalhou por Xs", como no original.
@@ -5186,6 +5404,24 @@ impl App {
             });
             self.work_group(ui, sid, msgs.len(), &[], true, now, since);
         }
+        // ⌥↑ / ⌥↓: o pedido anterior ou o próximo, a partir do alto da tela. Com o campo de mensagem
+        // em foco, só se ele estiver vazio (lá o ⌥↑ anda pelo texto).
+        let focus = ui.memory(|m| m.focused());
+        if focus.is_none() || (focus == Some(composer_id()) && self.composer.trim().is_empty()) {
+            let (up, down) = ui.input_mut(|inp| (inp.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp), inp.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)));
+            let top = ui.clip_rect().top() + 8.0;
+            let to = if up {
+                user_rects.iter().rev().find(|r| r.top() < top - 4.0)
+            } else if down {
+                user_rects.iter().find(|r| r.top() > top + 4.0)
+            } else {
+                None
+            };
+            if let Some(r) = to {
+                ui.scroll_to_rect(r.expand(8.0), Some(Align::TOP));
+            }
+        }
+        ui.spacing_mut().item_spacing = spacing_before;
         if let Some(s) = self.store.session_mut(sid) {
             s.messages = msgs;
         }
@@ -5221,7 +5457,47 @@ impl App {
         if let Some(cmd) = ui.data_mut(|d| d.remove_temp::<String>(terminal_request_id())) {
             self.take_to_terminal(ui.ctx(), cmd);
         }
+        if let Some(file) = ui.data_mut(|d| d.remove_temp::<String>(file_request_id())) {
+            self.open_project_file(ui.ctx(), sid, &file);
+        }
+        if open_providers {
+            self.open_providers();
+        }
+        if error_copied {
+            self.toast_with("Detalhes do erro copiados.", ToastIcon::Ok, None);
+        }
+        // "Ver saída" de um job: a resposta do Slim entra na conversa como um passo.
+        if let Some(job) = job_out {
+            let engine = self.store.session(sid).and_then(|s| Some((s.agent_session.clone()?, self.run_cwd(s)?)));
+            if !engine.is_some_and(|(id, cwd)| crate::slim::job_output(&cwd, &id, &job)) {
+                self.toast("O Slim desta conversa já fechou: a saída do job não está mais disponível.");
+            }
+        }
+        // "Pedir para corrigir" num passo que falhou.
+        if let Some(text) = ui.data_mut(|d| d.remove_temp::<String>(fix_request_id())) {
+            self.send(sid, text);
+        }
         ui.data_mut(|d| d.remove::<String>(find_highlight_id()));
+    }
+
+    /// Abre no painel do projeto (aba Arquivos) um arquivo citado na conversa, se estiver dentro
+    /// da pasta do projeto.
+    fn open_project_file(&mut self, ctx: &egui::Context, sid: u64, rel: &str) {
+        let Some((pid, root)) = self.store.session(sid).and_then(|s| self.store.project(s.project_id)).map(|p| (p.id, p.path.clone())) else { return };
+        let path = Path::new(rel);
+        let full = if path.is_absolute() { path.to_path_buf() } else { root.join(rel.trim_start_matches("./")) };
+        let inside = full.canonicalize().ok().zip(root.canonicalize().ok()).is_some_and(|(f, r)| f.starts_with(r));
+        if !inside || !full.is_file() {
+            self.toast(format!("Não achei {rel} na pasta do projeto."));
+            return;
+        }
+        if self.ws.project != Some(pid) {
+            self.ws = WsState { project: Some(pid), ..Default::default() };
+        }
+        self.store.settings.show_workspace = true;
+        self.ws.tab = Some(WsTab::Files);
+        self.open_preview(ctx, &full);
+        self.mark_dirty();
     }
 
     /// Põe o comando no campo do terminal do painel do projeto, com o foco nele: a pessoa confere
@@ -5310,7 +5586,7 @@ impl App {
             let fail_w = fail_g.as_ref().map_or(0.0, |g| g.size().x);
             let file_g = summary.as_ref().and_then(|(_, f)| f.as_ref()).map(|f| ui.painter().layout_no_wrap(elide_middle(f, 32), small.clone(), Color32::PLACEHOLDER));
             let extra = summary.as_ref().map_or(0.0, |(g, _)| 8.0 + g.len() as f32 * 18.0 + file_g.as_ref().map_or(0.0, |g| g.size().x + 4.0));
-            let (r, resp) = ui.allocate_exact_size(Vec2::new((text_w + fail_w + 36.0 + extra).min(ui.available_width()), 24.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(Vec2::new((text_w + fail_w + 36.0 + extra).min(ui.available_width()), 22.0), Sense::click());
             let said = if failed > 0 { format!("{title}, {}", plural(failed, "passo falhou", "passos falharam")) } else { title.clone() };
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, state.is_open(), &said));
             let h = anim(ui, resp.id.with("hover"), resp.hovered());
@@ -5358,6 +5634,15 @@ impl App {
         if header.inner.clicked() {
             state.toggle(ui);
         }
+        // Com o foco no cabeçalho: → abre, ← fecha (↑ ↓ andam entre as linhas).
+        if header.inner.has_focus() {
+            if ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+                state.set_open(true);
+            }
+            if ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                state.set_open(false);
+            }
+        }
         // Trabalho longo: enquanto roda, só os últimos passos; o resto abre num clique.
         let drawn = steps.len();
         let all_id = id.with("todos");
@@ -5388,7 +5673,66 @@ impl App {
                         });
                         ui.add_space(4.0);
                     }
+                    // Passos iguais em sequência viram uma linha ("Leu 6 arquivos") que abre.
+                    let runs = step_runs(steps);
+                    let mut skip_to = 0;
+                    let mut group_end = 0;
+                    // O mais demorado do bloco (com 3 passos ou mais e 2 s ou mais) marca a régua dos tempos.
+                    let durs: Vec<u64> = steps.iter().map(|m| match m {
+                        Msg::Tool { started_ms, ended_ms, output: Some(_), .. } if *started_ms > 0 => ended_ms.saturating_sub(*started_ms),
+                        _ => 0,
+                    }).collect();
+                    let max_ms = durs.iter().copied().max().unwrap_or(0);
+                    let ruler = n >= 3 && max_ms >= 2000;
+                    let share_of = |d: u64| if ruler { d as f32 / max_ms as f32 } else { 0.0 };
+                    let tail = if active { self.live_tail.get(&sid).cloned().unwrap_or_default() } else { Vec::new() };
+                    let idle = !self.busy(sid);
+                    let last_tool = steps.iter().rposition(|m| matches!(m, Msg::Tool { .. }));
                     for (k, m) in steps.iter().enumerate().take(drawn).skip(hidden) {
+                        if k < skip_to {
+                            continue;
+                        }
+                        if let Some(&(_, len)) = runs.iter().find(|(g, _)| *g == k) {
+                            let gid = id.with(("grupo", k));
+                            let open_g = ui.data(|d| d.get_temp::<bool>(gid)).unwrap_or(false);
+                            let run = &steps[k..k + len];
+                            let (glyph, verb) = match &run[0] {
+                                Msg::Tool { name, .. } => tool_icon(name),
+                                _ => ("•", String::new()),
+                            };
+                            let mut lines = Vec::new();
+                            let mut stats: Option<(usize, usize)> = None;
+                            for (j, m) in run.iter().enumerate() {
+                                if let Msg::Tool { name, input, .. } = m {
+                                    let f = self.facts(sid, start + k + j, name, input);
+                                    lines.push(f.summary.clone());
+                                    if let Some((a, d)) = f.stats {
+                                        let (sa, sd) = stats.unwrap_or((0, 0));
+                                        stats = Some((sa + a, sd + d));
+                                    }
+                                }
+                            }
+                            let total: u64 = durs[k..k + len].iter().sum();
+                            let took = if total >= 1000 { fmt_ms(total) } else { String::new() };
+                            let target = run_noun(&verb, len);
+                            let row = tool_row(ui, &p, StepRow { glyph, verb: &verb, target: &target, prose: true, error: false, running: false, took: &took, stats, enter: 1.0, flash: 0.0, indent: 0.0, note: None, share: share_of(total), slow: false });
+                            guide_end = row.rect.center().y;
+                            let focused = row.has_focus();
+                            let tip = if row.hovered() { format!("{}\n\n{}", lines.join("\n"), if open_g { "Clique para juntar de novo" } else { "Clique para ver cada passo" }) } else { String::new() };
+                            let mut flip = row.on_hover_text(tip).clicked();
+                            if focused {
+                                let (right, left) = ui.input_mut(|inp| (inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight), inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)));
+                                flip |= (right && !open_g) || (left && open_g);
+                            }
+                            if flip {
+                                ui.data_mut(|d| d.insert_temp(gid, !open_g));
+                            }
+                            if !open_g {
+                                skip_to = k + len;
+                                continue;
+                            }
+                            group_end = k + len;
+                        }
                         match m {
                             Msg::Tool { name, input, output, is_error, started_ms, ended_ms, .. } => {
                                 let (glyph, verb) = tool_icon(name);
@@ -5414,18 +5758,86 @@ impl App {
                                 if enter < 1.0 || flash > 0.0 {
                                     ui.ctx().request_repaint();
                                 }
-                                let row = tool_row(ui, &p, StepRow { glyph, verb: &verb, target: &target, prose: todos.is_some(), error: *is_error, running, took: &took, stats: facts.stats, enter, flash });
+                                let note = match output {
+                                    Some(o) if !*is_error && verb == "Buscou" => search_hits(o).map(|n| if n == 0 { "nada encontrado".to_string() } else { plural(n, "resultado", "resultados") }),
+                                    _ => None,
+                                };
+                                let d = durs[k];
+                                let step = StepRow {
+                                    glyph,
+                                    verb: &verb,
+                                    target: &target,
+                                    prose: todos.is_some(),
+                                    error: *is_error,
+                                    running,
+                                    took: &took,
+                                    stats: facts.stats,
+                                    enter,
+                                    flash,
+                                    indent: if k < group_end { 16.0 } else { 0.0 },
+                                    note: note.as_deref(),
+                                    share: share_of(d),
+                                    slow: ruler && d == max_ms,
+                                };
+                                let row = tool_row(ui, &p, step);
                                 guide_end = row.rect.center().y;
-                                if row.on_hover_text(name).clicked() {
+                                // Com o foco no passo: → abre a entrada e a saída, ← fecha.
+                                if row.has_focus() {
+                                    if ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+                                        st.set_open(true);
+                                    }
+                                    if ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                                        st.set_open(false);
+                                    }
+                                }
+                                let tip = if row.hovered() && *started_ms > 0 { format!("{name} · começou {}", when_label(*started_ms, now, store::local_offset_s())) } else { name.clone() };
+                                if row.on_hover_text(tip).clicked() {
                                     st.toggle(ui);
                                 }
-                                // Passo que falhou: a primeira linha do erro, sem precisar abrir.
+                                // Comando rodando: as últimas linhas que ele escreveu, embaixo dele.
+                                if running && Some(k) == last_tool && !tail.is_empty() {
+                                    ui.add_space(-ui.spacing().item_spacing.y);
+                                    for line in &tail {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(36.0);
+                                            ui.add(egui::Label::new(RichText::new(line).font(FontId::monospace(theme::MONO_SMALL)).color(p.text3)).truncate());
+                                        });
+                                        ui.add_space(-4.0);
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                                // Passo que falhou: o código de saída e a linha que explica, sem precisar abrir.
                                 if *is_error
-                                    && let Some(line) = output.as_deref().and_then(|o| o.lines().map(str::trim).find(|l| !l.is_empty()))
+                                    && let Some((code, why)) = output.as_deref().map(failure_line).filter(|(c, w)| c.is_some() || w.is_some())
                                 {
+                                    // Colada ao passo: é a continuação dele, não outra linha da lista.
+                                    ui.add_space(-ui.spacing().item_spacing.y);
                                     ui.horizontal(|ui| {
                                         ui.add_space(36.0);
-                                        ui.add(egui::Label::new(RichText::new(line).font(FontId::monospace(theme::MONO_SMALL)).color(p.danger)).truncate());
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let mono = FontId::monospace(theme::MONO_SMALL);
+                                        if let Some(code) = &code {
+                                            ui.label(RichText::new(code).font(mono.clone()).color(p.danger));
+                                        }
+                                        // O pedido de correção fica na ponta direita, só com o agente parado.
+                                        let fix = idle;
+                                        if let Some(why) = &why {
+                                            ui.scope(|ui| {
+                                                if fix {
+                                                    ui.set_max_width((ui.available_width() - 130.0).max(40.0));
+                                                }
+                                                ui.add(egui::Label::new(RichText::new(why).font(mono).color(p.text2)).truncate());
+                                            });
+                                        }
+                                        if fix {
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.add_space(6.0);
+                                                if text_link(ui, "Pedir para corrigir", theme::FS_SMALL, &p).on_hover_text("Manda a saída do erro ao agente e pede a correção").clicked() {
+                                                    let ask = fix_request_text(&target, output.as_deref().unwrap_or(""));
+                                                    ui.data_mut(|d| d.insert_temp(fix_request_id(), ask));
+                                                }
+                                            });
+                                        }
                                     });
                                 }
                                 st.show_body_unindented(ui, |ui| {
@@ -5464,7 +5876,6 @@ impl App {
                                         });
                                     });
                                 });
-                                ui.add_space(2.0);
                             }
                             Msg::Thinking { text, at_ms } => {
                                 let streaming_now = active && k + 1 == steps.len();
@@ -5489,8 +5900,8 @@ impl App {
                                     (false, false) => ui.painter().layout_no_wrap(took.clone(), cap.clone(), Color32::PLACEHOLDER).size().x,
                                 };
                                 let right = ui.cursor().left() + ui.available_width();
-                                // O respiro de uma linha de passo (26 px com o texto no meio), em cima e embaixo.
-                                ui.add_space(5.0);
+                                // O respiro de uma linha de passo (24 px com o texto no meio), em cima e embaixo.
+                                ui.add_space(4.0);
                                 let mut first_row = 0.0;
                                 ui.horizontal(|ui| {
                                     ui.add_space(12.0);
@@ -5541,7 +5952,7 @@ impl App {
                                     }
                                 }
                                 guide_end = first_row;
-                                ui.add_space(7.0);
+                                ui.add_space(4.0);
                             }
                             _ => {}
                         }
@@ -5576,8 +5987,8 @@ impl App {
                 }
             });
         });
-        // Colado ao texto que vem depois (8 px com os 6 entre itens): o bloco é o caminho até ele.
-        ui.add_space(2.0);
+        // Colado ao texto que vem depois (2 px, com o espaço entre itens descontado): o bloco é o caminho até ele.
+        ui.add_space(2.0 - ui.spacing().item_spacing.y);
         if copied {
             self.toast_with("Saída copiada.", ToastIcon::Ok, None);
         }
@@ -7244,6 +7655,16 @@ impl App {
                 }
             });
             providers::hairline(ui, &p);
+            let compact = self.store.settings.compact_chat;
+            let items = [("Confortável", None), ("Compacta", None)];
+            let w = seg_fit_width(ui, &items);
+            setting_row(ui, &p, "Densidade da conversa", "Compacta põe menos espaço entre os passos e os turnos.", w + 12.0, |ui| {
+                if let Some(i) = segmented(ui, &p, Id::unique("densidade"), w, &items, compact as usize) {
+                    self.store.settings.compact_chat = i == 1;
+                    self.dirty = true;
+                }
+            });
+            providers::hairline(ui, &p);
             let reduce = self.store.settings.reduce_motion;
             setting_row(ui, &p, "Reduzir animações", "Tira os movimentos, o brilho do “Pensando…” e o cursor piscando.", SWITCH_W + 12.0, |ui| {
                 if switch(ui, &p, reduce, "Reduzir animações").clicked() {
@@ -7299,13 +7720,14 @@ impl App {
                 ("⌘ +", "Aumentar o texto"),
                 ("⌘ −", "Diminuir o texto"),
             ];
-            const CHAT_KEYS: [(&str, &str); 9] = [
+            const CHAT_KEYS: [(&str, &str); 10] = [
                 ("Enter", "Enviar a mensagem"),
                 ("⌥ Enter", "Enviar agora enquanto trabalha"),
                 ("⇧ Enter", "Nova linha"),
                 ("⇧ Tab", "Trocar o modo do agente"),
                 ("⌘ F", "Buscar na conversa"),
                 ("⌘ ↓", "Ir para o fim da conversa"),
+                ("⌥ ↑ ↓", "Pedido anterior ou seguinte"),
                 ("⌘ R", "Renomear a sessão"),
                 ("⌘ ⇧ P", "Fixar a sessão"),
                 ("⌘ ⇧ A", "Arquivar a sessão"),
@@ -10431,17 +10853,30 @@ struct StepRow<'a> {
     enter: f32,
     /// Logo depois de terminar (1→0): um ✓ verde que dá lugar ao ícone do passo.
     flash: f32,
+    /// Recuo (os passos dentro de um grupo aberto).
+    indent: f32,
+    /// Um dado curto depois do alvo ("12 resultados").
+    note: Option<&'a str>,
+    /// Quanto do passo mais demorado do bloco este levou (0 = sem barra).
+    share: f32,
+    /// É o passo mais demorado do bloco.
+    slow: bool,
 }
 
 /// Passo do agente: ícone, verbo, alvo, o que mudou (edições) e a duração logo depois do texto.
 fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
-    let StepRow { glyph, verb, target, prose, error, running, took, stats, enter, flash } = step;
-    let (slot, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
+    let StepRow { glyph, verb, target, prose, error, running, took, stats, enter, flash, indent, note, share, slow } = step;
+    let (slot, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{verb} {target}")));
+    // Navegando com o teclado (↑ ↓), o passo em foco fica à vista.
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     if !ui.is_rect_visible(slot) {
         return resp;
     }
-    let r = slot.translate(Vec2::new(0.0, (1.0 - enter) * 4.0));
+    let mut r = slot.translate(Vec2::new(0.0, (1.0 - enter) * 4.0));
+    r.min.x += indent;
     let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(slot.union(r)));
     ui.multiply_opacity(enter);
     let h = anim(ui, resp.id.with("hover"), resp.hovered());
@@ -10449,20 +10884,22 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
         ui.painter().rect_filled(r, CornerRadius::same(theme::RADIUS_S), p.hover.gamma_multiply(h));
     }
     let x = r.left() + 12.0;
-    let color = if error { p.danger } else { p.text2.lerp_to_gamma(p.ink, h) };
+    // Passo que falhou: só o ícone em vermelho (o detalhe vem embaixo); o texto fica legível.
+    let color = p.text2.lerp_to_gamma(p.ink, h);
     let icon = egui::pos2(x + 8.0, r.center().y);
     if running {
         // Na cor do texto, como o resto dos passos.
         spinner(ui, icon, 5.0, p.text2);
+    } else if error {
+        paint_icon(ui.painter(), icon, "fail", 14.0, p.danger);
     } else {
         let ir = egui::Rect::from_center_size(icon, Vec2::splat(16.0));
-        let flash = if error { 0.0 } else { flash };
         paint_glyph(ui.painter(), ir, glyph, color.gamma_multiply(1.0 - flash));
         if flash > 0.0 {
             paint_icon(ui.painter(), icon, "ok", 14.0, p.success.gamma_multiply(flash));
         }
     }
-    let verb_c = if error { p.danger } else { p.text3.lerp_to_gamma(p.text2, h) };
+    let verb_c = p.text3.lerp_to_gamma(p.text2, h);
     let mut at = x + 24.0;
     let room = r.right() - 10.0 - at;
     let vr = paint_elided(ui.painter(), egui::pos2(at, r.center().y), verb, FontId::proportional(theme::FS_SMALL), verb_c, room);
@@ -10478,9 +10915,15 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
     let stats_w = stats_text.as_ref().map_or(0.0, |(a, d)| {
         ui.painter().layout_no_wrap(format!("{a} {d}"), font.clone(), Color32::PLACEHOLDER).size().x + 10.0
     });
-    let took_room = if took_w > 0.0 { took_w + 10.0 } else { 0.0 };
+    // A régua dos tempos: uma barra numa coluna fixa antes da coluna dos tempos (alinha de cima a baixo).
+    const BAR_W: f32 = 28.0;
+    const TIME_COL: f32 = 36.0;
+    let ruler = share > 0.0 && !running && took_w > 0.0;
+    let took_room = if took_w > 0.0 { took_w.max(if ruler { TIME_COL } else { 0.0 }) + 10.0 + if ruler { BAR_W + 8.0 } else { 0.0 } } else { 0.0 };
+    let note_g = note.map(|n| ui.painter().layout_no_wrap(format!("· {n}"), font.clone(), p.text3));
+    let note_w = note_g.as_ref().map_or(0.0, |g| g.size().x + 8.0);
     if !target.is_empty() {
-        let room = r.right() - 10.0 - took_room - stats_w - at;
+        let room = r.right() - 10.0 - took_room - stats_w - note_w - at;
         let font = if prose { FontId::proportional(theme::FS_SMALL) } else { FontId::monospace(theme::MONO_SMALL) };
         let tr = paint_elided(ui.painter(), egui::pos2(at, r.center().y), target, font, color, room);
         at = tr.right();
@@ -10490,13 +10933,27 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
         let dr = ui.painter().text(egui::pos2(ar.right() + 4.0, r.center().y), egui::Align2::LEFT_CENTER, d, font.clone(), p.danger);
         at = dr.right();
     }
+    if let Some(g) = note_g {
+        let x = at + 8.0;
+        at = x + g.size().x;
+        ui.painter().galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, p.text3);
+    }
     if took_w > 0.0 {
         // Numa coluna encostada à direita (a mesma do raciocínio): os tempos alinham de cima a baixo.
         let pos = egui::pos2((r.right() - 10.0 - took_w).max(at + 10.0), r.center().y);
         if running {
             paint_tabular(ui.painter(), pos, took, &font, p.text3);
         } else {
-            ui.painter().text(pos, egui::Align2::LEFT_CENTER, took, font, p.text3.gamma_multiply(0.8));
+            // O mais demorado do bloco se destaca um tom acima dos outros.
+            let c = if slow { p.text2 } else { p.text3.gamma_multiply(0.8) };
+            ui.painter().text(pos, egui::Align2::LEFT_CENTER, took, font, c);
+        }
+        // Antes do tempo, uma barra do tamanho do passo perto do mais demorado.
+        if ruler {
+            let right = r.right() - 10.0 - TIME_COL - 8.0;
+            let w = (BAR_W * share.min(1.0)).max(3.0);
+            let bar = egui::Rect::from_min_max(egui::pos2(right - w, r.center().y - 1.5), egui::pos2(right, r.center().y + 1.5));
+            ui.painter().rect_filled(bar, CornerRadius::same(2), if slow { p.text3 } else { p.border_strong });
         }
     }
     focus_ring(ui, &resp, r, theme::RADIUS_S, p);
@@ -10507,6 +10964,413 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
 /// escreveu de novo. Para no próximo pedido da pessoa (e quase sempre na mensagem seguinte).
 fn is_narration(msgs: &[Msg], i: usize) -> bool {
     msgs.iter().skip(i + 1).take_while(|m| !matches!(m, Msg::User { .. })).any(|m| matches!(m, Msg::Tool { .. } | Msg::Thinking { .. } | Msg::Assistant { .. }))
+}
+
+/// Guarda uma linha do comando que roda (até 3, sem repetir a anterior).
+fn push_tail(tail: &mut Vec<String>, line: &str) {
+    let line = line.trim();
+    if line.is_empty() || tail.last().is_some_and(|l| l == line) {
+        return;
+    }
+    if tail.len() == 3 {
+        tail.remove(0);
+    }
+    tail.push(elide_chars(line, 200));
+}
+
+/// Sequências de 3 ou mais passos terminados, sem erro, do mesmo tipo e seguidos (o raciocínio
+/// no meio quebra): (onde começa, quantos). Tarefas ficam de fora (cada uma diz outra coisa).
+fn step_runs(steps: &[Msg]) -> Vec<(usize, usize)> {
+    let kind = |m: &Msg| match m {
+        Msg::Tool { name, output: Some(_), is_error: false, .. } => Some(tool_icon(name).1).filter(|v| v != "Tarefas"),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < steps.len() {
+        let Some(v) = kind(&steps[k]) else {
+            k += 1;
+            continue;
+        };
+        let len = steps[k..].iter().take_while(|m| kind(m).as_deref() == Some(v.as_str())).count();
+        if len >= 3 {
+            out.push((k, len));
+        }
+        k += len;
+    }
+    out
+}
+
+/// O que um grupo de passos iguais fez, contado ("6 arquivos", "3 comandos").
+fn run_noun(verb: &str, n: usize) -> String {
+    match verb {
+        "Leu" | "Editou" => plural(n, "arquivo", "arquivos"),
+        "Rodou" => plural(n, "comando", "comandos"),
+        "Buscou" => plural(n, "busca", "buscas"),
+        _ => plural(n, "vez", "vezes"),
+    }
+}
+
+/// Quantos resultados uma busca do Slim achou: as linhas de acerto ("12: texto", com ou sem
+/// "[padrão N] " antes) ou, numa lista de arquivos, as linhas da lista. `None`: não deu para ler.
+fn search_hits(output: &str) -> Option<usize> {
+    if output.contains("[no matches") {
+        return Some(0);
+    }
+    let hit = |l: &str| {
+        let l = if l.starts_with('[') { l.split_once("] ").map_or(l, |(_, r)| r) } else { l };
+        let digits = l.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && l[digits..].starts_with(':')
+    };
+    let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let hits = lines.iter().filter(|l| hit(l)).count();
+    if hits > 0 {
+        return Some(hits);
+    }
+    // Lista de arquivos (glob, list): as linhas que não são aviso entre colchetes.
+    let listed = lines.iter().filter(|l| !l.starts_with('[')).count();
+    (listed > 0).then_some(listed)
+}
+
+/// Pedido de correção de um passo que falhou: o comando e o fim da saída (até 40 linhas).
+fn fix_request_text(target: &str, output: &str) -> String {
+    let lines: Vec<&str> = output.trim_end().lines().collect();
+    let tail = lines[lines.len().saturating_sub(40)..].join("\n");
+    let what = target.trim_end_matches('…');
+    format!("O passo `{what}` falhou:\n```\n{tail}\n```\nVeja o que deu errado e corrija.")
+}
+
+/// Pedido de "Pedir para corrigir" (o passo que falhou); quem desenha a conversa manda.
+fn fix_request_id() -> Id {
+    Id::unique("pedir-para-corrigir")
+}
+
+/// Que tipo de erro é, pelo texto: muda a ação que o cartão oferece.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ErrorKind {
+    /// Sem login ou chave recusada: conectar o provedor.
+    Login,
+    /// Limite de uso (429): tentar de novo depois de tantos segundos.
+    Limit(u64),
+    /// A conversa passou da janela do modelo: resumir.
+    Context,
+    Other,
+}
+
+fn error_kind(text: &str) -> ErrorKind {
+    let low = text.to_lowercase();
+    let any = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    // Um código HTTP solto ("401"), não dentro de outro número ("1401").
+    let code = |c: &str| {
+        low.match_indices(c).any(|(at, _)| {
+            let before = low[..at].chars().next_back().is_none_or(|ch| !ch.is_ascii_digit());
+            let after = low[at + c.len()..].chars().next().is_none_or(|ch| !ch.is_ascii_digit());
+            before && after
+        })
+    };
+    if code("401") || any(&["unauthorized", "invalid api key", "invalid_api_key", "invalid x-api-key", "authentication", "não está conectado", "sem login", "not logged in", "faça login", "token expirado", "expired token"]) {
+        return ErrorKind::Login;
+    }
+    if code("429") || code("529") || any(&["rate limit", "rate_limit", "too many requests", "quota", "limite de uso", "overloaded"]) {
+        return ErrorKind::Limit(retry_after_secs(&low).unwrap_or(20));
+    }
+    if any(&["context length", "context window", "context_length", "maximum context", "too many tokens", "prompt is too long", "janela de contexto"]) {
+        return ErrorKind::Context;
+    }
+    ErrorKind::Other
+}
+
+/// O tempo de espera que o provedor pediu ("retry after 30", "try again in 12s"), até 5 min.
+fn retry_after_secs(low: &str) -> Option<u64> {
+    ["retry after ", "retry-after: ", "retry-after ", "try again in ", "tente de novo em ", "tente novamente em "].iter().find_map(|cue| {
+        let rest = &low[low.find(cue)? + cue.len()..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let n: u64 = digits.parse().ok()?;
+        // "500ms" não é segundo.
+        (!rest[digits.len()..].trim_start().starts_with("ms")).then_some(n.clamp(1, 300))
+    })
+}
+
+/// O erro para colar numa issue: o texto inteiro, o modelo, quando e a versão do app.
+fn error_report(text: &str, model: &str, at_ms: u64, now: u64, offset: i64) -> String {
+    let mut out = format!("Erro no Slim Desktop {}\n\n{}\n", env!("CARGO_PKG_VERSION"), text.trim());
+    if !model.is_empty() {
+        out.push_str(&format!("\nModelo: {model}"));
+    }
+    if at_ms > 0 {
+        out.push_str(&format!("\nQuando: {}, {}", store::day_label(at_ms, now, offset), store::clock(at_ms, offset)));
+    }
+    out
+}
+
+/// A mensagem `i` é onde entra o "Novas mensagens" (que começa em `f`): já passou de `f` ou
+/// abre o bloco de passos onde `f` cai.
+fn starts_new(msgs: &[Msg], i: usize, f: usize) -> bool {
+    f <= i || msgs.get(i..=f).is_some_and(|run| run.iter().all(|m| matches!(m, Msg::Tool { .. } | Msg::Thinking { .. })))
+}
+
+/// "Novas mensagens": um divisor na cor de destaque, no lugar onde a pessoa parou de ler.
+fn new_separator(ui: &mut Ui, p: &Palette) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Novas mensagens"));
+    let g = ui.painter().layout_no_wrap("Novas mensagens".into(), theme::medium(theme::FS_CAPTION), p.accent);
+    let y = r.center().y;
+    let line = Stroke::new(1.0, p.accent.gamma_multiply(0.5));
+    ui.painter().hline(r.left()..=r.right() - g.size().x - 12.0, y, line);
+    ui.painter().galley(egui::pos2(r.right() - g.size().x, y - g.size().y / 2.0), g, p.accent);
+}
+
+/// Resposta longa o bastante para ganhar índice e "Recolher": mais de 60 linhas ou 24 blocos.
+fn long_reply(text: &str, blocks: &[MdBlock]) -> bool {
+    blocks.len() > 24 || text.lines().count() > 60
+}
+
+/// Até onde vai uma resposta recolhida: antes do segundo título ou nos 6 primeiros blocos.
+fn fold_cut(blocks: &[MdBlock]) -> usize {
+    let second_head = blocks.iter().enumerate().filter(|(_, b)| matches!(b, MdBlock::Heading(_))).nth(1).map(|(k, _)| k);
+    second_head.unwrap_or(6).clamp(1, 6).min(blocks.len())
+}
+
+/// Onde `markdown_lite_blocks` anota a altura de cada título, quando alguém pediu.
+fn heading_sink_id() -> Id {
+    Id::unique("titulos-anotados")
+}
+
+/// Quando a resposta `i` terminou de chegar: a hora do que veio logo depois dela no mesmo turno
+/// (um passo, o raciocínio, a linha do fim). A resposta não guarda a própria hora.
+fn reply_time(msgs: &[Msg], i: usize) -> Option<u64> {
+    msgs.iter().skip(i + 1).take_while(|m| !matches!(m, Msg::User { .. })).find_map(|m| match m {
+        Msg::Tool { started_ms: at, .. } | Msg::Thinking { at_ms: at, .. } | Msg::Status { at_ms: at, .. } if *at > 0 => Some(*at),
+        _ => None,
+    })
+}
+
+/// "às 14:32" no mesmo dia; "ontem, 14:32" (ou a data) antes.
+fn when_label(at: u64, now: u64, offset: i64) -> String {
+    let clock = store::clock(at, offset);
+    if store::local_day(at, offset) == store::local_day(now, offset) { format!("às {clock}") } else { format!("{}, {clock}", store::day_label(at, now, offset).to_lowercase()) }
+}
+
+/// O pedido `i` foi com outro modelo que o pedido anterior (os dois com modelo): o nome do novo.
+fn model_switch(msgs: &[Msg], i: usize) -> Option<&str> {
+    let Msg::User { model, .. } = msgs.get(i)? else { return None };
+    if model.is_empty() {
+        return None;
+    }
+    let before = msgs[..i].iter().rev().find_map(|m| match m {
+        Msg::User { model, .. } if !model.is_empty() => Some(model.as_str()),
+        _ => None,
+    })?;
+    (before != model).then_some(model.as_str())
+}
+
+/// Começo de uma mensagem longa da pessoa (10 linhas ou 700 letras, cortando num espaço), ou
+/// `None` se ela cabe inteira: só recolhe quando sobra bastante para esconder.
+fn user_preview(text: &str) -> Option<&str> {
+    const LINES: usize = 10;
+    const CHARS: usize = 700;
+    if text.lines().count() <= LINES + 4 && text.chars().count() <= CHARS + 300 {
+        return None;
+    }
+    let mut end = text.match_indices('\n').nth(LINES - 1).map_or(text.len(), |(b, _)| b);
+    if let Some((b, _)) = text.char_indices().nth(CHARS)
+        && b < end
+    {
+        // Sem partir uma palavra, se houver um espaço perto.
+        end = text[..b].rfind(char::is_whitespace).filter(|&w| b - w < 60).unwrap_or(b);
+    }
+    Some(text[..end].trim_end())
+}
+
+/// O que foi junto com a mensagem (o aviso "Foi junto com a mensagem:"), item por item: o nome
+/// curto, a linha inteira (para a dica) e se é a saída de um comando.
+fn attachment_items(text: &str) -> Option<Vec<(String, String, bool)>> {
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "Foi junto com a mensagem:" {
+        return None;
+    }
+    let items: Vec<(String, String, bool)> = lines
+        .filter_map(|l| l.trim().strip_prefix("• "))
+        .map(|item| match item.strip_prefix("a saída de ") {
+            Some(cmd) => (elide_chars(cmd, 40), item.to_string(), true),
+            None => {
+                let path = item.split(" (").next().unwrap_or(item);
+                (path.rsplit('/').next().unwrap_or(path).to_string(), item.to_string(), false)
+            }
+        })
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+/// Etiqueta de um anexo: ícone e nome, numa borda leve.
+fn attachment_chip(ui: &mut Ui, p: &Palette, glyph: &str, name: &str) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(name.to_owned(), FontId::proportional(theme::FS_SMALL), p.text2);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 32.0, 24.0), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Anexo: {name}")));
+    ui.painter().rect_stroke(r, CornerRadius::same(theme::RADIUS_S), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    paint_icon(ui.painter(), egui::pos2(r.left() + 14.0, r.center().y), glyph, 12.0, p.text3);
+    ui.painter().galley(egui::pos2(r.left() + 24.0, r.center().y - g.size().y / 2.0), g, p.text2);
+    resp
+}
+
+/// Linha que não é o fim do turno: o que foi junto com a mensagem ou o aviso de um job.
+fn is_aside(text: &str) -> bool {
+    job_notice(text).is_some() || attachment_items(text).is_some()
+}
+
+/// Marca, no endereço de um link do texto, um arquivo do projeto (não sai de dentro do app).
+const FILE_LINK: &str = "\u{0}arquivo:";
+
+/// Pedido para abrir um arquivo no painel (de um `caminho` no texto ou de um bloco de código);
+/// quem desenha a conversa atende.
+fn file_request_id() -> Id {
+    Id::unique("abrir-arquivo-do-texto")
+}
+
+/// O `código` é um caminho de arquivo ("src/app.rs", "Cargo.toml", "src/a.rs:42"): devolve o
+/// caminho sem a linha. Precisa de uma barra ou de uma extensão conhecida ("self.store" não é).
+fn file_ref(code: &str) -> Option<&str> {
+    const EXTS: [&str; 30] = [
+        "rs", "toml", "md", "json", "lock", "ts", "tsx", "js", "jsx", "mjs", "py", "go", "swift", "kt", "java", "c", "h", "cpp", "hpp", "css", "scss", "html", "sh", "yaml", "yml", "txt", "sql", "rb", "php", "vue",
+    ];
+    let s = code.trim();
+    if s.is_empty() || s.len() > 200 || s.contains("://") || !s.chars().all(|c| c.is_alphanumeric() || "/._-@+:".contains(c)) {
+        return None;
+    }
+    // Sem o ":42" (ou ":42:7") do fim.
+    let mut path = s;
+    for _ in 0..2 {
+        if let Some((head, n)) = path.rsplit_once(':')
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+        {
+            path = head;
+        }
+    }
+    if path.contains(':') || path.ends_with('/') || path.starts_with('@') {
+        return None;
+    }
+    let name = path.rsplit('/').next()?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    let ext_ok = EXTS.contains(&ext.to_ascii_lowercase().as_str());
+    let looks = !stem.is_empty() && (ext_ok || (path.contains('/') && (1..=6).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())));
+    looks.then_some(path)
+}
+
+/// A linha de informação de um bloco de código ("rust", "rust:src/app.rs", "src/app.rs"): a
+/// linguagem e o arquivo, se vier um.
+fn code_info(info: &str) -> (&str, Option<&str>) {
+    let info = info.trim();
+    if let Some((lang, path)) = info.split_once(':')
+        && let Some(f) = file_ref(path)
+    {
+        return (lang, Some(f));
+    }
+    match file_ref(info) {
+        Some(f) => (f.rsplit('.').next().unwrap_or(""), Some(f)),
+        None => (info, None),
+    }
+}
+
+/// O que dizer embaixo de um passo que falhou, sem abri-lo: o código de saída do shell
+/// ("exit 1") e a linha que explica. Procura primeiro uma linha de erro (no stderr, depois no
+/// resto); sem nenhuma, fica a última do stderr ou a primeira de uma mensagem solta.
+fn failure_line(output: &str) -> (Option<String>, Option<String>) {
+    #[derive(PartialEq)]
+    enum Part { Loose, Out, Err }
+    let mut lines = output.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+    let code = lines
+        .next_if(|l| l.strip_prefix("exit ").is_some_and(|n| n.trim_start_matches('-').parse::<u32>().is_ok()))
+        .map(str::to_string);
+    let mut part = Part::Loose;
+    let (mut loose, mut out, mut err) = (Vec::new(), Vec::new(), Vec::new());
+    for line in lines {
+        // "stderr:" pode vir colado na última linha do stdout.
+        let (body, next) = match line {
+            "stdout:" => ("", Some(Part::Out)),
+            "stderr:" => ("", Some(Part::Err)),
+            l if l.ends_with("stderr:") => (l.trim_end_matches("stderr:").trim_end(), Some(Part::Err)),
+            l => (l, None),
+        };
+        if !body.is_empty() && !body.starts_with("capture_complete=") {
+            match part {
+                Part::Loose => loose.push(body),
+                Part::Out => out.push(body),
+                Part::Err => err.push(body),
+            }
+        }
+        if let Some(n) = next {
+            part = n;
+        }
+    }
+    // "erro" pega "error" também.
+    const MARKS: [&str; 8] = ["erro", "fatal", "panic", "failed", "falhou", "denied", "not found", "err!"];
+    let is_error = |l: &str| {
+        let low = l.to_lowercase();
+        MARKS.iter().any(|m| low.contains(m))
+    };
+    let why = err
+        .iter()
+        .find(|l| is_error(l))
+        .or_else(|| loose.iter().find(|l| is_error(l)))
+        .or_else(|| out.iter().find(|l| is_error(l)))
+        .or_else(|| err.last())
+        .or_else(|| loose.first())
+        .or_else(|| out.last())
+        .map(|l| elide_chars(l, 200));
+    (code, why)
+}
+
+/// Aviso de um comando que o agente deixou em segundo plano, como o Slim manda ("shell-183 ·
+/// falhou · exit 1 · 4s").
+struct JobNotice<'a> {
+    id: &'a str,
+    /// Como terminou, com o código se não foi zero ("falhou · exit 1").
+    outcome: String,
+    secs: Option<u64>,
+    failed: bool,
+}
+
+fn job_notice(text: &str) -> Option<JobNotice<'_>> {
+    let text = text.trim();
+    if text.contains('\n') {
+        return None;
+    }
+    let mut parts: Vec<&str> = text.split(" · ").collect();
+    let id = parts.first().copied().filter(|id| id.strip_prefix("shell-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))?;
+    let secs = parts.last().and_then(|t| t.strip_suffix('s')).and_then(|n| n.parse::<u64>().ok());
+    if secs.is_some() {
+        parts.pop();
+    }
+    let outcome = parts.get(1..).filter(|rest| !rest.is_empty())?.join(" · ");
+    let failed = ["falhou", "perdido", "interrompido"].iter().any(|s| outcome.starts_with(s));
+    Some(JobNotice { id, outcome, secs, failed })
+}
+
+/// O status `i` leva o cartão de mudanças do turno: ele está no bloco de status que fecha o
+/// turno (só status até o próximo pedido) e é o "Concluído" desse bloco ou, sem um, o primeiro
+/// que não é erro nem aviso (e, sem nenhum desses, o primeiro erro). Com o agente ainda rodando, só o "Concluído" leva: um aviso no
+/// meio do turno não vira o cabeçalho do cartão.
+fn hosts_changes_card(msgs: &[Msg], i: usize, running: bool) -> bool {
+    let fits = |m: &Msg| matches!(m, Msg::Status { text, is_error: false, .. } if !is_aside(text));
+    let err = |m: &Msg| matches!(m, Msg::Status { is_error: true, .. });
+    if !msgs.get(i).is_some_and(|m| fits(m) || err(m)) {
+        return false;
+    }
+    let is_status = |m: &&Msg| matches!(m, Msg::Status { .. });
+    let end = i + msgs[i..].iter().take_while(is_status).count();
+    if msgs.get(end).is_some_and(|m| !matches!(m, Msg::User { .. })) {
+        return false;
+    }
+    let begin = i - msgs[..i].iter().rev().take_while(is_status).count();
+    let run = &msgs[begin..end];
+    let done = run.iter().position(|m| fits(m) && matches!(m, Msg::Status { text, .. } if text.starts_with("Concluído")));
+    match done {
+        Some(k) => begin + k == i,
+        None if running && end == msgs.len() => false,
+        // Sem um fim que não seja erro, o erro leva: os arquivos mudados não somem.
+        None => run.iter().position(fits).or_else(|| run.iter().position(err)).is_some_and(|k| begin + k == i),
+    }
 }
 
 /// Quanto um passo levou, a partir de 1 s: abaixo disso ("0,1 s") é ruído em quase toda linha.
@@ -10823,7 +11687,8 @@ fn spinner_inline(ui: &mut Ui, p: &Palette) {
 fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p: &Palette) {
     const COLLAPSE_AT: usize = 28;
     const PREVIEW_LINES: usize = 20;
-    let lang = copy.unwrap_or("");
+    // "```rust:src/app.rs" (ou só "```src/app.rs"): a linguagem e o arquivo de onde o trecho veio.
+    let (lang, file) = code_info(copy.unwrap_or(""));
     let base_id = ui.next_auto_id();
     let wrap_id = base_id.with("quebra-linhas");
     let exp_id = base_id.with("expandido");
@@ -10850,6 +11715,7 @@ fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p: &Palette) {
             let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CODE_BAR_H), Sense::hover());
             ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
             let name = if lang.is_empty() { "código" } else { lang };
+            let name = if total_lines > 1 { format!("{name} · {total_lines} linhas") } else { name.to_string() };
             ui.painter().text(bar.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, name, FontId::proportional(theme::FS_CAPTION), p.text3);
             let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(4.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
             slot.spacing_mut().item_spacing.x = 2.0;
@@ -10868,6 +11734,11 @@ fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p: &Palette) {
                 && icon_link(&mut slot, ">_", "Terminal", p).on_hover_text("Leva o comando ao terminal do projeto; Enter roda").clicked()
             {
                 ui.data_mut(|d| d.insert_temp(terminal_request_id(), cmd));
+            }
+            if let Some(f) = file
+                && icon_link(&mut slot, "↗", "Abrir", p).on_hover_text(format!("Abrir {f} no painel")).clicked()
+            {
+                ui.data_mut(|d| d.insert_temp(file_request_id(), f.to_string()));
             }
         }
         let mut job = code_job(&shown_text, lang, p);
@@ -12014,10 +12885,10 @@ fn markdown_lite_cached(ui: &mut Ui, text: &str, p: &Palette, cache: &mut HashMa
 
 fn markdown_lite_blocks(ui: &mut Ui, blocks: &[MdBlock], p: &Palette) {
     const SIZE: f32 = theme::FS_READ;
-    // Ritmo do texto (somado aos 6 px entre itens do egui): 16 entre blocos, 6 entre itens de
-    // lista e 20 antes de um título. Depois do último bloco, nada (nem `add_space(0.0)`, que
+    // Ritmo do texto (somado aos 6 px entre itens do egui): 14 entre blocos, 6 entre itens de
+    // lista e 18 antes de um título. Depois do último bloco, nada (nem `add_space(0.0)`, que
     // estica o retângulo até o espaço entre itens): quem desenha a mensagem decide o que vem embaixo.
-    const BLOCK: f32 = 10.0;
+    const BLOCK: f32 = 8.0;
     for (k, b) in blocks.iter().enumerate() {
         let next_is_item = matches!(blocks.get(k + 1), Some(MdBlock::Item { .. } | MdBlock::Check { .. }));
         let gap = if k + 1 == blocks.len() { 0.0 } else { BLOCK };
@@ -12035,7 +12906,14 @@ fn markdown_lite_blocks(ui: &mut Ui, blocks: &[MdBlock], p: &Palette) {
                 if k > 0 {
                     ui.add_space(4.0);
                 }
-                ui.label(RichText::new(h).font(theme::semibold(theme::FS_TITLE)));
+                let r = ui.label(RichText::new(h).font(theme::semibold(theme::FS_TITLE))).rect;
+                // Quem desenha uma resposta longa recolhe onde fica cada título (o índice no alto).
+                ui.data_mut(|d| {
+                    if let Some(mut tops) = d.get_temp::<Vec<f32>>(heading_sink_id()) {
+                        tops.push(r.top());
+                        d.insert_temp(heading_sink_id(), tops);
+                    }
+                });
             }
             MdBlock::Code { lang, text } => {
                 code_block(ui, text, Some(lang), p);
@@ -12159,6 +13037,14 @@ fn md_text(ui: &mut Ui, text: &str, p: &Palette, color: Color32) {
     if let Some((_, url)) = links.iter().find(|(r, _)| r.contains(&ci)) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         let clicked = resp.clicked();
+        // Caminho de arquivo no `código`: abre no painel do projeto (quem desenha a conversa atende).
+        if let Some(file) = url.strip_prefix(FILE_LINK) {
+            resp.on_hover_text(format!("Abrir {file} no painel"));
+            if clicked {
+                ui.data_mut(|d| d.insert_temp(file_request_id(), file.to_string()));
+            }
+            return;
+        }
         resp.on_hover_text(url);
         if clicked {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -12257,8 +13143,16 @@ fn inline_job(text: &str, p: &Palette, size: f32, color: Color32) -> (egui::text
         let pad = if is_code || after_code { CODE_PAD_X * 2.0 } else { 0.0 };
         after_code = is_code;
         if is_code {
-            job.append(&seg, pad, code.clone());
-            chars += seg.chars().count();
+            let n = seg.chars().count();
+            match file_ref(&seg) {
+                // Caminho de arquivo: sublinhado leve, abre no painel.
+                Some(path) => {
+                    links.push((chars..chars + n, format!("{FILE_LINK}{path}")));
+                    job.append(&seg, pad, TextFormat { underline: Stroke::new(1.0, p.text3.gamma_multiply(0.6)), ..code.clone() });
+                }
+                None => job.append(&seg, pad, code.clone()),
+            }
+            chars += n;
             continue;
         }
         for (k, sp) in inline_spans(&seg).into_iter().enumerate() {
@@ -12905,6 +13799,183 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_step_shows_its_exit_code_and_the_line_that_explains() {
+        let own = |(c, w): (Option<&str>, Option<&str>)| (c.map(String::from), w.map(String::from));
+        // Shell: o código e a linha de erro do stderr, não o "exit 1" sozinho.
+        let shell = "exit 1\nstdout:\ncompilando\nstderr:\nwarning: x\nerror[E0425]: cannot find value `y`\n  --> src/a.rs:3\n";
+        assert_eq!(failure_line(shell), own((Some("exit 1"), Some("error[E0425]: cannot find value `y`"))));
+        // "stderr:" colado na última linha do stdout e a linha de captura ficam de fora.
+        let glued = "exit 2\nstdout:\nok 1stderr:\nsem saída útil\ncapture_complete=true\n";
+        assert_eq!(failure_line(glued), own((Some("exit 2"), Some("sem saída útil"))));
+        // Sem linha de erro: a última do stderr; sem stderr, a última com erro do stdout.
+        assert_eq!(failure_line("exit 1\nstdout:\n\nstderr:\na\nb\n"), own((Some("exit 1"), Some("b"))));
+        assert_eq!(failure_line("exit 1\nstdout:\nnpm ERR! missing script\nfim\nstderr:\n"), own((Some("exit 1"), Some("npm ERR! missing script"))));
+        // Mensagem solta (outra ferramenta): a linha de erro, senão a primeira.
+        assert_eq!(failure_line("Traceback:\n  File x\nValueError: ruim"), own((None, Some("ValueError: ruim"))));
+        assert_eq!(failure_line("arquivo sumiu\ndetalhe"), own((None, Some("arquivo sumiu"))));
+        // Só o código, e nada.
+        assert_eq!(failure_line("exit 127\nstdout:\nstderr:\n"), own((Some("exit 127"), None)));
+        assert_eq!(failure_line("  \n"), (None, None));
+        // "exit" que não é código fica como mensagem; linha enorme corta.
+        assert_eq!(failure_line("exit now please"), own((None, Some("exit now please"))));
+        let long = "e".repeat(300);
+        assert_eq!(failure_line(&long).1.map(|w| w.chars().count()), Some(201));
+    }
+
+    #[test]
+    fn job_notices_read_as_background_steps() {
+        let j = job_notice("shell-183 · falhou · exit 1 · 4s").expect("aviso de job");
+        assert_eq!((j.id, j.outcome.as_str(), j.secs, j.failed), ("shell-183", "falhou · exit 1", Some(4), true));
+        let j = job_notice(" shell-7 · cancelado ").expect("sem tempo");
+        assert_eq!((j.outcome.as_str(), j.secs, j.failed), ("cancelado", None, false));
+        assert!(job_notice("shell-9 · perdido · 12s").is_some_and(|j| j.failed && j.secs == Some(12)));
+        for not in ["shell-183", "shell-x · falhou", "shell- · falhou", "Concluído", "shell-1 · falhou\nmais", "Resumindo · shell-1 · falhou"] {
+            assert!(job_notice(not).is_none(), "{not:?}");
+        }
+    }
+
+    #[test]
+    fn the_changes_card_only_closes_the_turn() {
+        let user = || Msg::User { text: "oi".into(), at_ms: 1, model: String::new() };
+        let step = || Msg::Tool { id: "1".into(), name: "Edit".into(), input: "{}".into(), output: Some("ok".into()), is_error: false, started_ms: 1, ended_ms: 2 };
+        let said = || Msg::Assistant { text: "pronto".into() };
+        let status = |t: &str| Msg::Status { text: t.into(), is_error: false, at_ms: 3 };
+        let error = || Msg::Status { text: "caiu".into(), is_error: true, at_ms: 3 };
+        let hosts = |msgs: &[Msg], running: bool| -> Vec<usize> { (0..msgs.len()).filter(|&i| hosts_changes_card(msgs, i, running)).collect() };
+        // Um aviso no meio do turno (job, compactação) não leva; o "Concluído" do fim leva.
+        let msgs = vec![user(), step(), status("shell-1 · falhou · exit 1 · 4s"), status("Resumindo"), step(), said(), status("Concluído: US$ 0,01")];
+        assert_eq!(hosts(&msgs, false), vec![6]);
+        // Avisos de job depois do fim e antes dele não mudam quem leva.
+        let msgs = vec![user(), step(), said(), status("shell-1 · falhou · 4s"), status("Concluído"), status("shell-2 · cancelado")];
+        assert_eq!(hosts(&msgs, false), vec![4]);
+        // Sem "Concluído": o primeiro status do fim que não é erro, e só depois que o agente parou.
+        let msgs = vec![user(), step(), said(), error(), status("O agente terminou."), status("outra")];
+        assert_eq!(hosts(&msgs, false), vec![4]);
+        assert!(hosts(&msgs, true).is_empty(), "rodando, um aviso no fim ainda não fecha o turno");
+        // Rodando mas com um turno novo depois: o turno antigo já fechou.
+        let msgs = vec![user(), step(), status("O agente terminou."), user(), step()];
+        assert_eq!(hosts(&msgs, true), vec![2]);
+        // Só erro no fim: o erro leva o cartão (os arquivos mudados não somem).
+        assert_eq!(hosts(&[user(), step(), error(), error()], false), vec![2]);
+    }
+
+    #[test]
+    fn replies_take_the_time_of_what_came_next_and_turns_mark_a_model_switch() {
+        let user = |m: &str| Msg::User { text: "oi".into(), at_ms: 1, model: m.into() };
+        let said = || Msg::Assistant { text: "ok".into() };
+        let step = |at: u64| Msg::Tool { id: "1".into(), name: "Read".into(), input: "{}".into(), output: Some("ok".into()), is_error: false, started_ms: at, ended_ms: at + 1 };
+        let done = |at: u64| Msg::Status { text: "Concluído".into(), is_error: false, at_ms: at };
+        let msgs = vec![user("A"), said(), step(0), step(50), done(90), user("A"), said(), user("B"), said(), done(0), user(""), user("B")];
+        assert_eq!(reply_time(&msgs, 1), Some(50), "o primeiro com hora (o passo sem hora fica de fora)");
+        assert_eq!(reply_time(&msgs, 6), None, "o próximo pedido encerra a busca");
+        assert_eq!(reply_time(&msgs, 8), None);
+        assert_eq!(model_switch(&msgs, 0), None, "o primeiro pedido não troca");
+        assert_eq!(model_switch(&msgs, 5), None, "o mesmo modelo");
+        assert_eq!(model_switch(&msgs, 7), Some("B"));
+        assert_eq!(model_switch(&msgs, 10), None, "sem modelo");
+        assert_eq!(model_switch(&msgs, 11), None, "compara com o último que tinha modelo");
+        assert_eq!(model_switch(&msgs, 1), None, "não é pedido");
+    }
+
+    #[test]
+    fn long_messages_fold_and_attachments_read_as_chips() {
+        assert_eq!(user_preview("curta"), None);
+        let lines: String = (1..=30).map(|n| format!("linha {n}\n")).collect();
+        let head = user_preview(&lines).expect("30 linhas recolhem");
+        assert_eq!(head.lines().count(), 10);
+        assert!(head.ends_with("linha 10"));
+        assert_eq!(user_preview(&(1..=14).map(|n| format!("l{n}\n")).collect::<String>()), None, "pouco a esconder");
+        let words = "palavra ".repeat(200);
+        let head = user_preview(&words).expect("1600 letras recolhem");
+        assert!(head.chars().count() <= 700 && head.ends_with("palavra"), "corta num espaço: {head:?}");
+        let note = "Foi junto com a mensagem:\n• src/app.rs (12 KB)\n• a saída de !cargo test\n• notas.md (3 KB: cortado, o modelo recebeu só o começo do arquivo)";
+        let items = attachment_items(note).expect("anexos");
+        assert_eq!(items.iter().map(|(n, _, sh)| (n.as_str(), *sh)).collect::<Vec<_>>(), vec![("app.rs", false), ("!cargo test", true), ("notas.md", false)]);
+        assert_eq!(items[0].1, "src/app.rs (12 KB)");
+        assert!(attachment_items("Foi junto com a mensagem:").is_none());
+        assert!(attachment_items("Concluído").is_none());
+        assert!(is_aside(note) && is_aside("shell-1 · falhou") && !is_aside("Concluído"));
+    }
+
+    #[test]
+    fn file_paths_in_code_spans_and_code_blocks_open_in_the_panel() {
+        for (code, path) in [("src/app.rs", "src/app.rs"), ("Cargo.toml", "Cargo.toml"), ("src/a.rs:42", "src/a.rs"), ("src/a.rs:42:7", "src/a.rs"), ("./web/index.tsx", "./web/index.tsx"), ("assets/logo.svg", "assets/logo.svg")] {
+            assert_eq!(file_ref(code), Some(path), "{code}");
+        }
+        for not in ["self.store", "cargo test", "https://x.com/a.rs", "src/", "v1.2", "fmt_ms", "a.b.c()", "@types/node", "x:y.rs", ""] {
+            assert_eq!(file_ref(not), None, "{not:?}");
+        }
+        assert_eq!(code_info("rust"), ("rust", None));
+        assert_eq!(code_info("rust:src/app.rs"), ("rust", Some("src/app.rs")));
+        assert_eq!(code_info("src/app.rs"), ("rs", Some("src/app.rs")));
+        assert_eq!(code_info(" bash "), ("bash", None));
+        // O link de arquivo fica marcado no texto montado, com o caminho sem a linha.
+        let (_, links) = inline_job("veja `src/app.rs:10` e `self.x`", &theme::DARK, 14.0, Color32::BLACK);
+        assert_eq!(links, vec![(5..18, format!("{FILE_LINK}src/app.rs"))]);
+    }
+
+    #[test]
+    fn same_steps_in_a_row_group_and_searches_count_their_hits() {
+        let tool = |name: &str, err: bool, out: Option<&str>| Msg::Tool { id: "1".into(), name: name.into(), input: "{}".into(), output: out.map(String::from), is_error: err, started_ms: 1, ended_ms: 2 };
+        let ok = |name: &str| tool(name, false, Some("ok"));
+        let thought = Msg::Thinking { text: "hm".into(), at_ms: 1 };
+        let steps = vec![ok("Read"), ok("read"), ok("Read"), ok("Bash"), ok("Read"), ok("Read"), thought, ok("Read"), ok("Grep"), ok("Glob"), ok("grep"), tool("Read", true, Some("x")), ok("TodoWrite"), ok("TodoWrite"), ok("TodoWrite"), tool("Read", false, None)];
+        assert_eq!(step_runs(&steps), vec![(0, 3), (8, 3)], "só 3 ou mais; erro, raciocínio e passo rodando quebram; tarefas ficam de fora");
+        assert_eq!(run_noun("Leu", 6), "6 arquivos");
+        assert_eq!(run_noun("Rodou", 1), "1 comando");
+        assert_eq!(run_noun("Web", 3), "3 vezes");
+        assert_eq!(search_hits("[src/a.rs]\n3: x\n4- contexto\n9: y\n[src/b.rs]\n1: z"), Some(3));
+        assert_eq!(search_hits("[pattern 1] 12: x\n[pattern 2] 3: y"), Some(2));
+        assert_eq!(search_hits("[no matches after full scan]"), Some(0));
+        assert_eq!(search_hits("src/a.rs\nsrc/b.rs\n[skipped: node_modules]"), Some(2), "lista de arquivos");
+        assert_eq!(search_hits("  \n"), None);
+        let mut tail = Vec::new();
+        for l in ["a", "a", " ", "b", "c", "d"] {
+            push_tail(&mut tail, l);
+        }
+        assert_eq!(tail, ["b", "c", "d"], "até 3, sem repetir e sem linha vazia");
+        let out: String = (1..=50).map(|n| format!("l{n}\n")).collect();
+        let ask = fix_request_text("cargo test…", &out);
+        assert!(ask.starts_with("O passo `cargo test` falhou:\n```\nl11\n") && ask.contains("l50\n```\n"), "{ask}");
+    }
+
+    #[test]
+    fn errors_get_the_action_their_kind_needs() {
+        assert_eq!(error_kind("provider error: 401 Unauthorized"), ErrorKind::Login);
+        assert_eq!(error_kind("xAI não está conectado"), ErrorKind::Login);
+        assert_eq!(error_kind("HTTP 429: rate limit, retry after 30"), ErrorKind::Limit(30));
+        assert_eq!(error_kind("Too Many Requests. Try again in 12s"), ErrorKind::Limit(12));
+        assert_eq!(error_kind("overloaded"), ErrorKind::Limit(20), "sem tempo, 20 s");
+        assert_eq!(error_kind("429 retry after 500ms"), ErrorKind::Limit(20), "milissegundo não é segundo");
+        assert_eq!(error_kind("429 retry after 9999"), ErrorKind::Limit(300), "até 5 min");
+        assert_eq!(error_kind("prompt is too long: 210000 tokens"), ErrorKind::Context);
+        assert_eq!(error_kind("falha na linha 1401"), ErrorKind::Other, "401 dentro de outro número");
+        assert_eq!(error_kind("connection reset"), ErrorKind::Other);
+        let report = error_report(" caiu \n", "GPT-5.6 Sol", 0, 0, 0);
+        assert!(report.starts_with("Erro no Slim Desktop ") && report.contains("\n\ncaiu\n") && report.ends_with("Modelo: GPT-5.6 Sol"), "{report}");
+        assert!(!error_report("x", "", 0, 0, 0).contains("Modelo"));
+    }
+
+    #[test]
+    fn new_messages_start_where_the_person_stopped_and_long_replies_fold() {
+        let user = || Msg::User { text: "oi".into(), at_ms: 1, model: String::new() };
+        let said = || Msg::Assistant { text: "ok".into() };
+        let step = || Msg::Tool { id: "1".into(), name: "Read".into(), input: "{}".into(), output: Some("ok".into()), is_error: false, started_ms: 1, ended_ms: 2 };
+        let msgs = vec![user(), step(), step(), step(), said()];
+        assert!(starts_new(&msgs, 1, 2), "o bloco de passos onde a novidade cai");
+        assert!(!starts_new(&msgs, 0, 2), "o pedido antes dele não");
+        assert!(starts_new(&msgs, 4, 4) && starts_new(&msgs, 4, 2));
+        assert!(!starts_new(&msgs, 1, 4), "a resposta depois do bloco não está nele");
+        let blocks = |n: usize, heads: &[usize]| (0..n).map(|k| if heads.contains(&k) { MdBlock::Heading("t".into()) } else { MdBlock::Para("p".into()) }).collect::<Vec<_>>();
+        assert_eq!(fold_cut(&blocks(30, &[0, 3, 9])), 3, "antes do segundo título");
+        assert_eq!(fold_cut(&blocks(30, &[])), 6);
+        assert_eq!(fold_cut(&blocks(30, &[0, 20])), 6, "no máximo 6 blocos");
+        assert_eq!(fold_cut(&blocks(2, &[])), 2);
+        assert!(long_reply("x", &blocks(25, &[])) && !long_reply("x", &blocks(24, &[])));
+        assert!(long_reply(&"l\n".repeat(61), &[]));
+    }
+
+    #[test]
     fn animations_ease_out_and_finish() {
         let ctx = egui::Context::default();
         let at = |t: f64| {
@@ -12941,8 +14012,8 @@ mod tests {
         assert_eq!(one, bare_one, "um parágrafo só: nada embaixo dele");
         let (two, _, _) = measure("um\n\ndois");
         let (_, bare_two, _) = measure("dois");
-        // Entre parágrafos continua o espaço entre itens mais os 10 do bloco.
-        assert!((two - (bare_one + gap + 10.0 + bare_two)).abs() < 0.5, "um: {one}, dois: {bare_two}, juntos: {two}");
+        // Entre parágrafos continua o espaço entre itens mais os 8 do bloco.
+        assert!((two - (bare_one + gap + 8.0 + bare_two)).abs() < 0.5, "um: {one}, dois: {bare_two}, juntos: {two}");
     }
 
     #[test]

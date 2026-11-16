@@ -113,6 +113,9 @@ pub struct Session {
     /// fila do Slim no terminal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<String>,
+    /// Quantas mensagens a pessoa já viu: ao voltar, "Novas mensagens" marca onde parou.
+    #[serde(default)]
+    pub seen: usize,
 }
 
 fn is_worker(r: &crate::swarm::roster::Role) -> bool {
@@ -184,6 +187,9 @@ pub struct Settings {
     /// Quantas mensagens a pessoa já mandou: as dicas de teclado da tela inicial somem depois de algumas.
     #[serde(default)]
     pub sent_count: u32,
+    /// Conversa compacta: menos espaço entre as linhas, os passos e os turnos.
+    #[serde(default)]
+    pub compact_chat: bool,
 }
 
 fn default_scale() -> f32 {
@@ -212,6 +218,7 @@ impl Default for Settings {
             text_scale: 1.0,
             notify_done: true,
             sent_count: 0,
+            compact_chat: false,
         }
     }
 }
@@ -310,6 +317,7 @@ impl Store {
             work: None,
             cwd: None,
             queued: Vec::new(),
+            seen: 0,
         });
         if let Some(p) = self.project_mut(project_id) {
             p.collapsed = false;
