@@ -168,6 +168,8 @@ pub struct Settings {
     pub show_workspace: bool,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
     #[serde(default = "default_true")]
     pub two_line_rows: bool,
     /// Menos movimento: sem brilho no "Pensando…", sem cursor piscando e sem rolagem suave.
@@ -188,6 +190,10 @@ fn default_scale() -> f32 {
     1.0
 }
 
+fn default_sidebar_width() -> f32 {
+    crate::theme::SIDEBAR_WIDTH
+}
+
 fn default_true() -> bool {
     true
 }
@@ -200,6 +206,7 @@ impl Default for Settings {
             sort: SortOrder::Recent,
             show_workspace: false,
             sidebar_collapsed: false,
+            sidebar_width: default_sidebar_width(),
             two_line_rows: true,
             reduce_motion: false,
             text_scale: 1.0,
@@ -344,6 +351,7 @@ impl Store {
         v
     }
 
+    #[allow(dead_code)]
     pub fn sorted_projects(&self) -> Vec<&Project> {
         let mut v: Vec<&Project> = self.projects.iter().collect();
         match self.settings.sort {
@@ -365,6 +373,15 @@ impl Store {
         let j = i as isize + delta;
         if j >= 0 && (j as usize) < self.projects.len() {
             self.projects.swap(i, j as usize);
+        }
+    }
+
+    pub fn move_project_to(&mut self, id: u64, target: usize) {
+        let Some(from) = self.projects.iter().position(|p| p.id == id) else { return };
+        let to = target.min(self.projects.len().saturating_sub(1));
+        if from != to {
+            let p = self.projects.remove(from);
+            self.projects.insert(to, p);
         }
     }
 }
@@ -729,6 +746,17 @@ mod tests {
         assert_eq!(s.projects[0].id, a);
         s.move_project(a, 1);
         assert_eq!(s.projects[0].id, b);
+        let c = s.add_project("C", "/c".into(), AgentKind::Slim, Autonomy::Edit);
+        s.move_project_to(c, 0);
+        assert_eq!(s.projects.iter().map(|p| p.id).collect::<Vec<_>>(), [c, b, a]);
+        s.move_project_to(c, 99);
+        assert_eq!(s.projects.iter().map(|p| p.id).collect::<Vec<_>>(), [b, a, c]);
+    }
+
+    #[test]
+    fn settings_without_sidebar_width_load_with_default() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.sidebar_width, crate::theme::SIDEBAR_WIDTH);
     }
 
     #[test]

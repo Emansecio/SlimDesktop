@@ -102,6 +102,8 @@ pub const DARK: Palette = Palette {
 };
 
 pub const SIDEBAR_WIDTH: f32 = 296.0;
+pub const SIDEBAR_MIN: f32 = 240.0;
+pub const SIDEBAR_MAX: f32 = 400.0;
 /// No macOS o conteúdo ocupa a janela inteira e a barra de título fica transparente por cima:
 /// a faixa do alto (em pixels da tela) e a largura dos botões de fechar, minimizar e ampliar.
 pub const TITLEBAR_PX: f32 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
@@ -219,6 +221,23 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size.y = 28.0;
     style.spacing.menu_margin = egui::Margin::same(MENU_MARGIN);
+    // Barras de rolagem finas e flutuantes: acompanham os degradês de rolagem sem pesar na tela.
+    style.spacing.scroll = egui::style::ScrollStyle {
+        bar_width: 6.0,
+        handle_min_length: 24.0,
+        bar_inner_margin: 2.0,
+        bar_outer_margin: 2.0,
+        floating_width: 6.0,
+        floating_allocated_width: 0.0,
+        foreground_color: false,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.15,
+        interact_background_opacity: 0.25,
+        dormant_handle_opacity: 0.0,
+        active_handle_opacity: 0.45,
+        interact_handle_opacity: 0.75,
+        ..egui::style::ScrollStyle::floating()
+    };
     // Dicas estreitas, que esperam um pouco menos e passam direto de um botão ao vizinho.
     style.spacing.tooltip_width = 280.0;
     style.interaction.tooltip_delay = 0.35;

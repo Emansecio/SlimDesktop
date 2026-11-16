@@ -2437,6 +2437,11 @@ fn resumes(ev: &UiEvent) -> bool {
 }
 
 /// Fase do pedido ao provedor em português (o terminal mostra em inglês).
+fn is_job_completed_toast(message: &str) -> bool {
+    let trimmed = message.trim();
+    trimmed.starts_with("shell-") && trimmed.contains(" · concluído")
+}
+
 fn phase_label(phase: slim_core::ProviderPhase, label: &str) -> String {
     use slim_core::ProviderPhase as P;
     match phase {
@@ -2819,8 +2824,8 @@ fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
         UiEvent::Notification { message } if st.shell.is_some() && !st.shell_ran && !opening_notice(&message) => st.shell_note = Some(message),
         // Respostas a um pedido de parada que chegou antes ou depois da preparação: nada a dizer.
         UiEvent::Notification { message } if message == "No prompt preparation is active" || message == "No matching prompt preparation is active" => {}
-        // O app já diz isso ao mostrar a execução que o job acordou.
-        UiEvent::Notification { message } if message.starts_with(JOB_WAKE) => {}
+        // O app já diz isso ao mostrar a execução que o job acordou, e os concluídos já aparecem na barra de jobs.
+        UiEvent::Notification { message } if message.starts_with(JOB_WAKE) || is_job_completed_toast(&message) => {}
         UiEvent::Notification { message } => out.push(AgentEvent::Raw(message)),
         // O Slim repete a mensagem que começou a execução, com o que foi junto dela (os arquivos
         // anexados, a saída dos "!"); as seguintes confirmam as em trânsito.
@@ -2900,7 +2905,10 @@ fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
                 activity(st, out, format!("{name}: {line}"));
             }
         }
-        UiEvent::ThinkingStarted => out.push(AgentEvent::Beat),
+        UiEvent::ThinkingStarted => {
+            activity(st, out, "Pensando".into());
+            out.push(AgentEvent::Beat);
+        }
         _ => {}
     }
 }
@@ -4544,5 +4552,19 @@ mod tests {
         assert!(after_shell.contains("saida-42"), "a saída do ! foi com a mensagem seguinte: {after_shell}");
         let healed = bodies.iter().find(|b| b.contains("sexta pergunta")).expect("a sessão recuperada chegou ao provedor");
         assert!(healed.contains("Olá do Slim"), "a recuperação manteve a conversa: {healed}");
+    }
+
+    #[test]
+    fn job_completed_toasts_are_omitted_and_thinking_started_updates_activity() {
+        assert!(is_job_completed_toast("shell-4 · concluído · 751ms"));
+        assert!(!is_job_completed_toast("shell-4 · falhou · exit 2 · 420ms"));
+        assert!(!is_job_completed_toast("Outro aviso normal"));
+
+        let mut st = State::default();
+        let mut out = Vec::new();
+        project(UiEvent::Notification { message: "shell-4 · concluído · 751ms".into() }, &mut st, &mut out);
+        assert!(out.is_empty(), "aviso repetitivo de shell concluído não entra na conversa: {out:?}");
+        project(UiEvent::ThinkingStarted, &mut st, &mut out);
+        assert!(out.contains(&AgentEvent::Activity("Pensando".into())));
     }
 }
