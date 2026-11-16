@@ -41,6 +41,12 @@ pub(super) fn swarm_task(text: &str) -> Option<&str> {
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
+/// A conversa já começou no agente do projeto: o papel do coordenador, que vai na primeira
+/// mensagem, não chegaria mais a ela.
+fn too_late_to_coordinate(s: &store::Session, agent: AgentKind) -> bool {
+    s.agent_session.is_some() && s.agent_session_kind == Some(agent)
+}
+
 /// O erro com que o último turno acabou, se acabou com erro. O erro nem sempre vem por último
 /// (pode vir antes da linha de fim): vale o erro mais novo desde a última mensagem enviada.
 pub(super) fn turn_error(messages: &[Msg]) -> Option<String> {
@@ -92,7 +98,7 @@ impl App {
         }
         // O papel do coordenador vai na primeira mensagem da conversa: numa conversa já começada
         // (que a próxima mensagem retomaria) ele não chegaria.
-        if session.agent_session.is_some() && session.agent_session_kind == Some(project.agent) {
+        if too_late_to_coordinate(session, project.agent) {
             self.push_status(sid, format!("No {}, comece o swarm numa sessão nova: as instruções do coordenador vão na primeira mensagem da conversa.", project.agent.label()), true);
             return None;
         }
@@ -114,6 +120,33 @@ impl App {
         self.swarms.insert(engine.id().to_string(), engine);
         self.mark_dirty();
         Some(format!("Start a swarm for this task.\n\n{task}"))
+    }
+
+    /// O swarm no menu de modo: `None` numa sessão que já é de swarm (não há o que ligar);
+    /// `Some(true)` quando a próxima mensagem faz desta sessão o coordenador; `Some(false)` numa
+    /// conversa já começada, em que ligar o swarm abre uma sessão nova.
+    pub(super) fn swarm_offer(&self, sid: Option<u64>) -> Option<bool> {
+        let Some(s) = sid.and_then(|id| self.store.session(id)) else { return Some(true) };
+        if s.swarm.is_some() {
+            return None;
+        }
+        Some(!self.store.project(s.project_id).is_some_and(|pr| too_late_to_coordinate(s, pr.agent)))
+    }
+
+    /// Liga ou desliga o swarm da próxima mensagem: põe ou tira o `/swarm` do começo do campo,
+    /// sem perder o que já foi escrito. Numa conversa já começada, leva o texto para uma sessão
+    /// nova do projeto, onde ele pode virar o coordenador.
+    pub(super) fn toggle_swarm(&mut self, sid: Option<u64>, pid: u64) {
+        if swarm_task(&self.composer).is_some() {
+            let rest = self.composer.trim_start()[SWARM_COMMAND.len()..].trim_start();
+            self.composer = rest.to_string();
+            return;
+        }
+        let text = std::mem::take(&mut self.composer);
+        if self.swarm_offer(sid) == Some(false) {
+            self.new_session_in(pid);
+        }
+        self.composer = format!("{SWARM_COMMAND} {}", text.trim_start());
     }
 
     /// O que a sessão de um agente recebe a mais: o servidor do quadro e as instruções do papel.
@@ -313,8 +346,10 @@ fn budget_bar(ui: &mut Ui, p: &Palette, id: Id, used: f64) {
         } else {
             self.swarm_ui.warned.remove(&link.id);
         }
-        // Integração pedida por um agente: só entra no seu checkout com a sua confirmação.
-        for (name, what, agent_sid, head) in &lands {
+        // Integração pedida por um agente: só entra no seu checkout com a sua confirmação. Com o
+        // painel do swarm aberto o pedido já está lá ("Precisa de você"): aqui não se repete.
+        let in_panel = self.swarm_panel_shown();
+        for (name, what, agent_sid, head) in lands.iter().filter(|_| !in_panel) {
             ui.add_space(4.0);
             egui::Frame::new().fill(p.raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::CARD_RADIUS)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -609,6 +644,40 @@ impl Host for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mode_menu_turns_the_swarm_on_and_off_without_losing_the_text() {
+        let mut st = Store::default();
+        let pid = st.add_project("p", PathBuf::from("/tmp/proj"), AgentKind::Slim, Autonomy::Full);
+        let mut app = App::new(st, None, None);
+        // Tela de nova sessão: liga e desliga no próprio campo.
+        assert_eq!(app.swarm_offer(None), Some(true));
+        app.composer = "  audite o login".into();
+        app.toggle_swarm(None, pid);
+        assert_eq!(app.composer, "/swarm audite o login");
+        app.toggle_swarm(None, pid);
+        assert_eq!(app.composer, "audite o login");
+        app.composer = "/swarm".into();
+        app.toggle_swarm(None, pid);
+        assert_eq!(app.composer, "", "o comando sozinho some inteiro");
+
+        // Conversa já começada no Slim: o texto vai para uma sessão nova do projeto.
+        let sid = app.store.add_session(pid);
+        app.store.selected_session = Some(sid);
+        assert_eq!(app.swarm_offer(Some(sid)), Some(true), "sessão sem conversa ainda pode coordenar");
+        let s = app.store.session_mut(sid).unwrap();
+        s.agent_session = Some("conv-1".into());
+        s.agent_session_kind = Some(AgentKind::Slim);
+        assert_eq!(app.swarm_offer(Some(sid)), Some(false));
+        app.composer = "corrija os testes".into();
+        app.toggle_swarm(Some(sid), pid);
+        assert_eq!(app.composer, "/swarm corrija os testes");
+        assert_eq!((app.store.selected_session, app.draft_project), (None, Some(pid)));
+
+        // Sessão que já é de swarm: nada a ligar.
+        app.store.session_mut(sid).unwrap().swarm = Some(store::SwarmLink { id: "s1".into(), member: COORDINATOR.into(), role: Role::Coordinator });
+        assert_eq!(app.swarm_offer(Some(sid)), None);
+    }
 
     #[test]
     fn the_swarm_command_needs_a_word_boundary_and_a_task() {

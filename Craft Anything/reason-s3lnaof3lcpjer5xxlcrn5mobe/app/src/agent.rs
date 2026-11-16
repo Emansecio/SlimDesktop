@@ -44,11 +44,13 @@ impl AgentKind {
         self == AgentKind::Slim
     }
 
-    /// Níveis que o agente distingue de verdade: o Slim só tem só leitura ou automático.
+    /// Níveis que o agente distingue de verdade: o Slim tem só leitura, plano e automático (os
+    /// mesmos do `/mode` do terminal).
     pub fn autonomy_choices(self) -> &'static [Autonomy] {
         match self {
             AgentKind::Mock => &Autonomy::ALL,
-            AgentKind::Slim | AgentKind::Legacy => &[Autonomy::ReadOnly, Autonomy::Full],
+            AgentKind::Slim => &[Autonomy::ReadOnly, Autonomy::Plan, Autonomy::Full],
+            AgentKind::Legacy => &[Autonomy::ReadOnly, Autonomy::Full],
         }
     }
 
@@ -98,6 +100,8 @@ pub enum Autonomy {
     Edit,
     /// Sem travas: comandos e edições sem pedir.
     Full,
+    /// Só investiga e relata um plano (o modo Plan do Slim): nada de editar nem de rodar comandos.
+    Plan,
 }
 
 impl Autonomy {
@@ -109,6 +113,7 @@ impl Autonomy {
             Autonomy::ReadOnly => "Só leitura",
             Autonomy::Edit => "Editar",
             Autonomy::Full => "Acesso total",
+            Autonomy::Plan => "Planejar",
         }
     }
 
@@ -117,12 +122,18 @@ impl Autonomy {
             Autonomy::ReadOnly => "Responde e planeja. Não altera arquivos.",
             Autonomy::Edit => "Edita os arquivos do projeto.",
             Autonomy::Full => "Edita e roda comandos sem pedir.",
+            Autonomy::Plan => "Investiga e relata um plano. Não edita nem roda comandos.",
         }
     }
 
-    /// O nível que vale de fato neste agente: os que não têm "Editar" tratam-no como acesso total.
+    /// O nível que vale de fato neste agente: os que não têm "Editar" tratam-no como acesso total;
+    /// os que não têm "Planejar", como só leitura.
     pub fn shown_for(self, kind: AgentKind) -> Autonomy {
-        if kind.autonomy_choices().contains(&self) { self } else { Autonomy::Full }
+        match self {
+            _ if kind.autonomy_choices().contains(&self) => self,
+            Autonomy::Plan => Autonomy::ReadOnly,
+            _ => Autonomy::Full,
+        }
     }
 }
 
@@ -134,6 +145,8 @@ pub enum AgentEvent {
     /// Pedaço de resposta ao vivo (agente nativo): continua a última mensagem do agente.
     TextDelta(String),
     ThinkingDelta(String),
+    /// Raciocínio de um ciclo novo do agente (o anterior fechou o dele): sempre um bloco novo.
+    Thinking(String),
     /// Sinal de vida sem conteúdo (progresso de ferramenta, espera do provedor).
     Beat,
     ToolStart { id: String, name: String, input: String },
@@ -147,6 +160,22 @@ pub enum AgentEvent {
     /// O agente parou para esperar a pessoa: uma permissão, uma pergunta ou uma informação.
     /// A resposta volta por `RunHandle::reply` com o mesmo `id`.
     Ask { id: String, kind: AskKind, text: String, options: Vec<String> },
+    /// A entrada de um passo ficou mais completa (o diff de uma edição que deu certo).
+    ToolInput { id: String, input: String },
+    /// O Slim recebeu a mensagem mandada com a execução em curso: entra na conversa agora.
+    Steered(String),
+    /// Mensagem em trânsito que o Slim não entregou: volta para a fila do app. `shown`: ela já
+    /// tinha entrado na conversa (por um `Steered`) e sai de lá.
+    Requeue { text: String, shown: bool },
+    /// A conexão com o provedor está pausada esperando "tentar de novo" (com o motivo); `None`:
+    /// a execução voltou a andar.
+    Paused(Option<String>),
+    /// Contexto usado pela conversa e a janela do modelo, em tokens.
+    Context { used: u64, window: u64 },
+    /// O que o agente faz agora ("Conectando ao provedor"): passa, não fica na conversa.
+    Activity(String),
+    /// O Slim não retoma a sessão da conversa sem recuperá-la antes (o `--recover` do terminal).
+    NeedsRecovery(crate::slim::Recovery),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +199,7 @@ pub enum Reply {
     Text(String),
 }
 
+#[derive(Clone)]
 pub struct RunRequest {
     pub kind: AgentKind,
     pub cwd: PathBuf,
@@ -181,6 +211,8 @@ pub struct RunRequest {
     pub autonomy: Autonomy,
     /// Sessão que é agente de um swarm: as ferramentas do quadro e as instruções do papel.
     pub swarm: Option<SwarmRun>,
+    /// Provedor em uso no Slim (`store_key`): trocar de provedor abre outro motor.
+    pub provider: String,
 }
 
 /// O que um agente de swarm recebe a mais em cada execução (ver `swarm/`).
@@ -215,6 +247,17 @@ impl RunHandle {
     pub fn stop(&self) {
         self.control.cancel();
     }
+
+    /// Manda uma mensagem para a execução em curso, sem esperar ela acabar (Alt+Enter no
+    /// terminal). A confirmação chega como `Steered`; se o Slim não entregar, `Requeue`.
+    pub fn steer(&self, text: String) -> bool {
+        self.control.steer(text)
+    }
+
+    /// "Tentar de novo" com a conexão pausada (`/retry` no terminal).
+    pub fn retry(&self) -> bool {
+        self.control.retry()
+    }
 }
 
 /// Só para fotos de conferência e testes: um "agente" calado que fica trabalhando até `seconds`
@@ -245,24 +288,149 @@ pub const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 pub fn extra_path_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for d in [".local/bin", ".npm-global/bin", ".bun/bin", ".cargo/bin", ".opencode/bin", ".volta/bin"] {
+        for d in [".local/bin", ".npm-global/bin", ".bun/bin", ".cargo/bin", ".opencode/bin", ".volta/bin", ".deno/bin", "go/bin", ".pyenv/shims", ".rbenv/shims", ".asdf/shims", ".local/share/mise/shims"] {
             v.push(home.join(d));
         }
+        // O node do nvm: o de versão mais alta (o nvm não deixa nenhum no PATH sem o shell dele).
+        if let Some(node) = newest_nvm_node(&home.join(".nvm/versions/node")) {
+            v.push(node);
+        }
     }
-    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+    for d in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
         v.push(PathBuf::from(d));
     }
     v
 }
 
+/// A pasta `bin` da versão mais alta do node instalada pelo nvm (`v20.11.1` > `v9.0.0`).
+fn newest_nvm_node(dir: &Path) -> Option<PathBuf> {
+    let version = |name: &str| -> Option<Vec<u64>> { name.strip_prefix('v')?.split('.').map(|n| n.parse().ok()).collect() };
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| Some((version(&e.file_name().to_string_lossy())?, e.path().join("bin"))))
+        .filter(|(_, bin)| bin.is_dir())
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, bin)| bin)
+}
+
 pub fn child_path_env() -> std::ffi::OsString {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    for d in extra_path_dirs() {
-        if !dirs.contains(&d) {
+    merged_path(None, std::env::var_os("PATH").as_deref(), &extra_path_dirs())
+}
+
+/// O PATH dos comandos: o do shell de login da pessoa na frente (a ordem dela: Homebrew, nvm e
+/// pyenv antes das pastas do sistema, como no terminal), depois o herdado e as pastas extras que
+/// faltarem. Sem o do shell, as pastas do Homebrew vêm antes das do sistema (senão o
+/// /usr/bin/python3 e o bash 3.2 do macOS ganham). Sem repetir pastas.
+pub fn merged_path(login: Option<&std::ffi::OsStr>, inherited: Option<&std::ffi::OsStr>, extra: &[PathBuf]) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut add = |d: PathBuf| {
+        if !d.as_os_str().is_empty() && !dirs.contains(&d) {
             dirs.push(d);
         }
+    };
+    match login {
+        Some(p) => std::env::split_paths(p).for_each(&mut add),
+        None => ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"].into_iter().map(PathBuf::from).for_each(&mut add),
     }
+    if let Some(p) = inherited {
+        std::env::split_paths(p).for_each(&mut add);
+    }
+    extra.iter().cloned().for_each(&mut add);
     std::env::join_paths(dirs).unwrap_or_default()
+}
+
+/// Marca que separa o que o shell de login imprime de propósito do que os arquivos dele imprimem.
+const SHELL_MARK: &str = "\u{1f}SLIM-DESKTOP\u{1f}";
+
+/// Uma variável de ambiente: nome e valor.
+pub type EnvVar = (std::ffi::OsString, std::ffi::OsString);
+
+/// O ambiente inteiro do shell de login da pessoa (`$SHELL -ilc`), como o terminal teria: as
+/// chaves dos provedores, os `SLIM_*`, as variáveis que o MCP interpola e as que os comandos do
+/// agente usam (JAVA_HOME, GOPATH…). `None` se o shell falhar, não responder em `max` ou devolver
+/// algo sem um PATH válido. A saída tem segredos: nada dela vai para log.
+#[cfg(unix)]
+pub fn login_shell_env(max: std::time::Duration) -> Option<Vec<EnvVar>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let shell = std::env::var_os("SHELL").filter(|s| Path::new(s).is_absolute()).unwrap_or_else(|| "/bin/zsh".into());
+    // `env -0`: cada variável termina em NUL, então valores com quebra de linha chegam inteiros.
+    let script = format!("printf '{SHELL_MARK}'; /usr/bin/env -0; printf '{SHELL_MARK}'");
+    let mut child = Command::new(shell).arg("-ilc").arg(script).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    // Lida enquanto o shell roda: um ambiente grande não cabe no buffer do pipe, e o shell travaria
+    // esperando alguém ler. A thread só lê o pipe (não lê nem muda o ambiente do processo).
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("slim-desktop-login-env".into()).spawn(move || {
+        let mut out = Vec::new();
+        let _ = tx.send(stdout.read_to_end(&mut out).map(|_| out));
+    });
+    let until = std::time::Instant::now() + max;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) if spawned.is_ok() => break,
+            Ok(None) if spawned.is_ok() && std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    // A saída inteira chega quando o pipe fecha; um processo que o shell deixou rodando pode
+    // segurá-lo, e aí a leitura fica para trás em vez de travar a abertura do app.
+    let wait = until.saturating_duration_since(std::time::Instant::now()).max(std::time::Duration::from_millis(200));
+    let out = rx.recv_timeout(wait).ok()?.ok()?;
+    parse_login_env(&out)
+}
+
+/// O que o shell de login devolveu: o `env -0` entre as marcas (o resto é o que os arquivos do
+/// shell imprimem ao abrir). Cada variável é `NOME=valor` (o valor pode ter `=` e quebras de
+/// linha); o PATH precisa existir e ter pastas absolutas.
+#[cfg(unix)]
+fn parse_login_env(out: &[u8]) -> Option<Vec<EnvVar>> {
+    use std::os::unix::ffi::OsStringExt;
+    let mark = SHELL_MARK.as_bytes();
+    let find = |from: usize| out[from..].windows(mark.len()).position(|w| w == mark).map(|i| from + i);
+    let start = find(0)? + mark.len();
+    // A última marca: um valor que por acaso contenha a marca não corta o ambiente.
+    let end = out.windows(mark.len()).rposition(|w| w == mark)?;
+    if end < start {
+        return None;
+    }
+    let vars: Vec<EnvVar> = out[start..end]
+        .split(|b| *b == 0)
+        .filter_map(|entry| {
+            let eq = entry.iter().position(|b| *b == b'=')?;
+            let (name, value) = (&entry[..eq], &entry[eq + 1..]);
+            (!name.is_empty()).then(|| (std::ffi::OsString::from_vec(name.to_vec()), std::ffi::OsString::from_vec(value.to_vec())))
+        })
+        .collect();
+    let path = vars.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v)?;
+    let ok = !path.is_empty() && !path.as_encoded_bytes().contains(&b'\n') && std::env::split_paths(path).any(|d| d.is_absolute());
+    ok.then_some(vars)
+}
+
+/// O PATH do shell de login, se veio.
+pub fn login_path(env: &[EnvVar]) -> Option<&std::ffi::OsStr> {
+    env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.as_os_str())
+}
+
+/// Variáveis do shell que descrevem a sessão de terminal dele, não a pessoa: não passam para o
+/// app (o PATH tem tratamento próprio, ver `merged_path`).
+fn volatile_var(name: &std::ffi::OsStr) -> bool {
+    let n = name.to_string_lossy();
+    matches!(n.as_ref(), "PATH" | "PWD" | "OLDPWD" | "SHLVL" | "_" | "TERM" | "TERM_SESSION_ID" | "COLORTERM")
+        || n.starts_with("TERM_PROGRAM")
+        || n.starts_with("ITERM_")
+        || n.starts_with("TMUX")
+}
+
+/// O que o app recebe do shell de login: as variáveis que ele ainda não tem, menos as da sessão
+/// de terminal (`present`: o processo já tem esta).
+pub fn login_vars_to_set(env: Vec<EnvVar>, present: impl Fn(&std::ffi::OsStr) -> bool) -> Vec<EnvVar> {
+    env.into_iter().filter(|(k, _)| !volatile_var(k) && !present(k)).collect()
 }
 
 pub fn spawn(req: RunRequest) -> std::io::Result<RunHandle> {
@@ -392,6 +560,11 @@ mod tests {
         }
         assert_eq!(Autonomy::Edit.shown_for(AgentKind::Slim), Autonomy::Full);
         assert_eq!(Autonomy::Edit.shown_for(AgentKind::Legacy), Autonomy::Full);
+        // O modo Plan é do Slim; onde não existe, vale o mais próximo (só leitura).
+        assert_eq!(Autonomy::Plan.shown_for(AgentKind::Slim), Autonomy::Plan);
+        assert_eq!(Autonomy::Plan.shown_for(AgentKind::Legacy), Autonomy::ReadOnly);
+        assert_eq!(Autonomy::Plan.shown_for(AgentKind::Mock), Autonomy::ReadOnly);
+        assert_eq!(serde_json::from_str::<Autonomy>(&serde_json::to_string(&Autonomy::Plan).unwrap()).unwrap(), Autonomy::Plan);
     }
 
     #[test]
@@ -414,6 +587,111 @@ mod tests {
     }
 
     #[test]
+    fn the_command_path_puts_the_login_shell_first_and_homebrew_before_the_system() {
+        let p = |dirs: &[&str]| std::env::join_paths(dirs).unwrap();
+        let extra = [PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/bin"), PathBuf::from("/x/extra")];
+        // Com o shell de login: a ordem dele, depois o herdado e o que faltar, sem repetir.
+        let got = merged_path(Some(&p(&["/u/.nvm/v20/bin", "/opt/homebrew/bin", "/usr/bin"])), Some(&p(&["/usr/bin", "/bin"])), &extra);
+        assert_eq!(got, p(&["/u/.nvm/v20/bin", "/opt/homebrew/bin", "/usr/bin", "/bin", "/x/extra"]));
+        // Sem ele (o shell falhou): o Homebrew antes do PATH mínimo do Finder.
+        let got = merged_path(None, Some(&p(&["/usr/bin", "/bin", "/usr/sbin", "/sbin"])), &extra);
+        let dirs: Vec<PathBuf> = std::env::split_paths(&got).collect();
+        let at = |d: &str| dirs.iter().position(|x| x == Path::new(d)).unwrap();
+        assert!(at("/opt/homebrew/bin") < at("/usr/bin") && at("/usr/local/bin") < at("/bin"), "{dirs:?}");
+        assert_eq!(dirs.iter().filter(|d| *d == Path::new("/opt/homebrew/bin")).count(), 1);
+        assert!(merged_path(None, None, &[]).len() > 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_login_shell_environment_is_read_between_the_marks() {
+        let m = SHELL_MARK;
+        let var = |k: &str, v: &str| (std::ffi::OsString::from(k), std::ffi::OsString::from(v));
+        // O que os arquivos do shell imprimem antes da marca fica de fora; o `=` e a quebra de
+        // linha dentro do valor ficam.
+        let out = format!("Bem-vindo!\nLANG=lixo\n{m}PATH=/opt/homebrew/bin:/usr/bin\0LANG=pt_BR.UTF-8\0OPTS=a=b\0NOTA=linha 1\nlinha 2\0sem-igual\0=vazio\0{m}");
+        assert_eq!(
+            parse_login_env(out.as_bytes()),
+            Some(vec![var("PATH", "/opt/homebrew/bin:/usr/bin"), var("LANG", "pt_BR.UTF-8"), var("OPTS", "a=b"), var("NOTA", "linha 1\nlinha 2")])
+        );
+        let env = parse_login_env(format!("{m}PATH=/usr/bin\0{m}\n").as_bytes()).unwrap();
+        assert_eq!(login_path(&env), Some(std::ffi::OsStr::new("/usr/bin")));
+        // Uma marca dentro de um valor não corta o ambiente (vale a última).
+        let inside = parse_login_env(format!("{m}X=a{m}b\0PATH=/bin\0{m}").as_bytes()).unwrap();
+        assert_eq!(inside, vec![var("X", &format!("a{m}b")), var("PATH", "/bin")]);
+        // Valores que não são UTF-8 chegam como estão.
+        let mut raw = format!("{m}PATH=/bin\0BIN=").into_bytes();
+        raw.extend_from_slice(&[0xff, 0xfe, 0]);
+        raw.extend_from_slice(m.as_bytes());
+        assert_eq!(parse_login_env(&raw).unwrap()[1].1.as_encoded_bytes(), [0xff, 0xfe]);
+        for bad in [String::new(), format!("{m}PATH=/usr/bin"), format!("{m}X=1\0{m}"), format!("{m}PATH=relativo\0{m}"), format!("{m}PATH=/a\n/b\0{m}"), format!("{m}PATH=\0{m}")] {
+            assert_eq!(parse_login_env(bad.as_bytes()), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_app_takes_from_the_login_shell_only_what_it_lacks_and_not_the_terminal_session() {
+        let var = |k: &str, v: &str| (std::ffi::OsString::from(k), std::ffi::OsString::from(v));
+        let env = vec![
+            var("PATH", "/x"),
+            var("ANTHROPIC_API_KEY", "segredo"),
+            var("SLIM_CONFIG_FILE", "/u/slim.toml"),
+            var("JAVA_HOME", "/jdk"),
+            var("HOME", "/outra"),
+            var("PWD", "/tmp"),
+            var("OLDPWD", "/"),
+            var("SHLVL", "2"),
+            var("_", "/usr/bin/env"),
+            var("TERM", "xterm"),
+            var("TERM_PROGRAM", "iTerm.app"),
+            var("TERM_PROGRAM_VERSION", "3"),
+            var("TERM_SESSION_ID", "w0"),
+            var("ITERM_PROFILE", "Default"),
+            var("COLORTERM", "truecolor"),
+            var("TMUX", "/tmp/tmux"),
+            var("TMUX_PANE", "%1"),
+        ];
+        let got = login_vars_to_set(env, |k| k == "HOME");
+        let names: Vec<_> = got.iter().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["ANTHROPIC_API_KEY", "SLIM_CONFIG_FILE", "JAVA_HOME"], "o que o app já tem fica; a sessão do terminal não vem");
+        assert_eq!(got[0].1, "segredo");
+    }
+
+    /// O shell de verdade da máquina (sem rede): o ambiente volta com o PATH e com o que o teste
+    /// pôs no ambiente do processo filho.
+    #[cfg(unix)]
+    #[test]
+    fn the_real_login_shell_answers_with_its_environment() {
+        if std::env::var_os("SLIM_DESKTOP_LOGIN_ENV_CHILD").is_some() {
+            let env = login_shell_env(std::time::Duration::from_secs(10)).expect("o shell respondeu");
+            assert!(login_path(&env).is_some_and(|p| !p.is_empty()));
+            assert!(env.iter().any(|(k, v)| k == "SLIM_DESKTOP_LOGIN_ENV_CHILD" && v == "a=b\nc"), "o valor com = e quebra de linha chega inteiro");
+            return;
+        }
+        // Em processo próprio, com /bin/sh (sem os arquivos de quem roda o teste).
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["agent::tests::the_real_login_shell_answers_with_its_environment", "--exact", "--nocapture"])
+            .env("SLIM_DESKTOP_LOGIN_ENV_CHILD", "a=b\nc")
+            .env("SHELL", "/bin/sh")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn the_newest_nvm_node_wins() {
+        let dir = std::env::temp_dir().join(format!("slim-desktop-nvm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for v in ["v9.11.2", "v20.11.1", "v18.19.0", "lixo"] {
+            std::fs::create_dir_all(dir.join(v).join("bin")).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("v22.1.0")).unwrap(); // sem bin: não conta
+        assert_eq!(newest_nvm_node(&dir), Some(dir.join("v20.11.1").join("bin")));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(newest_nvm_node(&dir), None);
+    }
+
+    #[test]
     fn clip_respects_char_boundaries() {
         let s = "ááááá";
         assert!(clip(s, 3).starts_with('á'));
@@ -421,7 +699,7 @@ mod tests {
     }
 
     fn req(cwd: PathBuf, prompt: &str) -> RunRequest {
-        RunRequest { kind: AgentKind::Mock, cwd, prompt: prompt.into(), resume: None, model: String::new(), effort: String::new(), autonomy: Autonomy::Edit, swarm: None }
+        RunRequest { kind: AgentKind::Mock, cwd, prompt: prompt.into(), resume: None, model: String::new(), effort: String::new(), autonomy: Autonomy::Edit, swarm: None, provider: String::new() }
     }
 
     #[test]

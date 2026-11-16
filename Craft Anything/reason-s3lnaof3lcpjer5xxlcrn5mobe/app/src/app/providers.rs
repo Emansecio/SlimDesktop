@@ -191,7 +191,7 @@ fn provider_header(ui: &mut Ui, p: &Palette, m: &Meta, logos: &HashMap<&'static 
     let x = r.left() + MENU_PAD + NEST;
     let name = paint_elided(ui.painter(), egui::pos2(x, r.center().y), m.name, theme::medium(theme::FS_UI), p.ink, r.width() - 150.0);
     if active {
-        paint_tag(ui.painter(), egui::pos2(name.right() + 8.0, r.center().y), "em uso", p.success, p.success.gamma_multiply(0.14));
+        paint_tag(ui.painter(), egui::pos2(name.right() + 8.0, r.center().y), "em uso", p.text2, p.border);
     }
     let c = egui::pos2(r.right() - MENU_PAD - 4.0, r.center().y);
     if loading {
@@ -326,7 +326,7 @@ fn provider_row(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
                 ui.label(RichText::new(m.name).font(theme::medium(theme::FS_UI)));
                 let t = anim(ui, id.with("em-uso"), active);
                 if t > 0.0 {
-                    pill(ui, "Em uso", p.success, t);
+                    pill(ui, "Em uso", p.text2, t);
                 }
             });
             ui.horizontal(|ui| {
@@ -366,7 +366,7 @@ fn provider_row(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
                     // Desconectar é raro e apaga o login: fica no "⋯", e ainda pede confirmação.
                     let dots = icon_button(ui, "⋯", "Mais opções", &p);
                     egui::Popup::menu(&dots).show(|ui| {
-                        ui.set_width(200.0);
+                        ui.set_width(ACTION_MENU_W);
                         if menu_danger(ui, &p, "plug", "Desconectar").on_hover_text("Pede confirmação antes de apagar o login").clicked() {
                             cx.acts.push(Act::AskDisconnect(pr));
                         }
@@ -396,14 +396,9 @@ fn provider_row(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
                     browser_panel(ui, cx, m, f);
                 }
                 if form {
-                    key_panel(ui, cx, m, flow.is_some());
-                }
-                if let Some(text) = error {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new(ic("ⓘ").to_string()).size(theme::FS_UI).color(p.danger));
-                        ui.add(egui::Label::new(RichText::new(text).size(theme::FS_SMALL).color(p.danger)).wrap());
-                    });
+                    key_panel(ui, cx, m, flow.is_some(), error);
+                } else if let Some(text) = error {
+                    inset(ui, &p, |ui| error_line(ui, &p, text));
                 }
                 if models {
                     models_panel(ui, cx, m);
@@ -425,7 +420,7 @@ fn browser_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta, flow: &accounts::Flow) {
         ui.label(RichText::new(title).font(theme::medium(theme::FS_UI)));
         ui.add(egui::Label::new(RichText::new(detail).size(theme::FS_SMALL).color(p.text3)).wrap());
         if !flow.note.is_empty() {
-            ui.add(egui::Label::new(RichText::new(&flow.note).size(theme::FS_SMALL).color(p.text3).italics()).wrap());
+            ui.add(egui::Label::new(RichText::new(&flow.note).size(theme::FS_SMALL).color(p.text3)).wrap());
         }
         if let Stage::Browser { url, code } = &flow.stage {
             if let Some(code) = code {
@@ -450,7 +445,17 @@ fn browser_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta, flow: &accounts::Flow) {
     });
 }
 
-fn key_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta, saving: bool) {
+/// Erro dentro da caixa do provedor: só o ícone em vermelho; o texto fica legível, em cinza.
+fn error_line(ui: &mut Ui, p: &Palette, text: &str) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
+        paint_icon(ui.painter(), r.center(), "alert", 13.0, p.danger);
+        ui.add(egui::Label::new(RichText::new(text).size(theme::FS_SMALL).color(p.text2)).wrap().selectable(true));
+    });
+}
+
+fn key_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta, saving: bool, error: Option<&str>) {
     let p = cx.p;
     inset(ui, &p, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -495,6 +500,9 @@ fn key_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta, saving: bool) {
                 cx.acts.push(Act::Cancel);
             }
         });
+        if let Some(text) = error {
+            error_line(ui, &p, text);
+        }
         ui.label(RichText::new("Fica guardada só neste computador, no arquivo de login do Slim.").size(theme::FS_SMALL).color(p.text3));
     });
 }
@@ -549,7 +557,7 @@ fn models_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
                 let mut x = name.right() + 10.0;
                 if default == Some(model.id.as_str()) {
                     // Mesma etiqueta do "Padrão" dos agentes (verde), desenhada direto na linha.
-                    let tag = paint_tag(ui.painter(), egui::pos2(x, r.center().y), "Padrão", p.success, p.success.gamma_multiply(0.14));
+                    let tag = paint_tag(ui.painter(), egui::pos2(x, r.center().y), "Padrão", p.text2, p.border);
                     x = tag.right() + 10.0;
                 }
                 if model.id != model.name && right.left() - x > 40.0 {
@@ -756,9 +764,7 @@ impl App {
             cx.acts.push(Act::Recheck);
         }
         if let Some(text) = &cx.acc.trouble {
-            card(ui, &p, |ui| {
-                ui.add(egui::Label::new(RichText::new(text).size(theme::FS_SMALL).color(p.danger)).wrap());
-            });
+            card(ui, &p, |ui| error_line(ui, &p, text));
             ui.add_space(12.0);
         } else if cx.acc.active.is_none() && cx.acc.flow.is_none() {
             card(ui, &p, |ui| {

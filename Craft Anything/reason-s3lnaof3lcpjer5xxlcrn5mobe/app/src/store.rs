@@ -31,8 +31,6 @@ pub struct Project {
     #[serde(default)]
     pub collapsed: bool,
     #[serde(default)]
-    pub color: usize,
-    #[serde(default)]
     pub created_ms: u64,
 }
 
@@ -110,6 +108,11 @@ pub struct Session {
     /// Onde o agente roda quando não é a pasta do projeto: a cópia dele ou a de outro agente.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    /// As mensagens na fila desta conversa (a primeira pode ser a que esperava o agente anterior
+    /// sair), para não se perderem se o app fechar ou cair: voltam pausadas ao reabrir, como a
+    /// fila do Slim no terminal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<String>,
 }
 
 fn is_worker(r: &crate::swarm::roster::Role) -> bool {
@@ -223,8 +226,6 @@ pub struct Store {
     pub selected_session: Option<u64>,
 }
 
-pub const PROJECT_COLORS: usize = 8;
-
 impl Store {
     pub fn new_id(&mut self) -> u64 {
         self.next_id = self.next_id.max(1) + 1;
@@ -265,7 +266,6 @@ impl Store {
     pub fn add_project(&mut self, name: &str, path: PathBuf, agent: AgentKind, autonomy: Autonomy) -> u64 {
         let id = self.new_id();
         let name = if name.trim().is_empty() { folder_name(&path) } else { name.trim().to_string() };
-        let color = self.projects.len() % PROJECT_COLORS;
         self.projects.push(Project {
             id,
             name,
@@ -276,7 +276,6 @@ impl Store {
             effort: String::new(),
             autonomy,
             collapsed: false,
-            color,
             created_ms: now_ms(),
         });
         id
@@ -303,6 +302,7 @@ impl Store {
             autonomy_override: None,
             work: None,
             cwd: None,
+            queued: Vec::new(),
         });
         if let Some(p) = self.project_mut(project_id) {
             p.collapsed = false;

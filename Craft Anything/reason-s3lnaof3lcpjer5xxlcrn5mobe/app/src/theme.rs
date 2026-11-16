@@ -1,5 +1,6 @@
-//! Paleta "papel" clara e escura, com os valores lidos do CSS da interface original
-//! (tokens --theme-*; ver MECHANICS.md).
+//! Paleta grafite clara e escura. A cor fica para o mínimo (o vermelho de um erro, o verde de
+//! um diff); as camadas da interface se separam por profundidade (fundo, superfície, peça
+//! elevada) e a importância do texto por tons de cinza.
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
 use std::sync::Arc;
@@ -58,66 +59,58 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
 
 pub const LIGHT: Palette = Palette {
     dark: false,
-    page: Color32::from_rgb(0xfc, 0xfc, 0xfc),
-    sidebar: Color32::from_rgb(0xf5, 0xf5, 0xf5),
-    ink: Color32::from_rgb(0x1c, 0x1c, 0x1c),
-    text2: rgba(0x1c, 0x1c, 0x1c, 0xaf),
-    text3: rgba(0x1c, 0x1c, 0x1c, 0x9a),
-    border: rgba(0x1c, 0x1c, 0x1c, 0x1f),
-    border_strong: rgba(0x1c, 0x1c, 0x1c, 0x3d),
-    highlight: Color32::from_rgb(0xef, 0xef, 0xef),
-    hover: rgba(0x1c, 0x1c, 0x1c, 0x0d),
+    page: Color32::from_rgb(0xfa, 0xfa, 0xfb),
+    sidebar: Color32::from_rgb(0xf3, 0xf3, 0xf6),
+    ink: Color32::from_rgb(0x0e, 0x0e, 0x10),
+    text2: rgba(0x0e, 0x0e, 0x10, 0xad),
+    text3: rgba(0x0e, 0x0e, 0x10, 0x94),
+    border: rgba(0x0e, 0x0e, 0x10, 0x17),
+    border_strong: rgba(0x0e, 0x0e, 0x10, 0x33),
+    highlight: Color32::from_rgb(0xec, 0xec, 0xf0),
+    hover: rgba(0x0e, 0x0e, 0x10, 0x0b),
     raised: Color32::WHITE,
     menu: Color32::WHITE,
-    surface: Color32::from_rgb(0xf7, 0xf7, 0xf5),
-    accent: Color32::from_rgb(0x0b, 0x6d, 0xd3),
-    danger: Color32::from_rgb(0xd1, 0x3b, 0x3b),
-    warning: Color32::from_rgb(0xb4, 0x5f, 0x06),
-    success: Color32::from_rgb(0x1f, 0x8a, 0x4c),
-    code_bg: Color32::from_rgb(0xf3, 0xf3, 0xf1),
+    surface: Color32::from_rgb(0xf5, 0xf5, 0xf7),
+    accent: Color32::from_rgb(0x3e, 0x3e, 0x45),
+    danger: Color32::from_rgb(0xb0, 0x4a, 0x43),
+    warning: Color32::from_rgb(0x8f, 0x6b, 0x24),
+    success: Color32::from_rgb(0x2e, 0x76, 0x50),
+    code_bg: Color32::from_rgb(0xf1, 0xf1, 0xf4),
 };
 
-/// Escuro conferido com as fotos do original em reference/ (página e sidebar #141414,
-/// linha escolhida #202020, campo de mensagem #2f2f2f, menu #232323).
+/// Escuro em grafite: a barra lateral é a camada mais funda, a página um degrau acima e as peças
+/// (campo de mensagem, menus, escolhidos) sobem a partir dela. Destaque sem matiz: um cinza claro.
 pub const DARK: Palette = Palette {
     dark: true,
-    page: Color32::from_rgb(0x14, 0x14, 0x14),
-    sidebar: Color32::from_rgb(0x14, 0x14, 0x14),
-    ink: Color32::from_rgb(0xf5, 0xf5, 0xf5),
-    text2: rgba(0xf5, 0xf5, 0xf5, 0xa8),
-    text3: rgba(0xf5, 0xf5, 0xf5, 0x8a),
-    border: rgba(0xf5, 0xf5, 0xf5, 0x1a),
-    border_strong: rgba(0xf5, 0xf5, 0xf5, 0x38),
-    highlight: Color32::from_rgb(0x20, 0x20, 0x20),
-    hover: rgba(0xf5, 0xf5, 0xf5, 0x0a),
-    raised: Color32::from_rgb(0x2f, 0x2f, 0x2f),
-    menu: Color32::from_rgb(0x23, 0x23, 0x23),
-    surface: Color32::from_rgb(0x1b, 0x1b, 0x1b),
-    accent: Color32::from_rgb(0x4d, 0x9b, 0xff),
-    danger: Color32::from_rgb(0xff, 0x6b, 0x6b),
-    warning: Color32::from_rgb(0xf2, 0xb3, 0x4b),
-    success: Color32::from_rgb(0x4c, 0xc3, 0x7a),
-    code_bg: Color32::from_rgb(0x19, 0x19, 0x19),
+    page: Color32::from_rgb(0x14, 0x14, 0x16),
+    sidebar: Color32::from_rgb(0x10, 0x10, 0x12),
+    ink: Color32::from_rgb(0xf2, 0xf2, 0xf5),
+    text2: rgba(0xf2, 0xf2, 0xf5, 0xa8),
+    text3: rgba(0xf2, 0xf2, 0xf5, 0x8a),
+    border: rgba(0xf2, 0xf2, 0xf5, 0x16),
+    border_strong: rgba(0xf2, 0xf2, 0xf5, 0x30),
+    highlight: Color32::from_rgb(0x1c, 0x1c, 0x20),
+    hover: rgba(0xf2, 0xf2, 0xf5, 0x0a),
+    raised: Color32::from_rgb(0x27, 0x27, 0x2c),
+    menu: Color32::from_rgb(0x1f, 0x1f, 0x23),
+    surface: Color32::from_rgb(0x19, 0x19, 0x1c),
+    accent: Color32::from_rgb(0xc9, 0xc9, 0xd2),
+    danger: Color32::from_rgb(0xcf, 0x7a, 0x72),
+    warning: Color32::from_rgb(0xc4, 0xa4, 0x69),
+    success: Color32::from_rgb(0x7d, 0xb8, 0x94),
+    code_bg: Color32::from_rgb(0x17, 0x17, 0x1a),
 };
-
-/// Cores dos marcadores de projeto na sidebar.
-pub const PROJECT_COLORS: [Color32; 8] = [
-    Color32::from_rgb(0x0b, 0x6d, 0xd3),
-    Color32::from_rgb(0xce, 0x5e, 0x25),
-    Color32::from_rgb(0x1f, 0x8a, 0x4c),
-    Color32::from_rgb(0x8a, 0x4f, 0xd1),
-    Color32::from_rgb(0xd1, 0x3b, 0x7a),
-    Color32::from_rgb(0x4c, 0x6d, 0x96),
-    Color32::from_rgb(0xb5, 0x8a, 0x10),
-    Color32::from_rgb(0x2a, 0x9d, 0xa8),
-];
 
 pub const SIDEBAR_WIDTH: f32 = 296.0;
 /// No macOS o conteúdo ocupa a janela inteira e a barra de título fica transparente por cima:
 /// a faixa do alto (em pixels da tela) e a largura dos botões de fechar, minimizar e ampliar.
 pub const TITLEBAR_PX: f32 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
 pub const TRAFFIC_LIGHTS_PX: f32 = if cfg!(target_os = "macos") { 78.0 } else { 0.0 };
-pub const CHAT_WIDTH: f32 = 420.0;
+/// Painel da direita (arquivos, mudanças, terminal, swarm): largura padrão e mínima. A conversa,
+/// no centro, nunca fica mais estreita que `CHAT_MIN`.
+pub const PANEL_WIDTH: f32 = 520.0;
+pub const PANEL_MIN: f32 = 320.0;
+pub const CHAT_MIN: f32 = 420.0;
 pub const TRANSCRIPT_MAX: f32 = 760.0;
 /// Escala de raios (só estes quatro): S para peças miúdas (teclas, ícones, etiquetas), M para
 /// linhas, botões e campos, L para cartões, menus e avisos, XL para o campo de mensagem e as
@@ -157,6 +150,31 @@ pub fn shadow_float(p: &Palette) -> egui::epaint::Shadow {
 
 pub fn shadow_modal(p: &Palette) -> egui::epaint::Shadow {
     egui::epaint::Shadow { offset: [0, 18], blur: 48, spread: 0, color: Color32::from_black_alpha(if p.dark { 0x66 } else { 0x26 }) }
+}
+
+/// Fundo de uma peça elevada: um degrau acima de onde ela está (no claro, branco).
+pub fn raised_fill(p: &Palette) -> Color32 {
+    if p.dark { p.raised.lerp_to_gamma(p.ink, 0.05) } else { Color32::WHITE }
+}
+
+/// Peça elevada (o escolhido de um seletor, a aba e a sessão ativas): sombra curta embaixo, fundo
+/// um degrau acima e, no escuro, um fio de luz no topo, como luz vindo de cima. As camadas se
+/// separam assim, por profundidade, e não por cor.
+pub fn raised(r: egui::Rect, radius: u8, p: &Palette) -> Vec<egui::Shape> {
+    let cr = CornerRadius::same(radius);
+    let shadow = egui::epaint::Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha(if p.dark { 0x70 } else { 0x1c }) };
+    let mut shapes = vec![shadow.as_shape(r, cr).into(), egui::epaint::RectShape::new(r, cr, raised_fill(p), Stroke::new(1.0, p.border), egui::StrokeKind::Inside).into()];
+    if p.dark {
+        let (y, inset) = (r.top() + 1.0, f32::from(radius));
+        shapes.push(egui::Shape::line_segment([egui::pos2(r.left() + inset, y), egui::pos2(r.right() - inset, y)], Stroke::new(1.0, Color32::from_white_alpha(0x12))));
+    }
+    shapes
+}
+
+/// Trilha funda (o fundo dos seletores): um degrau abaixo do que está em volta, com borda.
+pub fn well(r: egui::Rect, radius: u8, p: &Palette) -> egui::Shape {
+    let fill = if p.dark { p.page.lerp_to_gamma(Color32::BLACK, 0.3) } else { p.highlight };
+    egui::epaint::RectShape::new(r, CornerRadius::same(radius), fill, Stroke::new(1.0, p.border), egui::StrokeKind::Inside).into()
 }
 
 pub fn apply(ctx: &egui::Context, p: &Palette) {

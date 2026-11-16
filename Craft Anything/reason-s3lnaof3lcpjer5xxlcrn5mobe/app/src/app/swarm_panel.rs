@@ -20,7 +20,8 @@ pub enum SwarmTab {
     Data,
 }
 
-const TABS: [SwarmTab; 5] = [SwarmTab::Board, SwarmTab::Agents, SwarmTab::Graph, SwarmTab::Summary, SwarmTab::Data];
+/// As abas do painel; os dados brutos abrem pelo ⚙ (`SwarmTab::Data`).
+const TABS: [SwarmTab; 4] = [SwarmTab::Board, SwarmTab::Agents, SwarmTab::Graph, SwarmTab::Summary];
 /// Velocidades do replay.
 const SPEEDS: [(f32, &str); 4] = [(0.5, "0,5×"), (1.0, "1×"), (2.0, "2×"), (4.0, "4×")];
 /// Um post maior que isto aparece cortado no Quadro (inteiro na aba Dados).
@@ -302,11 +303,13 @@ pub(super) fn state_label(s: State) -> &'static str {
     }
 }
 
+/// Cor do estado: quem trabalha fica aceso (tinta), quem espera apagado; cor de verdade só para
+/// o que pede ação (precisa de você, travado), e já dessaturada pela paleta.
 fn state_color(s: State, p: &Palette) -> Color32 {
     match s {
         State::NeedsYou | State::Paused => p.warning,
         State::Stuck => p.danger,
-        State::Working => p.success,
+        State::Working => p.ink,
         State::Waiting | State::Removed => p.text3,
     }
 }
@@ -330,14 +333,11 @@ pub(super) fn paint_state_dot(painter: &egui::Painter, c: egui::Pos2, r: f32, s:
     }
 }
 
-fn agent_ink(name: &str, p: &Palette) -> Color32 {
-    project_ink(view::color_index(name, theme::PROJECT_COLORS.len()), p)
-}
-
-/// Placa do agente: a inicial sobre a cor tirada do nome e, com `state`, a bolinha no canto.
+/// Placa do agente: a inicial numa placa neutra, um degrau acima do fundo, e, com `state`, a
+/// bolinha no canto. Os agentes se distinguem pelo nome, não por cor.
 fn paint_plate(painter: &egui::Painter, r: egui::Rect, name: &str, p: &Palette, state: Option<State>, bg: Color32) {
-    let ink = if name == crate::swarm::roster::APP { p.text3 } else { agent_ink(name, p) };
-    painter.rect_filled(r, CornerRadius::same((r.height() * 0.3) as u8), ink.gamma_multiply(if p.dark { 0.26 } else { 0.16 }));
+    let ink = if name == crate::swarm::roster::APP { p.text3 } else { p.text2 };
+    painter.rect(r, CornerRadius::same((r.height() * 0.3) as u8), theme::raised_fill(p), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
     let initial = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
     painter.text(r.center(), egui::Align2::CENTER_CENTER, initial, theme::medium(r.height() * 0.5), ink);
     if let Some(s) = state {
@@ -881,23 +881,24 @@ impl App {
                 let (word, color) = if e.meta.stopped {
                     ("Parado", p.text3)
                 } else if !live && e.is_done() {
-                    ("Concluído", p.success)
+                    ("Concluído", p.text2)
                 } else if live {
-                    ("Ao vivo", p.success)
+                    ("Ao vivo", p.ink)
                 } else {
                     ("Em espera", p.text3)
                 };
+                // O ponto pulsa até ~8 px do centro: o texto começa depois disso, sem encostar.
                 let g = ui.painter().layout_no_wrap(word.to_string(), FontId::proportional(theme::FS_SMALL), Color32::PLACEHOLDER);
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 14.0, 22.0), Sense::hover());
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 20.0, 22.0), Sense::hover());
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, word));
+                let dot = egui::pos2(r.left() + 6.0, r.center().y);
                 if live {
-                    let dot = egui::pos2(r.left() + 4.0, r.center().y);
-                    ui.painter().circle_filled(dot, 3.5, color);
-                    paint_pulse(ui, ui.painter(), dot, 3.5, color);
+                    ui.painter().circle_filled(dot, 3.0, color);
+                    paint_pulse(ui, ui.painter(), dot, 3.0, color);
                 } else {
-                    ui.painter().circle_stroke(egui::pos2(r.left() + 4.0, r.center().y), 3.0, Stroke::new(1.3, color));
+                    ui.painter().circle_stroke(dot, 3.0, Stroke::new(1.3, color));
                 }
-                ui.painter().galley(egui::pos2(r.left() + 13.0, r.center().y - g.size().y / 2.0), g, if live { p.text2 } else { p.text3 });
+                ui.painter().galley(egui::pos2(r.left() + 18.0, r.center().y - g.size().y / 2.0), g, if live { p.text2 } else { p.text3 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_button(ui, "✕", "Fechar o painel do swarm", &p).clicked() {
                         self.swarm_ui.open = false;
@@ -907,14 +908,24 @@ impl App {
             });
             ui.add_space(8.0);
             self.swarm_queue(ui, e, &pending, acts);
-            let labels = [format!("Quadro {posts}"), format!("Agentes {}", e.roster.active().count()), "Grafo".to_string(), "Resumo".to_string(), "Dados".to_string()];
-            // Alguém espera você: a aba Agentes leva o alerta.
-            let items: Vec<(&str, Option<(&str, Color32)>)> = labels.iter().enumerate().map(|(i, l)| (l.as_str(), (i == 1 && !pending.is_empty()).then_some(("alert", p.warning)))).collect();
-            let now = TABS.iter().position(|t| *t == tab).unwrap_or(0);
-            let w = ui.available_width().min(560.0);
-            if let Some(k) = segmented(ui, &p, Id::unique("swarm-tabs"), w, &items, now) {
-                self.swarm_ui.tab = TABS[k];
+            if tab == SwarmTab::Data {
+                // Os dados brutos (aberto pelo ⚙) não são uma aba: ficam com um ← de volta.
+                ui.horizontal(|ui| {
+                    if icon_button(ui, "←", "Voltar ao quadro", &p).clicked() {
+                        self.swarm_ui.tab = SwarmTab::Board;
+                    }
+                    ui.label(RichText::new("Dados brutos").font(theme::medium(theme::FS_UI)).color(p.ink));
+                });
+            } else {
+                let labels = [format!("Quadro\t{posts}"), format!("Agentes\t{}", e.roster.active().count()), "Grafo".to_string(), "Resumo".to_string()];
+                // Alguém espera você: a aba Agentes leva o alerta.
+                let items: Vec<(&str, Option<(&str, Color32)>)> = labels.iter().enumerate().map(|(i, l)| (l.as_str(), (i == 1 && !pending.is_empty()).then_some(("alert", p.text2)))).collect();
+                let now = TABS.iter().position(|t| *t == tab).unwrap_or(0);
+                if let Some(k) = segmented(ui, &p, Id::unique("swarm-tabs"), ui.available_width(), &items, now) {
+                    self.swarm_ui.tab = TABS[k];
+                }
             }
+            let now = TABS.iter().position(|t| *t == tab).unwrap_or(TABS.len());
             ui.add_space(10.0);
             tab_enter(ui, Id::unique("swarm-tabs"), now, |ui| match tab {
                 SwarmTab::Board => self.swarm_board(ui, e, &states, live, acts),
@@ -950,7 +961,7 @@ impl App {
             search_box(ui, &p, &mut self.swarm_ui.query, "Buscar nos posts", ui.available_width() - reserve);
             let b = b.show(ui, &p).on_hover_text("Mostrar só os posts de ou para um agente");
             egui::Popup::menu(&b).show(|ui| {
-                ui.set_width(230.0);
+                ui.set_width(ACTION_MENU_W);
                 if (MenuRow { title: "Todos os posts", selected: self.swarm_ui.agent.is_none() && self.swarm_ui.channel.is_none(), ..MenuRow::default() }).show(ui, &p).clicked() {
                     self.swarm_ui.agent = None;
                     self.swarm_ui.pair = None;
@@ -1140,7 +1151,7 @@ impl App {
                         painter.rect_filled(plate, CornerRadius::same(7), p.hover);
                         paint_icon(painter, plate.center(), "ⓘ", 13.0, p.text3);
                     } else {
-                        paint_plate(painter, plate, &x.from, &p, states.get(&x.from).copied().filter(|s| *s == State::Removed), p.page);
+                        paint_plate(painter, plate, &x.from, &p, states.get(&x.from).copied().filter(|s| *s == State::Removed), p.sidebar);
                     }
                     let name = painter.layout_no_wrap(who, theme::medium(theme::FS_UI), Color32::PLACEHOLDER);
                     let nx = origin.x + GUTTER_L;
@@ -1213,7 +1224,7 @@ impl App {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 resp.context_menu(|ui| {
-                    ui.set_width(250.0);
+                    ui.set_width(ACTION_MENU_W);
                     if menu_item(ui, &p, "⧉", "Copiar o texto", "").clicked() {
                         ui.ctx().copy_text(x.text.clone());
                         copied = Some("Texto copiado.");
@@ -1228,7 +1239,7 @@ impl App {
                 });
             }
         });
-        scroll_fades(ui, &out, p.page);
+        scroll_fades(ui, &out, p.sidebar);
         if let Some(n) = fold_toggle
             && !self.swarm_ui.notes_open.remove(&n)
         {
@@ -1293,7 +1304,7 @@ impl App {
             }
             ui.add_space(8.0);
         });
-        scroll_fades(ui, &out, p.page);
+        scroll_fades(ui, &out, p.sidebar);
     }
 
     fn swarm_agent_row(&mut self, ui: &mut Ui, e: &Engine, m: &crate::swarm::roster::Member, state: State, models: &[String], acts: &mut Vec<Act>) {
@@ -1315,7 +1326,8 @@ impl App {
         let warn = state == State::NeedsYou || land.is_some();
         let out = egui::Frame::new()
             .fill(p.raised)
-            .stroke(Stroke::new(1.0, if warn { p.warning.gamma_multiply(0.7) } else { p.border }))
+            // Quem pede algo ganha uma borda mais firme, não uma moldura colorida.
+            .stroke(Stroke::new(1.0, if warn { p.border_strong } else { p.border }))
             .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
             .inner_margin(Margin::symmetric(10, 9))
             .show(ui, |ui| {
@@ -1336,7 +1348,7 @@ impl App {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let dots = icon_button(ui, "⋯", "Opções do agente", &p);
                                 egui::Popup::menu(&dots).show(|ui| {
-                                    ui.set_width(250.0);
+                                    ui.set_width(ACTION_MENU_W);
                                     if !gone && menu_item(ui, &p, "↗", "Abrir a conversa", "").clicked() {
                                         acts.push(Act::Open(sid));
                                     }
@@ -1399,7 +1411,7 @@ impl App {
                 if let Some((kind, text)) = &ask {
                     ui.add_space(6.0);
                     let title = if *kind == AskKind::Approval { "Pede permissão" } else { "Pergunta a você" };
-                    ui.label(RichText::new(title).size(theme::FS_SMALL).color(p.warning));
+                    ui.label(RichText::new(title).font(theme::medium(theme::FS_SMALL)).color(p.ink));
                     let body = if *kind == AskKind::Approval { RichText::new(agent::clip(text, ASK_SHOWN_MAX)).font(FontId::monospace(theme::MONO)) } else { RichText::new(agent::clip(text, ASK_SHOWN_MAX)).size(theme::FS_SMALL) };
                     ui.add(egui::Label::new(body.color(p.ink)).wrap());
                     // Só se permite daqui o que está inteiro na tela: um pedido cortado é lido na conversa.
@@ -1413,7 +1425,7 @@ impl App {
                             if whole && Btn::new("Permitir", Kind::Primary).small().show(ui, &p).clicked() {
                                 acts.push(Act::Ask(sid, true));
                             }
-                            if Btn::new("Recusar", Kind::DangerOutline).small().show(ui, &p).clicked() {
+                            if Btn::new("Recusar", Kind::Secondary).small().show(ui, &p).clicked() {
                                 acts.push(Act::Ask(sid, false));
                             }
                             if Btn::new("Abrir a conversa", if whole { Kind::Ghost } else { Kind::Primary }).small().show(ui, &p).clicked() {
@@ -1426,7 +1438,7 @@ impl App {
                 }
                 if let Some(what) = &land {
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Integrar o trabalho na sua pasta?").size(theme::FS_SMALL).color(p.warning));
+                    ui.label(RichText::new("Integrar o trabalho na sua pasta?").font(theme::medium(theme::FS_SMALL)).color(p.ink));
                     ui.add(egui::Label::new(RichText::new(what).size(theme::FS_SMALL).color(p.text2)).wrap());
                     self.swarm_land_preview(ui, sid, &m.land_head);
                     ui.add_space(4.0);
@@ -1475,8 +1487,8 @@ impl App {
         let spent = format!("{} tokens", agent::int_br(e.tokens(self)));
         let mut hide = false;
         egui::Frame::new()
-            .fill(p.success.gamma_multiply(if p.dark { 0.10 } else { 0.07 }))
-            .stroke(Stroke::new(1.0, p.success.gamma_multiply(0.45)))
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border))
             .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
@@ -1533,15 +1545,18 @@ impl App {
         let p = self.palette;
         let mut go_to: Option<String> = None;
         let out = egui::Frame::new()
-            .fill(p.warning.gamma_multiply(if p.dark { 0.10 } else { 0.07 }))
-            .stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.45)))
+            // Pedidos pendentes: superfície neutra com borda firme; a cor fica só no ícone.
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border_strong))
             .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
             .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    paint_icon(ui.painter(), ui.cursor().min + Vec2::new(7.0, 9.0), "alert", 13.0, p.warning);
-                    ui.add_space(18.0);
+                    // O ícone ocupa o seu lugar na linha: fica centrado com o texto, não no alto dela.
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (icon, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    paint_icon(ui.painter(), icon.center(), "alert", 13.0, p.text2);
                     ui.label(RichText::new(format!("Precisa de você · {}", plural(pending.len(), "pedido", "pedidos"))).font(theme::medium(theme::FS_SMALL)).color(p.ink));
                 });
                 for name in pending.iter().take(SHOWN) {
@@ -1564,7 +1579,7 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             match &ask {
                                 Some((AskKind::Approval, t)) if fits_whole(t) => {
-                                    if Btn::new("Recusar", Kind::DangerOutline).small().show(ui, &p).clicked() {
+                                    if Btn::new("Recusar", Kind::Secondary).small().show(ui, &p).clicked() {
                                         acts.push(Act::Ask(sid, false));
                                     }
                                     if Btn::new("Permitir", Kind::Primary).small().show(ui, &p).on_hover_text(agent::clip(t, ASK_SHOWN_MAX)).clicked() {
@@ -1608,7 +1623,7 @@ impl App {
     /// Menu dos limites: o teto de tokens e o máximo de agentes.
     fn swarm_limits_menu(&mut self, ui: &mut Ui, e: &Engine, acts: &mut Vec<Act>) {
         let p = self.palette;
-        let b = icon_button(ui, "⚙", "Limites do swarm", &p);
+        let b = icon_button(ui, "⚙", "Limites e dados do swarm", &p);
         let mut open = false;
         egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             open = true;
@@ -1629,6 +1644,14 @@ impl App {
                     Ok((tokens, max)) => acts.push(Act::Limits(tokens, max)),
                     Err(t) => self.toast_with(t, ToastIcon::Error, None),
                 }
+            }
+            // Ferramenta de conferência, não uma aba do dia a dia.
+            ui.add_space(6.0);
+            menu_rule(ui, &p);
+            ui.add_space(2.0);
+            if (MenuRow { lead: Some(("📄", p.text2)), title: "Dados brutos", desc: "O quadro e o registro em JSON", ..MenuRow::default() }).show(ui, &p).clicked() {
+                self.swarm_ui.tab = SwarmTab::Data;
+                ui.close();
             }
         });
         // Fechou sem salvar: a próxima abertura parte do que está valendo.
@@ -1789,7 +1812,7 @@ impl App {
             }
             let opts = icon_button(ui, "⚌", "Opções do grafo", &p);
             egui::Popup::menu(&opts).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                ui.set_width(270.0);
+                ui.set_width(ACTION_MENU_W);
                 if (MenuRow { title: "Esconder quem não participou", selected: st.hide_idle, ..MenuRow::default() }).show(ui, &p).clicked() {
                     st.hide_idle = !st.hide_idle;
                 }
@@ -1943,7 +1966,7 @@ impl App {
             painter.rect_filled(*r, CornerRadius::same(radius as u8), p.raised.lerp_to_gamma(p.highlight, h));
             // A cor do agente, a mesma da placa dele no Quadro.
             if !n.removed {
-                painter.rect_filled(*r, CornerRadius::same(radius as u8), agent_ink(&n.name, &p).gamma_multiply(if p.dark { 0.20 } else { 0.12 }));
+                painter.rect_filled(*r, CornerRadius::same(radius as u8), theme::raised_fill(&p));
             }
             let line = if speaking { Stroke::new(1.6, p.accent) } else { Stroke::new(1.0, p.border_strong) };
             if n.plain_posts > 0 && !speaking {
@@ -2005,7 +2028,7 @@ impl App {
             let r = painter.text(egui::pos2(*x, y), egui::Align2::LEFT_CENTER, text, font.clone(), p.text3);
             *x = r.right() + 14.0;
         };
-        painter.circle_filled(egui::pos2(x + 4.0, y), 3.6, p.success);
+        painter.circle_filled(egui::pos2(x + 4.0, y), 3.6, p.ink);
         x += 13.0;
         word(&painter, &mut x, "trabalhando");
         painter.circle_stroke(egui::pos2(x + 4.0, y), 3.0, Stroke::new(1.3, p.text3));
@@ -2107,11 +2130,12 @@ impl App {
                 group_label(ui, &p, "Frentes de trabalho", v.fronts.len(), None);
                 for f in &v.fronts {
                     let (ink, fill) = match f.state {
-                        FrontState::Active => (p.accent, p.accent.gamma_multiply(0.14)),
-                        FrontState::Done => (p.success, p.success.gamma_multiply(0.14)),
-                        FrontState::Blocked | FrontState::Failed => (p.danger, p.danger.gamma_multiply(0.12)),
-                        FrontState::Review => (p.warning, p.warning.gamma_multiply(0.16)),
-                        FrontState::Queued => (p.text2, p.hover),
+                        // Etiquetas neutras; o tom diz o andamento e só o bloqueio leva cor.
+                        FrontState::Active => (p.ink, p.border),
+                        FrontState::Done => (p.text3, p.border),
+                        FrontState::Blocked | FrontState::Failed => (p.danger, p.border),
+                        FrontState::Review => (p.text2, p.border),
+                        FrontState::Queued => (p.text3, p.hover),
                     };
                     let lead = |ui: &mut Ui| {
                         let label = f.state.label();
@@ -2146,7 +2170,7 @@ impl App {
                 });
             }
         });
-        scroll_fades(ui, &out, p.page);
+        scroll_fades(ui, &out, p.sidebar);
     }
 
     // ---------- Dados ----------
@@ -2244,7 +2268,7 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 3.5, p.success);
+            ui.painter().circle_filled(r.center(), 3.5, p.ink);
             if text_link(ui, &label, theme::FS_SMALL, &p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.swarm_ui.footer_open = !open;
             }
@@ -2470,7 +2494,7 @@ mod tests {
         assert_eq!(app.swarms[&id].entries[app.swarm_ui.rows.rows.iter().find(|r| r.news).unwrap().idx as usize].from, COORDINATOR, "o post depois do último visto");
         for theme in [ThemePref::Light, ThemePref::Dark] {
             app.store.settings.theme = theme;
-            for tab in TABS {
+            for tab in TABS.into_iter().chain([SwarmTab::Data]) {
                 app.swarm_ui.tab = tab;
                 app.swarm_ui.drawn = None;
                 sweep(&mut app);
@@ -2826,7 +2850,7 @@ mod tests {
         let mut t = 0.0;
         for theme in [ThemePref::Light, ThemePref::Dark] {
             app.store.settings.theme = theme;
-            for tab in TABS {
+            for tab in TABS.into_iter().chain([SwarmTab::Data]) {
                 app.swarm_ui.tab = tab;
                 t += 0.05;
                 let mut out = ctx.run_ui(input(t, vec![egui::Event::PointerMoved(egui::pos2(900.0, 300.0))]), |ui| app.frame(ui));
