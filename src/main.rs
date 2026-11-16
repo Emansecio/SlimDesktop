@@ -65,6 +65,38 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Um sinal de fim (kill, logout, o sistema desligando) não roda os `Drop` que encerram os
+    // processos das ferramentas e os jobs em segundo plano, cada um no próprio grupo: como o Slim
+    // no terminal, eles morrem antes do app.
+    slim_core::process::install_termination_cleanup();
+    // Aberto pelo Finder, o app herda o ambiente mínimo do launchd: um PATH curto (sem Homebrew,
+    // nvm, pyenv) e nada do que a pessoa define no shell. O Slim lê dele as chaves dos provedores,
+    // os `SLIM_*` e as variáveis que o MCP interpola, e os comandos do agente rodam com
+    // `bash --noprofile --norc` herdando o ambiente do processo: vale o do shell de login, como no
+    // terminal, e as pastas onde os instaladores põem programas. O servidor do quadro (aberto
+    // pelo Slim a cada agente) já herda o ambiente certo do app.
+    let login = match mode {
+        Mode::SwarmMcp { .. } => None,
+        #[cfg(unix)]
+        _ => agent::login_shell_env(std::time::Duration::from_secs(3)),
+        #[cfg(not(unix))]
+        _ => None,
+    };
+    let path = agent::merged_path(login.as_deref().and_then(agent::login_path), std::env::var_os("PATH").as_deref(), &agent::extra_path_dirs());
+    // SAFETY: antes de qualquer outra thread do app existir; a leitura do shell de login, se ainda
+    // estiver viva, só lê o pipe e não toca no ambiente. `set_var` só é perigoso com outra thread
+    // lendo ou mudando o ambiente ao mesmo tempo.
+    unsafe { std::env::set_var("PATH", path) };
+    // O que o app ainda não tem vem do shell (o que já veio, como HOME, fica). Sem log: há segredos.
+    for (name, value) in agent::login_vars_to_set(login.unwrap_or_default(), |k| std::env::var_os(k).is_some()) {
+        // SAFETY: como acima.
+        unsafe { std::env::set_var(name, value) };
+    }
+    // Sem idioma no ambiente, os programas caem no "C" e quebram acentos na saída.
+    if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
+        // SAFETY: como acima.
+        unsafe { std::env::set_var("LANG", "en_US.UTF-8") };
+    }
     if let Mode::SwarmMcp { dir, member } = &mode {
         // Fala JSON-RPC pela entrada e saída padrão até o agente fechar a conexão.
         let mut tools = swarm::tools::MemberTools::open(dir.clone(), member);
@@ -129,7 +161,7 @@ fn main() {
                     Box::new(Shell { app: App::new(st, Some(path), notice), auto: None, pointer: None, scroll: 0.0, clicks: Vec::new(), tick: 0 })
                 }
                 Mode::Screenshot { out } => {
-                    // Só para conferência: SLIM_DESKTOP_SHOT_VIEW=new|settings|panel|stall|dialog|providers[-login|-key|-loading] mostra outra tela,
+                    // Só para conferência: SLIM_DESKTOP_SHOT_VIEW=new|settings|panel|stall|dialog|error|providers[-login|-key|-loading] mostra outra tela,
                     // SLIM_DESKTOP_SHOT_THEME=light|dark fixa o tema e SLIM_DESKTOP_SHOT_POINTER="x,y" deixa o mouse
                     // parado nesse ponto (para ver o estado "mouse em cima").
                     let view = std::env::var("SLIM_DESKTOP_SHOT_VIEW").unwrap_or_default();
@@ -148,6 +180,13 @@ fn main() {
                             st.selected_session = None;
                         }
                         "panel" => st.settings.show_workspace = true,
+                        // A sessão aberta termina num erro do provedor (o cartão de erro).
+                        "error" => {
+                            if let Some(s) = st.sessions.iter_mut().find(|s| Some(s.id) == st.selected_session) {
+                                let text = "provider error: tools.2.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level\nTask remains pending verification; this run did not confirm completion.".to_string();
+                                s.messages.push(store::Msg::Status { text, is_error: true, at_ms: store::now_ms() - 4 * 3_600_000 });
+                            }
+                        }
                         _ => {}
                     }
                     let mut app = App::new(st, None, None);
@@ -256,8 +295,20 @@ fn parse_point(v: &str) -> Option<egui::Pos2> {
 }
 
 impl eframe::App for Shell {
+    /// Fundo da janela por baixo dos painéis: a cor da página. O padrão do eframe (cinza-escuro
+    /// translúcido) aparecia no fio de 1 px entre a conversa e o painel do projeto, que nenhum
+    /// painel pinta; no tema claro o divisor saía preto.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     /// Roda antes de cada `ui` e também com a janela coberta ou minimizada (aí sem `ui`).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Fechar com comandos em segundo plano rodando pede confirmação (os modos automáticos
+        // fecham sozinhos, sem perguntar).
+        if self.auto.is_none() {
+            self.app.guard_close(ctx);
+        }
         self.app.background(ctx);
         if let Some(a) = &mut self.auto
             && a.paintless()
@@ -316,6 +367,11 @@ impl eframe::App for Shell {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         agent::stop_all_blocking(self.app.runs.values().chain(self.app.closing.values().map(|(h, _)| h)));
+        // Os motores vivos das conversas (jobs em segundo plano, servidores MCP, LSP) fecham junto.
+        // Algum não fechou a tempo: os processos das ferramentas dele não ficam rodando sem o app.
+        if !slim::shutdown_engines(std::time::Instant::now() + agent::STOP_GRACE) {
+            slim_core::process::kill_live_process_groups();
+        }
         if self.auto.is_none() {
             self.app.save_now();
         }

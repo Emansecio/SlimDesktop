@@ -83,7 +83,7 @@ pub fn by_key(key: &str) -> Option<LoginProvider> {
 fn bundled(p: LoginProvider) -> Option<Catalog> {
     use slim_core::provider as sp;
     let models: Vec<Model> = match p {
-        LoginProvider::Anthropic => ANTHROPIC_BUNDLED.iter().map(|(id, name)| Model { id: (*id).into(), name: (*name).into(), context_tokens: sp::claude_context_window(id).unwrap_or(0), efforts: Vec::new() }).collect(),
+        LoginProvider::Anthropic => ANTHROPIC_BUNDLED.iter().map(|(id, name)| Model { id: (*id).into(), name: (*name).into(), context_tokens: sp::claude_context_window(id).unwrap_or(0), efforts: sp::claude_reasoning_levels(id).to_vec() }).collect(),
         LoginProvider::OpenAiCodex => sp::codex_models().iter().map(|m| Model { id: m.id.into(), name: m.name.into(), context_tokens: m.context_window, efforts: m.reasoning_levels.to_vec() }).collect(),
         LoginProvider::Xai => sp::xai_models().iter().map(|m| Model { id: m.id.into(), name: m.name.into(), context_tokens: m.context_window, efforts: m.reasoning_levels.to_vec() }).collect(),
         _ => return None,
@@ -103,7 +103,7 @@ fn parse_anthropic_models(bytes: &[u8]) -> Result<Vec<Model>, String> {
                 return None;
             }
             let name = m.get("display_name").and_then(|n| n.as_str()).unwrap_or("").trim();
-            Some(Model { id: id.into(), name: name.into(), context_tokens: slim_core::provider::claude_context_window(id).unwrap_or(0), efforts: Vec::new() })
+            Some(Model { id: id.into(), name: name.into(), context_tokens: slim_core::provider::claude_context_window(id).unwrap_or(0), efforts: slim_core::provider::claude_reasoning_levels(id).to_vec() })
         })
         .collect();
     if models.is_empty() { Err("a Anthropic devolveu a lista vazia".into()) } else { Ok(models) }
@@ -187,7 +187,8 @@ pub struct Model {
     pub id: String,
     pub name: String,
     pub context_tokens: u64,
-    /// Níveis de esforço que o modelo aceita (ids do Slim); vazio = o catálogo não diz.
+    /// Níveis de esforço que o modelo aceita (ids do Slim); vazio = o modelo não tem esse ajuste
+    /// (como no Slim: sem nível confirmado, nada é enviado).
     pub efforts: Vec<&'static str>,
 }
 
@@ -443,6 +444,9 @@ impl Accounts {
                 return;
             }
             self.restart_runtime();
+            // Os motores parados das conversas deste provedor leram o login antigo: fecham e
+            // reabrem com o novo.
+            crate::slim::retire_idle_engines(m.store_key);
         }
         self.catalogs[index(p)] = bundled(p);
         if self.loading.is_some_and(|(l, _)| l == p) {
@@ -649,6 +653,11 @@ impl Accounts {
                     self.error = None;
                     self.pulse = Some((p, Instant::now()));
                     self.notices.push((true, format!("Conectado: {}", meta(p).name)));
+                    // Os motores parados das conversas deste provedor leram o login antigo: fecham
+                    // e reabrem com o novo.
+                    if !self.offline {
+                        crate::slim::retire_idle_engines(meta(p).store_key);
+                    }
                     self.refresh_models(p);
                 }
             }
@@ -939,5 +948,16 @@ mod tests {
         assert_eq!(context_label(272_000), "272 k");
         assert_eq!(context_label(1_000_000), "1 M");
         assert_eq!(context_label(1_500_000), "1,5 M");
+    }
+
+    #[test]
+    fn bundled_claude_models_carry_their_effort_levels() {
+        let cat = bundled(LoginProvider::Anthropic).unwrap();
+        let efforts = |id: &str| cat.models.iter().find(|m| m.id == id).map(|m| m.efforts.clone()).unwrap();
+        assert_eq!(efforts("claude-opus-5-5"), ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(efforts("claude-sonnet-4-6"), ["low", "medium", "high", "max"]);
+        assert!(efforts("claude-haiku-5-5").is_empty());
+        let live = parse_anthropic_models(br#"{"data":[{"id":"claude-fable-5-2","display_name":"Claude Fable 5.2"}]}"#).unwrap();
+        assert_eq!(live[0].efforts, ["low", "medium", "high", "xhigh", "max"]);
     }
 }

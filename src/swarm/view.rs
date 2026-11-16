@@ -322,9 +322,3 @@ pub fn save_view(dir: &Path, v: &View) -> Result<(), String> {
     let tmp = dir.join(format!("view.json.tmp{}", std::process::id()));
     std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, dir.join("view.json"))).map_err(|e| e.to_string())
 }
-
-/// Cor estável tirada do nome (índice numa paleta de `len` cores).
-pub fn color_index(name: &str, len: usize) -> usize {
-    let h = name.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
-    h as usize % len.max(1)
-}

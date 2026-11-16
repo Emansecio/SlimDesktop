@@ -29,14 +29,27 @@ pub enum WsTab {
 const WS_TABS: [WsTab; 3] = [WsTab::Files, WsTab::Changes, WsTab::Terminal];
 
 enum Dialog {
-    NewProject { name: String, path: String, agent: AgentKind, autonomy: Autonomy, color: usize, error: String },
-    EditProject { id: u64, name: String, path: String, agent: AgentKind, model: String, autonomy: Autonomy, color: usize, error: String },
+    NewProject { name: String, path: String, agent: AgentKind, autonomy: Autonomy, error: String },
+    EditProject { id: u64, name: String, path: String, agent: AgentKind, model: String, autonomy: Autonomy, error: String },
     RenameSession { id: u64, title: String },
     RemoveProject { id: u64 },
     DeleteSession { id: u64 },
     /// Tirar um agente do swarm; `lose` diz o que se perde.
     RemoveAgent { swarm: String, name: String, lose: String },
     Settings,
+    /// Fechar o app com comandos em segundo plano rodando (eles param junto).
+    CloseApp { jobs: usize },
+}
+
+/// Sessão do Slim que precisa de recuperação para continuar (ver `App::recover_card`).
+struct Recover {
+    kind: crate::slim::Recovery,
+    /// A mensagem que não foi, para mandar de novo depois (um comando a pessoa repete).
+    resend: Option<String>,
+    /// "Recuperar" clicado com trabalho pendente: falta confirmar o abandono.
+    confirm: bool,
+    /// A recuperação rodando fora da tela.
+    rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
 
 /// O que foi desenhado no último quadro (o --self-test confere a interface por aqui).
@@ -161,8 +174,26 @@ pub struct App {
     show_archived: bool,
     search_open: bool,
     search_focus: bool,
-    /// Mensagem escrita enquanto o agente trabalhava; vai quando ele terminar.
-    queued: HashMap<u64, String>,
+    /// Mensagens escritas enquanto o agente trabalhava, na ordem; vão quando ele terminar, uma
+    /// por vez. Textos comuns seguidos viram um item só; um comando (`/…`, `!…`) é sempre um
+    /// item próprio (nunca se junta a outro texto). Nenhuma lista fica vazia no mapa.
+    queued: HashMap<u64, Vec<String>>,
+    /// Sessões que a pessoa parou: a fila delas espera ela mandar (como a fila pausada do terminal).
+    queue_held: HashSet<u64>,
+    /// Sessões do Slim que precisam de recuperação para continuar (ver `recover_card`).
+    recover: HashMap<u64, Recover>,
+    /// Fechar a janela com comandos em segundo plano rodando já foi confirmado.
+    close_confirmed: bool,
+    /// O que o agente faz agora ("Conectando ao provedor"), por sessão: passa, não é salvo.
+    activity: HashMap<u64, String>,
+    /// Conexão com o provedor pausada esperando "Tentar de novo", com o motivo, por sessão.
+    paused: HashMap<u64, String>,
+    /// A primeira mensagem da fila leva anexo? (sessão, texto, resposta), para não ler o disco a
+    /// cada quadro.
+    head_attached: Option<(u64, String, bool)>,
+    /// Skills do projeto para o menu "/": a pasta, quando foram lidas e a lista (nome, descrição).
+    skills_index: Option<(PathBuf, Instant, std::sync::Arc<Vec<(String, String)>>)>,
+    skills_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Vec<(String, String)>)>>,
     /// Swarms abertos (por id) e onde ficam as pastas deles.
     swarms: HashMap<String, crate::swarm::engine::Engine>,
     swarm_root: PathBuf,
@@ -206,6 +237,8 @@ pub struct App {
     dialog_exit: Option<(Dialog, f64)>,
     /// Janela de escolher pasta aberta: o resultado chega por aqui, sem travar a interface.
     folder_pick: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    /// Painel de anexar aberto: o projeto e onde chegam os arquivos escolhidos.
+    attach_pick: Option<(u64, std::sync::mpsc::Receiver<Option<Vec<PathBuf>>>)>,
     /// Menu de modelos: o que foi digitado na busca e o provedor aberto.
     model_query: String,
     pub(crate) model_open: Option<slim_tui::api::LoginProvider>,
@@ -313,6 +346,14 @@ impl App {
             search_open: false,
             search_focus: false,
             queued: HashMap::new(),
+            queue_held: HashSet::new(),
+            recover: HashMap::new(),
+            close_confirmed: false,
+            activity: HashMap::new(),
+            paused: HashMap::new(),
+            head_attached: None,
+            skills_index: None,
+            skills_rx: None,
             swarms: HashMap::new(),
             swarm_root: crate::swarm::engine::root(),
             swarm_rings: HashMap::new(),
@@ -337,6 +378,7 @@ impl App {
             dialog_since: None,
             dialog_exit: None,
             folder_pick: None,
+            attach_pick: None,
             model_query: String::new(),
             model_open: None,
             settings_shown: None,
@@ -373,7 +415,37 @@ impl App {
             a.toast(n);
         }
         a.load_swarms();
+        a.restore_queues();
         a
+    }
+
+    /// Ao abrir: as filas guardadas voltam pausadas, com um aviso na conversa (como a fila que o
+    /// Slim recupera no terminal). A pessoa confere e manda pela própria fila.
+    fn restore_queues(&mut self) {
+        let saved: Vec<(u64, Vec<String>)> = self.store.sessions.iter().filter(|s| !s.queued.is_empty()).map(|s| (s.id, s.queued.clone())).collect();
+        for (sid, items) in saved {
+            let n = items.len();
+            self.queued.insert(sid, items);
+            self.queue_held.insert(sid);
+            let what = if n == 1 { "1 mensagem".to_string() } else { format!("{n} mensagens") };
+            self.push_status(sid, format!("A fila desta conversa voltou pausada ({what}): não chegou ao agente antes de o app fechar. Confira e toque em Enviar na fila para seguir."), false);
+        }
+    }
+
+    /// Guarda com cada conversa a fila dela (a mensagem que espera o agente anterior sair vem
+    /// primeiro), para ela voltar se o app fechar ou cair. Só marca para salvar o que mudou.
+    fn sync_saved_queues(&mut self) {
+        let mut changed = false;
+        for s in self.store.sessions.iter_mut() {
+            let want = self.waiting.get(&s.id).into_iter().chain(self.queued.get(&s.id).into_iter().flatten());
+            if !s.queued.iter().eq(want.clone()) {
+                s.queued = want.cloned().collect();
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_dirty();
+        }
     }
 
     /// Aviso rápido de informação; confirmações e falhas dizem o ícone em `toast_with`.
@@ -392,6 +464,7 @@ impl App {
     /// Salva já, nesta thread (ao fechar o app). Antes espera quem grava por fora terminar,
     /// para os dois nunca escreverem o mesmo arquivo ao mesmo tempo.
     pub fn save_now(&mut self) {
+        self.sync_saved_queues();
         if let Some(saver) = self.saver.take()
             && let Some(Err(e)) = saver.finish()
         {
@@ -504,6 +577,8 @@ impl App {
         }
         self.composer.clear();
         self.attachments.clear();
+        // A pessoa voltou a mandar: a fila que esperava por ela segue depois desta mensagem.
+        self.queue_held.remove(&sid);
         self.send(sid, text);
     }
 
@@ -555,6 +630,49 @@ impl App {
         let at = choices.iter().position(|a| *a == now).unwrap_or(0);
         pr.autonomy = choices[(at + 1) % choices.len()];
         self.mark_dirty();
+        self.sync_engine_modes(pid);
+    }
+
+    /// O modo do Slim desta conversa agora: a autonomia dela (ou a do projeto); agente de swarm
+    /// fica no automático (ver `slim::engine_mode`).
+    fn session_mode(&self, sid: u64) -> slim_core::OperatingMode {
+        let s = self.store.session(sid);
+        let autonomy = s.and_then(|s| Some(s.autonomy_override.unwrap_or(self.store.project(s.project_id)?.autonomy))).unwrap_or(Autonomy::ReadOnly);
+        crate::slim::engine_mode(autonomy, s.is_some_and(|s| s.swarm.is_some()))
+    }
+
+    /// O modo do projeto mudou: os motores parados das conversas dele trocam já, como o `/mode`
+    /// do terminal (um job que acordar o agente roda no modo novo; os ocupados trocam ao parar).
+    fn sync_engine_modes(&self, pid: u64) {
+        let Some(pr) = self.store.project(pid) else { return };
+        if pr.agent != AgentKind::Slim {
+            return;
+        }
+        for s in self.store.sessions.iter().filter(|s| s.project_id == pid) {
+            if let Some((id, cwd)) = self.slim_session(s.id) {
+                crate::slim::set_mode(&cwd, &id, self.session_mode(s.id));
+            }
+        }
+    }
+
+    /// Comandos em segundo plano rodando no motor desta conversa.
+    fn session_jobs(&self, sid: u64) -> usize {
+        self.slim_session(sid).map_or(0, |(id, cwd)| crate::slim::jobs(&cwd, &id).len())
+    }
+
+    /// Fechar a janela com comandos em segundo plano rodando: pergunta antes, porque eles param
+    /// junto (no terminal o Slim também pede confirmação para sair com jobs).
+    pub fn guard_close(&mut self, ctx: &egui::Context) {
+        if self.close_confirmed || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let jobs = crate::slim::running_jobs();
+        if jobs == 0 {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.dialog = Some(Dialog::CloseApp { jobs });
+        ctx.request_repaint();
     }
 
     /// O agente trabalha nesta sessão, ou a próxima mensagem já espera o anterior sair.
@@ -579,6 +697,21 @@ impl App {
     }
 
     pub fn send(&mut self, sid: u64, text: String) {
+        if let Some(instructions) = compact_args(&text) {
+            let instructions = instructions.to_string();
+            self.compact(sid, text, instructions);
+            return;
+        }
+        if let Some((background, command)) = bang_command(&text) {
+            let command = command.to_string();
+            self.bang(sid, text, background, command);
+            return;
+        }
+        if let Some(name) = native_slash(&text) {
+            let name = name.to_string();
+            self.native_command(sid, text, &name);
+            return;
+        }
         let model = self.turn_model(sid);
         let Some(s) = self.store.session_mut(sid) else { return };
         if s.messages.is_empty() && s.swarm.is_none() {
@@ -593,6 +726,120 @@ impl App {
         self.start_run(sid, prompt);
     }
 
+    /// Um comando da pessoa entra na conversa como as mensagens (sem contar como mensagem enviada).
+    fn push_command(&mut self, sid: u64, text: String) {
+        let model = self.turn_model(sid);
+        let Some(s) = self.store.session_mut(sid) else { return };
+        s.messages.push(Msg::User { text, at_ms: store::now_ms(), model });
+        s.updated_ms = store::now_ms();
+        self.mark_dirty();
+    }
+
+    /// A sessão do Slim desta conversa e a pasta onde ela roda, se o Slim já abriu uma.
+    fn slim_session(&self, sid: u64) -> Option<(String, PathBuf)> {
+        let s = self.store.session(sid)?;
+        let project = self.store.project(s.project_id)?;
+        if project.agent != AgentKind::Slim || s.agent_session_kind != Some(AgentKind::Slim) {
+            return None;
+        }
+        Some((s.agent_session.clone()?, self.run_cwd(s)?))
+    }
+
+    /// `/compact`: o motor da conversa resume o que ela tem até aqui (sem motor aberto, o Slim
+    /// abre um que retoma a sessão). Conversa que ainda não tem sessão do Slim: avisa.
+    fn compact(&mut self, sid: u64, text: String, instructions: String) {
+        self.push_command(sid, text);
+        if self.slim_session(sid).is_none() {
+            self.push_status(sid, "O Slim ainda não abriu uma sessão nesta conversa: mande uma mensagem e use o /compact depois.".into(), false);
+            return;
+        }
+        let Some(req) = self.run_request(sid, String::new()) else { return };
+        self.runs.insert(sid, crate::slim::compact(req, instructions));
+        self.watch.insert(sid, Watch::new(self.now_s()));
+    }
+
+    /// `!comando` (roda no shell do projeto e a saída vai para o agente com a mensagem seguinte) e
+    /// `!& comando` (fica rodando em segundo plano), como no terminal: só no Acesso total.
+    fn bang(&mut self, sid: u64, text: String, background: bool, command: String) {
+        self.push_command(sid, text);
+        let usage = if background { "Use !& COMANDO." } else { "Use !COMANDO." };
+        let autonomy = self.store.session(sid).and_then(|s| {
+            let pr = self.store.project(s.project_id)?;
+            Some(s.autonomy_override.unwrap_or(pr.autonomy).shown_for(pr.agent))
+        });
+        let refusal = if command.is_empty() {
+            Some(usage.to_string())
+        } else if autonomy != Some(Autonomy::Full) {
+            Some(format!("Comandos com {} rodam só no modo Acesso total (o automático do Slim).", if background { "!&" } else { "!" }))
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            self.push_status(sid, why, true);
+            return;
+        }
+        if self.slim_session(sid).is_none() {
+            self.push_status(sid, "O Slim ainda não abriu uma sessão nesta conversa: mande uma mensagem antes de usar o !.".into(), true);
+            return;
+        }
+        let Some(req) = self.run_request(sid, String::new()) else { return };
+        if background {
+            // No motor da conversa (sem motor aberto, o Slim abre um que retoma a sessão); a
+            // resposta ("job_1 iniciado") chega como aviso na conversa.
+            crate::slim::background_shell(req, command);
+            return;
+        }
+        self.runs.insert(sid, crate::slim::user_shell(req, command));
+        self.watch.insert(sid, Watch::new(self.now_s()));
+    }
+
+    /// Comando do próprio Slim ("/mcp", "/jobs", "/model"…): não vai para o agente (no terminal
+    /// também não). O desktop atende os que tem e aponta onde ficam os outros.
+    fn native_command(&mut self, sid: u64, text: String, name: &str) {
+        match name {
+            "mcp" => {
+                self.push_command(sid, text.clone());
+                if self.slim_session(sid).is_none() {
+                    self.push_status(sid, "O Slim ainda não abriu uma sessão nesta conversa: mande uma mensagem e use o /mcp depois.".into(), false);
+                    return;
+                }
+                if let Err(usage) = crate::slim::mcp_command(&text) {
+                    self.push_status(sid, usage, false);
+                    return;
+                }
+                let Some(req) = self.run_request(sid, String::new()) else { return };
+                // No motor da conversa (sem motor aberto, o Slim abre um que retoma a sessão); a
+                // resposta (a lista, o login, a confiança) chega como aviso na conversa.
+                if let Err(usage) = crate::slim::mcp(req, &text) {
+                    self.push_status(sid, usage, false);
+                }
+            }
+            "jobs" => {
+                self.push_command(sid, text);
+                let (jobs, done) = self.slim_session(sid).map(|(id, cwd)| (crate::slim::jobs(&cwd, &id), crate::slim::finished_jobs(&cwd, &id))).unwrap_or_default();
+                self.push_status(sid, jobs_list(&jobs, &done), false);
+            }
+            "new" => {
+                if let Some(pid) = self.store.session(sid).map(|s| s.project_id) {
+                    self.new_session_in(pid);
+                }
+            }
+            "retry" => {
+                // Com a conexão pausada, o mesmo que "Tentar de novo".
+                if self.paused.contains_key(&sid) && self.runs.get(&sid).is_some_and(|h| h.retry()) {
+                    self.paused.remove(&sid);
+                } else {
+                    self.toast("Não há conexão pausada para tentar de novo agora.");
+                }
+            }
+            "model" | "models" => self.toast("Troque o modelo e o esforço no seletor do campo de mensagem."),
+            "mode" => self.toast("Troque o modo no seletor do campo de mensagem (⇧ Tab)."),
+            "login" | "logout" => self.toast("Conecte e desconecte provedores em Configurações → Provedores."),
+            "image" => self.toast("Cole a imagem no campo ou anexe pelo clipe: ela vai junto da próxima mensagem."),
+            _ => self.toast(format!("O /{name} é um comando do Slim no terminal e ainda não existe no Slim Desktop.")),
+        }
+    }
+
     /// Mensagem do quadro para um agente (não é sua: não conta como mensagem enviada).
     fn send_from_swarm(&mut self, sid: u64, text: String) {
         let model = self.turn_model(sid);
@@ -605,8 +852,28 @@ impl App {
 
     /// Começa o agente para a mensagem que já está na conversa.
     fn start_run(&mut self, sid: u64, text: String) {
-        let Some(session) = self.store.session(sid) else { return };
-        let Some(project) = self.store.project(session.project_id).cloned() else { return };
+        let Some(req) = self.run_request(sid, text) else { return };
+        if self.closing.contains_key(&sid) {
+            // O agente anterior já concluiu e só está saindo: começa assim que ele sair (ele
+            // ainda pode estar fechando o arquivo da sessão que esta mensagem vai retomar).
+            self.waiting.insert(sid, req.prompt);
+            return;
+        }
+        let label = req.kind.label();
+        match agent::spawn(req) {
+            Ok(h) => {
+                self.runs.insert(sid, h);
+                self.watch.insert(sid, Watch::new(self.now_s()));
+            }
+            Err(e) => self.push_status(sid, format!("Não consegui iniciar o {label}: {e}"), true),
+        }
+    }
+
+    /// O pedido ao agente para a conversa, com o modelo, o modo e a sessão dela. O Slim passa para
+    /// o provedor do modelo do projeto, se preciso. `None`: não dá (o motivo já está na conversa).
+    fn run_request(&mut self, sid: u64, text: String) -> Option<RunRequest> {
+        let session = self.store.session(sid)?;
+        let Some(project) = self.store.project(session.project_id).cloned() else { return None };
         let resume = match (session.agent_session.clone(), session.agent_session_kind) {
             (Some(id), Some(k)) if k == project.agent => Some(id),
             _ => None,
@@ -622,13 +889,13 @@ impl App {
                 let name = crate::accounts::meta(want).name;
                 if !self.accounts.is_connected(want) {
                     self.push_status(sid, format!("O modelo deste projeto é do provedor {name}, que não está conectado. Conecte-o em Configurações → Provedores ou escolha outro modelo."), true);
-                    return;
+                    return None;
                 }
                 self.accounts.use_provider(want);
                 if self.accounts.active != Some(want) {
                     let why = self.accounts.error.as_ref().filter(|(p, _)| *p == want).map(|(_, e)| e.clone()).unwrap_or_default();
                     self.push_status(sid, format!("Não consegui passar o Slim para o provedor {name}. {why}").trim().to_string(), true);
-                    return;
+                    return None;
                 }
                 // A troca vale para o Slim todo (também no terminal): não acontece calada.
                 switched = Some(name);
@@ -636,35 +903,25 @@ impl App {
         }
         // Agentes de um swarm podem ter modelo e autonomia próprios.
         let model = session.model_override.clone().unwrap_or_else(|| project.model.clone());
+        let effort = self.run_effort(&project, &model);
         let autonomy = session.autonomy_override.unwrap_or(project.autonomy);
         let swarm = session.swarm.clone().and_then(|l| self.swarm_run(&l));
         let req = RunRequest {
             kind: project.agent,
-            // Agente de swarm com pasta própria (ou na de outro agente) roda nela.
-            cwd: session.cwd.clone().filter(|_| session.swarm.is_some()).unwrap_or_else(|| project.path.clone()),
+            cwd: self.run_cwd(session).unwrap_or_else(|| project.path.clone()),
             prompt: text,
             resume,
             model,
-            effort: project.effort.clone(),
+            effort,
             autonomy,
             swarm,
+            // Depois da troca acima: o motor da conversa é o deste provedor.
+            provider: self.accounts.active.map(|p| crate::accounts::meta(p).store_key.to_string()).unwrap_or_default(),
         };
         if let Some(name) = switched {
             self.toast(format!("O Slim passou a usar {name}, o provedor do modelo deste projeto (também no terminal)."));
         }
-        if self.closing.contains_key(&sid) {
-            // O agente anterior já concluiu e só está saindo: começa assim que ele sair (ele
-            // ainda pode estar fechando o arquivo da sessão que esta mensagem vai retomar).
-            self.waiting.insert(sid, req.prompt);
-            return;
-        }
-        match agent::spawn(req) {
-            Ok(h) => {
-                self.runs.insert(sid, h);
-                self.watch.insert(sid, Watch::new(self.now_s()));
-            }
-            Err(e) => self.push_status(sid, format!("Não consegui iniciar o {}: {e}", project.agent.label()), true),
-        }
+        Some(req)
     }
 
     /// Cartão de um pedido do agente no fim da conversa: permissão (Permitir, Sempre nesta
@@ -683,23 +940,17 @@ impl App {
         announce(ui, Id::unique(("aviso-pedido", sid)), &format!("{title}: {}", ask.text));
         let r = ui.scope(|ui| {
             ui.multiply_opacity(t);
-            egui::Frame::new()
-                .fill(p.menu)
-                .stroke(Stroke::new(1.0, p.border_strong))
-                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-                .inner_margin(Margin::symmetric(16, 14))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                        paint_icon(ui.painter(), r.center(), icon, 15.0, if ask.kind == AskKind::Approval { p.warning } else { p.text2 });
-                        ui.label(RichText::new(title).font(theme::medium(theme::FS_UI)));
-                    });
-                    ui.add_space(6.0);
-                    // Permissão costuma ser um comando: em fonte fixa, para ler cada caractere.
-                    let body = if ask.kind == AskKind::Approval { RichText::new(&ask.text).font(FontId::monospace(theme::MONO)) } else { RichText::new(&ask.text).size(theme::FS_READ) };
-                    ui.add(egui::Label::new(body).wrap().selectable(true));
-                    ui.add_space(10.0);
+            notice_card(ui, &p, |ui| {
+                notice_head(ui, &p, icon, p.text2, title, None);
+                notice_body(ui, |ui| {
+                    // Permissão sem marcação costuma ser o próprio comando: vai toda em fonte fixa,
+                    // para ler cada caractere. Com `código` no meio, só o código vai em fonte fixa.
+                    if ask.kind == AskKind::Approval && !ask.text.contains('`') {
+                        ui.add(egui::Label::new(RichText::new(&ask.text).font(FontId::monospace(theme::MONO)).color(p.ink)).wrap().selectable(true));
+                    } else {
+                        md_text(ui, &ask.text, &p, p.ink);
+                    }
+                    ui.add_space(8.0);
                     match ask.kind {
                         AskKind::Approval => {
                             ui.horizontal(|ui| {
@@ -710,7 +961,8 @@ impl App {
                                     always = true;
                                     chosen = Some((Reply::Approve, "Você permitiu sempre nesta conversa"));
                                 }
-                                if Btn::new("Recusar", Kind::DangerOutline).show(ui, &p).clicked() {
+                                // Recusar não apaga nada: botão comum, sem o vermelho de perigo.
+                                if Btn::new("Recusar", Kind::Secondary).show(ui, &p).clicked() {
                                     chosen = Some((Reply::Reject, "Você recusou"));
                                 }
                             });
@@ -719,9 +971,7 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 6.0;
                             for (i, o) in ask.options.iter().enumerate() {
                                 let (label, about) = o.split_once('\n').unwrap_or((o.as_str(), ""));
-                                let b = Btn::new(label, Kind::Secondary).show(ui, &p);
-                                let b = if about.is_empty() { b } else { b.on_hover_text(about) };
-                                if b.clicked() {
+                                if option_row(ui, &p, label, about.trim()).clicked() {
                                     chosen = Some((Reply::Choice(i, label.to_string()), "Você respondeu"));
                                 }
                             }
@@ -737,7 +987,8 @@ impl App {
                             });
                         }
                     }
-                })
+                });
+            })
         });
         r.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, title));
         ui.add_space(8.0);
@@ -749,6 +1000,217 @@ impl App {
             }
             self.answer_ask(sid, ask, reply, verb);
         }
+    }
+
+    /// Conexão com o provedor pausada (as tentativas automáticas acabaram e o Slim espera, como o
+    /// `/retry` do terminal): o motivo, "Tentar de novo" e "Parar". Some quando a execução anda.
+    fn pause_card(&mut self, ui: &mut Ui, sid: u64) {
+        let reason = self.paused.get(&sid).cloned();
+        let t = ui.ctx().animate_bool_with_time(Id::unique(("pausa", sid)), reason.is_some(), MODAL_ANIM_S as f32);
+        let Some(reason) = reason else { return };
+        let p = self.palette;
+        let title = "A conexão com o provedor está pausada";
+        let why = if reason.is_empty() { "As tentativas automáticas acabaram.".to_string() } else { format!("As tentativas automáticas acabaram: {reason}") };
+        announce(ui, Id::unique(("aviso-pausa", sid)), &format!("{title}. {why}"));
+        let (mut retry, mut stop) = (false, false);
+        let r = ui.scope(|ui| {
+            ui.multiply_opacity(t);
+            notice_card(ui, &p, |ui| {
+                notice_head(ui, &p, "alert", p.text2, title, None);
+                notice_body(ui, |ui| {
+                    notice_detail(ui, &p, &why);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        retry = Btn::new("Tentar de novo", Kind::Primary).show(ui, &p).on_hover_text("O Slim tenta de novo, respeitando o intervalo que o provedor pediu").clicked();
+                        stop = Btn::new("Parar", Kind::Secondary).show(ui, &p).clicked();
+                    });
+                });
+            })
+        });
+        r.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, title));
+        ui.add_space(8.0);
+        if retry {
+            if self.runs.get(&sid).is_some_and(|h| h.retry()) {
+                self.paused.remove(&sid);
+            } else {
+                self.toast("O agente já não está esperando.");
+            }
+        }
+        if stop {
+            self.paused.remove(&sid);
+            self.stop(sid);
+        }
+    }
+
+    /// A sessão do Slim desta conversa não retoma sem recuperação (o fim do arquivo ficou cortado,
+    /// ou há trabalho que não terminou): o motivo e "Recuperar", que faz o `--recover` do terminal
+    /// e manda de novo a mensagem que não foi. Trabalho pendente só é abandonado com confirmação.
+    fn recover_card(&mut self, ui: &mut Ui, sid: u64) {
+        let shown = self.recover.get(&sid).map(|r| (r.kind, r.confirm, r.rx.is_some()));
+        let t = ui.ctx().animate_bool_with_time(Id::unique(("recuperar", sid)), shown.is_some(), MODAL_ANIM_S as f32);
+        let Some((kind, confirm, working)) = shown else { return };
+        let p = self.palette;
+        let title = "A sessão do Slim desta conversa precisa ser recuperada";
+        let why = match kind {
+            crate::slim::Recovery::Repair => "O fim do arquivo da sessão ficou cortado (o app ou o Slim fecharam no meio de uma gravação). Recuperar tira o pedaço cortado e a conversa continua de onde parou.",
+            crate::slim::Recovery::AbandonPending => "A sessão tem trabalho que não terminou (uma ferramenta ou um pedido ao provedor em andamento quando o Slim parou). Para continuar, esse trabalho é abandonado sem repetir: o que ele já fez fica como está e não é desfeito. Confira o projeto antes de pedir de novo.",
+        };
+        announce(ui, Id::unique(("aviso-recuperar", sid)), &format!("{title}. {why}"));
+        let (mut go, mut abandon, mut later) = (false, false, false);
+        let r = ui.scope(|ui| {
+            ui.multiply_opacity(t);
+            notice_card(ui, &p, |ui| {
+                notice_head(ui, &p, "alert", p.text2, title, None);
+                notice_body(ui, |ui| {
+                    notice_detail(ui, &p, why);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if working {
+                            ui.label(RichText::new("Recuperando…").size(theme::FS_SMALL).color(p.text3));
+                        } else if confirm {
+                            // Este sim perde trabalho: o vermelho fica só aqui.
+                            abandon = Btn::new("Abandonar o trabalho pendente e recuperar", Kind::Danger).show(ui, &p).clicked();
+                            later = Btn::new("Cancelar", Kind::Secondary).show(ui, &p).clicked();
+                        } else {
+                            go = Btn::new("Recuperar", Kind::Primary).show(ui, &p).clicked();
+                            later = Btn::new("Agora não", Kind::Secondary).show(ui, &p).clicked();
+                        }
+                    });
+                });
+            })
+        });
+        r.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, title));
+        ui.add_space(8.0);
+        if later {
+            self.recover.remove(&sid);
+        }
+        match (go, abandon, kind) {
+            // Trabalho pendente: o primeiro clique só pede a confirmação.
+            (true, _, crate::slim::Recovery::AbandonPending) => {
+                if let Some(r) = self.recover.get_mut(&sid) {
+                    r.confirm = true;
+                }
+            }
+            (true, _, crate::slim::Recovery::Repair) => self.start_recovery(sid, false),
+            (_, true, _) => self.start_recovery(sid, true),
+            _ => {}
+        }
+    }
+
+    /// Roda o `--recover` fora da tela (lê e grava o arquivo da sessão); o fim chega em
+    /// `poll_recovery`.
+    fn start_recovery(&mut self, sid: u64, abandon: bool) {
+        let Some((id, cwd)) = self.slim_session(sid) else {
+            self.recover.remove(&sid);
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("slim-desktop-recover".into()).spawn(move || {
+            let _ = tx.send(crate::slim::recover_session(&cwd, &id, abandon));
+            agent::wake();
+        });
+        match spawned {
+            Ok(_) => {
+                if let Some(r) = self.recover.get_mut(&sid) {
+                    r.rx = Some(rx);
+                }
+            }
+            Err(e) => self.push_status(sid, format!("Não consegui recuperar a sessão: {e}"), true),
+        }
+    }
+
+    /// Recuperações que terminaram: a mensagem que não foi vai de novo.
+    fn poll_recovery(&mut self) {
+        let done: Vec<(u64, Result<(), String>)> = self
+            .recover
+            .iter()
+            .filter_map(|(sid, r)| match r.rx.as_ref()?.try_recv() {
+                Ok(res) => Some((*sid, res)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*sid, Err("a recuperação parou sem responder".into()))),
+            })
+            .collect();
+        for (sid, res) in done {
+            let Some(r) = self.recover.remove(&sid) else { continue };
+            match res {
+                Ok(()) => match r.resend {
+                    Some(text) if !self.busy(sid) => {
+                        self.push_status(sid, "Sessão recuperada; a mensagem foi de novo.".into(), false);
+                        self.start_run(sid, text);
+                    }
+                    _ => self.push_status(sid, "Sessão recuperada: a conversa pode continuar.".into(), false),
+                },
+                Err(e) => self.push_status(sid, format!("Não consegui recuperar a sessão: {}", agent::clip(&e, 600)), true),
+            }
+        }
+    }
+
+    /// Comandos em segundo plano desta conversa (do agente ou `!&`): o motor dela fica vivo pelos
+    /// que rodam e, quando terminam, o Slim continua sozinho. Cada um que roda pode mostrar a
+    /// saída, receber um Ctrl-C ou ser parado; os que terminaram (os últimos, enquanto o motor
+    /// vive) mostram como terminaram e a saída, como no `/jobs` do terminal.
+    fn jobs_line(&mut self, ui: &mut Ui, sid: u64) {
+        let Some((id, cwd)) = self.store.session(sid).and_then(|s| Some((s.agent_session.clone()?, self.run_cwd(s)?))) else { return };
+        let mut jobs = crate::slim::jobs(&cwd, &id);
+        let done = crate::slim::finished_jobs(&cwd, &id);
+        if jobs.is_empty() && done.is_empty() {
+            return;
+        }
+        let p = self.palette;
+        let n = jobs.len();
+        let text = match n {
+            0 => "Comandos em segundo plano desta conversa que terminaram".to_string(),
+            1 => "1 comando em segundo plano rodando nesta conversa".to_string(),
+            n => format!("{n} comandos em segundo plano rodando nesta conversa"),
+        };
+        // Os que terminaram vêm depois, os mais recentes, sem ocupar a tela toda.
+        jobs.extend(done.into_iter().take(JOBS_DONE_SHOWN));
+        ui.horizontal(|ui| {
+            ui.add_space(TEXT_INSET);
+            ui.label(RichText::new(text).size(theme::FS_SMALL).color(p.text3)).on_hover_text("Quando terminarem, o Slim continua a conversa sozinho, como no terminal.");
+        });
+        // (job, None: ver a saída; Some(true): Ctrl-C; Some(false): parar)
+        let mut act: Option<(String, Option<bool>)> = None;
+        for j in &jobs {
+            ui.horizontal(|ui| {
+                ui.add_space(TEXT_INSET);
+                let first = j.command.lines().next().unwrap_or("");
+                let mut line = format!("{} · {}", agent::clip(first, 80).lines().next().unwrap_or(""), fmt_secs(j.elapsed_s));
+                match &j.outcome {
+                    Some(outcome) => line.push_str(&format!(" · {outcome}")),
+                    None if j.state != "running" => line.push_str(" · parando"),
+                    None => {}
+                }
+                let who = if j.user { "Começado por você (!&)" } else { "Começado pelo agente" };
+                let color = if j.outcome.is_some() { p.text3 } else { p.text2 };
+                ui.label(RichText::new(line).monospace().size(theme::FS_SMALL).color(color)).on_hover_text(format!("{}\n{who}", j.command));
+                if Btn::new("Ver saída", Kind::Ghost).small().show(ui, &p).on_hover_text("Mostra o fim da saída na conversa").clicked() {
+                    act = Some((j.id.clone(), None));
+                }
+                // Terminado: só a saída.
+                if j.outcome.is_some() {
+                    return;
+                }
+                if Btn::new("Interromper", Kind::Ghost).small().show(ui, &p).on_hover_text("Manda Ctrl-C ao comando (só no Acesso total)").clicked() {
+                    act = Some((j.id.clone(), Some(true)));
+                }
+                if Btn::new("Parar", Kind::Ghost).small().show(ui, &p).on_hover_text("Encerra o comando (só no Acesso total)").clicked() {
+                    act = Some((j.id.clone(), Some(false)));
+                }
+            });
+        }
+        if let Some((job, what)) = act {
+            // A resposta (a saída ou a recusa do Slim) chega como aviso na conversa.
+            let sent = match what {
+                None => crate::slim::job_output(&cwd, &id, &job),
+                // No modo da conversa: em Acesso total o motor parado passa para o automático antes.
+                Some(interrupt) => crate::slim::job_control(&cwd, &id, &job, interrupt, self.session_mode(sid)),
+            };
+            if !sent {
+                self.toast("O Slim desta conversa já fechou.");
+            }
+        }
+        ui.add_space(6.0);
     }
 
     /// Entrega a resposta ao agente e deixa na conversa o que foi decidido.
@@ -765,11 +1227,169 @@ impl App {
         }
     }
 
-    /// Larga tudo o que roda para a sessão (ela vai sumir do app).
+    /// Pasta onde o Slim roda para a sessão: agente de swarm com pasta própria (ou na de outro
+    /// agente) roda nela; as demais, na do projeto.
+    fn run_cwd(&self, s: &store::Session) -> Option<PathBuf> {
+        let project = self.store.project(s.project_id)?;
+        Some(s.cwd.clone().filter(|_| s.swarm.is_some()).unwrap_or_else(|| project.path.clone()))
+    }
+
+    /// Larga tudo o que roda para a sessão (ela vai sumir do app), inclusive o motor vivo dela
+    /// (jobs em segundo plano, MCP).
     fn drop_runs(&mut self, sid: u64) {
         self.stop(sid);
         self.runs.remove(&sid);
         self.waiting.remove(&sid);
+        self.queue_held.remove(&sid);
+        self.recover.remove(&sid);
+        self.activity.remove(&sid);
+        self.paused.remove(&sid);
+        if let Some(s) = self.store.session(sid)
+            && let (Some(id), Some(cwd)) = (s.agent_session.clone(), self.run_cwd(s))
+        {
+            crate::slim::close_engine(&cwd, &id);
+        }
+    }
+
+    /// Mensagem para a fila da sessão (vai quando o agente terminar). Textos comuns seguidos vão
+    /// juntos, na ordem em que foram escritos; um comando vai sozinho.
+    fn enqueue(&mut self, sid: u64, text: String) {
+        queue_push(self.queued.entry(sid).or_default(), text);
+    }
+
+    /// Mensagens que o Slim devolveu (escritas antes do que já estiver na fila): vão na frente.
+    fn queue_front(&mut self, sid: u64, texts: Vec<String>) {
+        let old = self.queued.remove(&sid).unwrap_or_default();
+        let mut q = Vec::new();
+        for t in texts.into_iter().chain(old) {
+            queue_push(&mut q, t);
+        }
+        if !q.is_empty() {
+            self.queued.insert(sid, q);
+        }
+    }
+
+    /// Manda a mensagem para o agente que está trabalhando, sem esperar ele acabar (ele lê na
+    /// próxima pausa entre passos). Sem execução que aceite, vai para a fila. Um comando nunca
+    /// vai como mensagem: roda já ou espera (ver `command_while_running`). `false`: o texto não
+    /// saiu (fica no campo).
+    fn steer(&mut self, sid: u64, text: String) -> bool {
+        if let Some(done) = self.command_while_running(sid, &text) {
+            return done;
+        }
+        // Imagem ou `@arquivo` só vão no começo de uma resposta (no meio, o modelo receberia só o
+        // caminho): a mensagem espera o agente terminar.
+        if self.carries_attachments(sid, &text) {
+            self.enqueue(sid, text);
+            self.toast(ATTACHMENT_WAITS);
+            return true;
+        }
+        match self.runs.get(&sid) {
+            Some(h) if h.steer(text.clone()) => {}
+            _ => self.enqueue(sid, text),
+        }
+        true
+    }
+
+    /// A mensagem leva imagem ou `@arquivo` do projeto, que o Slim só anexa no começo de uma
+    /// resposta (lê o disco: confere se os arquivos existem).
+    fn carries_attachments(&self, sid: u64, text: &str) -> bool {
+        self.store.session(sid).and_then(|s| self.run_cwd(s)).is_some_and(|cwd| crate::slim::carries_attachments(&cwd, text))
+    }
+
+    /// Texto escrito com o agente trabalhando, como o terminal faz: `!& comando`, `/mcp`, `/jobs`,
+    /// `/retry` e os outros comandos do Slim rodam já, e o `/compact` vai para o motor vivo (que
+    /// resume na próxima pausa segura); um `!comando` espera o fim da execução (`Some(false)`: o
+    /// texto fica no campo, com o aviso). `Some(true)`: atendido. `None`: não é comando (texto ou
+    /// skill), segue para a fila ou para o agente.
+    fn command_while_running(&mut self, sid: u64, text: &str) -> Option<bool> {
+        if let Some((background, _)) = bang_command(text) {
+            if !background {
+                self.toast("Comandos com ! rodam só sem execução ativa; aguarde ou pare o agente.");
+                return Some(false);
+            }
+            self.send(sid, text.to_string());
+            return Some(true);
+        }
+        if let Some(instructions) = compact_args(text) {
+            let Some((id, cwd)) = self.slim_session(sid) else {
+                self.toast("O /compact espera esta execução acabar: o Slim ainda não abriu a sessão desta conversa.");
+                return Some(false);
+            };
+            if !crate::slim::compact_live(&cwd, &id, instructions.to_string()) {
+                self.toast("O /compact espera esta execução acabar.");
+                return Some(false);
+            }
+            self.push_command(sid, text.to_string());
+            return Some(true);
+        }
+        if native_slash(text).is_some() {
+            self.send(sid, text.to_string());
+            return Some(true);
+        }
+        None
+    }
+
+    /// Execuções que um motor começou sozinho (um job em segundo plano terminou com a conversa
+    /// parada): entram na conversa delas, se ela existe e está parada; senão seguem sem aparecer.
+    fn take_adopted(&mut self, now: f64) {
+        for (cwd, id, h) in crate::slim::take_adopted() {
+            let sid = self.session_of(&cwd, &id);
+            match sid {
+                Some(sid) if !self.busy(sid) && !self.closing.contains_key(&sid) => {
+                    self.runs.insert(sid, h);
+                    self.watch.insert(sid, Watch::new(now));
+                    self.push_status(sid, "Um comando em segundo plano terminou; o Slim continuou.".into(), false);
+                }
+                Some(_) => drop(h),
+                // Nenhuma conversa é deste motor (ela foi apagada ou mudou de pasta): ele não segue
+                // trabalhando sem ninguém ver.
+                None => {
+                    drop(h);
+                    crate::slim::close_engine(&cwd, &id);
+                }
+            }
+        }
+    }
+
+    /// A conversa da sessão `id` do Slim que roda na pasta `cwd`.
+    fn session_of(&self, cwd: &Path, id: &str) -> Option<u64> {
+        self.store.sessions.iter().find(|s| s.agent_session.as_deref() == Some(id) && self.run_cwd(s).as_deref() == Some(cwd)).map(|s| s.id)
+    }
+
+    /// O que os motores disseram fora de uma resposta (o MCP, a saída de um job, o login de um
+    /// servidor MCP): entra na conversa de cada um.
+    fn take_notices(&mut self) {
+        for (cwd, id, notice) in crate::slim::take_notices() {
+            self.apply_notice(&cwd, &id, notice);
+        }
+    }
+
+    fn apply_notice(&mut self, cwd: &Path, id: &str, notice: crate::slim::Notice) {
+        let Some(sid) = self.session_of(cwd, id) else { return };
+        match notice {
+            crate::slim::Notice::Text { text, is_error } => self.push_status(sid, agent::clip(&text, 2000), is_error),
+            crate::slim::Notice::JobOutput { id: job, command, text } => {
+                let t = store::now_ms();
+                let command = if command.is_empty() { job.clone() } else { command };
+                let input = serde_json::json!({ "command": command }).to_string();
+                let output = if text.trim().is_empty() { "(sem saída até agora)".to_string() } else { agent::clip(&text, agent::MAX_TOOL_OUTPUT) };
+                if let Some(s) = self.store.session_mut(sid) {
+                    s.messages.push(Msg::Tool { id: format!("saida-{job}-{t}"), name: "shell".into(), input, output: Some(output), is_error: false, started_ms: t, ended_ms: t });
+                    s.updated_ms = t;
+                }
+                self.mark_dirty();
+            }
+            crate::slim::Notice::McpLogin { name, url, opened } => {
+                let opened = opened || open_url(&url);
+                let text = if opened {
+                    format!("Entre no servidor MCP {name} na página que abriu no navegador; a conversa segue quando o login terminar.")
+                } else {
+                    format!("Para entrar no servidor MCP {name}, abra no navegador: {url}")
+                };
+                self.push_status(sid, text, false);
+            }
+        }
     }
 
     fn push_status(&mut self, sid: u64, text: String, is_error: bool) {
@@ -783,6 +1403,9 @@ impl App {
     pub fn stop(&mut self, sid: u64) {
         if let Some(h) = self.runs.get(&sid) {
             h.stop();
+            // Quem parou o agente não quer que ele volte sozinho: a fila (e o que o Slim devolver
+            // dela) espera a pessoa mandar.
+            self.queue_held.insert(sid);
             // Num agente de swarm: o turno parado por você não é reacordado na hora.
             if self.store.session(sid).is_some_and(|s| s.swarm.is_some()) {
                 self.swarm_halted.insert(sid);
@@ -865,38 +1488,17 @@ impl App {
         let mut stop = false;
         ui.scope(|ui| {
             ui.multiply_opacity(t);
-            egui::Frame::new()
-                .fill(p.menu)
-                .stroke(Stroke::new(1.0, p.border_strong))
-                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-                .inner_margin(Margin::symmetric(16, 12))
-                .show(ui, |ui| {
+            notice_card(ui, &p, |ui| {
+                notice_head(ui, &p, "alert", p.text2, &format!("O agente não manda nada há {}", fmt_secs(stall as u64)), None);
+                notice_body(ui, |ui| {
+                    notice_detail(ui, &p, "Pode estar num comando demorado. Parar encerra o agente e o que ele abriu; a conversa fica salva.");
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        // Um alerta âmbar (é um aviso, não um erro) e os botões na ponta direita;
-                        // o texto quebra no espaço que sobra.
-                        let (icon, _) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::hover());
-                        ui.painter().circle_filled(icon.center(), 15.0, p.warning.gamma_multiply(0.14));
-                        paint_icon(ui.painter(), icon.center(), "alert", 16.0, p.warning);
-                        ui.add_space(4.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            stop = Btn::new("Parar o agente", Kind::DangerOutline).show(ui, &p).clicked();
-                            wait = Btn::new("Esperar", Kind::Secondary).show(ui, &p).clicked();
-                            ui.add_space(8.0);
-                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                ui.label(RichText::new(format!("O agente não manda nada há {}", fmt_secs(stall as u64))).font(theme::medium(theme::FS_UI)));
-                                ui.add_space(1.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("Pode estar num comando demorado. Parar encerra o agente e o que ele abriu; a conversa fica salva.")
-                                            .color(p.text2)
-                                            .size(theme::FS_SMALL),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                        });
+                        wait = Btn::new("Esperar", Kind::Secondary).show(ui, &p).clicked();
+                        stop = Btn::new("Parar o agente", Kind::Secondary).show(ui, &p).clicked();
                     });
                 });
+            });
         });
         ui.add_space(8.0);
         if wait && let Some(w) = self.watch.get_mut(&sid) {
@@ -927,8 +1529,9 @@ impl App {
         self.watch.retain(|sid, _| self.runs.contains_key(sid));
         let mut changed = false;
         for (sid, w) in self.watch.iter_mut() {
-            // Esperando a pessoa responder: o agente não está parado.
-            if self.asks.contains_key(sid) {
+            // Esperando a pessoa responder (um pedido, ou "Tentar de novo" com a conexão pausada):
+            // o agente não está parado.
+            if self.asks.contains_key(sid) || self.paused.contains_key(sid) {
                 w.beat(now);
             }
             changed |= w.tick(now, focused && selected == Some(*sid));
@@ -943,6 +1546,8 @@ impl App {
             self.toast_with(notice, if ok { ToastIcon::Ok } else { ToastIcon::Info }, None);
         }
         let now = self.now_s();
+        self.take_adopted(now);
+        self.take_notices();
         let ids: Vec<u64> = self.runs.keys().chain(self.closing.keys()).copied().collect();
         let mut events = Vec::new();
         // Turnos que acabaram agora (o swarm decide se o agente dorme ou é acordado de novo).
@@ -966,16 +1571,41 @@ impl App {
             if events.is_empty() {
                 continue;
             }
-            // Só sinal de vida: nada muda na conversa nem precisa ser salvo.
-            let beats_only = events.iter().all(|e| matches!(e, AgentEvent::Beat));
             if let Some(w) = self.watch.get_mut(&sid) {
                 w.beat(now);
             }
-            if beats_only {
+            // O que passa (atividade, conexão pausada) fica fora da conversa e não precisa ser salvo.
+            let mut paused_now = false;
+            events.retain(|e| match e {
+                AgentEvent::Activity(a) => {
+                    self.activity.insert(sid, a.clone());
+                    false
+                }
+                AgentEvent::Paused(Some(why)) => {
+                    self.paused.insert(sid, why.clone());
+                    paused_now = true;
+                    false
+                }
+                AgentEvent::Paused(None) => {
+                    self.paused.remove(&sid);
+                    false
+                }
+                _ => true,
+            });
+            // A conexão pausou e o Slim espera a pessoa ("Tentar de novo" ou "Parar"), como num
+            // pedido: chama a atenção dela mesmo com a conversa em segundo plano.
+            if paused_now && self.store.settings.notify_done {
+                self.attention = true;
+                let title = self.store.session(sid).map(|s| s.title.clone()).unwrap_or_default();
+                self.notices.push((title, "A conexão com o provedor pausou: tente de novo ou pare".to_string()));
+            }
+            // Só sinal de vida: nada muda na conversa nem precisa ser salvo.
+            if events.iter().all(|e| matches!(e, AgentEvent::Beat)) {
                 continue;
             }
             let kind = self.store.session(sid).and_then(|s| self.store.project(s.project_id)).map(|p| p.agent);
             let selected = self.store.selected_session == Some(sid);
+            let model = if events.iter().any(|e| matches!(e, AgentEvent::Steered(_))) { self.turn_model(sid) } else { String::new() };
             let mut exited = false;
             let Some(s) = self.store.session_mut(sid) else {
                 self.runs.remove(&sid);
@@ -985,11 +1615,43 @@ impl App {
             // A tela libera a sessão no "Concluído"; o motor desliga logo depois, sem segurar ninguém.
             let done = open && events.iter().any(|e| matches!(e, AgentEvent::Done { .. }));
             let mut asked = Vec::new();
+            let mut requeued: Vec<String> = Vec::new();
+            let mut recovery = None;
+            let mut no_login = false;
             for ev in events.drain(..) {
-                if let AgentEvent::Ask { id, kind, text, options } = ev {
-                    asked.push(PendingAsk { id, kind, text, options, draft: String::new() });
-                    continue;
-                }
+                // O Slim abriu sem o login do provedor da conversa: o app confere de novo os logins
+                // (o terminal pode ter trocado), para a próxima mensagem montar o pedido certo.
+                no_login |= matches!(&ev, AgentEvent::Error(t) if t == crate::slim::NO_PROVIDER_PT);
+                let ev = match ev {
+                    // A sessão não retoma sem recuperação: o cartão oferece (o erro fica na conversa).
+                    AgentEvent::NeedsRecovery(kind) => {
+                        recovery = Some(kind);
+                        continue;
+                    }
+                    AgentEvent::Ask { id, kind, text, options } => {
+                        asked.push(PendingAsk { id, kind, text, options, draft: String::new() });
+                        continue;
+                    }
+                    // Mandada com o agente trabalhando e recebida pelo Slim: entra na conversa aqui.
+                    AgentEvent::Steered(text) => {
+                        s.messages.push(Msg::User { text, at_ms: store::now_ms(), model: model.clone() });
+                        continue;
+                    }
+                    // O Slim não entregou: sai da conversa (se tinha entrado) e volta para a fila.
+                    AgentEvent::Requeue { text, shown } => {
+                        if shown && let Some(i) = s.messages.iter().rposition(|m| matches!(m, Msg::User { text: t, .. } if *t == text)) {
+                            s.messages.remove(i);
+                        }
+                        requeued.push(text);
+                        continue;
+                    }
+                    // Chegou conteúdo: ele mesmo diz o que o agente está fazendo.
+                    ev @ (AgentEvent::ToolStart { .. } | AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) | AgentEvent::Thinking(_) | AgentEvent::Text(_)) => {
+                        self.activity.remove(&sid);
+                        ev
+                    }
+                    ev => ev,
+                };
                 // Quem já concluiu não acrescenta nada ao sair: a conversa pode até já ter a
                 // mensagem seguinte esperando por ele.
                 if !open && matches!(ev, AgentEvent::Exited { .. }) {
@@ -1000,6 +1662,18 @@ impl App {
             }
             s.updated_ms = store::now_ms();
             let title = s.title.clone();
+            if !requeued.is_empty() {
+                // Escritas antes do que já estiver na fila: vão na frente.
+                self.queue_front(sid, requeued);
+            }
+            if no_login {
+                self.accounts.refresh_status();
+            }
+            if let Some(kind) = recovery {
+                // A mensagem que não foi volta depois da recuperação; um comando a pessoa repete.
+                let resend = self.store.session(sid).and_then(|s| s.messages.iter().rev().find_map(|m| if let Msg::User { text, .. } = m { Some(text.clone()) } else { None })).filter(|t| !is_command(t));
+                self.recover.insert(sid, Recover { kind, resend, confirm: false, rx: None });
+            }
             for a in asked {
                 if a.kind == AskKind::Approval && self.always.contains(&(sid, a.text.clone())) {
                     self.answer_ask(sid, a, Reply::Approve, "Permitido (sempre nesta conversa)");
@@ -1016,6 +1690,8 @@ impl App {
             if open && (done || exited) {
                 ended.push(sid);
                 self.asks.remove(&sid);
+                self.activity.remove(&sid);
+                self.paused.remove(&sid);
                 if !selected {
                     s.unread = true;
                 }
@@ -1131,60 +1807,69 @@ impl App {
         // O painel do swarm, quando aberto, fica no lugar do painel do projeto.
         let swarm_panel = self.swarm_panel_shown();
         let show_ws = (self.store.settings.show_workspace || swarm_panel) && has_session;
-        // O painel abre e fecha deslizando (a conversa vai da largura toda à dela e volta); ao
-        // fechar, mostra o que estava nele até sumir. Trocar projeto ↔ swarm esmaece a entrada.
+        // O painel (arquivos, mudanças, terminal ou o swarm) fica à direita da conversa, como a
+        // sidebar à esquerda: a conversa é o centro. Ele abre e fecha deslizando a partir da borda
+        // direita; ao fechar, mostra o que estava nele até sumir. Trocar projeto ↔ swarm esmaece
+        // a entrada.
         let open = ease_to(&ctx, Id::unique("painel-aberto"), if show_ws { 1.0 } else { 0.0 }, theme::MOTION_PAGE);
         if show_ws && self.panel_swarm != swarm_panel {
             self.panel_swarm = swarm_panel;
             self.panel_since = ctx.input(|i| i.time);
         }
-        // Durante o deslize a largura da conversa é dada quadro a quadro (e o egui a grava); no
+        // Durante o deslize a largura do painel é dada quadro a quadro (e o egui a grava); no
         // fim, aberto ou fechado, a de descanso volta.
-        let chat_id = ui.scope_id().with("chat");
-        let rest_id = chat_id.with("descanso");
+        let panel_id = ui.scope_id().with("painel");
+        let rest_id = panel_id.with("descanso");
         if (open == 0.0 || open == 1.0)
             && let Some(rest) = ctx.data_mut(|d| d.remove_temp::<f32>(rest_id))
-            && let Some(mut st) = egui::PanelState::load(&ctx, chat_id)
+            && let Some(mut st) = egui::PanelState::load(&ctx, panel_id)
         {
             st.outer_rect.set_width(rest);
-            ctx.data_mut(|d| d.insert_persisted(chat_id, st));
+            ctx.data_mut(|d| d.insert_persisted(panel_id, st));
         }
         if open > 0.0 && has_session {
-            let stored = egui::PanelState::load(&ctx, chat_id).map(|s| s.size().x);
-            let mut panel = egui::Panel::right("chat").default_size(theme::CHAT_WIDTH).size_range(360.0..=720.0).resizable(true);
+            let stored = egui::PanelState::load(&ctx, panel_id).map(|s| s.size().x);
+            // A conversa nunca fica mais estreita que CHAT_MIN.
+            let max = (ui.available_width() - theme::CHAT_MIN).max(theme::PANEL_MIN);
+            let mut panel = egui::Panel::right("painel").default_size(theme::PANEL_WIDTH.min(max)).size_range(theme::PANEL_MIN..=max).resizable(true);
             if open < 1.0 {
-                let rest = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(rest_id, || stored.unwrap_or(theme::CHAT_WIDTH)));
-                let full = ui.available_width();
-                panel = panel.exact_size(full + (rest - full) * open);
+                let rest = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(rest_id, || stored.unwrap_or(theme::PANEL_WIDTH).min(max)));
+                panel = panel.exact_size(rest * open);
             }
             // Duplo clique na divisória (que o egui já acende sob o mouse) volta à largura padrão,
             // deslizando.
-            let reset_id = chat_id.with("reset");
+            let reset_id = panel_id.with("reset");
             if open == 1.0
-                && ctx.read_response(chat_id.with("__resize")).is_some_and(|h| h.double_clicked())
+                && ctx.read_response(panel_id.with("__resize")).is_some_and(|h| h.double_clicked())
                 && let Some(w) = stored
             {
                 ctx.data_mut(|d| d.remove::<(f32, f32, f64)>(reset_id));
                 ease_to(&ctx, reset_id, w, 0.0);
             }
             if ctx.data(|d| d.get_temp::<(f32, f32, f64)>(reset_id)).is_some() {
-                let w = ease_to(&ctx, reset_id, theme::CHAT_WIDTH, theme::MOTION_MOVE);
-                let done = (w - theme::CHAT_WIDTH).abs() < 0.5;
-                panel = panel.exact_size(if done { theme::CHAT_WIDTH } else { w });
+                let target = theme::PANEL_WIDTH.min(max);
+                let w = ease_to(&ctx, reset_id, target, theme::MOTION_MOVE);
+                let done = (w - target).abs() < 0.5;
+                panel = panel.exact_size(if done { target } else { w });
                 if done {
                     ctx.data_mut(|d| d.remove::<(f32, f32, f64)>(reset_id));
                 }
             }
-            // Sem contorno próprio: a linha divisória do painel já separa as duas colunas.
-            panel.frame(egui::Frame::new().fill(p.page)).show(ui, |ui| self.chat_column(ui));
+            // Um degrau abaixo da conversa, no tom da sidebar: as duas colunas de apoio leem
+            // como uma camada só, e a linha divisória do painel separa.
             let fade = open * anim_progress(&ctx, self.panel_since, PAGE_ANIM_S);
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(p.page)).show(ui, |ui| {
-                ui.multiply_opacity(fade);
-                if self.panel_swarm { self.swarm_panel(ui) } else { self.workspace_panel(ui) }
+            panel.frame(egui::Frame::new().fill(p.sidebar)).show(ui, |ui| {
+                // O conteúdo desenha numa área do tamanho exato do painel, sem ocupar espaço no
+                // painel: uma aba mais larga (terminal, agentes do swarm) não o alarga sozinha.
+                let rect = ui.available_rect_before_wrap();
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
+                inner.set_clip_rect(rect.intersect(ui.clip_rect()));
+                inner.multiply_opacity(fade);
+                if self.panel_swarm { self.swarm_panel(&mut inner) } else { self.workspace_panel(&mut inner) }
+                ui.advance_cursor_after_rect(rect);
             });
-        } else {
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(p.page)).show(ui, |ui| self.chat_column(ui));
         }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.page)).show(ui, |ui| self.chat_column(ui));
 
         self.dialogs(&ctx);
         self.draw_toasts(&ctx);
@@ -1210,6 +1895,7 @@ impl App {
         // o do último quadro desenhado.
         let focused = ctx.input(|i| i.raw.focused && i.viewport().minimized != Some(true) && i.viewport().occluded != Some(true));
         self.finish_archiving(self.now_s());
+        self.poll_recovery();
         self.pump();
         self.pump_term();
         if std::mem::take(&mut self.attention) && !focused {
@@ -1223,6 +1909,7 @@ impl App {
             ctx.request_repaint();
         }
         self.send_queued();
+        self.sync_saved_queues();
         self.poll = self.next_poll();
         if let Some(wait) = self.poll {
             ctx.request_repaint_after(wait);
@@ -1276,9 +1963,16 @@ impl App {
                 self.start_run(sid, text);
             }
         }
-        let ready: Vec<u64> = self.queued.keys().copied().filter(|s| !self.busy(*s)).collect();
+        // Uma por vez (um comando não leva a mensagem seguinte junto); a fila de quem a pessoa
+        // parou espera.
+        let ready: Vec<u64> = self.queued.keys().copied().filter(|s| !self.busy(*s) && !self.queue_held.contains(s)).collect();
         for sid in ready {
-            if let Some(text) = self.queued.remove(&sid)
+            let Some(q) = self.queued.get_mut(&sid) else { continue };
+            let next = (!q.is_empty()).then(|| q.remove(0));
+            if q.is_empty() {
+                self.queued.remove(&sid);
+            }
+            if let Some(text) = next
                 && self.store.session(sid).is_some()
             {
                 self.send(sid, text);
@@ -1376,7 +2070,6 @@ impl App {
                 path: dir.display().to_string(),
                 agent: AgentKind::Slim,
                 autonomy: self.store.settings.default_autonomy,
-                color: self.store.projects.len() % theme::PROJECT_COLORS.len(),
                 error: String::new(),
             });
         }
@@ -1441,17 +2134,16 @@ impl App {
                     ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
                 }
                 let c = r.left_center() + Vec2::new(19.0, 0.0);
-                // Duas iniciais sobre uma cor tirada do nome: a mesma pessoa sempre com a mesma cor.
-                let ink = project_ink(name_color(&self.user_name), &p);
-                ui.painter().circle_filled(c, 15.0, ink.gamma_multiply(if p.dark { 0.22 } else { 0.14 }));
-                ui.painter().text(c, egui::Align2::CENTER_CENTER, &self.user_initials, theme::semibold(theme::FS_CAPTION), ink);
+                // Duas iniciais num disco neutro, um degrau acima da barra.
+                ui.painter().circle(c, 15.0, theme::raised_fill(&p), Stroke::new(1.0, p.border));
+                ui.painter().text(c, egui::Align2::CENTER_CENTER, &self.user_initials, theme::semibold(theme::FS_CAPTION), p.text2);
                 let short = short_name(&self.user_name);
                 paint_elided(ui.painter(), r.left_center() + Vec2::new(42.0, 0.0), &short, FontId::proportional(theme::FS_UI), p.ink, r.width() - 42.0 - 28.0);
                 paint_icon(ui.painter(), r.right_center() - Vec2::new(14.0, 0.0), "updown", 14.0, p.text3.lerp_to_gamma(p.ink, h));
                 focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
                 let resp = if short != self.user_name { resp.on_hover_text(&self.user_name) } else { resp };
                 egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).gap(6.0).show(|ui| {
-                    ui.set_width(240.0);
+                    ui.set_width(ACTION_MENU_W);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     self.account_menu(ui);
                 });
@@ -1694,7 +2386,7 @@ impl App {
             if searching && sessions.is_empty() && (filtered || !proj.name.to_lowercase().contains(&q)) {
                 continue;
             }
-            self.project_row(ui, &proj, sessions.len());
+            self.project_row(ui, &proj);
             if !proj.collapsed || searching {
                 for id in &sessions {
                     self.session_row(ui, *id, now);
@@ -1735,7 +2427,7 @@ impl App {
         }
     }
 
-    fn project_row(&mut self, ui: &mut Ui, proj: &Project, count: usize) {
+    fn project_row(&mut self, ui: &mut Ui, proj: &Project) {
         let p = self.palette;
         self.drawn.project_rows += 1;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
@@ -1749,19 +2441,13 @@ impl App {
             ui.painter().rect_filled(rect, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(ht));
         }
         let painter = ui.painter();
-        paint_icon(painter, rect.left_center() + Vec2::new(ROW_PAD + 6.5, 0.0), "📁", 13.5, project_ink(proj.color, &p));
-        // O projeto agrupa as sessões: peso médio e cinza, acima delas na hierarquia sem gritar.
-        let name_color = p.text2.lerp_to_gamma(p.ink, ht);
-        let name_r = paint_elided(painter, rect.left_center() + Vec2::new(ROW_PAD + 21.0, 0.0), &proj.name, theme::medium(theme::FS_UI), name_color, rect.width() - 107.0);
-        // A seta gira ao recolher/abrir; com o projeto aberto ela só aparece ao passar o mouse.
+        // O projeto é um título de seção: só o nome, pequeno e cinza, alinhado aos títulos das
+        // sessões. Sem cor nem ícone: ele se reconhece pelo nome.
+        let name_color = p.text3.lerp_to_gamma(p.text2, ht);
+        let name_r = paint_elided(painter, rect.left_center() + Vec2::new(ROW_PAD, 0.0), &proj.name, FontId::proportional(theme::FS_SMALL), name_color, rect.width() - ROW_PAD - 72.0);
+        // A seta fica sempre ao lado do nome e gira ao recolher/abrir.
         let open = anim(ui, resp.id.with("open"), !proj.collapsed);
-        let chevron = if proj.collapsed { 1.0 } else { ht };
-        if chevron > 0.0 {
-            paint_chevron(painter, name_r.right_center() + Vec2::new(10.0, 0.5), open, p.text3.gamma_multiply(chevron));
-        }
-        if count > 0 && ht < 1.0 {
-            painter.text(rect.right_center() - Vec2::new(ROW_PAD, 0.0), egui::Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(theme::FS_CAPTION), p.text3.gamma_multiply(1.0 - ht));
-        }
+        paint_chevron(painter, name_r.right_center() + Vec2::new(9.0, 0.5), open, name_color);
 
         // Ações que surgem ao passar o mouse: nova sessão e menu do projeto.
         let plus = egui::Rect::from_center_size(rect.right_center() - Vec2::new(14.0, 0.0), Vec2::splat(22.0));
@@ -1798,11 +2484,11 @@ impl App {
             .align(egui::RectAlign::BOTTOM_END)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
             .show(|ui| {
-                ui.set_width(230.0);
+                ui.set_width(ACTION_MENU_W);
                 self.project_menu(ui, proj);
             });
         resp.on_hover_text(agent::short_path(&proj.path)).context_menu(|ui| {
-            ui.set_width(230.0);
+            ui.set_width(ACTION_MENU_W);
             self.project_menu(ui, proj);
         });
     }
@@ -1821,30 +2507,9 @@ impl App {
                 agent: proj.agent,
                 model: proj.model.clone(),
                 autonomy: proj.autonomy,
-                color: proj.color,
                 error: String::new(),
             });
         }
-        // Submenu com a mesma linha dos outros itens (ícone, texto, "›"); abre ao passar o mouse.
-        // O ícone da linha já é a cor atual do projeto.
-        let color_row = MenuRow { lead: Some(("swatch", project_ink(proj.color, &p))), title: "Cor", trailing: "›", ..MenuRow::default() }.show(ui, &p);
-        egui::containers::menu::SubMenu::new().show(ui, &color_row, |ui| {
-            ui.horizontal(|ui| {
-                for (i, c) in theme::PROJECT_COLORS.iter().enumerate() {
-                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                    ui.painter().circle_filled(r.center(), 8.0, *c);
-                    if proj.color == i {
-                        ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(1.5, self.palette.ink));
-                    }
-                    if resp.clicked() {
-                        if let Some(pr) = self.store.project_mut(proj.id) {
-                            pr.color = i;
-                        }
-                        self.mark_dirty();
-                    }
-                }
-            });
-        });
         if menu_item(ui, &p, "📂", "Abrir pasta no Finder", "").clicked() {
             open_in_file_manager(&proj.path);
         }
@@ -1914,10 +2579,11 @@ impl App {
         // Com o menu aberto a linha continua marcada: fica claro de qual sessão ele é.
         let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id) || resp.context_menu_opened();
         let ht = anim(ui, resp.id.with("hover"), hovered || menu_open);
-        let sel = anim(ui, resp.id.with("sel"), selected);
-        let bg = p.hover.gamma_multiply(ht).lerp_to_gamma(p.highlight, sel);
-        if bg.a() > 0 {
-            ui.painter().rect_filled(row, CornerRadius::same(theme::ROW_RADIUS), bg);
+        // A escolhida sobe um degrau (sombra e fio de luz); o mouse só clareia o fundo.
+        if selected {
+            ui.painter().extend(theme::raised(row, theme::ROW_RADIUS, &p));
+        } else if ht > 0.0 {
+            ui.painter().rect_filled(row, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(ht));
         }
         let title_y = if two { row.top() + 14.0 } else { row.center().y };
         // Agente de swarm: recuado, com a bolinha de estado antes do nome.
@@ -1937,7 +2603,7 @@ impl App {
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &spoken));
         let color = if selected || unread || running { p.ink } else { p.text2.lerp_to_gamma(p.ink, ht) };
         let q = self.search.trim();
-        paint_match(ui.painter(), egui::pos2(x0, title_y), &title, q, FontId::proportional(theme::FS_UI), color, p.warning.gamma_multiply(0.28), row.right() - 26.0 - x0);
+        paint_match(ui.painter(), egui::pos2(x0, title_y), &title, q, FontId::proportional(theme::FS_UI), color, search_mark(&p), row.right() - 26.0 - x0);
         // À direita: trabalhando / não lida. Ao passar o mouse dá lugar ao "⋯" (menu da sessão).
         let ind = egui::pos2(row.right() - 14.0, title_y);
         if ht < 1.0 {
@@ -1966,7 +2632,7 @@ impl App {
             let y = row.top() + 32.0;
             // Trabalhando: o que o agente faz agora ("Editando app.rs"), quando dá para dizer.
             if let Some(snip) = &snippet {
-                paint_match(ui.painter(), egui::pos2(x0, y), snip, q, FontId::proportional(theme::FS_SMALL), p.text3, p.warning.gamma_multiply(0.28), row.right() - x0 - 30.0);
+                paint_match(ui.painter(), egui::pos2(x0, y), snip, q, FontId::proportional(theme::FS_SMALL), p.text3, search_mark(&p), row.right() - x0 - 30.0);
             }
             let status = if snippet.is_some() {
                 String::new()
@@ -1983,8 +2649,7 @@ impl App {
                 paint_icon(ui.painter(), egui::pos2(x0 + 6.0, y), "alert", 12.0, p.danger);
                 x += 17.0;
             }
-            let c = if last_error && !running { p.danger } else { p.text3 };
-            paint_elided(ui.painter(), egui::pos2(x, y), &status, FontId::proportional(theme::FS_SMALL), c, row.right() - x - 30.0);
+            paint_elided(ui.painter(), egui::pos2(x, y), &status, FontId::proportional(theme::FS_SMALL), p.text3, row.right() - x - 30.0);
         }
         let resp = resp.on_hover_text(&title);
         if resp.clicked() && !open_menu {
@@ -1997,12 +2662,12 @@ impl App {
                 .align(egui::RectAlign::BOTTOM_END)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
                 .show(|ui| {
-                    ui.set_width(260.0);
+                    ui.set_width(ACTION_MENU_W);
                     self.session_menu(ui, id);
                 });
         }
         resp.context_menu(|ui| {
-            ui.set_width(260.0);
+            ui.set_width(ACTION_MENU_W);
             self.session_menu(ui, id);
         });
     }
@@ -2052,7 +2717,7 @@ impl App {
             self.toast_with("Conversa copiada.", ToastIcon::Ok, None);
         }
         if let Some(path) = path {
-            if menu_item(ui, &p, "📂", "Abrir pasta do projeto", "").clicked() {
+            if menu_item(ui, &p, "📂", "Abrir pasta no Finder", "").clicked() {
                 open_in_file_manager(&path);
             }
             if menu_item(ui, &p, "⧉", "Copiar caminho da pasta", "").clicked() {
@@ -2202,7 +2867,6 @@ impl App {
             path: String::new(),
             agent: AgentKind::Slim,
             autonomy: self.store.settings.default_autonomy,
-            color: self.store.projects.len() % theme::PROJECT_COLORS.len(),
             error: String::new(),
         });
     }
@@ -2254,6 +2918,8 @@ impl App {
                             // O aviso de agente parado fica no fim da conversa, junto do bloco que trabalha.
                             ui.add_space(8.0);
                             self.ask_card(ui, sid);
+                            self.pause_card(ui, sid);
+                            self.recover_card(ui, sid);
                             self.stall_notice(ui, sid);
                             ui.add_space(16.0);
                         });
@@ -2317,6 +2983,7 @@ impl App {
                 self.swarm_strip(ui, sid);
                 self.plan_strip(ui, sid);
                 self.queued_chip(ui, sid);
+                self.jobs_line(ui, sid);
                 self.context_notice(ui, sid);
                 self.composer_box(ui, Some(sid));
                 let h = ui.min_rect().bottom() - top;
@@ -2352,19 +3019,18 @@ impl App {
                 // Trilha: projeto › sessão. O projeto abre o menu dele; o título renomeia com dois cliques.
                 if let Some(pr) = &proj {
                     let galley = ui.painter().layout_no_wrap(elide_chars(&pr.name, 24), FontId::proportional(theme::FS_UI), Color32::PLACEHOLDER);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(8.0 + 16.0 + 6.0 + galley.size().x + 8.0, 28.0), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(8.0 + galley.size().x + 8.0, 28.0), Sense::click());
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Projeto: {}", pr.name)));
                     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
                     let h = anim(ui, resp.id.with("hover"), resp.hovered() || open);
                     if h > 0.0 {
                         ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
                     }
-                    paint_icon(ui.painter(), r.left_center() + Vec2::new(16.0, 0.0), "📁", 14.0, project_ink(pr.color, &p));
-                    ui.painter().galley(egui::pos2(r.left() + 30.0, r.center().y - galley.size().y / 2.0), galley, p.text2.lerp_to_gamma(p.ink, h));
+                    ui.painter().galley(egui::pos2(r.left() + 8.0, r.center().y - galley.size().y / 2.0), galley, p.text2.lerp_to_gamma(p.ink, h));
                     focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
-                    let resp = resp.on_hover_text(format!("{}, {}", agent::short_path(&pr.path), pr.agent.label()));
+                    let resp = resp.on_hover_text(agent::short_path(&pr.path));
                     egui::Popup::menu(&resp).show(|ui| {
-                        ui.set_width(230.0);
+                        ui.set_width(ACTION_MENU_W);
                         self.project_menu(ui, pr);
                     });
                     // O "›" encosta nos dois lados: projeto e sessão leem como um caminho só.
@@ -2408,7 +3074,7 @@ impl App {
                     }
                     let dots = icon_button(ui, "⋯", "Mais opções", &p);
                     egui::Popup::menu(&dots).show(|ui| {
-                        ui.set_width(270.0);
+                        ui.set_width(ACTION_MENU_W);
                         self.conversation_menu(ui, id);
                     });
                     if show_info && let Some(pr) = &proj {
@@ -2495,10 +3161,7 @@ impl App {
                 let tip = if text.starts_with(SWARM_COMMAND) { "Começa a mensagem com /swarm: descreva a tarefa e esta sessão vira o coordenador de uma equipe de agentes" } else { text };
                 if Btn::new(label, Kind::Secondary).small().icon(glyph, p.text2).show(ui, &p).on_hover_text(tip).clicked() {
                     self.composer = text.to_string();
-                    let mut st = egui::text_edit::TextEditState::load(ui.ctx(), composer_id()).unwrap_or_default();
-                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
-                    st.store(ui.ctx(), composer_id());
-                    ui.memory_mut(|m| m.request_focus(composer_id()));
+                    focus_composer_at_end(ui.ctx(), text);
                 }
             }
         });
@@ -2549,9 +3212,10 @@ impl App {
             // Sem ícone repetido: o título alinha com o rótulo, e só o que muda aparece (não lida, erro).
             let when = store::relative_time(at, now);
             let mut right = ui.painter().text(r.right_center() - Vec2::new(ROW_PAD, 0.0), egui::Align2::RIGHT_CENTER, &when, FontId::proportional(theme::FS_SMALL), p.text3).left();
-            if self.asks.contains_key(&id) {
-                // Parado esperando uma resposta sua: é o que mais pede atenção.
-                right = ui.painter().text(egui::pos2(right - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, "Esperando você", FontId::proportional(theme::FS_SMALL), p.warning).left() - 4.0;
+            if self.asks.contains_key(&id) || self.paused.contains_key(&id) {
+                // Parado esperando uma resposta sua (um pedido, ou a conexão pausada esperando
+                // "Tentar de novo"): é o que mais pede atenção.
+                right = ui.painter().text(egui::pos2(right - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, "Esperando você", theme::medium(theme::FS_SMALL), p.ink).left() - 4.0;
             } else if self.busy(id) {
                 spinner(ui, egui::pos2(right - 12.0, r.center().y), 4.0, p.text2);
                 right -= 24.0;
@@ -2570,16 +3234,16 @@ impl App {
         }
     }
 
-    /// Seletor de projeto da tela de nova sessão: a placa e o nome do projeto atual; o menu lista
-    /// os projetos com a pasta de cada um.
+    /// Seletor de projeto da tela de nova sessão: a pasta, neutra, e o nome do projeto atual; o
+    /// menu lista os projetos com a pasta de cada um.
     fn project_switch(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let Some(pid) = self.selected_project_id() else { return };
-        let Some((name, color)) = self.store.project(pid).map(|x| (x.name.clone(), x.color)) else { return };
+        let Some(name) = self.store.project(pid).map(|x| x.name.clone()) else { return };
         const H: f32 = theme::CONTROL_H;
-        const TILE: f32 = 18.0;
+        const ICON: f32 = 18.0;
         let galley = ui.painter().layout_no_wrap(elide_chars(&name, 24), FontId::proportional(theme::FS_UI), Color32::PLACEHOLDER);
-        let w = 6.0 + TILE + 7.0 + galley.size().x + 6.0 + 14.0 + 6.0;
+        let w = 6.0 + ICON + 7.0 + galley.size().x + 6.0 + 14.0 + 6.0;
         let (r, resp) = ui.allocate_exact_size(Vec2::new(w, H), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Projeto: {name}")));
         if ui.is_rect_visible(r) {
@@ -2587,15 +3251,15 @@ impl App {
             let h = anim(ui, resp.id.with("hover"), resp.hovered() || open);
             let fill = if resp.is_pointer_button_down_on() { p.border } else { p.hover.gamma_multiply(h) };
             ui.painter().rect_filled(r, CornerRadius::same(theme::BUTTON_RADIUS), fill);
-            project_tile(ui.painter(), egui::Rect::from_min_size(egui::pos2(r.left() + 6.0, r.center().y - TILE / 2.0), Vec2::splat(TILE)), color, &name, &p);
-            let x = r.left() + 6.0 + TILE + 7.0;
+            paint_icon(ui.painter(), egui::pos2(r.left() + 6.0 + ICON / 2.0, r.center().y), "📁", 14.0, p.text3.lerp_to_gamma(p.text2, h));
+            let x = r.left() + 6.0 + ICON + 7.0;
             let text_w = galley.size().x;
             ui.painter().galley(egui::pos2(x, r.center().y - galley.size().y / 2.0), galley, p.text2.lerp_to_gamma(p.ink, h));
             paint_icon(ui.painter(), egui::pos2(x + text_w + 6.0 + 7.0, r.center().y), "updown", 13.0, p.text3.lerp_to_gamma(p.ink, h));
             focus_ring(ui, &resp, r, theme::BUTTON_RADIUS, &p);
         }
         let resp = resp.on_hover_text("Projeto desta sessão");
-        let projects: Vec<(u64, String, usize, String)> = self.store.projects.iter().map(|x| (x.id, x.name.clone(), x.color, agent::short_path(&x.path))).collect();
+        let projects: Vec<(u64, String, String)> = self.store.projects.iter().map(|x| (x.id, x.name.clone(), agent::short_path(&x.path))).collect();
         egui::Popup::menu(&resp).align(egui::RectAlign::BOTTOM_START).gap(10.0).show(|ui| {
             ui.set_width(300.0);
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -2604,17 +3268,19 @@ impl App {
                 ui.label(RichText::new("Projetos").size(theme::FS_SMALL).color(p.text3));
             });
             let out = egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for (id, n, color, path) in &projects {
+                for (id, n, path) in &projects {
                     let (r, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
                     let on = *id == pid;
                     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, n.as_str()));
                     ax_clip(ui, &row);
                     let h = anim(ui, row.id.with("hover"), row.hovered());
                     ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), if row.is_pointer_button_down_on() { p.border } else { p.hover.gamma_multiply(h) });
-                    project_tile(ui.painter(), egui::Rect::from_min_size(egui::pos2(r.left() + 8.0, r.center().y - 14.0), Vec2::splat(28.0)), *color, n, &p);
-                    let max_w = r.width() - 46.0 - 34.0;
-                    paint_elided(ui.painter(), egui::pos2(r.left() + 46.0, r.top() + 15.0), n, theme::medium(theme::FS_UI), p.ink, max_w);
-                    paint_elided(ui.painter(), egui::pos2(r.left() + 46.0, r.top() + 32.0), path, FontId::proportional(theme::FS_SMALL), p.text3, max_w);
+                    let max_w = r.width() - 12.0 - 34.0;
+                    paint_elided(ui.painter(), egui::pos2(r.left() + 12.0, r.top() + 15.0), n, theme::medium(theme::FS_UI), p.ink, max_w);
+                    // O caminho corta no meio: o nome da pasta, no fim, continua à vista.
+                    let font = FontId::proportional(theme::FS_SMALL);
+                    let shown = fit_middle(ui.painter(), path, &font, max_w);
+                    paint_elided(ui.painter(), egui::pos2(r.left() + 12.0, r.top() + 32.0), &shown, font, p.text3, max_w);
                     if on {
                         paint_icon(ui.painter(), egui::pos2(r.right() - 16.0, r.center().y), "✓", 15.0, p.ink);
                     }
@@ -2669,6 +3335,8 @@ impl App {
         if has_focus && rows == 0 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
             send = true;
         }
+        // ⌥ Enter com o agente trabalhando: manda agora, sem esperar ele acabar (como no terminal).
+        let steer_now = has_focus && rows == 0 && running && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, Key::Enter));
         if std::mem::take(&mut self.cycle_mode)
             && let Some(pid) = pid
         {
@@ -2679,7 +3347,7 @@ impl App {
         let hint = if dropping {
             "Solte para anexar à mensagem"
         } else if running {
-            "Oriente o agente enquanto ele trabalha (vai na fila)"
+            "Oriente o agente: Enter põe na fila, ⌥ Enter manda agora"
         } else if in_session {
             "Responder ao agente…"
         } else {
@@ -2741,7 +3409,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 let (r, resp) = ui.allocate_exact_size(Vec2::new(tag_width(ui.painter(), "swarm"), TAG_H), Sense::hover());
                                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, "Modo swarm: esta mensagem começa uma equipe de agentes"));
-                                paint_tag(ui.painter(), r.left_center(), "swarm", p.accent, p.accent.gamma_multiply(0.14));
+                                paint_tag(ui.painter(), r.left_center(), "swarm", p.text2, p.border);
                                 ui.label(RichText::new("Esta sessão vira o coordenador de uma equipe de agentes.").size(theme::FS_SMALL).color(p.text3));
                             });
                         });
@@ -2818,20 +3486,35 @@ impl App {
                 key_hint(ui, "⇧ Tab", "troca o modo", &p);
             });
         }
+        if steer_now
+            && let Some(s) = sid
+        {
+            let text = self.message_text();
+            if !text.is_empty() && self.steer(s, text) {
+                self.composer.clear();
+                self.attachments.clear();
+            }
+            ui.memory_mut(|m| m.request_focus(edit_id));
+        }
         if send {
             if running {
                 // Igual ao original: dá para escrever enquanto trabalha; envia quando terminar.
+                // Os comandos que o Slim atende no meio da execução rodam já (como no terminal).
                 if let Some(s) = sid {
                     let text = self.message_text();
                     if !text.is_empty() {
-                        // Mais de uma na fila: vão juntas, na ordem em que foram escritas.
-                        let q = self.queued.entry(s).or_default();
-                        if !q.is_empty() {
-                            q.push_str("\n\n");
+                        let sent = match self.command_while_running(s, &text) {
+                            Some(done) => done,
+                            None => {
+                                self.queue_held.remove(&s);
+                                self.enqueue(s, text);
+                                true
+                            }
+                        };
+                        if sent {
+                            self.composer.clear();
+                            self.attachments.clear();
                         }
-                        q.push_str(&text);
-                        self.composer.clear();
-                        self.attachments.clear();
                     }
                 }
             } else {
@@ -2852,7 +3535,17 @@ impl App {
             // Numa sessão que já é de swarm, o /swarm não faz nada de novo.
             let swarm_ok = !sid.is_some_and(|s| self.store.session(s).is_some_and(|x| x.swarm.is_some()));
             let q = q.to_lowercase();
-            let cmds: Vec<(&'static str, &'static str)> = SLASH_COMMANDS.iter().filter(|(name, _)| (swarm_ok || *name != SWARM_COMMAND) && name[1..].starts_with(&q)).copied().collect();
+            // O /compact resume uma conversa que já existe.
+            let offered = |name: &str| (swarm_ok || name != SWARM_COMMAND) && (sid.is_some() || name != COMPACT_COMMAND);
+            let mut cmds: Vec<(String, String)> = SLASH_COMMANDS.iter().filter(|(name, _)| offered(name) && name[1..].starts_with(&q)).map(|(n, d)| (n.to_string(), d.to_string())).collect();
+            // As skills do projeto, que o Slim roda com "/nome tarefa" (como no terminal).
+            if let Some(skills) = self.project_skills(pid) {
+                for (name, about) in skills.iter() {
+                    if name.to_lowercase().starts_with(&q) && !cmds.iter().any(|(c, _)| c[1..] == **name) {
+                        cmds.push((format!("/{name}"), about.clone()));
+                    }
+                }
+            }
             return (!cmds.is_empty()).then_some(ComposerMenu::Slash(cmds));
         }
         let cursor = egui::text_edit::TextEditState::load(ctx, composer_id()).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0)?;
@@ -2861,6 +3554,36 @@ impl App {
         let files = self.project_index(ctx, pid);
         let hits = files.as_ref().map(|f| self.mention_matches(f, &query)).unwrap_or_default();
         Some(ComposerMenu::Mention { range, query, hits, loading: files.is_none() })
+    }
+
+    /// Skills do projeto para o menu "/" (nome, descrição), lidas fora da tela e guardadas por um
+    /// tempo. None enquanto a primeira leitura não chega.
+    fn project_skills(&mut self, pid: u64) -> Option<std::sync::Arc<Vec<(String, String)>>> {
+        let dir = self.store.project(pid)?.path.clone();
+        if let Some(rx) = &self.skills_rx {
+            match rx.try_recv() {
+                Ok((d, skills)) => {
+                    self.skills_index = Some((d, Instant::now(), std::sync::Arc::new(skills)));
+                    self.skills_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.skills_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let fresh = self.skills_index.as_ref().is_some_and(|(d, at, _)| *d == dir && at.elapsed() < FILES_INDEX_TTL);
+        if !fresh && self.skills_rx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let d = dir.clone();
+            let started = std::thread::Builder::new().name("skills-do-projeto".into()).spawn(move || {
+                let skills = crate::slim::workspace_skills(&d);
+                let _ = tx.send((d, skills));
+                crate::agent::wake();
+            });
+            if started.is_ok() {
+                self.skills_rx = Some(rx);
+            }
+        }
+        self.skills_index.as_ref().filter(|(d, ..)| *d == dir).map(|(_, _, s)| s.clone())
     }
 
     /// Arquivos do projeto para o "@", lidos fora da tela e guardados por um tempo. None enquanto
@@ -2927,7 +3650,7 @@ impl App {
                         for (name, desc) in cmds {
                             let row = MenuRow { lead: Some(("◇", p.accent)), title: name, desc, ..MenuRow::default() };
                             if nav_row(ui, &p, nav, row).0 {
-                                pick = Some(MenuPick::Command(name));
+                                pick = Some(MenuPick::Command(name.clone()));
                             }
                         }
                     }
@@ -2995,8 +3718,12 @@ impl App {
         let p = self.palette;
         let Some(f) = &mut self.find else { return };
         let mut close = false;
-        egui::Frame::new().inner_margin(Margin { left: 18, right: 12, top: 0, bottom: 6 }).show(ui, |ui| {
+        // A barra começa onde a conversa começa (mesma conta da coluna em `chat_column`).
+        let full = ui.available_width();
+        let side = ((full - (full - 48.0).min(theme::TRANSCRIPT_MAX)) / 2.0).max(16.0);
+        egui::Frame::new().inner_margin(Margin { left: 0, right: 12, top: 0, bottom: 6 }).show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.add_space(side);
                 let id = Id::unique("busca-na-conversa");
                 let field = ui.add(TextEdit::singleline(&mut f.query).id(id).desired_width(260.0).margin(FIELD_PAD).hint_text("Buscar nesta conversa"));
                 field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SearchInput, true, "Buscar nesta conversa"));
@@ -3056,20 +3783,25 @@ impl App {
         announce(ui, Id::unique(("aviso-contexto", sid)), "A conversa está perto do limite de contexto do modelo.");
         ui.scope(|ui| {
             ui.multiply_opacity(t);
-            egui::Frame::new()
-                .fill(p.warning.gamma_multiply(0.08))
-                .stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.3)))
-                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-                .inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 })
+            // A moldura dos outros avisos, numa linha só: o ícone na mesma vertical dos cartões.
+            notice_frame(&p)
+                .inner_margin(Margin { left: 14, right: 6, top: 6, bottom: 6 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                        paint_icon(ui.painter(), r.center(), "alert", 14.0, p.warning);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            fresh = Btn::new("Continuar em sessão nova", Kind::Secondary).small().show(ui, &p).on_hover_text("Abre uma sessão neste projeto com o resumo desta conversa no campo, para você revisar e mandar").clicked();
-                            let pct = (share * 100.0).round() as u32;
+                        ui.spacing_mut().item_spacing.x = NOTICE_GAP;
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(NOTICE_ICON), Sense::hover());
+                        paint_icon(ui.painter(), r.center(), "alert", 15.0, p.text2);
+                        // O texto começa junto do ícone e é cortado antes do botão, na ponta direita.
+                        let btn = Btn::new("Continuar em sessão nova", Kind::Secondary).small();
+                        let bw = btn.width(ui, &p);
+                        let pct = (share * 100.0).round() as u32;
+                        ui.scope(|ui| {
+                            ui.set_max_width((ui.available_width() - bw - NOTICE_GAP).max(0.0));
                             ui.add(egui::Label::new(RichText::new(format!("A conversa já usa {pct}% do contexto do modelo; perto do limite o agente esquece o começo.")).size(theme::FS_SMALL).color(p.text2)).truncate());
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            fresh = btn.show(ui, &p).on_hover_text("Abre uma sessão neste projeto com o resumo desta conversa no campo, para você revisar e mandar").clicked();
                         });
                     });
                 });
@@ -3178,12 +3910,33 @@ impl App {
     }
 
     /// Mensagem na fila acima do campo: o que vai quando o agente terminar, com Editar e Cancelar.
+    /// "Enviar agora" só para texto sem anexo (o Slim só anexa no começo de uma resposta).
+    /// Depois de "Parar", a fila espera: "Enviar" a libera.
     fn queued_chip(&mut self, ui: &mut Ui, sid: u64) {
-        let text = self.queued.get(&sid).cloned();
-        let t = ui.ctx().animate_bool_with_time(Id::unique(("fila", sid)), text.is_some(), MODAL_ANIM_S as f32);
-        let Some(text) = text else { return };
+        let items = self.queued.get(&sid).cloned();
+        let t = ui.ctx().animate_bool_with_time(Id::unique(("fila", sid)), items.is_some(), MODAL_ANIM_S as f32);
+        let Some(items) = items else { return };
+        let Some(head) = items.first().cloned() else { return };
+        let text = items.join("\n\n");
         let p = self.palette;
-        let (mut edit, mut cancel) = (false, false);
+        let (mut edit, mut cancel, mut now, mut release) = (false, false, false, false);
+        let live = self.runs.contains_key(&sid);
+        let held = self.queue_held.contains(&sid);
+        // Com anexo, a primeira da fila só vai no começo de uma resposta (ver `steer`); conferido
+        // uma vez por texto, não a cada quadro.
+        let attached = match &self.head_attached {
+            Some((s, t, a)) if *s == sid && *t == head => *a,
+            _ => {
+                let a = self.carries_attachments(sid, &head);
+                self.head_attached = Some((sid, head.clone(), a));
+                a
+            }
+        };
+        let label = match (held, items.len()) {
+            (true, _) => "Na fila · pausada".to_string(),
+            (false, 1) => "Na fila".to_string(),
+            (false, n) => format!("Na fila ({n})"),
+        };
         ui.scope(|ui| {
             ui.multiply_opacity(t);
             egui::Frame::new()
@@ -3196,11 +3949,16 @@ impl App {
                     ui.horizontal(|ui| {
                         paint_icon(ui.painter(), ui.cursor().left_center() + Vec2::new(7.0, 12.0), "⏱", 13.0, p.text3);
                         ui.add_space(20.0);
-                        ui.label(RichText::new("Na fila").size(theme::FS_SMALL).color(p.text3));
+                        ui.label(RichText::new(&label).size(theme::FS_SMALL).color(p.text3));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             cancel = Btn::new("Cancelar", Kind::Ghost).small().show(ui, &p).on_hover_text("Tira a mensagem da fila").clicked();
                             edit = Btn::new("Editar", Kind::Ghost).small().show(ui, &p).on_hover_text("Volta a mensagem para o campo").clicked();
-                            let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                            if held {
+                                release = Btn::new("Enviar", Kind::Ghost).small().show(ui, &p).on_hover_text("Você parou o agente: a fila espera você. Manda a fila quando ele estiver livre").clicked();
+                            } else if live && !is_command(&head) && !attached {
+                                now = Btn::new("Enviar agora", Kind::Ghost).small().show(ui, &p).on_hover_text("Manda já para o agente, que lê na próxima pausa entre passos (⌥ Enter)").clicked();
+                            }
+                            let first = head.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                             ui.add(egui::Label::new(RichText::new(first).size(theme::FS_SMALL).color(p.text2)).truncate()).on_hover_text(&text);
                         });
                     });
@@ -3209,6 +3967,23 @@ impl App {
         ui.add_space(6.0);
         if edit || cancel {
             self.queued.remove(&sid);
+            self.queue_held.remove(&sid);
+        }
+        if release {
+            self.queue_held.remove(&sid);
+        }
+        if now {
+            // Só a primeira vai já; o resto continua na fila.
+            self.queued.remove(&sid);
+            let rest: Vec<String> = items[1..].to_vec();
+            if !rest.is_empty() {
+                self.queued.insert(sid, rest);
+            }
+            // O botão só aparece para texto (um comando nunca vai como mensagem). Se a execução
+            // já não aceita, a mensagem volta para a frente da fila, na mesma ordem.
+            if !self.runs.get(&sid).is_some_and(|h| h.steer(head.clone())) {
+                self.queue_front(sid, vec![head]);
+            }
         }
         if edit {
             // Junta com o que já estiver escrito no campo, sem perder nada.
@@ -3224,20 +3999,43 @@ impl App {
         ui.add_space(4.0);
         if let Some(pid) = pid {
             self.model_chip(ui, pid);
-            self.mode_chip(ui, pid);
+            self.mode_chip(ui, sid, pid);
         }
         send
     }
 
+    /// O painel do Finder abre na hora e sem travar o app: criado aqui (na thread da interface)
+    /// ele já começa a abrir, e a espera pela escolha fica noutra thread, como no campo de pasta.
     fn attach_button(&mut self, ui: &mut Ui, pid: Option<u64>) {
         let p = self.palette;
+        let done = match &self.attach_pick {
+            Some((for_pid, rx)) => match rx.try_recv() {
+                Ok(choice) => Some((*for_pid, choice)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*for_pid, None)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            },
+            None => None,
+        };
+        if let Some((for_pid, choice)) = done {
+            self.attach_pick = None;
+            if let Some(files) = choice.filter(|f| !f.is_empty()) {
+                self.attach_paths(for_pid, files);
+                ui.memory_mut(|m| m.request_focus(composer_id()));
+            }
+        }
         if control_button(ui, "＋", "Anexar arquivos (ou arraste para a janela)", &p).clicked()
+            && self.attach_pick.is_none()
             && let Some(pid) = pid
             && let Some(dir) = self.store.project(pid).map(|pr| pr.path.clone())
-            && let Some(files) = rfd::FileDialog::new().set_directory(&dir).pick_files()
         {
-            self.attach_paths(pid, files);
-            ui.memory_mut(|m| m.request_focus(composer_id()));
+            let choice = rfd::AsyncFileDialog::new().set_directory(&dir).pick_files();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(block_on(choice).map(|hs| hs.into_iter().map(|h| h.path().to_path_buf()).collect()));
+                ctx.request_repaint();
+            });
+            self.attach_pick = Some((pid, rx));
         }
     }
 
@@ -3270,15 +4068,22 @@ impl App {
 
     /// Chip do modo: "Só leitura", "Editar" ou "Acesso total". Vale para o projeto, a partir
     /// da próxima mensagem; só aparecem os níveis que o agente distingue.
-    fn mode_chip(&mut self, ui: &mut Ui, pid: u64) {
+    /// Chip do modo: a permissão do agente (⇧ Tab alterna) e, à parte, o swarm da próxima
+    /// mensagem. Com o swarm ligado o chip mostra "Swarm"; a permissão continua marcada no menu e
+    /// vale para os agentes da equipe.
+    fn mode_chip(&mut self, ui: &mut Ui, sid: Option<u64>, pid: u64) {
         let p = self.palette;
         let Some((kind, current)) = self.store.project(pid).map(|pr| (pr.agent, pr.autonomy.shown_for(pr.agent))) else { return };
-        let (glyph, color) = mode_icon(current, &p);
-        let mut chip = Btn::new(current.short(), Kind::Ghost).small().height(theme::CONTROL_H).icon(glyph, color).chevron();
-        if current == Autonomy::Full {
-            chip = chip.tint(p.warning);
-        }
-        let resp = chip.show(ui, &p).on_hover_text(format!("{}\n⇧ Tab troca o modo", current.hint()));
+        let offer = self.swarm_offer(sid);
+        let swarm_on = offer.is_some() && swarm::swarm_task(&self.composer).is_some();
+        let (label, (glyph, color), tip) = if swarm_on {
+            ("Swarm", ("◇", p.text2), format!("Swarm: a próxima mensagem monta uma equipe de agentes\nPermissão: {}", current.short()))
+        } else {
+            (current.short(), mode_icon(current, &p), format!("{}\n⇧ Tab troca o modo", current.hint()))
+        };
+        let chip = Btn::new(label, Kind::Ghost).small().height(theme::CONTROL_H).icon(glyph, color).chevron();
+        let resp = chip.show(ui, &p).on_hover_text(tip);
+        let mut swarm_clicked = false;
         self.composer_popup(&resp).show(|ui| {
             ui.set_width(theme::MENU_WIDTH - 2.0 * theme::MENU_MARGIN as f32);
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -3288,12 +4093,25 @@ impl App {
                         pr.autonomy = a;
                     }
                     self.mark_dirty();
+                    self.sync_engine_modes(pid);
                 }
+            }
+            // O swarm não é um nível de permissão: fica num bloco à parte e liga/desliga.
+            if let Some(here) = offer {
+                ui.add_space(2.0);
+                menu_rule(ui, &p);
+                ui.add_space(2.0);
+                let desc = if here { "Monta uma equipe de agentes; esta sessão coordena." } else { "Abre uma sessão nova para coordenar uma equipe de agentes." };
+                swarm_clicked = pick_row(ui, &p, Some(("◇", p.text2)), "Swarm", desc, swarm_on).clicked();
             }
             ui.add_space(2.0);
             menu_rule(ui, &p);
             menu_footer(ui, |ui| key_hint(ui, "⇧ Tab", "alterna o modo direto no campo", &p));
         });
+        if swarm_clicked {
+            self.toggle_swarm(sid, pid);
+            focus_composer_at_end(ui.ctx(), &self.composer);
+        }
     }
 
     /// Provedor do Slim de onde vem o modelo do projeto: o escolhido junto com o modelo ou, sem
@@ -3340,34 +4158,57 @@ impl App {
         self.accounts.catalog(provider?)?.models.iter().find(|m| m.id == id).map(|m| m.name.clone()).filter(|n| !n.is_empty())
     }
 
-    /// Níveis de esforço para o projeto: os do modelo do Slim, quando o catálogo diz; senão os do agente.
+    /// Níveis de esforço para o modelo do projeto.
     fn effort_levels(&self, proj: &store::Project) -> Vec<&'static str> {
         let provider = self.project_provider(proj);
-        if proj.agent.is_native()
-            && let Some(cat) = provider.and_then(|p| self.accounts.catalog(p))
-        {
-            let id = self.project_model_id(proj, provider);
-            if let Some(m) = cat.models.iter().find(|m| m.id == id).filter(|m| !m.efforts.is_empty()) {
-                return proj.agent.effort_levels().iter().copied().filter(|l| m.efforts.contains(l)).collect();
-            }
-        }
-        proj.agent.effort_levels().to_vec()
+        self.effort_levels_for(proj.agent, provider, self.project_model_id(proj, provider))
     }
 
-    /// Chip "Slim modelo": um painel com a busca e os modelos dos provedores conectados ao Slim,
-    /// agrupados por provedor, e o esforço de raciocínio.
+    /// Níveis de esforço que o modelo `id` do provedor aceita: os do catálogo (nenhum quando o
+    /// modelo não tem esse ajuste, como o Haiku). Fora do catálogo: os da geração, se for um
+    /// Claude na Anthropic; senão todos os do agente (o nome foi digitado, a escolha é da pessoa).
+    fn effort_levels_for(&self, agent: AgentKind, provider: Option<slim_tui::api::LoginProvider>, id: &str) -> Vec<&'static str> {
+        let all = agent.effort_levels();
+        if !agent.is_native() {
+            return all.to_vec();
+        }
+        let listed = provider.and_then(|p| self.accounts.catalog(p)).and_then(|c| c.models.iter().find(|m| m.id == id)).map(|m| m.efforts.clone());
+        let allowed = match listed {
+            Some(levels) => levels,
+            None => match provider.and_then(|p| known_effort_levels(crate::accounts::meta(p).kind, id)) {
+                Some(levels) => levels.to_vec(),
+                None => return all.to_vec(),
+            },
+        };
+        all.iter().copied().filter(|l| allowed.contains(l)).collect()
+    }
+
+    /// O esforço que vai para o Slim: o do projeto, se o modelo da execução aceita; senão o padrão
+    /// do modelo. Assim um "Ultra" escolhido para um GPT não quebra a execução depois de trocar
+    /// para um Claude (a escolha continua guardada e volta a valer no modelo que aceita).
+    fn run_effort(&self, project: &store::Project, model: &str) -> String {
+        let provider = self.project_provider(project);
+        let id = if model.trim().is_empty() && provider == self.accounts.active { self.accounts.default_model.as_deref().unwrap_or("") } else { model.trim() };
+        let effort = project.effort.trim();
+        if self.effort_levels_for(project.agent, provider, id).contains(&effort) { effort.to_string() } else { String::new() }
+    }
+
+    /// Chip do modelo: um painel com a busca e os modelos dos provedores conectados, agrupados por
+    /// provedor, e o esforço de raciocínio. Mostra só o modelo: o motor é sempre o Slim, e os
+    /// provedores só fornecem os modelos.
     fn model_chip(&mut self, ui: &mut Ui, pid: u64) {
         let p = self.palette;
         let Some(proj) = self.store.project(pid).cloned() else { return };
         let detail = self.model_detail(&proj);
         let levels = self.effort_levels(&proj);
         let effort = levels.iter().position(|l| *l == proj.effort.trim());
-        let model_tip = if proj.model.trim().is_empty() { "modelo padrão".to_string() } else { detail.clone() };
+        let label = if detail.is_empty() { "Modelo padrão" } else { detail.as_str() };
+        let model_tip = if proj.model.trim().is_empty() && !detail.is_empty() { format!("Modelo padrão ({detail})") } else { label.to_string() };
         let tip = match effort {
-            Some(i) => format!("{} com {model_tip}\nEsforço: {}", proj.agent.label(), AgentKind::effort_label(levels[i])),
-            None => format!("{} com {model_tip}", proj.agent.label()),
+            Some(i) => format!("{model_tip}\nEsforço: {}", AgentKind::effort_label(levels[i])),
+            None => model_tip,
         };
-        let mut chip = Btn::new(proj.agent.label(), Kind::Ghost).small().height(theme::CONTROL_H).agent(proj.agent).detail(&detail).chevron();
+        let mut chip = Btn::new(label, Kind::Ghost).small().height(theme::CONTROL_H).chevron();
         if let Some(i) = effort {
             chip = chip.bars(i + 1, levels.len());
         }
@@ -3549,9 +4390,11 @@ impl App {
         };
         let mark = |ui: &mut Ui, i: usize, r: egui::Rect| {
             if hits.binary_search(&i).is_ok() {
+                // Achado da busca: um traço na margem esquerda da mensagem (em tinta no que está em
+                // foco, apagado nos outros), sem moldura passando da coluna.
                 let current = focus_hit == Some(i);
-                let stroke = Stroke::new(if current { 2.0 } else { 1.0 }, p.accent.gamma_multiply(if current { 0.9 } else { 0.35 }));
-                ui.painter().rect_stroke(r.expand2(Vec2::new(10.0, 6.0)), CornerRadius::same(theme::CARD_RADIUS), stroke, egui::StrokeKind::Outside);
+                let bar = egui::Rect::from_min_max(egui::pos2(r.left() - 12.0, r.top() + 2.0), egui::pos2(r.left() - 9.0, r.bottom() - 2.0));
+                ui.painter().rect_filled(bar, CornerRadius::same(2), if current { p.ink } else { p.border_strong });
                 if current && scroll_hit {
                     ui.scroll_to_rect(r, Some(Align::Center));
                 }
@@ -3606,13 +4449,14 @@ impl App {
                                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                                 let (r, resp) = ui.allocate_exact_size(Vec2::new(tag_width(ui.painter(), "swarm"), TAG_H), Sense::hover());
                                                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Modo swarm"));
-                                                paint_tag(ui.painter(), r.left_center(), "swarm", p.accent, p.accent.gamma_multiply(0.14));
+                                                paint_tag(ui.painter(), r.left_center(), "swarm", p.text2, p.border);
                                             });
                                             task
                                         }
                                         None => text.as_str(),
                                     };
-                                    ui.add(egui::Label::new(RichText::new(shown).size(theme::FS_READ).line_height(Some(theme::FS_READ * 1.5))).wrap().selectable(true));
+                                    // O balão encosta à direita, mas as linhas dele começam à esquerda.
+                                    ui.add(egui::Label::new(RichText::new(shown).size(theme::FS_READ).line_height(Some(theme::FS_READ * 1.5))).wrap().halign(Align::LEFT).selectable(true));
                                 })
                                 .response
                                 .rect
@@ -3738,44 +4582,32 @@ impl App {
                     let row = ui.scope(|ui| {
                         ui.multiply_opacity(enter);
                         if *is_error {
-                            // Erro: um aviso com ícone, a frase e "Tentar de novo" à vista.
-                            egui::Frame::new()
-                                .fill(p.danger.gamma_multiply(0.07))
-                                .stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.3)))
-                                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-                                .inner_margin(Margin::symmetric(12, 10))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        let (icon, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
-                                        paint_icon(ui.painter(), icon.center(), "alert", 15.0, p.danger);
-                                        let can_retry = last_of_turn && !running && turn_user.is_some();
+                            // Erro: um cartão neutro na largura da conversa. No alto, o ícone (a única
+                            // peça em cor), o título e há quanto tempo; embaixo, alinhados ao título,
+                            // o detalhe técnico e "Tentar de novo".
+                            let (title, detail) = error_parts(text);
+                            let can_retry = last_of_turn && !running && turn_user.is_some();
+                            notice_card(ui, &p, |ui| {
+                                notice_head(ui, &p, "alert", p.danger, &title, ago.as_deref());
+                                if detail.is_empty() && !can_retry {
+                                    return;
+                                }
+                                notice_body(ui, |ui| {
+                                    if !detail.is_empty() {
+                                        notice_detail(ui, &p, &detail);
+                                    }
+                                    if can_retry {
+                                        ui.add_space(6.0);
                                         let btn = Btn::new("Tentar de novo", Kind::Secondary).small().icon("↻", p.text2);
-                                        let reserve = if can_retry { btn.width(ui, &p) + 12.0 } else { 0.0 };
-                                        let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
-                                        ui.vertical(|ui| {
-                                            ui.set_max_width(ui.available_width() - reserve);
-                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.add(egui::Label::new(RichText::new(first).font(theme::medium(theme::FS_UI)).color(p.danger)).wrap().selectable(true));
-                                            if !rest.trim().is_empty() {
-                                                ui.add(egui::Label::new(RichText::new(rest.trim()).font(FontId::monospace(theme::MONO_SMALL)).color(p.text2)).wrap().selectable(true));
-                                            }
-                                            if let Some(a) = &ago {
-                                                ui.label(RichText::new(format!("Parou {a}")).size(theme::FS_CAPTION).color(p.text3));
-                                            }
-                                        });
-                                        if can_retry {
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if btn.show(ui, &p).on_hover_text("Manda a mesma mensagem outra vez").clicked()
-                                                    && let Some(u) = turn_user
-                                                    && let Msg::User { text: asked, .. } = &msgs[u]
-                                                {
-                                                    retry = Some(asked.clone());
-                                                }
-                                            });
+                                        if btn.show(ui, &p).on_hover_text("Manda a mesma mensagem outra vez").clicked()
+                                            && let Some(u) = turn_user
+                                            && let Msg::User { text: asked, .. } = &msgs[u]
+                                        {
+                                            retry = Some(asked.clone());
                                         }
-                                    });
+                                    }
                                 });
+                            });
                             return;
                         }
                         ui.horizontal(|ui| {
@@ -3963,7 +4795,14 @@ impl App {
             state.set_open(false);
         }
         // O tempo e a contagem do turno ficam só aqui (a linha "Concluído" não repete).
-        let doing = if active && !state.is_open() { activity_label(steps).map(|a| lower_first(&a)) } else { None };
+        // Sem passo para dizer (ou com o bloco aberto), vale o que o Slim informa agora
+        // ("conectando ao provedor"), que passa e não fica na conversa.
+        let doing = if active {
+            let step = if state.is_open() { None } else { activity_label(steps) };
+            step.or_else(|| self.activity.get(&sid).cloned()).map(|a| lower_first(&a))
+        } else {
+            None
+        };
         let title = match (active, secs) {
             (true, Some(s)) => match &doing {
                 Some(a) => format!("Trabalhando há {}: {a}", fmt_secs(s)),
@@ -4252,11 +5091,13 @@ impl App {
         if proj.path.is_dir() {
             self.poll_changes(ui.ctx(), &proj);
         }
-        egui::Frame::new().inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 10 }).show(ui, |ui| {
+        // Topo a 7 px: as abas (36 px) ficam na mesma altura do título da conversa ao lado.
+        egui::Frame::new().inner_margin(Margin { left: 14, right: 14, top: 7, bottom: 10 }).show(ui, |ui| {
             ui.horizontal(|ui| {
-                // Abas no mesmo seletor das Configurações; "Mudanças" mostra quantas já foram lidas.
+                // Abas no mesmo seletor das Configurações; "Mudanças" mostra quantas já foram lidas,
+                // num número cinza à parte.
                 let changes = match self.ws.changes.as_ref().map(Vec::len) {
-                    Some(n) if n > 0 => format!("Mudanças {n}"),
+                    Some(n) if n > 0 => format!("Mudanças\t{n}"),
                     _ => "Mudanças".to_string(),
                 };
                 let labels = ["Arquivos", changes.as_str(), "Terminal"];
@@ -4270,7 +5111,8 @@ impl App {
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if tab != WsTab::Terminal && icon_button(ui, "↻", "Atualizar", &p).clicked() {
+                    // Em todas as abas, para o caminho não mudar de lugar nem de corte ao trocar.
+                    if icon_button(ui, "↻", "Atualizar arquivos e mudanças", &p).clicked() {
                         self.ws.dir_cache.clear();
                         self.ws.changes_at = None;
                     }
@@ -4300,52 +5142,70 @@ impl App {
 
     fn files_tab(&mut self, ui: &mut Ui, proj: &Project) {
         let p = self.palette;
-        let tree_w = (ui.available_width() * 0.36).clamp(180.0, 320.0);
         let h = ui.available_height();
+        let tree = |this: &mut Self, ui: &mut Ui| {
+            let out = egui::ScrollArea::vertical().id_salt("tree").auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                this.tree(ui, &proj.path.clone(), 0);
+            });
+            scroll_fades(ui, &out, p.sidebar);
+        };
+        // Painel estreito: a árvore ou o arquivo, um de cada vez (o arquivo tem ← para voltar).
+        if ui.available_width() < WS_SPLIT_MIN {
+            if self.ws.file.is_some() { self.file_view(ui, proj, true) } else { tree(self, ui) }
+            return;
+        }
+        let tree_w = (ui.available_width() * 0.36).clamp(180.0, 320.0);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(tree_w);
                 ui.set_height(h);
-                let out = egui::ScrollArea::vertical().id_salt("tree").auto_shrink([false, false]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    self.tree(ui, &proj.path.clone(), 0);
-                });
-                scroll_fades(ui, &out, p.page);
+                tree(self, ui);
             });
             ui.separator();
             ui.vertical(|ui| {
                 ui.set_height(h);
-                match &self.ws.file {
-                    None => empty_note(ui, &p, "📄", "Escolha um arquivo para ver o conteúdo."),
-                    Some(f) => {
-                        let f = f.clone();
-                        let rel = f.strip_prefix(&proj.path).unwrap_or(&f).display().to_string();
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if Btn::new("Mencionar na mensagem", Kind::Secondary).small().show(ui, &p).clicked() {
-                                    self.composer.push_str(&format!("@{rel} "));
-                                }
-                                if icon_button(ui, "📂", "Mostrar no Finder", &p).clicked() {
-                                    reveal_in_finder(&f);
-                                }
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    ui.add(egui::Label::new(RichText::new(&rel).font(theme::medium(theme::FS_SMALL))).truncate());
-                                    if !self.ws.file_meta.is_empty() {
-                                        ui.add(egui::Label::new(RichText::new(&self.ws.file_meta).size(theme::FS_CAPTION).color(p.text3)).truncate());
-                                    }
-                                });
-                            });
-                        });
-                        ui.add_space(8.0);
-                        match &self.ws.file_lines {
-                            Ok(lines) => numbered_view(ui, &p, "preview", lines),
-                            Err(note) => empty_note(ui, &p, "📄", note),
-                        }
-                    }
+                if self.ws.file.is_some() {
+                    self.file_view(ui, proj, false);
+                } else {
+                    empty_note(ui, &p, "📄", "Escolha um arquivo para ver o conteúdo.");
                 }
             });
         });
+    }
+
+    /// O arquivo aberto no painel: nome, tamanho, ações e o conteúdo com números de linha.
+    /// `back` põe ← antes do nome (painel estreito, onde a árvore some enquanto o arquivo está aberto).
+    fn file_view(&mut self, ui: &mut Ui, proj: &Project, back: bool) {
+        let p = self.palette;
+        let Some(f) = self.ws.file.clone() else { return };
+        let rel = f.strip_prefix(&proj.path).unwrap_or(&f).display().to_string();
+        ui.horizontal(|ui| {
+            if back && icon_button(ui, "←", "Voltar aos arquivos", &p).clicked() {
+                self.ws.file = None;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if icon_button(ui, "@", "Mencionar na mensagem", &p).clicked() {
+                    self.composer.push_str(&format!("@{rel} "));
+                }
+                if icon_button(ui, "📂", "Mostrar no Finder", &p).clicked() {
+                    reveal_in_finder(&f);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add(egui::Label::new(RichText::new(&rel).font(theme::medium(theme::FS_SMALL))).truncate());
+                    if !self.ws.file_meta.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(&self.ws.file_meta).size(theme::FS_CAPTION).color(p.text3)).truncate());
+                    }
+                });
+            });
+        });
+        ui.add_space(8.0);
+        match &self.ws.file_lines {
+            Ok(lines) => numbered_view(ui, &p, "preview", lines),
+            Err(note) => empty_note(ui, &p, "📄", note),
+        }
     }
 
     fn tree(&mut self, ui: &mut Ui, dir: &PathBuf, depth: usize) {
@@ -4480,59 +5340,77 @@ impl App {
             empty_note(ui, &p, "ok", "Nenhuma mudança desde o último commit.");
             return;
         }
+        let list = |this: &mut Self, ui: &mut Ui| {
+            let count = if changes.len() == 1 { "1 arquivo alterado".to_string() } else { format!("{} arquivos alterados", changes.len()) };
+            ui.label(RichText::new(count).size(theme::FS_SMALL).color(p.text3));
+            let out = egui::ScrollArea::vertical().id_salt("changes").auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for c in &changes {
+                    let (letter, color, what) = change_mark(&c.code, &p);
+                    let sel = this.ws.diff_file.as_deref() == Some(c.path.as_str());
+                    if list_row(ui, &p, 0.0, Lead::Code(letter, color), &c.path, sel, false).on_hover_text(what).clicked() && !sel {
+                        this.ws.diff = Ok(workspace::Diff::default());
+                        this.ws.diff_file = Some(c.path.clone());
+                        this.load_diff(ui.ctx(), proj, c.path.clone());
+                    }
+                }
+            });
+            scroll_fades(ui, &out, p.sidebar);
+        };
+        // Painel estreito: a lista ou o diff, um de cada vez (o diff tem ← para voltar).
+        if ui.available_width() < WS_SPLIT_MIN {
+            if self.ws.diff_file.is_some() { self.diff_pane(ui, true) } else { list(self, ui) }
+            return;
+        }
         let list_w = (ui.available_width() * 0.36).clamp(180.0, 320.0);
         let h = ui.available_height();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(list_w);
                 ui.set_height(h);
-                let count = if changes.len() == 1 { "1 arquivo alterado".to_string() } else { format!("{} arquivos alterados", changes.len()) };
-                ui.label(RichText::new(count).size(theme::FS_SMALL).color(p.text3));
-                let out = egui::ScrollArea::vertical().id_salt("changes").auto_shrink([false, false]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    for c in &changes {
-                        let (letter, color, what) = change_mark(&c.code, &p);
-                        let sel = self.ws.diff_file.as_deref() == Some(c.path.as_str());
-                        if list_row(ui, &p, 0.0, Lead::Code(letter, color), &c.path, sel, false).on_hover_text(what).clicked() && !sel {
-                            self.ws.diff = Ok(workspace::Diff::default());
-                            self.ws.diff_file = Some(c.path.clone());
-                            self.load_diff(ui.ctx(), proj, c.path.clone());
-                        }
-                    }
-                });
-                scroll_fades(ui, &out, p.page);
+                list(self, ui);
             });
             ui.separator();
             ui.vertical(|ui| {
                 ui.set_height(h);
-                let Some(file) = self.ws.diff_file.clone() else {
+                if self.ws.diff_file.is_some() {
+                    self.diff_pane(ui, false);
+                } else {
                     empty_note(ui, &p, "⇄", "Escolha um arquivo para ver o que mudou.");
-                    return;
-                };
-                // Cabeçalho: o arquivo e quanto mudou.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.add(egui::Label::new(RichText::new(&file).font(theme::medium(theme::FS_SMALL))).truncate());
-                    if let Ok(d) = &self.ws.diff
-                        && !d.lines.is_empty()
-                    {
-                        ui.label(RichText::new(format!("+{}", d.added)).monospace().size(theme::FS_CAPTION).color(p.success));
-                        ui.label(RichText::new(format!("−{}", d.removed)).monospace().size(theme::FS_CAPTION).color(p.danger));
-                    }
-                });
-                ui.add_space(8.0);
-                match &self.ws.diff {
-                    Ok(d) if d.lines.is_empty() => {
-                        ui.horizontal(|ui| {
-                            spinner_inline(ui, &p);
-                            ui.label(RichText::new("Lendo o diff…").color(p.text3));
-                        });
-                    }
-                    Ok(d) => diff_view(ui, &p, &d.lines),
-                    Err(note) => empty_note(ui, &p, "⇄", note.lines().next().unwrap_or("")),
                 }
             });
         });
+    }
+
+    /// O diff do arquivo escolhido: nome, quanto mudou e as linhas. `back` põe ← antes do nome.
+    fn diff_pane(&mut self, ui: &mut Ui, back: bool) {
+        let p = self.palette;
+        let Some(file) = self.ws.diff_file.clone() else { return };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if back && icon_button(ui, "←", "Voltar às mudanças", &p).clicked() {
+                self.ws.diff_file = None;
+                self.ws.diff = Ok(workspace::Diff::default());
+            }
+            ui.add(egui::Label::new(RichText::new(&file).font(theme::medium(theme::FS_SMALL))).truncate());
+            if let Ok(d) = &self.ws.diff
+                && !d.lines.is_empty()
+            {
+                ui.label(RichText::new(format!("+{}", d.added)).monospace().size(theme::FS_CAPTION).color(p.success));
+                ui.label(RichText::new(format!("−{}", d.removed)).monospace().size(theme::FS_CAPTION).color(p.danger));
+            }
+        });
+        ui.add_space(8.0);
+        match &self.ws.diff {
+            Ok(d) if d.lines.is_empty() => {
+                ui.horizontal(|ui| {
+                    spinner_inline(ui, &p);
+                    ui.label(RichText::new("Lendo o diff…").color(p.text3));
+                });
+            }
+            Ok(d) => diff_view(ui, &p, &d.lines),
+            Err(note) => empty_note(ui, &p, "⇄", note.lines().next().unwrap_or("")),
+        }
     }
 
     /// Roda um comando na pasta do projeto, fora da tela.
@@ -4622,7 +5500,7 @@ impl App {
                     });
                 }
             });
-        scroll_fades(ui, &out, p.page);
+        scroll_fades(ui, &out, p.sidebar);
         if copied {
             self.toast_with("Saída copiada.", ToastIcon::Ok, None);
         }
@@ -4757,18 +5635,17 @@ impl App {
                     _ => 420.0,
                 });
                 match dialog {
-                    Dialog::NewProject { name, path, agent: kind, autonomy, color, error } => {
+                    Dialog::NewProject { name, path, agent: kind, autonomy, error } => {
                         let sub = if path.trim().is_empty() { "O agente trabalha direto numa pasta do seu computador.".to_string() } else { agent::short_path(Path::new(path.trim())) };
                         // Sem nome digitado, vale o nome da pasta (mostrado no título e no campo).
                         let from_folder = if path.trim().is_empty() { String::new() } else { store::folder_name(Path::new(path.trim())) };
                         let title = if !name.trim().is_empty() { name.trim().to_string() } else if !from_folder.is_empty() { from_folder.clone() } else { "Novo projeto".to_string() };
-                        // Sem nome nem pasta, a placa mostra a pasta (e não as iniciais de "Novo projeto").
-                        let tile_name = if name.trim().is_empty() && from_folder.is_empty() { "" } else { title.as_str() };
-                        plate(ui, &p, 40.0, false, |painter, r| project_tile(painter, r, *color, tile_name, &p), &title, &sub);
+                        plate(ui, &p, 40.0, false, |painter, r| project_tile(painter, r, &p), &title, &sub);
                         ui.add_space(16.0);
                         folder_field(ui, path, &mut self.folder_pick, &p);
                         let hint = if from_folder.is_empty() { "Fica com o nome da pasta se você não mudar" } else { from_folder.as_str() };
-                        name_and_color(ui, name, color, hint, &p);
+                        field_label(ui, "Nome", &p);
+                        text_field(ui, name, hint);
                         self.mode_fields(ui, kind, autonomy);
                         ui.add_space(20.0);
                         let shown = error.clone();
@@ -4786,10 +5663,7 @@ impl App {
                                 } else {
                                     let n = if name.trim().is_empty() { from_folder.clone() } else { name.clone() };
                                     let (a, au) = (*kind, autonomy.shown_for(*kind));
-                                    let id = self.create_project(&n, dir, a, au);
-                                    if let Some(pr) = self.store.project_mut(id) {
-                                        pr.color = *color;
-                                    }
+                                    self.create_project(&n, dir, a, au);
                                     keep = false;
                                 }
                             }
@@ -4799,17 +5673,21 @@ impl App {
                             if shown.is_empty() {
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 12.0;
-                                    key_hint(ui, "Enter", "cria", &p);
+                                    // "Enter cria" só quando dá para criar (com a pasta escolhida).
+                                    if ready {
+                                        key_hint(ui, "Enter", "cria", &p);
+                                    }
                                     key_hint(ui, "Esc", "cancela", &p);
                                 });
                             }
                         });
                     }
-                    Dialog::EditProject { id, name, path, agent: kind, model, autonomy, color, error } => {
-                        plate(ui, &p, 40.0, false, |painter, r| project_tile(painter, r, *color, name, &p), "Editar projeto", &agent::short_path(Path::new(path.trim())));
+                    Dialog::EditProject { id, name, path, agent: kind, model, autonomy, error } => {
+                        plate(ui, &p, 40.0, false, |painter, r| project_tile(painter, r, &p), "Editar projeto", &agent::short_path(Path::new(path.trim())));
                         ui.add_space(16.0);
                         folder_field(ui, path, &mut self.folder_pick, &p);
-                        name_and_color(ui, name, color, "Nome do projeto", &p);
+                        field_label(ui, "Nome", &p);
+                        text_field(ui, name, "Nome do projeto");
                         self.mode_fields(ui, kind, autonomy);
                         field_label(ui, "Modelo", &p);
                         text_field(ui, model, "padrão do agente");
@@ -4825,10 +5703,21 @@ impl App {
                                 } else if let Some(pr) = self.store.project_mut(*id) {
                                     pr.name = name.trim().to_string();
                                     if pr.path != dir || pr.agent != *kind {
-                                        // Pasta ou agente novos: as conversas antigas não continuam no agente.
-                                        let pid = pr.id;
+                                        // Pasta ou agente novos: as conversas antigas não continuam no agente,
+                                        // e o motor vivo de cada uma (com os jobs dela) fecha, para não seguir
+                                        // trabalhando na pasta antiga sem ninguém ver.
+                                        let (pid, old) = (pr.id, pr.path.clone());
                                         for s in self.store.sessions.iter_mut().filter(|s| s.project_id == pid) {
-                                            s.agent_session = None;
+                                            if let Some(h) = self.runs.remove(&s.id) {
+                                                h.stop();
+                                            }
+                                            self.waiting.remove(&s.id);
+                                            self.activity.remove(&s.id);
+                                            self.paused.remove(&s.id);
+                                            if let Some(sess) = s.agent_session.take() {
+                                                let cwd = s.cwd.clone().filter(|_| s.swarm.is_some()).unwrap_or_else(|| old.clone());
+                                                crate::slim::close_engine(&cwd, &sess);
+                                            }
                                             s.agent_session_kind = None;
                                         }
                                     }
@@ -4837,9 +5726,9 @@ impl App {
                                     pr.agent = *kind;
                                     pr.model = model.trim().to_string();
                                     pr.autonomy = autonomy.shown_for(*kind);
-                                    pr.color = *color;
                                     self.ws.project = None;
                                     self.mark_dirty();
+                                    self.sync_engine_modes(*id);
                                     keep = false;
                                 }
                             }
@@ -4850,11 +5739,11 @@ impl App {
                     }
                     Dialog::RenameSession { id, title } => {
                         ui.label(RichText::new("Renomear sessão").font(theme::medium(theme::FS_TITLE)));
-                        if let Some((name, color)) = self.store.session(*id).and_then(|s| self.store.project(s.project_id)).map(|pr| (pr.name.clone(), pr.color)) {
+                        if let Some(name) = self.store.session(*id).and_then(|s| self.store.project(s.project_id)).map(|pr| pr.name.clone()) {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let (dot, _) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
-                                paint_icon(ui.painter(), dot.center(), "📁", 13.5, project_ink(color, &p));
+                                paint_icon(ui.painter(), dot.center(), "📁", 13.5, p.text3);
                                 ui.label(RichText::new(name).size(theme::FS_SMALL).color(p.text3));
                             });
                         }
@@ -4876,17 +5765,22 @@ impl App {
                         });
                     }
                     Dialog::RemoveProject { id } => {
-                        let (name, color, path) = self.store.project(*id).map(|pr| (pr.name.clone(), pr.color, agent::short_path(&pr.path))).unwrap_or_default();
+                        let (name, path) = self.store.project(*id).map(|pr| (pr.name.clone(), agent::short_path(&pr.path))).unwrap_or_default();
                         let n = self.store.sessions.iter().filter(|s| s.project_id == *id).count();
                         ui.label(RichText::new("Remover da lista?").font(theme::medium(theme::FS_TITLE)));
                         ui.add_space(12.0);
-                        plate(ui, &p, 32.0, true, |painter, r| project_tile(painter, r, color, &name, &p), &name, &path);
+                        plate(ui, &p, 32.0, true, |painter, r| project_tile(painter, r, &p), &name, &path);
                         ui.add_space(12.0);
-                        let lose = match n {
+                        let mut lose = match n {
                             0 => "Ele não tem sessões.".to_string(),
                             1 => "A sessão dele some do app.".to_string(),
                             n => format!("As {n} sessões dele somem do app."),
                         };
+                        // Os comandos em segundo plano das sessões dele param junto.
+                        let jobs: usize = self.store.sessions.iter().filter(|s| s.project_id == *id).map(|s| self.session_jobs(s.id)).sum();
+                        if jobs > 0 {
+                            lose = format!("{lose} {}", jobs_stop_text(jobs));
+                        }
                         consequence(ui, &p, &lose, "A pasta e os arquivos no seu computador não são tocados.");
                         ui.add_space(16.0);
                         button_row(ui, |ui| {
@@ -4910,18 +5804,24 @@ impl App {
                     }
                     Dialog::DeleteSession { id } => {
                         let (title, msgs, pid) = self.store.session(*id).map(|s| (s.title.clone(), s.messages.len(), s.project_id)).unwrap_or_default();
-                        let (pname, color) = self.store.project(pid).map(|pr| (pr.name.clone(), pr.color)).unwrap_or_default();
+                        let pname = self.store.project(pid).map(|pr| pr.name.clone()).unwrap_or_default();
                         ui.label(RichText::new("Excluir esta sessão?").font(theme::medium(theme::FS_TITLE)));
                         ui.add_space(12.0);
                         let sub = format!("{pname} · {}", if msgs == 1 { "1 mensagem".to_string() } else { format!("{msgs} mensagens") });
-                        plate(ui, &p, 32.0, true, |painter, r| project_tile(painter, r, color, &pname, &p), &title, &sub);
+                        plate(ui, &p, 32.0, true, |painter, r| project_tile(painter, r, &p), &title, &sub);
                         ui.add_space(12.0);
-                        let lose = match self.store.session(*id).and_then(|s| s.swarm.as_ref()).map(|l| l.member == crate::swarm::mentions::COORDINATOR) {
+                        let mut lose = match self.store.session(*id).and_then(|s| s.swarm.as_ref()).map(|l| l.member == crate::swarm::mentions::COORDINATOR) {
                             Some(true) => "A conversa some deste app e o swarm que ela coordena para.",
                             Some(false) => "A conversa some deste app e o agente sai do swarm (fica como removido).",
                             None => "A conversa some deste app.",
-                        };
-                        consequence(ui, &p, lose, "Os arquivos do projeto continuam como estão.");
+                        }
+                        .to_string();
+                        // O motor dela fecha junto, com os comandos em segundo plano.
+                        let jobs = self.session_jobs(*id);
+                        if jobs > 0 {
+                            lose = format!("{lose} {}", jobs_stop_text(jobs));
+                        }
+                        consequence(ui, &p, &lose, "Os arquivos do projeto continuam como estão.");
                         ui.add_space(16.0);
                         button_row(ui, |ui| {
                             if Btn::new("Excluir", Kind::Danger).show(ui, &p).clicked() {
@@ -4956,6 +5856,22 @@ impl App {
                         if self.settings_ui(ui) {
                             keep = false;
                         }
+                    }
+                    Dialog::CloseApp { jobs } => {
+                        ui.label(RichText::new("Fechar o Slim Desktop?").font(theme::medium(theme::FS_TITLE)));
+                        ui.add_space(12.0);
+                        consequence(ui, &p, &jobs_stop_text(*jobs), "As conversas ficam salvas e continuam quando o app abrir.");
+                        ui.add_space(16.0);
+                        button_row(ui, |ui| {
+                            if Btn::new("Fechar mesmo assim", Kind::Danger).show(ui, &p).clicked() {
+                                self.close_confirmed = true;
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                keep = false;
+                            }
+                            if Btn::new("Cancelar", Kind::Secondary).show(ui, &p).clicked() {
+                                keep = false;
+                            }
+                        });
                     }
                 }
             });
@@ -5021,16 +5937,11 @@ impl App {
                         ui.memory_mut(|m| m.request_focus(ids[next]));
                     }
                 }
-                // Um só fundo de seleção, que desliza até a aba escolhida, com um filete na cor de
-                // destaque na ponta esquerda.
+                // Um só fundo de seleção, elevado, que desliza até a aba escolhida.
                 if let Some(r) = active {
                     let y = top + ease_to(ui.ctx(), Id::unique("settings-tab-marker"), r.top() - top, theme::MOTION_MOVE);
                     let mark = egui::Rect::from_min_size(egui::pos2(r.left(), y), r.size());
-                    let bar = egui::Rect::from_center_size(egui::pos2(mark.left() + 4.5, mark.center().y), Vec2::new(3.0, 14.0));
-                    ui.painter().set(slot, egui::Shape::Vec(vec![
-                        egui::Shape::rect_filled(mark, CornerRadius::same(theme::ROW_RADIUS), settings_tab_fill(&p)),
-                        egui::Shape::rect_filled(bar, CornerRadius::same(2), p.accent),
-                    ]));
+                    ui.painter().set(slot, egui::Shape::Vec(theme::raised(mark, theme::ROW_RADIUS, &p)));
                 }
                 // Embaixo da coluna: como fechar pelo teclado.
                 if !narrow {
@@ -5108,15 +6019,20 @@ impl App {
                         card(ui, &p, |ui| {
                             if let Some(path) = self.state_path.clone() {
                                 let full = agent::short_path(&path);
-                                setting_row(ui, &p, "Sessões e ajustes", &elide_middle(&full, 56), 170.0, |ui| {
-                                    if Btn::new("Abrir pasta de dados", Kind::Secondary).small().show(ui, &p).on_hover_text(path.display().to_string()).clicked() {
+                                // O texto usa tudo até o botão (uma reserva fixa quebrava a descrição cedo).
+                                let open = Btn::new("Abrir pasta de dados", Kind::Secondary).small();
+                                let reserve = open.width(ui, &p) + 16.0;
+                                setting_row(ui, &p, "Sessões e ajustes", &elide_middle(&full, 56), reserve, |ui| {
+                                    if open.show(ui, &p).on_hover_text(path.display().to_string()).clicked() {
                                         open_in_file_manager(path.parent().unwrap_or(&path));
                                     }
                                 });
                                 providers::hairline(ui, &p);
                             }
-                            setting_row(ui, &p, "Informações para suporte", "Versão, sistema e quantos projetos e sessões há. Sem conversas nem contas.", 170.0, |ui| {
-                                if Btn::new("Copiar", Kind::Secondary).small().show(ui, &p).clicked() {
+                            let copy = Btn::new("Copiar", Kind::Secondary).small();
+                            let reserve = copy.width(ui, &p) + 16.0;
+                            setting_row(ui, &p, "Informações para suporte", "Versão, sistema e quantos projetos e sessões há. Sem conversas nem contas.", reserve, |ui| {
+                                if copy.show(ui, &p).clicked() {
                                     ui.ctx().copy_text(self.support_info());
                                     copied = true;
                                 }
@@ -5212,23 +6128,22 @@ impl App {
             });
         });
         ui.add_space(GROUP_GAP);
-        settings_group(ui, &p, "Modo dos projetos novos");
+        settings_group(ui, &p, "Projetos novos");
         card(ui, &p, |ui| {
-            ui.add_space(8.0);
+            // A mesma linha das outras opções: título e descrição à esquerda, seletor à direita.
             // Só os níveis que o Slim distingue: "Editar" nele roda como acesso total.
             let all = AgentKind::Slim.autonomy_choices();
             let current = self.store.settings.default_autonomy.shown_for(AgentKind::Slim);
             let items: Vec<(&str, Option<(&str, Color32)>)> = all.iter().map(|a| (a.short(), Some(mode_icon(*a, &p)))).collect();
             let at = all.iter().position(|a| *a == current).unwrap_or(0);
-            let width = ui.available_width();
-            if let Some(i) = segmented(ui, &p, Id::unique("modo-padrao"), width, &items, at) {
-                self.store.settings.default_autonomy = all[i];
-                self.dirty = true;
-            }
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(RichText::new(current.hint()).size(theme::FS_SMALL).color(p.text2)).wrap());
-            ui.add(egui::Label::new(RichText::new("Cada projeto pode trocar o modo no campo de mensagem.").size(theme::FS_CAPTION).color(p.text3)).wrap());
-            ui.add_space(4.0);
+            let w = seg_fit_width(ui, &items);
+            let desc = format!("{} Cada projeto pode trocar o modo no campo de mensagem.", current.hint());
+            setting_row(ui, &p, "Modo do agente", &desc, w + 12.0, |ui| {
+                if let Some(i) = segmented(ui, &p, Id::unique("modo-padrao"), w, &items, at) {
+                    self.store.settings.default_autonomy = all[i];
+                    self.dirty = true;
+                }
+            });
         });
         ui.add_space(GROUP_GAP);
         settings_group(ui, &p, "Avisos");
@@ -5296,11 +6211,6 @@ impl App {
         ui.label(RichText::new(shown.hint()).size(theme::FS_SMALL).color(p.text3));
     }
 
-    /// Logo do agente (ver `paint_agent_mark`).
-    fn paint_agent_logo(&self, painter: &egui::Painter, r: egui::Rect, kind: AgentKind, color: Color32) {
-        paint_agent_mark(painter, r.shrink(2.0), kind, color);
-    }
-
     fn settings_projects(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let mut new_project = false;
@@ -5341,7 +6251,7 @@ impl App {
                     ui.set_min_height(SETTING_ROW_H);
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let (tile, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                    project_tile(ui.painter(), tile, proj.color, &proj.name, &p);
+                    project_tile(ui.painter(), tile, &p);
                     ui.vertical(|ui| {
                         ui.set_max_width(ui.available_width() - 170.0);
                         ui.spacing_mut().item_spacing.y = 2.0;
@@ -5350,11 +6260,7 @@ impl App {
                             ui.label(RichText::new(&sessions).size(theme::FS_SMALL).color(p.text3));
                         });
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (mark, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                            self.paint_agent_logo(ui.painter(), mark, proj.agent, p.text2);
-                            ui.label(RichText::new(proj.agent.label()).size(theme::FS_SMALL).color(p.text2));
-                            ui.add_space(8.0);
+                            // Só a pasta: o motor é sempre o Slim, repetir o nome em cada linha não diz nada.
                             // Corta por pasta ("~/…/app"), nunca no meio de um nome.
                             let full = agent::short_path(&proj.path);
                             let font = FontId::monospace(theme::MONO_SMALL);
@@ -5375,7 +6281,6 @@ impl App {
                                 agent: proj.agent,
                                 model: proj.model.clone(),
                                 autonomy: proj.autonomy,
-                                color: proj.color,
                                 error: String::new(),
                             });
                         }
@@ -5392,11 +6297,12 @@ impl App {
             return;
         }
         let p = self.palette;
-        // Centrados na coluna da conversa, logo acima do campo de mensagem.
+        // Logo acima do campo de mensagem, encostados na borda direita dele: empilhados, todos
+        // terminam na mesma vertical (centrados, larguras diferentes formavam uma escada).
         let screen = ctx.content_rect();
-        let (center_x, bottom) = match self.composer_rect {
-            Some(r) => (r.center().x, r.top() - 12.0),
-            None => (screen.center().x, screen.bottom() - 96.0),
+        let (right_x, bottom) = match self.composer_rect {
+            Some(r) => (r.right(), r.top() - 12.0),
+            None => (screen.right() - 24.0, screen.bottom() - 96.0),
         };
         let reduce = self.store.settings.reduce_motion;
         let (mut act, mut close, mut held) = (None, None, Vec::new());
@@ -5412,8 +6318,8 @@ impl App {
             let alpha = enter * leave;
             let lift = ease_to(ctx, Id::unique(("toast-y", t.born)), stack, theme::MOTION_MOVE);
             let area = egui::Area::new(Id::unique(("toast", t.born)))
-                .pivot(egui::Align2::CENTER_BOTTOM)
-                .fixed_pos(egui::pos2(center_x, bottom - lift))
+                .pivot(egui::Align2::RIGHT_BOTTOM)
+                .fixed_pos(egui::pos2(right_x, bottom - lift))
                 .order(egui::Order::Foreground)
                 .interactable(alpha > 0.5)
                 .show(ctx, |ui| {
@@ -5430,9 +6336,10 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.set_min_height(26.0);
                                 ui.spacing_mut().item_spacing.x = 8.0;
+                                // Só o erro leva cor; informação e confirmação ficam em cinza.
                                 let (glyph, color) = match t.icon {
                                     ToastIcon::Info => ("ⓘ", p.text2),
-                                    ToastIcon::Ok => ("ok", p.success),
+                                    ToastIcon::Ok => ("ok", p.text2),
                                     ToastIcon::Error => ("alert", p.danger),
                                 };
                                 let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
@@ -5537,14 +6444,39 @@ fn apply_event(s: &mut store::Session, ev: AgentEvent, kind: Option<AgentKind>, 
             Some(Msg::Thinking { text, .. }) => text.push_str(&t),
             _ => s.messages.push(Msg::Thinking { text: t, at_ms: store::now_ms() }),
         },
-        // Pedidos à pessoa não viram mensagem: ficam num cartão até a resposta (ver `App::pump`).
-        AgentEvent::Beat | AgentEvent::Ask { .. } => {}
+        AgentEvent::Thinking(t) => s.messages.push(Msg::Thinking { text: t, at_ms: store::now_ms() }),
+        // Pedidos à pessoa não viram mensagem: ficam num cartão até a resposta. Mensagens em
+        // trânsito, atividade e pausa também são tratadas em `App::pump`.
+        AgentEvent::Beat | AgentEvent::Ask { .. } | AgentEvent::Steered(_) | AgentEvent::Requeue { .. } | AgentEvent::Paused(_) | AgentEvent::Activity(_) | AgentEvent::NeedsRecovery(_) => {}
         AgentEvent::ToolStart { id, name, input } => {
+            // A lista de tarefas restaurada volta igual no começo da conversa retomada: não repete.
+            let last_todo = s.messages.iter().rev().find_map(|m| match m {
+                Msg::Tool { name: n, input: i, .. } if agent::is_todo_tool(n) => Some(i.as_str()),
+                _ => None,
+            });
+            if agent::is_todo_tool(&name) && last_todo == Some(input.as_str()) {
+                return;
+            }
             s.messages.push(Msg::Tool { id, name, input, output: None, is_error: false, started_ms: store::now_ms(), ended_ms: 0 })
         }
+        AgentEvent::ToolInput { id, input } => {
+            if let Some(Msg::Tool { input: i, .. }) = s.messages.iter_mut().rev().find(|m| matches!(m, Msg::Tool { id: tid, .. } if *tid == id)) {
+                *i = input;
+            }
+        }
+        AgentEvent::Context { used, window } => s.context = (used, window),
         AgentEvent::ToolEnd { id, output, is_error } => {
-            let slot = s.messages.iter_mut().rev().find(|m| matches!(m, Msg::Tool { id: tid, output: None, .. } if *tid == id || id.is_empty()));
-            match slot {
+            let open = s.messages.iter().rposition(|m| matches!(m, Msg::Tool { id: tid, output: None, .. } if *tid == id || id.is_empty()));
+            // Um job em segundo plano que terminou publica a saída final no mesmo passo que o
+            // lançou (como no terminal), no lugar do aviso de que ele começou.
+            let launched = || s.messages.iter().rposition(|m| matches!(m, Msg::Tool { id: tid, .. } if !id.is_empty() && *tid == id));
+            let slot = match open {
+                Some(i) => Some(i),
+                // Fim vazio de um passo que não apareceu (a lista repetida acima): nada a mostrar.
+                None if output.is_empty() && !is_error => return,
+                None => launched(),
+            };
+            match slot.and_then(|i| s.messages.get_mut(i)) {
                 Some(Msg::Tool { output: o, is_error: e, ended_ms, .. }) => {
                     *o = Some(output);
                     *e = is_error;
@@ -5732,7 +6664,7 @@ fn switch_track(p: &Palette, t: f32, h: f32) -> Color32 {
     off.lerp_to_gamma(on, t)
 }
 
-/// Interruptor liga/desliga: trilha na cor de destaque quando ligado e bolinha branca que desliza;
+/// Interruptor liga/desliga: trilha na cor de destaque quando ligado e bolinha que desliza;
 /// pressionada, a bolinha estica para o lado para onde vai. Devolve a resposta; quem chama inverte
 /// o valor no clique.
 fn switch(ui: &mut Ui, p: &Palette, on: bool, label: &str) -> egui::Response {
@@ -5748,7 +6680,9 @@ fn switch(ui: &mut Ui, p: &Palette, on: bool, label: &str) -> egui::Response {
     let knob = egui::Rect::from_center_size(egui::pos2(x, r.center().y), Vec2::new(2.0 * knob_r + stretch, 2.0 * knob_r));
     let round = CornerRadius::same(knob_r as u8);
     ui.painter().add(egui::epaint::Shadow { offset: [0, 1], blur: 3, spread: 0, color: Color32::from_black_alpha(0x30) }.as_shape(knob, round));
-    ui.painter().rect_filled(knob, round, Color32::WHITE);
+    // No escuro a trilha ligada é clara: a bolinha escurece junto para não sumir nela.
+    let knob_fill = if p.dark { Color32::WHITE.lerp_to_gamma(p.page, t) } else { Color32::WHITE };
+    ui.painter().rect_filled(knob, round, knob_fill);
     focus_ring(ui, &resp, r, (SWITCH_H / 2.0) as u8, p);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -5827,6 +6761,9 @@ struct MenuRow<'a> {
 /// Recuo do conteúdo das linhas de menu; o ícone da busca usa a mesma vertical.
 const MENU_PAD: f32 = 10.0;
 
+/// Largura de todos os menus de ações (⋯, clique direito, conta, filtros): a mesma em toda parte.
+const ACTION_MENU_W: f32 = 260.0;
+
 impl MenuRow<'_> {
     fn show(self, ui: &mut Ui, p: &Palette) -> egui::Response {
         let h = if self.desc.is_empty() { theme::ROW_H } else { theme::ROW_H_DESC };
@@ -5837,12 +6774,11 @@ impl MenuRow<'_> {
             return resp;
         }
         let lit = anim(ui, resp.id.with("hover"), self.hot.unwrap_or(resp.hovered()));
+        // A linha sob o mouse (ou o teclado) sobe um degrau; a escolhida não ganha fundo, só o ✓.
         let fill = if resp.is_pointer_button_down_on() {
             p.border
-        } else if self.selected {
-            p.hover.gamma_multiply(1.25 + 0.8 * lit)
         } else {
-            p.hover.gamma_multiply(lit)
+            (if p.dark { theme::raised_fill(p) } else { p.highlight }).gamma_multiply(lit)
         };
         // Com recuo, o fundo começa no recuo: a linha fica visivelmente dentro do grupo.
         let shape = egui::Rect::from_min_max(egui::pos2(r.left() + self.indent, r.top()), r.max);
@@ -5865,12 +6801,13 @@ impl MenuRow<'_> {
             right -= t.size().x + 10.0;
         }
         let max_w = right - x;
+        // Hierarquia por tom: a escolhida e a do mouse em tinta, as outras um passo abaixo.
         let ink = if self.danger {
             p.danger
         } else if self.selected {
             p.ink
         } else {
-            p.ink.lerp_to_gamma(p.text2, 0.15 * (1.0 - lit))
+            p.ink.lerp_to_gamma(p.text2, 0.4 * (1.0 - lit))
         };
         paint_elided(ui.painter(), egui::pos2(x, title_y), self.title, FontId::proportional(theme::FS_UI), ink, max_w);
         if !self.desc.is_empty() {
@@ -6099,16 +7036,119 @@ fn branch_tag(ui: &mut Ui, p: &Palette, room: egui::Rect, name: &str) {
     if room.width() < 90.0 {
         return;
     }
+    // Texto apagado, sem ícone nem moldura: é informação, não um botão como os chips ao lado.
     let at = egui::pos2(room.left() + 8.0, room.center().y);
-    paint_icon(ui.painter(), at + Vec2::new(7.0, 0.0), "⇄", 13.0, p.text3);
-    let r = paint_elided(ui.painter(), at + Vec2::new(19.0, 0.0), name, FontId::proportional(theme::FS_SMALL), p.text3, room.width() - 36.0);
+    let lead = ui.painter().text(at, egui::Align2::LEFT_CENTER, "branch", FontId::proportional(theme::FS_SMALL), p.text3);
+    let r = paint_elided(ui.painter(), egui::pos2(lead.right() + 5.0, at.y), name, FontId::monospace(theme::MONO_SMALL), p.text2, room.right() - lead.right() - 21.0);
     let resp = ui.interact(egui::Rect::from_min_max(egui::pos2(at.x, r.top()), r.max), Id::unique("branch-do-projeto"), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Branch do git: {name}")));
     resp.on_hover_text(format!("Branch do git nesta pasta: {name}"));
 }
 
+/// `/compact [instruções]`: o Slim resume a conversa para liberar contexto (como no terminal).
+const COMPACT_COMMAND: &str = "/compact";
+
 /// Comandos do campo de mensagem que o app entende: (comando, o que faz).
-const SLASH_COMMANDS: &[(&str, &str)] = &[(SWARM_COMMAND, "Monta uma equipe de agentes Slim para a tarefa; esta sessão vira o coordenador")];
+const SLASH_COMMANDS: &[(&str, &str)] = &[
+    (SWARM_COMMAND, "Monta uma equipe de agentes Slim para a tarefa; esta sessão vira o coordenador"),
+    (COMPACT_COMMAND, "Resume a conversa para liberar contexto; o que vier depois orienta o resumo"),
+];
+
+/// As instruções de um `/compact` (vazias: o resumo padrão). None quando o texto não é esse comando.
+fn compact_args(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(COMPACT_COMMAND)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// `!& comando` (true: em segundo plano) ou `!comando`, como no terminal; `!!…` continua texto
+/// para o agente. O comando vem sem os espaços das pontas (vazio: falta o comando).
+fn bang_command(text: &str) -> Option<(bool, &str)> {
+    let body = text.strip_prefix('!')?;
+    if let Some(background) = body.strip_prefix('&') {
+        return Some((true, background.trim()));
+    }
+    (!body.starts_with('!')).then(|| (false, body.trim()))
+}
+
+/// Níveis de esforço que o próprio Slim conhece para um modelo fora do catálogo carregado (os
+/// mesmos que ele confere ao abrir e ao trocar de modelo). `None`: o Slim não restringe (o
+/// modelo foi digitado; a escolha é da pessoa). Vazio: o modelo não tem esse ajuste.
+fn known_effort_levels(kind: slim_core::provider::ProviderKind, id: &str) -> Option<&'static [&'static str]> {
+    use slim_core::provider::{ProviderKind as K, claude_reasoning_levels, gateway_reasoning_levels, open_code_model, zen_model};
+    match kind {
+        K::Anthropic => Some(claude_reasoning_levels(id)),
+        K::OpenCodeGo => open_code_model(id).map(|m| m.reasoning_levels),
+        K::OpenCodeZen => zen_model(id).map(|m| m.reasoning_levels),
+        // Nos gateways, lista vazia é "aceita qualquer um".
+        K::ClinePass | K::CommandCode | K::OpenDesign | K::Xai => Some(gateway_reasoning_levels(kind, id)).filter(|l| !l.is_empty()),
+        _ => None,
+    }
+}
+
+/// Um texto que é comando (`/…` do app, do Slim ou uma skill; `!…` do shell): na fila ele é um
+/// item próprio, porque o comando leva o texto inteiro (um "!ls" junto de uma mensagem rodaria a
+/// mensagem no shell).
+fn is_command(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with('/') || bang_command(t).is_some()
+}
+
+/// Mais um texto no fim da fila: junta com o último se os dois forem texto comum.
+fn queue_push(q: &mut Vec<String>, text: String) {
+    match q.last_mut() {
+        Some(last) if !is_command(last) && !is_command(&text) => {
+            last.push_str("\n\n");
+            last.push_str(&text);
+        }
+        _ => q.push(text),
+    }
+}
+
+/// Comandos em segundo plano que terminaram mostrados na linha dos comandos, acima do campo (o
+/// `/jobs` lista todos os que o motor guarda).
+const JOBS_DONE_SHOWN: usize = 3;
+
+/// O `/jobs`: os comandos em segundo plano que rodam e os que terminaram (do mais recente).
+fn jobs_list(running: &[crate::slim::JobView], done: &[crate::slim::JobView]) -> String {
+    if running.is_empty() && done.is_empty() {
+        return "Nenhum comando em segundo plano nesta conversa.".to_string();
+    }
+    let line = |j: &crate::slim::JobView| {
+        let mut l = format!("• {} · {} · {}", j.id, j.command.lines().next().unwrap_or(""), fmt_secs(j.elapsed_s));
+        if let Some(outcome) = &j.outcome {
+            l.push_str(&format!(" · {outcome}"));
+        }
+        l
+    };
+    let mut out = Vec::new();
+    if running.is_empty() {
+        out.push("Nenhum comando em segundo plano rodando nesta conversa.".to_string());
+    } else {
+        out.extend(running.iter().map(line));
+    }
+    if !done.is_empty() {
+        out.push("Terminados:".to_string());
+        out.extend(done.iter().map(line));
+    }
+    let hint = if running.is_empty() { "A saída dos últimos que terminaram fica na linha dos comandos, acima do campo." } else { "Ver a saída, interromper e parar ficam na linha dos comandos, acima do campo (com a saída dos últimos que terminaram)." };
+    out.push(hint.to_string());
+    out.join("\n")
+}
+
+/// Aviso de quem manda, com o agente trabalhando, uma mensagem com imagem ou `@arquivo`.
+const ATTACHMENT_WAITS: &str = "Mensagem com anexo vai quando o agente terminar: o Slim só anexa arquivos e imagens no começo de uma resposta.";
+
+/// "N comandos em segundo plano param." (fechar o app, excluir a conversa ou o projeto).
+fn jobs_stop_text(n: usize) -> String {
+    if n == 1 { "O comando em segundo plano que está rodando vai parar.".to_string() } else { format!("Os {n} comandos em segundo plano que estão rodando vão parar.") }
+}
+
+/// O nome de um comando do próprio Slim no começo do texto ("/mcp trust" → "mcp"). `/compact`
+/// tem caminho próprio; skills e o `/swarm` do desktop não são comandos do Slim.
+fn native_slash(text: &str) -> Option<&str> {
+    let name = text.split_whitespace().next()?.strip_prefix('/')?;
+    (name != "compact" && slim_tui::reducer::is_native_slash_command(name)).then_some(name)
+}
 
 /// Arquivos que o "@" lista de cada vez, quantos o índice guarda e por quanto tempo ele vale.
 const MENTION_ROWS: usize = 8;
@@ -6117,7 +7157,8 @@ const FILES_INDEX_TTL: Duration = Duration::from_secs(30);
 
 /// O que o menu do campo mostra.
 enum ComposerMenu {
-    Slash(Vec<(&'static str, &'static str)>),
+    /// (comando, o que faz): os do app e as skills do projeto.
+    Slash(Vec<(String, String)>),
     /// `range` é o "@busca" no texto (em bytes); `loading` enquanto os arquivos não chegam.
     Mention { range: std::ops::Range<usize>, query: String, hits: Vec<String>, loading: bool },
 }
@@ -6140,8 +7181,120 @@ impl ComposerMenu {
 }
 
 enum MenuPick {
-    Command(&'static str),
+    Command(String),
     File(String),
+}
+
+/// Título e detalhe de um erro na conversa. O erro cru do provedor ("provider error: …") ganha
+/// um título em português e o texto dele vira o detalhe; os outros usam a primeira linha como
+/// título e o resto como detalhe.
+fn error_parts(text: &str) -> (String, String) {
+    const PROVIDER: &str = "provider error:";
+    let text = text.trim();
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    if first.get(..PROVIDER.len()).is_some_and(|s| s.eq_ignore_ascii_case(PROVIDER)) {
+        let detail: Vec<&str> = [first[PROVIDER.len()..].trim(), rest.trim()].into_iter().filter(|s| !s.is_empty()).collect();
+        return ("O provedor devolveu um erro".into(), detail.join("\n"));
+    }
+    (first.trim().to_string(), rest.trim().to_string())
+}
+
+/// Põe o foco no campo de mensagem com o cursor no fim de `text` (o que acabou de ir para ele).
+fn focus_composer_at_end(ctx: &egui::Context, text: &str) {
+    let mut st = egui::text_edit::TextEditState::load(ctx, composer_id()).unwrap_or_default();
+    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
+    st.store(ctx, composer_id());
+    ctx.memory_mut(|m| m.request_focus(composer_id()));
+}
+
+/// Coluna do ícone dos avisos da conversa e o vão até o título: o corpo começa onde o título começa.
+const NOTICE_ICON: f32 = 18.0;
+const NOTICE_GAP: f32 = 8.0;
+
+/// Moldura comum aos avisos da conversa (erro, pedido do agente, pausa, recuperação, agente
+/// parado, contexto): neutra, sem fundo colorido; só o ícone do erro leva cor.
+fn notice_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::CARD_RADIUS)).inner_margin(Margin::symmetric(14, 12))
+}
+
+/// Um aviso na largura da conversa: `notice_head` e, se houver, `notice_body` vão dentro.
+fn notice_card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    notice_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = Vec2::new(NOTICE_GAP, 4.0);
+        add(ui)
+    })
+}
+
+/// Cabeçalho de um aviso: o ícone, o título (quebra se precisar) e, na ponta direita, um dado
+/// curto (ex.: há quanto tempo).
+fn notice_head(ui: &mut Ui, p: &Palette, icon: &str, tint: Color32, title: &str, right: Option<&str>) {
+    ui.horizontal_top(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(NOTICE_ICON), Sense::hover());
+        paint_icon(ui.painter(), r.center(), icon, 15.0, tint);
+        let right_g = right.map(|a| ui.painter().layout_no_wrap(a.to_owned(), FontId::proportional(theme::FS_CAPTION), p.text3));
+        let right_w = right_g.as_ref().map_or(0.0, |g| g.size().x + 12.0);
+        ui.scope(|ui| {
+            ui.set_max_width(ui.available_width() - right_w);
+            ui.add(egui::Label::new(RichText::new(title).font(theme::medium(theme::FS_UI)).color(p.ink)).wrap().selectable(true));
+        });
+        if let Some(g) = right_g {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(g.size().x, NOTICE_ICON), Sense::hover());
+                ui.painter().galley(egui::pos2(r.left(), r.center().y - g.size().y / 2.0), g, p.text3);
+            });
+        }
+    });
+}
+
+/// Corpo de um aviso, recuado até a vertical do título.
+fn notice_body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.horizontal_top(|ui| {
+        // `add_space` não soma o vão entre peças: o corpo começa onde o título começa.
+        ui.add_space(NOTICE_ICON + NOTICE_GAP);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            add(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// Texto de apoio de um aviso (o motivo, o que cada botão faz).
+fn notice_detail(ui: &mut Ui, p: &Palette, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(theme::FS_SMALL).color(p.text2)).wrap().selectable(true));
+}
+
+/// Opção de uma pergunta do agente: uma linha na largura do cartão, com o título e, embaixo, a
+/// descrição inteira (quebra em vez de cortar ou de ficar escondida numa dica).
+fn option_row(ui: &mut Ui, p: &Palette, title: &str, desc: &str) -> egui::Response {
+    const PAD: Vec2 = Vec2::new(12.0, 8.0);
+    let w = ui.available_width();
+    let inner = (w - PAD.x * 2.0).max(40.0);
+    let t = ui.painter().layout(title.to_owned(), FontId::proportional(theme::FS_UI), p.ink, inner);
+    let d = (!desc.is_empty()).then(|| ui.painter().layout(desc.to_owned(), FontId::proportional(theme::FS_SMALL), p.text3, inner));
+    let content = t.size().y + d.as_ref().map_or(0.0, |d| 2.0 + d.size().y);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, (content + PAD.y * 2.0).max(theme::ROW_H)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if desc.is_empty() { title.to_owned() } else { format!("{title}. {desc}") }));
+    if ui.is_rect_visible(r) {
+        let lit = anim(ui, resp.id.with("hover"), resp.hovered());
+        let fill = if resp.is_pointer_button_down_on() {
+            p.border
+        } else {
+            (if p.dark { theme::raised_fill(p) } else { p.highlight }).gamma_multiply(lit)
+        };
+        ui.painter().rect(r, CornerRadius::same(theme::ROW_RADIUS), fill, Stroke::new(1.0, p.border.lerp_to_gamma(p.border_strong, lit)), egui::StrokeKind::Inside);
+        let top = r.top() + (r.height() - content) / 2.0;
+        let x = r.left() + PAD.x;
+        let th = t.size().y;
+        ui.painter().galley(egui::pos2(x, top), t, p.ink);
+        if let Some(d) = d {
+            ui.painter().galley(egui::pos2(x, top + th + 2.0), d, p.text3);
+        }
+    }
+    focus_ring(ui, &resp, r, theme::ROW_RADIUS, p);
+    resp
 }
 
 /// O comando sendo digitado: o texto começa com "/" e ainda não tem espaço.
@@ -6495,6 +7648,11 @@ fn edit_stats(name: &str, input: &str) -> Option<(usize, usize)> {
         (add > 0 || del > 0).then_some((add, del))
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(input) else { return patch(input) };
+    // O Slim informa as contas da edição (mesmo quando o diff mostrado foi cortado).
+    let count = |k: &str| v.get(k).and_then(|x| x.as_u64()).and_then(|n| usize::try_from(n).ok());
+    if let (Some(added), Some(removed)) = (count("added"), count("removed")) {
+        return Some((added, removed));
+    }
     let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
     if let (Some(old), Some(new)) = (text(&v, "old_string"), text(&v, "new_string")) {
         return Some((lines(&new), lines(&old)));
@@ -6615,15 +7773,21 @@ fn todo_rows(ui: &mut Ui, p: &Palette, items: &[(String, TodoState)]) {
     for (text, state) in items {
         ui.horizontal(|ui| {
             let (icon, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-            let (rich, glyph, c) = match state {
-                TodoState::Done => (RichText::new(text).size(theme::FS_SMALL).color(p.text3).strikethrough(), "✓", p.success),
-                TodoState::Doing => (RichText::new(text).font(theme::medium(theme::FS_SMALL)).color(p.ink), "•", p.ink),
-                TodoState::Todo => (RichText::new(text).size(theme::FS_SMALL).color(p.text2), "", p.text3),
+            // As três marcas no mesmo tamanho: ✓ feita, anel com miolo na atual, anel vazio na que falta.
+            let rich = match state {
+                TodoState::Done => RichText::new(text).size(theme::FS_SMALL).color(p.text3).strikethrough(),
+                TodoState::Doing => RichText::new(text).font(theme::medium(theme::FS_SMALL)).color(p.ink),
+                TodoState::Todo => RichText::new(text).size(theme::FS_SMALL).color(p.text2),
             };
-            if glyph.is_empty() {
-                ui.painter().circle_stroke(icon.center(), 4.5, Stroke::new(1.2, c));
-            } else {
-                paint_icon(ui.painter(), icon.center(), glyph, 13.0, c);
+            match state {
+                TodoState::Done => paint_icon(ui.painter(), icon.center(), "✓", 13.0, p.text3),
+                TodoState::Doing => {
+                    ui.painter().circle_stroke(icon.center(), 4.5, Stroke::new(1.2, p.ink));
+                    ui.painter().circle_filled(icon.center(), 2.2, p.ink);
+                }
+                TodoState::Todo => {
+                    ui.painter().circle_stroke(icon.center(), 4.5, Stroke::new(1.2, p.text3));
+                }
             }
             ui.add(egui::Label::new(rich).wrap());
         });
@@ -6677,8 +7841,7 @@ fn field_label(ui: &mut Ui, t: &str, p: &Palette) {
     ui.label(RichText::new(t).font(theme::medium(theme::FS_SMALL)).color(p.text2));
 }
 
-/// Altura dos campos de formulário (a mesma dos botões) e o recuo que a produz.
-const FIELD_H: f32 = 36.0;
+/// Recuo dos campos de formulário: com uma linha de texto dá a altura dos botões (36).
 const FIELD_PAD: Margin = Margin { left: 12, right: 12, top: 9, bottom: 9 };
 
 /// Campo de texto de formulário: 38 px, largura toda.
@@ -6749,71 +7912,12 @@ fn block_on<F: std::future::Future>(fut: F) -> F::Output {
     }
 }
 
-/// Campo de busca dos menus: lupa à esquerda, 32 px de altura.
-/// Nome do projeto e, ao lado, a cor que o identifica na sidebar.
-fn name_and_color(ui: &mut Ui, name: &mut String, color: &mut usize, hint: &str, p: &Palette) {
-    const SWATCH: f32 = 24.0;
-    let swatches_w = SWATCH * theme::PROJECT_COLORS.len() as f32;
-    let name_w = ui.available_width() - swatches_w - 16.0;
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        ui.vertical(|ui| {
-            ui.set_width(name_w);
-            field_label(ui, "Nome", p);
-            text_field(ui, name, hint);
-        });
-        ui.vertical(|ui| {
-            field_label(ui, "Cor", p);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                for i in 0..theme::PROJECT_COLORS.len() {
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(SWATCH, FIELD_H), Sense::click());
-                    let on = *color % theme::PROJECT_COLORS.len() == i;
-                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, format!("Cor {}", i + 1)));
-                    if resp.clicked() {
-                        *color = i;
-                    }
-                    let s = anim(ui, resp.id.with("sel"), on);
-                    let h = anim(ui, resp.id.with("hover"), resp.hovered());
-                    let ink = project_ink(i, p);
-                    ui.painter().circle_filled(r.center(), 7.0 + 1.0 * h * (1.0 - s) - 1.0 * s, ink);
-                    if s > 0.0 {
-                        ui.painter().circle_stroke(r.center(), 9.5, Stroke::new(1.5, ink.gamma_multiply(s)));
-                    }
-                    focus_ring(ui, &resp, egui::Rect::from_center_size(r.center(), Vec2::splat(20.0)), 10, p);
-                }
-            });
-        });
-    });
+/// Placa do projeto: neutra, só a pasta em cinza. O projeto se reconhece pelo nome ao lado.
+fn project_tile(painter: &egui::Painter, r: egui::Rect, p: &Palette) {
+    painter.rect(r, CornerRadius::same((r.width() * 0.26) as u8), p.hover, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    paint_glyph(painter, r.shrink(r.width() * 0.24), "📁", p.text2);
 }
 
-/// Cor de projeto legível no tema: no escuro clareia, para não sumir no fundo.
-fn project_ink(color: usize, p: &Palette) -> Color32 {
-    let c = theme::PROJECT_COLORS[color % theme::PROJECT_COLORS.len()];
-    if p.dark { c.lerp_to_gamma(Color32::WHITE, 0.3) } else { c }
-}
-
-/// Placa do projeto: quadrado tingido com a cor dele e a inicial do nome (ou a pasta, sem nome).
-fn project_tile(painter: &egui::Painter, r: egui::Rect, color: usize, name: &str, p: &Palette) {
-    let ink = project_ink(color, p);
-    let radius = CornerRadius::same((r.width() * 0.26) as u8);
-    painter.rect(r, radius, ink.gamma_multiply(if p.dark { 0.18 } else { 0.12 }), Stroke::new(1.0, ink.gamma_multiply(0.38)), egui::StrokeKind::Inside);
-    let ini = initials(name);
-    match ini.chars().count() {
-        0 => paint_glyph(painter, r.shrink(r.width() * 0.2), "📁", ink),
-        1 => {
-            painter.text(r.center(), egui::Align2::CENTER_CENTER, ini, theme::semibold(r.width() * 0.42), ink);
-        }
-        _ => {
-            painter.text(r.center(), egui::Align2::CENTER_CENTER, ini, theme::semibold(r.width() * 0.34), ink);
-        }
-    }
-}
-
-/// Cor fixa para um nome (soma das letras), entre as cores de projeto.
-fn name_color(name: &str) -> usize {
-    name.bytes().map(usize::from).sum::<usize>() % theme::PROJECT_COLORS.len()
-}
 
 /// Contorno de um retângulo arredondado como linha fechada (para o tracejado).
 fn rounded_rect_points(r: egui::Rect, radius: f32) -> Vec<egui::Pos2> {
@@ -6878,13 +7982,16 @@ fn nearest_step(scale: f32) -> usize {
     ZOOM_STEPS.iter().enumerate().min_by(|a, b| (a.1 - scale).abs().total_cmp(&(b.1 - scale).abs())).map_or(1, |(i, _)| i)
 }
 
-/// Ícone de cada modo: olho (só lê), lápis (edita) e raio em vermelho (acesso total).
+/// Ícone de cada modo: olho (só lê), lista (planeja), lápis (edita) e cadeado aberto (acesso
+/// total). Todos na cor do texto: o modo se lê pelo ícone, não por uma cor de alerta.
 fn mode_icon(a: Autonomy, p: &Palette) -> (&'static str, Color32) {
-    match a {
-        Autonomy::ReadOnly => ("eye", p.text2),
-        Autonomy::Edit => ("✏", p.text2),
-        Autonomy::Full => ("zap", p.warning),
-    }
+    let glyph = match a {
+        Autonomy::ReadOnly => "eye",
+        Autonomy::Plan => "☑",
+        Autonomy::Edit => "✏",
+        Autonomy::Full => "lock-open",
+    };
+    (glyph, p.text2)
 }
 
 /// Placa de um objeto (projeto ou sessão): a marca dele, o nome e uma linha de detalhe.
@@ -6941,8 +8048,20 @@ const SEG_INSET: f32 = 3.0;
 fn seg_contents(ui: &Ui, items: &[(&str, Option<(&str, Color32)>)]) -> Vec<f32> {
     items
         .iter()
-        .map(|(label, dot)| ui.painter().layout_no_wrap((*label).to_owned(), theme::medium(theme::FS_UI), Color32::PLACEHOLDER).size().x + if dot.is_some() { ICON + ICON_GAP } else { 0.0 })
+        .map(|(label, dot)| seg_galley(ui, label, theme::medium(theme::FS_UI), Color32::PLACEHOLDER, Color32::PLACEHOLDER).size().x + if dot.is_some() { ICON + ICON_GAP } else { 0.0 })
         .collect()
+}
+
+/// Texto de uma opção dos seletores segmentados. "Rótulo\tnúmero" mostra o número menor e em
+/// cinza, à parte do rótulo (ex.: "Mudanças\t11").
+fn seg_galley(ui: &Ui, label: &str, font: FontId, ink: Color32, count: Color32) -> std::sync::Arc<egui::Galley> {
+    let (name, num) = label.split_once('\t').unwrap_or((label, ""));
+    let mut job = egui::text::LayoutJob::default();
+    job.append(name, 0.0, egui::TextFormat { valign: Align::Center, ..egui::TextFormat::simple(font, ink) });
+    if !num.is_empty() {
+        job.append(num, 6.0, egui::TextFormat { valign: Align::Center, ..egui::TextFormat::simple(FontId::proportional(theme::FS_SMALL), count) });
+    }
+    ui.painter().layout_job(job)
 }
 
 /// Largura justa para um controle segmentado: o texto de cada opção com o mesmo respiro.
@@ -6977,33 +8096,9 @@ fn seg_ghost(p: &Palette, h: f32, down: bool) -> Color32 {
     if down { p.border_strong.gamma_multiply(0.7) } else { p.border.gamma_multiply(h) }
 }
 
-/// Ícone neutro (na cor do texto) ou colorido (o âmbar do "Acesso total").
-fn seg_neutral(p: &Palette, c: Color32) -> bool {
-    c == p.ink || c == p.text2
-}
-
-/// Cor do ícone de uma opção: na escolhida, o ícone neutro ganha a cor de destaque e o colorido
-/// fica na própria cor; nas outras, apagado até o mouse chegar.
-fn seg_icon_color(p: &Palette, c: Color32, on: bool, h: f32) -> Color32 {
-    match (on, seg_neutral(p, c)) {
-        (true, true) => p.accent,
-        (true, false) => c,
-        (false, _) => c.gamma_multiply(0.6 + 0.4 * h),
-    }
-}
-
-/// Pastilha da escolhida: acima da trilha e, com ícone colorido, puxando de leve para a cor dele.
-fn seg_pill_fill(p: &Palette, icon: Option<Color32>) -> Color32 {
-    let base = if p.dark { p.raised.lerp_to_gamma(p.ink, 0.08) } else { p.raised };
-    match icon {
-        Some(c) if !seg_neutral(p, c) => base.lerp_to_gamma(c, if p.dark { 0.12 } else { 0.10 }),
-        _ => base,
-    }
-}
-
-/// Sombra curta da pastilha escolhida: ela parece estar por cima da trilha.
-fn seg_pill_shadow(p: &Palette, r: egui::Rect, radius: u8) -> egui::Shape {
-    egui::epaint::Shadow { offset: [0, 1], blur: 3, spread: 0, color: Color32::from_black_alpha(if p.dark { 0x48 } else { 0x16 }) }.as_shape(r, CornerRadius::same(radius)).into()
+/// Cor do ícone de uma opção: aceso na escolhida; nas outras, apagado até o mouse chegar.
+fn seg_icon_color(p: &Palette, on: bool, h: f32) -> Color32 {
+    if on { p.ink } else { p.text3.lerp_to_gamma(p.text2, h) }
 }
 
 /// Controle segmentado: uma trilha com as opções lado a lado e uma pastilha que desliza até a
@@ -7025,9 +8120,8 @@ fn segmented(ui: &mut Ui, p: &Palette, id: Id, width: f32, items: &[(&str, Optio
         .collect();
     let rect = |(left, w): (f32, f32)| egui::Rect::from_min_size(track.min + Vec2::new(left, SEG_INSET), Vec2::new(w, track.height() - 2.0 * SEG_INSET));
     let radius = theme::BUTTON_RADIUS - 3;
-    // No escuro a trilha fica mais funda que o cartão, com borda: senão some nele.
-    let (well, edge) = if p.dark { (p.page, p.border) } else { (p.highlight, Color32::TRANSPARENT) };
-    ui.painter().rect(track, CornerRadius::same(theme::BUTTON_RADIUS), well, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    // Trilha funda e pastilha elevada: a escolhida se destaca pela profundidade, não pela cor.
+    ui.painter().add(theme::well(track, theme::BUTTON_RADIUS, p));
     // As pastilhas fantasmas (mouse em cima) ficam embaixo da escolhida.
     let ghosts = ui.painter().add(egui::Shape::Noop);
     let sel = selected.min(spans.len().saturating_sub(1));
@@ -7035,8 +8129,7 @@ fn segmented(ui: &mut Ui, p: &Palette, id: Id, width: f32, items: &[(&str, Optio
         let left = ease_to(ui.ctx(), id.with("l"), left, theme::MOTION_MOVE);
         let w = ease_to(ui.ctx(), id.with("w"), w, theme::MOTION_MOVE);
         let pill = rect((left, w));
-        ui.painter().add(seg_pill_shadow(p, pill, radius));
-        ui.painter().rect(pill, CornerRadius::same(radius), seg_pill_fill(p, items[sel].1.map(|(_, c)| c)), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        ui.painter().extend(theme::raised(pill, radius, p));
     }
     let mut clicked = None;
     let mut under = Vec::new();
@@ -7044,7 +8137,7 @@ fn segmented(ui: &mut Ui, p: &Palette, id: Id, width: f32, items: &[(&str, Optio
         let r = rect(spans[i]);
         let resp = ui.interact(r, id.with(i), Sense::click());
         let on = i == selected;
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *label));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label.replace('\t', " ")));
         if resp.clicked() && !on {
             clicked = Some(i);
         }
@@ -7059,14 +8152,15 @@ fn segmented(ui: &mut Ui, p: &Palette, id: Id, width: f32, items: &[(&str, Optio
             }
         }
         let font = if on { theme::medium(theme::FS_UI) } else { FontId::proportional(theme::FS_UI) };
-        let galley = ui.painter().layout_no_wrap((*label).to_owned(), font, Color32::PLACEHOLDER);
+        let ink = if on { p.ink } else { p.text2.lerp_to_gamma(p.ink, h) };
+        let galley = seg_galley(ui, label, font, ink, p.text3);
         let content = galley.size().x + if dot.is_some() { ICON + ICON_GAP } else { 0.0 };
         let mut at = r.center().x - content / 2.0;
-        if let Some((glyph, c)) = dot {
-            paint_icon(ui.painter(), egui::pos2(at + ICON / 2.0, r.center().y), glyph, ICON, seg_icon_color(p, *c, on, h));
+        if let Some((glyph, _)) = dot {
+            paint_icon(ui.painter(), egui::pos2(at + ICON / 2.0, r.center().y), glyph, ICON, seg_icon_color(p, on, h));
             at += ICON + ICON_GAP;
         }
-        ui.painter().galley(egui::pos2(at, r.center().y - galley.size().y / 2.0), galley, if on { p.ink } else { p.text2.lerp_to_gamma(p.ink, h) });
+        ui.painter().galley(egui::pos2(at, r.center().y - galley.size().y / 2.0), galley, ink);
         focus_ring(ui, &resp, r, radius, p);
     }
     ui.painter().set(ghosts, egui::Shape::Vec(under));
@@ -7095,8 +8189,7 @@ fn fit_segmented(ui: &mut Ui, p: &Palette, id: Id, labels: &[&str], selected: us
             r
         })
         .collect();
-    let well = if p.dark { p.surface } else { p.highlight };
-    ui.painter().rect_filled(track, CornerRadius::same(theme::ROW_RADIUS), well);
+    ui.painter().add(theme::well(track, theme::ROW_RADIUS, p));
     let ghosts = ui.painter().add(egui::Shape::Noop);
     let sel = selected.min(rects.len().saturating_sub(1));
     let target = rects.get(sel)?;
@@ -7104,8 +8197,7 @@ fn fit_segmented(ui: &mut Ui, p: &Palette, id: Id, labels: &[&str], selected: us
     let width = ease_to(ui.ctx(), id.with("w"), target.width(), theme::MOTION_MOVE);
     let pill = egui::Rect::from_min_size(egui::pos2(left, target.top()), Vec2::new(width, target.height()));
     let radius = theme::ROW_RADIUS - 2;
-    ui.painter().add(seg_pill_shadow(p, pill, radius));
-    ui.painter().rect(pill, CornerRadius::same(radius), seg_pill_fill(p, None), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    ui.painter().extend(theme::raised(pill, radius, p));
     let mut clicked = None;
     let mut under = Vec::new();
     for (i, galley) in galleys.into_iter().enumerate() {
@@ -7146,6 +8238,11 @@ fn paint_glyph(painter: &egui::Painter, r: egui::Rect, glyph: &str, c: Color32) 
         painter.rect_filled(q, CornerRadius::same(2), c);
         return;
     }
+    // Mencionar (@arquivo): o próprio caractere, no tamanho do ícone.
+    if glyph == "@" {
+        painter.text(r.center(), egui::Align2::CENTER_CENTER, "@", FontId::proportional(size), c);
+        return;
+    }
     let Some(ch) = lucide(glyph) else {
         painter.circle_filled(r.center(), 2.0, c);
         return;
@@ -7155,15 +8252,24 @@ fn paint_glyph(painter: &egui::Painter, r: egui::Rect, glyph: &str, c: Color32) 
 
 /// Ícone Lucide num tamanho exato, centrado em `c` (o `paint_glyph` escolhe o tamanho pela caixa).
 pub(crate) fn paint_icon(painter: &egui::Painter, c: egui::Pos2, glyph: &str, size: f32, color: Color32) {
-    // Dois desenhos que a fonte de ícones não tem: o anel com ponto (não lida) e a amostra de cor.
+    // Dois desenhos que a fonte de ícones não tem: o anel com ponto (não lida) e o cadeado aberto.
     match glyph {
         "dot-ring" => {
             painter.circle_stroke(c, size * 0.36, Stroke::new(1.3, color));
             painter.circle_filled(c, size * 0.14, color);
             return;
         }
-        "swatch" => {
-            painter.circle_filled(c, size * 0.36, color);
+        // O "lock-open" do Lucide (grade de 24, traço 2): a caixa e a haste aberta à direita.
+        "lock-open" => {
+            let u = size / 24.0;
+            let at = |x: f32, y: f32| c + Vec2::new((x - 12.0) * u, (y - 12.0) * u);
+            let stroke = Stroke::new((2.0 * u).max(1.1), color);
+            painter.rect_stroke(egui::Rect::from_min_max(at(3.0, 11.0), at(21.0, 22.0)), CornerRadius::same((2.0 * u).round() as u8), stroke, egui::StrokeKind::Middle);
+            // Sobe do lado esquerdo e faz o arco (raio 5, centro em 12,7) até o ponto (16,9, 6).
+            let (from, to) = (std::f32::consts::PI, (-1.0f32).atan2(4.9) + std::f32::consts::TAU);
+            let mut pts = vec![at(7.0, 11.0)];
+            pts.extend((0..=16).map(|k| from + (to - from) * k as f32 / 16.0).map(|a| at(12.0 + 5.0 * a.cos(), 7.0 + 5.0 * a.sin())));
+            painter.add(egui::Shape::line(pts, stroke));
             return;
         }
         _ => {}
@@ -7358,7 +8464,6 @@ fn lucide(glyph: &str) -> Option<char> {
         "⚌" => 0xe29a,  // sliders-horizontal
         "🖥" => 0xe11d, // monitor
         "eye" => 0xe0ba,   // eye (read-only)
-        "zap" => 0xe1b4,   // zap (acesso total)
         "ok" => 0xe226,    // circle-check
         "fail" => 0xe084,  // circle-x
         "alert" => 0xe077, // circle-alert
@@ -7424,13 +8529,6 @@ fn filter_chip(ui: &mut Ui, label: &str, on: bool, p: &Palette) -> egui::Respons
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Fundo da aba escolhida das Configurações: um pouco acima do diálogo e puxado de leve para a
-/// cor de destaque, combinando com o filete.
-fn settings_tab_fill(p: &Palette) -> Color32 {
-    let base = if p.dark { p.raised.lerp_to_gamma(p.ink, 0.06) } else { p.highlight };
-    base.lerp_to_gamma(p.accent, if p.dark { 0.10 } else { 0.07 })
-}
-
 fn sidebar_action(ui: &mut Ui, glyph: &str, label: &str, p: &Palette, active: bool) -> egui::Response {
     sidebar_item(ui, glyph, label, p, active, true)
 }
@@ -7455,10 +8553,9 @@ fn sidebar_item(ui: &mut Ui, glyph: &str, label: &str, p: &Palette, active: bool
         ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), bg);
     }
     let ir = egui::Rect::from_center_size(r.left_center() + Vec2::new(ROW_PAD + 7.0, 0.0), Vec2::splat(18.0));
-    // Com o marcador deslizante (abas das Configurações), a aba escolhida ganha o ícone na cor de
-    // destaque e o nome em peso médio.
+    // Com o marcador deslizante (abas das Configurações), a aba escolhida ganha o nome em peso médio.
     let icon = p.text2.lerp_to_gamma(p.ink, h.max(sel));
-    let (icon, font) = if sel_bg { (icon, FontId::proportional(theme::FS_UI)) } else { (icon.lerp_to_gamma(p.accent, sel), if active { theme::medium(theme::FS_UI) } else { FontId::proportional(theme::FS_UI) }) };
+    let font = if !sel_bg && active { theme::medium(theme::FS_UI) } else { FontId::proportional(theme::FS_UI) };
     paint_glyph(ui.painter(), ir, glyph, icon);
     ui.painter().text(r.left_center() + Vec2::new(ROW_PAD + 22.0, 0.0), egui::Align2::LEFT_CENTER, label, font, p.ink);
     focus_ring(ui, &resp, r, theme::ROW_RADIUS, p);
@@ -7478,8 +8575,6 @@ enum Kind {
     /// Ação destrutiva discreta (Remover, Desconectar): texto apagado que fica vermelho ao passar
     /// o mouse. A confirmação vem depois, num diálogo ou num botão `Danger`.
     Quiet,
-    /// Parar algo em andamento sem gritar: contorno e texto vermelhos, fundo só ao passar o mouse.
-    DangerOutline,
 }
 
 /// Botão de texto do app. Todos têm a mesma altura (34 px; 28 px no `small`), o mesmo raio e a
@@ -7500,8 +8595,6 @@ struct Btn<'a> {
     detail: Option<&'a str>,
     /// Seta no fim que vira para cima enquanto o menu do botão está aberto.
     chevron: bool,
-    /// Fundo tingido permanente (chip do modo "Acesso total").
-    tint: Option<Color32>,
     /// Barrinhas de nível depois do texto: (acesas, total). O esforço no chip do modelo.
     bars: Option<(usize, usize)>,
     /// Desligado: apagado e sem clique (ex.: "Criar projeto" antes de escolher a pasta).
@@ -7518,7 +8611,7 @@ const MARK_GAP: f32 = 7.0;
 
 impl<'a> Btn<'a> {
     fn new(label: &'a str, kind: Kind) -> Self {
-        Btn { label, kind, small: false, selected: false, min: Vec2::new(0.0, theme::BUTTON_HEIGHT), agent: None, icon: None, detail: None, chevron: false, tint: None, bars: None, enabled: true }
+        Btn { label, kind, small: false, selected: false, min: Vec2::new(0.0, theme::BUTTON_HEIGHT), agent: None, icon: None, detail: None, chevron: false, bars: None, enabled: true }
     }
 
     fn small(mut self) -> Self {
@@ -7551,11 +8644,6 @@ impl<'a> Btn<'a> {
 
     fn chevron(mut self) -> Self {
         self.chevron = true;
-        self
-    }
-
-    fn tint(mut self, color: Color32) -> Self {
-        self.tint = Some(color);
         self
     }
 
@@ -7616,7 +8704,6 @@ impl<'a> Btn<'a> {
             Kind::Primary => (p.ink.lerp_to_gamma(p.page, if down { 0.26 } else { 0.14 * h }), Color32::TRANSPARENT, p.page),
             Kind::Danger => (p.danger.lerp_to_gamma(p.ink, if down { 0.24 } else { 0.12 * h }), Color32::TRANSPARENT, if p.dark { p.page } else { Color32::WHITE }),
             Kind::Quiet => (p.danger.gamma_multiply(if down { 0.18 } else { 0.10 * h }), Color32::TRANSPARENT, p.text3.lerp_to_gamma(p.danger, h)),
-            Kind::DangerOutline => (p.danger.gamma_multiply(if down { 0.20 } else { 0.10 * h }), p.danger.gamma_multiply(0.55 + 0.45 * h), p.danger),
             Kind::Secondary | Kind::Ghost => {
                 let fill = if self.selected {
                     p.highlight.lerp_to_gamma(p.ink, if down { 0.12 } else { 0.06 * h })
@@ -7663,10 +8750,7 @@ impl<'a> Btn<'a> {
             let h = anim(ui, resp.id.with("hover"), self.enabled && resp.hovered());
             let (mut fill, mut stroke, mut text) = self.colors(p, h, self.enabled && resp.is_pointer_button_down_on());
             if !self.enabled && solid {
-                (fill, stroke, text) = (p.highlight, p.border, p.text3);
-            }
-            if let Some(t) = self.tint {
-                fill = t.gamma_multiply(0.13 + 0.05 * h + if open { 0.04 } else { 0.0 });
+                (fill, stroke, text) = disabled_solid(p);
             }
             let radius = CornerRadius::same(theme::BUTTON_RADIUS);
             ui.painter().rect(pressed(ui, &resp, r), radius, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
@@ -8028,6 +9112,17 @@ fn match_range(text: &str, q: &str) -> Option<std::ops::Range<usize>> {
     let start = lower.find(&q)?;
     let end = start + q.len();
     (text.is_char_boundary(start) && text.is_char_boundary(end)).then_some(start..end)
+}
+
+/// Principal (ou de apagar) desligado: a forma cheia do principal, só apagada e sem contorno
+/// (com borda ele virava um botão secundário comum). Fundo, contorno e texto.
+fn disabled_solid(p: &Palette) -> (Color32, Color32, Color32) {
+    (p.ink.gamma_multiply(if p.dark { 0.10 } else { 0.07 }), Color32::TRANSPARENT, p.text3)
+}
+
+/// Fundo do trecho que bate com a busca: um cinza da própria tinta, sem cor de destaque.
+fn search_mark(p: &Palette) -> Color32 {
+    p.ink.gamma_multiply(if p.dark { 0.18 } else { 0.11 })
 }
 
 /// Como `paint_elided`, com o trecho buscado (`q`) com fundo marcado.
@@ -8786,7 +9881,9 @@ fn diff_view(ui: &mut Ui, p: &Palette, lines: &[workspace::DiffLine]) {
     let digit = ui.painter().layout_no_wrap("0".into(), font.clone(), Color32::PLACEHOLDER).size().x;
     let top = lines.iter().filter_map(|l| l.old.max(l.new)).max().unwrap_or(1);
     let num_w = digit * top.to_string().len() as f32 + 12.0;
-    let gutter = num_w * 2.0 + 16.0;
+    // Coluna estreita: um número só (o novo; o antigo nas linhas apagadas), e o código fica com o resto.
+    let cols = if ui.available_width() < 520.0 { num_w } else { num_w * 2.0 };
+    let gutter = cols + 16.0;
     let out = egui::ScrollArea::both().id_salt("diff").auto_shrink([false, false]).show_rows(ui, CODE_ROW_H, lines.len(), |ui, range| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let width = ui.available_width();
@@ -8813,18 +9910,25 @@ fn diff_view(ui: &mut Ui, p: &Palette, lines: &[workspace::DiffLine]) {
                     painter.text(egui::pos2(x, r.center().y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), p.text3.gamma_multiply(0.8));
                 }
             };
-            num(l.old, r.left() + num_w - 4.0);
-            num(l.new, r.left() + num_w * 2.0 - 4.0);
+            if cols > num_w {
+                num(l.old, r.left() + num_w - 4.0);
+                num(l.new, r.left() + num_w * 2.0 - 4.0);
+            } else {
+                num(l.new.or(l.old), r.left() + num_w - 4.0);
+            }
             let mark_c = if l.kind == DiffKind::Add { p.success } else { p.danger };
-            painter.text(egui::pos2(r.left() + num_w * 2.0 + 8.0, r.center().y), egui::Align2::CENTER_CENTER, mark, font.clone(), mark_c);
+            painter.text(egui::pos2(r.left() + cols + 8.0, r.center().y), egui::Align2::CENTER_CENTER, mark, font.clone(), mark_c);
             painter.galley(egui::pos2(r.left() + gutter + 8.0, r.center().y - galley.size().y / 2.0), galley, ink);
         }
     });
-    scroll_fades(ui, &out, p.page);
+    scroll_fades(ui, &out, p.sidebar);
 }
 
 /// Altura das linhas de código no painel (prévia e diff).
 const CODE_ROW_H: f32 = 20.0;
+/// Largura do conteúdo do painel a partir da qual a lista e o arquivo ficam lado a lado; abaixo
+/// disso aparece um de cada vez, e o código ganha a largura toda.
+const WS_SPLIT_MIN: f32 = 640.0;
 
 /// Arquivo com números de linha numa calha apagada. Só as linhas à vista são desenhadas; o texto
 /// continua selecionável.
@@ -8843,7 +9947,7 @@ fn numbered_view(ui: &mut Ui, p: &Palette, id: &str, lines: &[String]) {
             });
         }
     });
-    scroll_fades(ui, &out, p.page);
+    scroll_fades(ui, &out, p.sidebar);
 }
 
 /// Letra, cor e nome de um estado do git ("M", "A", "D"…), iguais na árvore e na lista de mudanças.
@@ -8852,8 +9956,9 @@ fn change_mark(code: &str, p: &Palette) -> (&'static str, Color32, &'static str)
         "??" | "A" | "AM" => ("A", p.success, "Novo"),
         "D" | "AD" | "MD" => ("D", p.danger, "Apagado"),
         c if c.starts_with('R') => ("R", p.accent, "Renomeado"),
-        c if c.contains('U') => ("U", p.warning, "Em conflito"),
-        _ => ("M", p.warning, "Modificado"),
+        // Conflito pede ação (vermelho); modificado é o caso comum e fica neutro.
+        c if c.contains('U') => ("U", p.danger, "Em conflito"),
+        _ => ("M", p.text2, "Modificado"),
     }
 }
 
@@ -8893,6 +9998,19 @@ fn fmt_size(bytes: u64) -> String {
         1024..1_048_576 => format!("{} KB", agent::decimal_br(bytes as f64 / 1024.0, 1)),
         _ => format!("{} MB", agent::decimal_br(bytes as f64 / 1_048_576.0, 1)),
     }
+}
+
+/// Abre um endereço web no navegador. Só http(s): o endereço vem de um servidor MCP. `false`:
+/// não deu para abrir.
+fn open_url(url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(target_os = "macos"))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener).arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok()
 }
 
 /// Abre o Finder com o arquivo selecionado.
@@ -9365,6 +10483,321 @@ mod tests {
     }
 
     #[test]
+    fn slim_steps_take_their_diff_skip_a_repeated_plan_and_keep_the_context() {
+        let mut s = session();
+        let mut fin = false;
+        let todo = r#"{"todos":[{"content":"Ler","status":"pending"}]}"#;
+        for ev in [
+            AgentEvent::ToolStart { id: "t1".into(), name: "TodoWrite".into(), input: todo.into() },
+            // A mesma lista de novo (sessão retomada): não repete, e o fim vazio dela não vira passo.
+            AgentEvent::ToolStart { id: "t2".into(), name: "TodoWrite".into(), input: todo.into() },
+            AgentEvent::ToolEnd { id: "t2".into(), output: String::new(), is_error: false },
+            AgentEvent::ToolStart { id: "e".into(), name: "edit".into(), input: r#"{"path":"a.rs"}"#.into() },
+            AgentEvent::ToolInput { id: "e".into(), input: r#"{"path":"a.rs","added":2,"removed":1}"#.into() },
+            AgentEvent::ToolInput { id: "nenhum".into(), input: "x".into() },
+            AgentEvent::Context { used: 1200, window: 200_000 },
+            // O mesmo passo sem a lista igual: entra.
+            AgentEvent::ToolStart { id: "t3".into(), name: "TodoWrite".into(), input: r#"{"todos":[]}"#.into() },
+            // Fim com conteúdo de um passo que não apareceu: continua visível.
+            AgentEvent::ToolEnd { id: "zz".into(), output: "saiu".into(), is_error: false },
+        ] {
+            apply_event(&mut s, ev, Some(AgentKind::Slim), &mut fin);
+        }
+        let tools: Vec<(&str, &str)> = s.messages.iter().filter_map(|m| if let Msg::Tool { id, input, .. } = m { Some((id.as_str(), input.as_str())) } else { None }).collect();
+        assert_eq!(tools.iter().map(|t| t.0).collect::<Vec<_>>(), ["t1", "e", "t3", "zz"], "{tools:?}");
+        assert_eq!(tools[1].1, r#"{"path":"a.rs","added":2,"removed":1}"#);
+        assert_eq!(edit_stats("edit", tools[1].1), Some((2, 1)), "as contas do Slim valem mais que o texto");
+        assert_eq!(s.context, (1200, 200_000));
+        assert!(!fin);
+    }
+
+    #[test]
+    fn compact_reads_its_instructions_and_without_an_engine_says_so() {
+        assert_eq!(compact_args("/compact"), Some(""));
+        assert_eq!(compact_args("/compact  foque nos testes "), Some("foque nos testes"));
+        assert_eq!(compact_args("/compactar"), None);
+        assert_eq!(compact_args("faça /compact"), None);
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        app.send(sid, "/compact".into());
+        assert!(!app.runs.contains_key(&sid), "sem motor aberto não começa nada");
+        let msgs = &app.store.session(sid).unwrap().messages;
+        assert!(matches!(&msgs[0], Msg::User { text, .. } if text == "/compact"));
+        assert!(matches!(msgs.last(), Some(Msg::Status { text, is_error: false, .. }) if text.contains("/compact depois")), "{msgs:?}");
+    }
+
+    #[test]
+    fn bang_and_native_slash_commands_stay_out_of_the_agent() {
+        assert_eq!(bang_command("!ls -la"), Some((false, "ls -la")));
+        assert_eq!(bang_command("!& npm run build "), Some((true, "npm run build")));
+        assert_eq!(bang_command("!"), Some((false, "")));
+        assert_eq!(bang_command("!!"), None, "\"!!\" é texto");
+        assert_eq!(bang_command("oi !ls"), None);
+        assert_eq!(native_slash("/mcp trust"), Some("mcp"));
+        assert_eq!(native_slash("/jobs"), Some("jobs"));
+        assert_eq!(native_slash("/models"), Some("models"));
+        for text in ["/compact", "/revisar-pr x", "leia /mcp", "/", "/mcpx"] {
+            assert_eq!(native_slash(text), None, "{text:?}");
+        }
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::ReadOnly);
+        let sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        let last = |app: &App| match app.store.session(sid).unwrap().messages.last() {
+            Some(Msg::Status { text, .. }) => text.clone(),
+            other => format!("{other:?}"),
+        };
+        app.send(sid, "!ls".into());
+        assert!(last(&app).contains("Acesso total"), "{}", last(&app));
+        app.store.project_mut(pid).unwrap().autonomy = Autonomy::Full;
+        app.send(sid, "!ls".into());
+        assert!(last(&app).contains("antes de usar o !"), "{}", last(&app));
+        app.send(sid, "!& ".into());
+        assert_eq!(last(&app), "Use !& COMANDO.");
+        app.send(sid, "/jobs".into());
+        assert_eq!(last(&app), "Nenhum comando em segundo plano rodando nesta conversa.");
+        app.send(sid, "/mcp".into());
+        assert!(last(&app).contains("use o /mcp depois"), "{}", last(&app));
+        assert!(!app.runs.contains_key(&sid), "nenhum deles começou o agente");
+    }
+
+    #[test]
+    fn notices_from_an_engine_reach_only_their_conversation() {
+        use crate::slim::Notice;
+        let dir = PathBuf::from("/tmp/proj-avisos");
+        let mut st = Store::default();
+        let pid = st.add_project("p", dir.clone(), AgentKind::Slim, Autonomy::Full);
+        let sid = st.add_session(pid);
+        let s = st.session_mut(sid).unwrap();
+        s.agent_session = Some("tui-avisos".into());
+        s.agent_session_kind = Some(AgentKind::Slim);
+        let mut app = App::new(st, None, None);
+        app.apply_notice(&dir, "tui-avisos", Notice::Text { text: "mcp: docs falhou".into(), is_error: true });
+        app.apply_notice(&dir, "tui-avisos", Notice::JobOutput { id: "job_1".into(), command: "npm run dev".into(), text: "pronto".into() });
+        app.apply_notice(&dir, "tui-avisos", Notice::JobOutput { id: "job_2".into(), command: String::new(), text: " ".into() });
+        // O navegador já abriu (o Slim abriu): não abre de novo. Endereço que não é web nunca abre.
+        app.apply_notice(&dir, "tui-avisos", Notice::McpLogin { name: "web".into(), url: "https://exemplo.invalid/login".into(), opened: true });
+        app.apply_notice(&dir, "tui-avisos", Notice::McpLogin { name: "web".into(), url: "file:///etc/passwd".into(), opened: false });
+        app.apply_notice(&dir, "outra-sessao", Notice::Text { text: "de ninguém".into(), is_error: false });
+        app.apply_notice(Path::new("/outra/pasta"), "tui-avisos", Notice::Text { text: "de outra pasta".into(), is_error: false });
+        let msgs = &app.store.session(sid).unwrap().messages;
+        assert_eq!(msgs.len(), 5, "{msgs:?}");
+        assert!(matches!(&msgs[0], Msg::Status { text, is_error: true, .. } if text == "mcp: docs falhou"));
+        assert!(matches!(&msgs[1], Msg::Tool { name, input, output: Some(o), .. } if name == "shell" && input == r#"{"command":"npm run dev"}"# && o == "pronto"));
+        assert!(matches!(&msgs[2], Msg::Tool { input, output: Some(o), .. } if input == r#"{"command":"job_2"}"# && o == "(sem saída até agora)"));
+        assert!(matches!(&msgs[3], Msg::Status { text, .. } if text.contains("página que abriu")));
+        assert!(matches!(&msgs[4], Msg::Status { text, .. } if text.ends_with("abra no navegador: file:///etc/passwd")));
+        assert!(!open_url("file:///etc/passwd") && !open_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn a_finished_background_job_replaces_the_step_that_launched_it() {
+        let mut s = session();
+        let mut fin = false;
+        let outputs = |s: &store::Session| -> Vec<Option<String>> { s.messages.iter().filter_map(|m| if let Msg::Tool { output, .. } = m { Some(output.clone()) } else { None }).collect() };
+        apply_event(&mut s, AgentEvent::ToolStart { id: "j".into(), name: "shell".into(), input: r#"{"command":"sleep 5"}"#.into() }, Some(AgentKind::Slim), &mut fin);
+        apply_event(&mut s, AgentEvent::ToolEnd { id: "j".into(), output: "job_1 iniciado".into(), is_error: false }, Some(AgentKind::Slim), &mut fin);
+        apply_event(&mut s, AgentEvent::ToolEnd { id: "j".into(), output: "pronto".into(), is_error: true }, Some(AgentKind::Slim), &mut fin);
+        assert_eq!(outputs(&s), [Some("pronto".to_string())], "a saída final fica no mesmo passo");
+        assert!(matches!(s.messages.last(), Some(Msg::Tool { is_error: true, .. })));
+        // Um fim vazio depois não apaga a saída.
+        apply_event(&mut s, AgentEvent::ToolEnd { id: "j".into(), output: String::new(), is_error: false }, Some(AgentKind::Slim), &mut fin);
+        assert_eq!(outputs(&s), [Some("pronto".to_string())]);
+    }
+
+    #[test]
+    fn steered_and_returned_messages_move_between_the_chat_and_the_queue() {
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        let (h, tx) = crate::slim::scripted_run();
+        app.runs.insert(sid, h);
+        let user_texts = |app: &App| -> Vec<String> {
+            app.store.session(sid).unwrap().messages.iter().filter_map(|m| if let Msg::User { text, .. } = m { Some(text.clone()) } else { None }).collect()
+        };
+        tx.send(AgentEvent::Activity("Conferindo o login".into())).unwrap();
+        tx.send(AgentEvent::Paused(Some("sem rede".into()))).unwrap();
+        tx.send(AgentEvent::Steered("mais curto".into())).unwrap();
+        app.pump();
+        assert_eq!(user_texts(&app), ["mais curto"]);
+        assert_eq!(app.activity.get(&sid).map(String::as_str), Some("Conferindo o login"));
+        assert_eq!(app.paused.get(&sid).map(String::as_str), Some("sem rede"));
+        // O que já estava na fila vai depois do que o Slim devolveu.
+        app.queued.insert(sid, vec!["depois".into()]);
+        tx.send(AgentEvent::Paused(None)).unwrap();
+        tx.send(AgentEvent::TextDelta("ok".into())).unwrap();
+        tx.send(AgentEvent::Requeue { text: "mais curto".into(), shown: true }).unwrap();
+        tx.send(AgentEvent::Requeue { text: "e em pt".into(), shown: false }).unwrap();
+        app.pump();
+        assert!(user_texts(&app).is_empty(), "a devolvida sai da conversa");
+        assert_eq!(app.queued.get(&sid).cloned(), Some(vec!["mais curto\n\ne em pt\n\ndepois".to_string()]));
+        assert!(!app.activity.contains_key(&sid), "o conteúdo que chega substitui a atividade");
+        assert!(!app.paused.contains_key(&sid));
+        assert!(app.runs.contains_key(&sid));
+    }
+
+    #[test]
+    fn commands_written_while_the_agent_works_run_now_or_wait_and_stay_apart_in_the_queue() {
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        let (h, _tx) = crate::slim::scripted_run();
+        app.runs.insert(sid, h);
+        let user_texts = |app: &App| -> Vec<String> {
+            app.store.session(sid).unwrap().messages.iter().filter_map(|m| if let Msg::User { text, .. } = m { Some(text.clone()) } else { None }).collect()
+        };
+        // Um `!` comum espera o fim da execução: o texto fica no campo.
+        assert_eq!(app.command_while_running(sid, "!ls"), Some(false));
+        assert!(!app.steer(sid, "!ls".into()));
+        assert!(user_texts(&app).is_empty());
+        // `!&` roda já, na conversa (aqui o modo recusa), sem entrar na fila.
+        assert_eq!(app.command_while_running(sid, "!& sleep 1"), Some(true));
+        assert_eq!(user_texts(&app), ["!& sleep 1"]);
+        // `/compact` antes de o Slim abrir a sessão: espera.
+        assert_eq!(app.command_while_running(sid, "/compact"), Some(false));
+        // Texto e skills seguem como mensagem.
+        assert_eq!(app.command_while_running(sid, "oi"), None);
+        assert_eq!(app.command_while_running(sid, "/revisar"), None);
+        assert!(app.queued.is_empty() && app.runs.contains_key(&sid));
+        // Na fila, textos seguidos vão juntos e um comando vai sozinho.
+        for t in ["um", "dois", "/revisar", "três"] {
+            app.enqueue(sid, t.into());
+        }
+        assert_eq!(app.queued[&sid], ["um\n\ndois", "/revisar", "três"]);
+        // O que o Slim devolveu vai na frente.
+        app.queue_front(sid, vec!["devolvida".into(), "!& ls".into()]);
+        assert_eq!(app.queued[&sid], ["devolvida", "!& ls", "um\n\ndois", "/revisar", "três"]);
+        app.queue_front(sid, vec!["outra".into()]);
+        assert_eq!(app.queued[&sid][0], "outra\n\ndevolvida", "texto com texto junta");
+        assert!(is_command("  /mcp") && is_command("!ls") && is_command("!& ls") && !is_command("oi /mcp"));
+    }
+
+    #[test]
+    fn after_a_stop_the_queue_waits_for_the_person() {
+        let (mut app, sid, dir) = mock_app("parada");
+        app.store.selected_session = Some(sid);
+        let (h, tx) = crate::slim::scripted_run();
+        app.runs.insert(sid, h);
+        app.enqueue(sid, "depois".into());
+        app.stop(sid);
+        tx.send(AgentEvent::Requeue { text: "em trânsito".into(), shown: false }).unwrap();
+        tx.send(AgentEvent::Exited { code: None, stderr_tail: String::new() }).unwrap();
+        app.pump();
+        app.send_queued();
+        assert!(!app.busy(sid), "parada pela pessoa, a fila não anda sozinha");
+        assert_eq!(app.queued[&sid], ["em trânsito\n\ndepois"]);
+        // A pessoa manda outra mensagem: a fila volta a andar depois dela.
+        app.composer = "agora".into();
+        app.submit_composer();
+        assert!(app.busy(sid) && !app.queue_held.contains(&sid));
+        let replies = |a: &App| -> Vec<String> { a.store.session(sid).unwrap().messages.iter().filter_map(|m| if let Msg::Assistant { text } = m { Some(text.clone()) } else { None }).filter(|t| t.starts_with("Recebi")).collect() };
+        let t0 = Instant::now();
+        while (replies(&app).len() < 2 || app.busy(sid)) && t0.elapsed() < Duration::from_secs(10) {
+            app.pump();
+            app.send_queued();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // O agente de teste responde com a primeira linha; a mensagem inteira está na conversa.
+        assert_eq!(replies(&app), ["Recebi: agora", "Recebi: em trânsito"]);
+        assert!(app.store.session(sid).unwrap().messages.iter().any(|m| matches!(m, Msg::User { text, .. } if text == "em trânsito\n\ndepois")));
+        assert!(app.queued.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_session_that_needs_recovery_offers_it_and_sends_the_message_again() {
+        use crate::slim::Recovery;
+        let (mut app, sid, dir) = mock_app("recuperar");
+        let push_user = |app: &mut App, text: &str| app.store.session_mut(sid).unwrap().messages.push(Msg::User { text: text.into(), at_ms: 0, model: String::new() });
+        let statuses = |app: &App| -> Vec<(String, bool)> { app.store.session(sid).unwrap().messages.iter().filter_map(|m| if let Msg::Status { text, is_error, .. } = m { Some((text.clone(), *is_error)) } else { None }).collect() };
+        let refused = |app: &mut App, kind| {
+            let (h, tx) = crate::slim::scripted_run();
+            app.runs.insert(sid, h);
+            tx.send(AgentEvent::NeedsRecovery(kind)).unwrap();
+            tx.send(AgentEvent::Error("resume requires explicit recovery".into())).unwrap();
+            tx.send(AgentEvent::Exited { code: Some(1), stderr_tail: String::new() }).unwrap();
+            app.pump();
+        };
+        push_user(&mut app, "a pergunta");
+        refused(&mut app, Recovery::Repair);
+        let r = &app.recover[&sid];
+        assert_eq!((r.kind, r.resend.as_deref(), r.confirm, r.rx.is_none()), (Recovery::Repair, Some("a pergunta"), false, true));
+        assert!(!app.busy(sid));
+        // Recuperada: a mensagem que não foi vai de novo.
+        let (ok, rx) = std::sync::mpsc::channel();
+        app.recover.get_mut(&sid).unwrap().rx = Some(rx);
+        ok.send(Ok(())).unwrap();
+        app.poll_recovery();
+        assert!(app.recover.is_empty() && app.busy(sid));
+        assert!(statuses(&app).contains(&("Sessão recuperada; a mensagem foi de novo.".to_string(), false)));
+        let t0 = Instant::now();
+        while app.busy(sid) && t0.elapsed() < Duration::from_secs(10) {
+            app.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.busy(sid));
+        // Um comando a pessoa repete; a falha da recuperação fica na conversa.
+        push_user(&mut app, "/mcp");
+        refused(&mut app, Recovery::AbandonPending);
+        assert_eq!(app.recover[&sid].resend, None);
+        let (fail, rx) = std::sync::mpsc::channel();
+        app.recover.get_mut(&sid).unwrap().rx = Some(rx);
+        fail.send(Err("arquivo travado".into())).unwrap();
+        app.poll_recovery();
+        assert!(app.recover.is_empty() && !app.busy(sid));
+        assert_eq!(statuses(&app).last(), Some(&("Não consegui recuperar a sessão: arquivo travado".to_string(), true)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_the_app_with_background_commands_asks_first() {
+        let mut app = App::new(Store::default(), None, None);
+        let ctx = headless();
+        let close = || {
+            let mut raw = input(0.0, vec![]);
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            raw
+        };
+        let cancelled = |out: &egui::FullOutput| out.viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::CancelClose));
+        let jobs = crate::slim::FakeJobs::new(2);
+        // Sem pedido de fechar, nada muda.
+        let out = ctx.run_ui(input(0.0, vec![]), |ui| app.guard_close(ui.ctx()));
+        assert!(!cancelled(&out) && app.dialog.is_none());
+        // Fechar com comandos rodando: o app pergunta antes (eles param junto).
+        let out = ctx.run_ui(close(), |ui| app.guard_close(ui.ctx()));
+        assert!(cancelled(&out));
+        assert!(matches!(app.dialog, Some(Dialog::CloseApp { jobs }) if jobs >= 2), "pelo menos os dois deste teste");
+        // Confirmado: fecha sem perguntar de novo.
+        app.dialog = None;
+        app.close_confirmed = true;
+        let out = ctx.run_ui(close(), |ui| app.guard_close(ui.ctx()));
+        assert!(!cancelled(&out) && app.dialog.is_none());
+        drop(jobs);
+    }
+
+    #[test]
+    fn effort_levels_of_a_model_outside_the_catalog_come_from_slim() {
+        use slim_core::provider::ProviderKind as K;
+        assert_eq!(known_effort_levels(K::ClinePass, "deepseek-v4-pro"), Some(&["high", "max"][..]));
+        assert_eq!(known_effort_levels(K::OpenDesign, "vendor/deepseek-v4-flash"), Some(&["high", "max"][..]));
+        assert_eq!(known_effort_levels(K::ClinePass, "modelo-digitado"), None, "sem ajuste conhecido, a escolha é da pessoa");
+        assert_eq!(known_effort_levels(K::Anthropic, "claude-opus-4-6"), Some(&["low", "medium", "high", "max"][..]));
+        assert_eq!(known_effort_levels(K::Anthropic, "claude-haiku-4-5"), Some(&[][..]), "o modelo não tem esse ajuste");
+        assert_eq!(known_effort_levels(K::OpenCodeGo, "nao-existe"), None);
+        assert_eq!(known_effort_levels(K::OpenAiCompatible, "qualquer"), None);
+        let app = App::new(Store::default(), None, None);
+        let p = Some(slim_tui::api::LoginProvider::ClinePass);
+        assert_eq!(app.effort_levels_for(AgentKind::Slim, p, "vendor-x/deepseek-v4-pro"), ["high", "max"]);
+        assert_eq!(app.effort_levels_for(AgentKind::Slim, p, "modelo-digitado-x"), AgentKind::Slim.effort_levels());
+        assert_eq!(jobs_stop_text(1), "O comando em segundo plano que está rodando vai parar.");
+        assert_eq!(jobs_stop_text(3), "Os 3 comandos em segundo plano que estão rodando vão parar.");
+    }
+
+    #[test]
     fn session_id_records_agent_kind_and_done_suppresses_exit_note() {
         let mut s = session();
         let mut fin = false;
@@ -9504,18 +10937,11 @@ mod tests {
             assert_eq!(seg_ghost(&p, 0.0, false).a(), 0, "sem mouse, sem fundo");
             assert!(seg_ghost(&p, 1.0, false).a() > 0);
             assert!(seg_ghost(&p, 0.0, true).a() > seg_ghost(&p, 1.0, false).a());
-            // Ícone: o neutro escolhido fica na cor de destaque; o colorido mantém a cor.
-            assert_eq!(seg_icon_color(&p, p.ink, true, 0.0), p.accent);
-            assert_eq!(seg_icon_color(&p, p.text2, true, 0.0), p.accent);
-            assert_eq!(seg_icon_color(&p, p.warning, true, 0.0), p.warning);
-            assert_ne!(seg_icon_color(&p, p.ink, false, 0.0), seg_icon_color(&p, p.ink, false, 1.0), "o mouse acende o ícone");
-            // Pastilha: só o ícone colorido tinge.
-            assert_eq!(seg_pill_fill(&p, None), seg_pill_fill(&p, Some(p.ink)));
-            assert_ne!(seg_pill_fill(&p, Some(p.warning)), seg_pill_fill(&p, None));
-            // Aba escolhida: puxa para o destaque, sem virar a cor dele.
-            let tab = settings_tab_fill(&p);
-            assert_ne!(tab, p.highlight);
-            assert_ne!(tab, p.accent);
+            // Ícone: aceso na escolhida, sem cor de destaque; o mouse acende os outros.
+            assert_eq!(seg_icon_color(&p, true, 0.0), p.ink);
+            assert_ne!(seg_icon_color(&p, false, 0.0), seg_icon_color(&p, false, 1.0), "o mouse acende o ícone");
+            // A peça elevada fica um degrau acima do fundo de seleção comum.
+            assert_ne!(theme::raised_fill(&p), p.highlight);
         }
     }
 
@@ -9746,13 +11172,9 @@ mod tests {
     }
 
     #[test]
-    fn project_color_wraps_and_stays_readable_in_dark() {
-        let n = theme::PROJECT_COLORS.len();
-        assert_eq!(project_ink(n + 2, &theme::LIGHT), theme::PROJECT_COLORS[2]);
-        assert_ne!(project_ink(0, &theme::DARK), theme::PROJECT_COLORS[0], "no escuro a cor clareia");
-        // Acesso total é uma escolha, não um erro: âmbar, e o vermelho fica para os erros.
-        assert_eq!(mode_icon(Autonomy::Full, &theme::DARK), ("zap", theme::DARK.warning));
-        assert_ne!(theme::DARK.warning, theme::DARK.danger);
+    fn full_access_reads_as_a_choice_not_an_alert() {
+        // Acesso total é uma escolha, não um alerta: cadeado aberto na cor do texto.
+        assert_eq!(mode_icon(Autonomy::Full, &theme::DARK), ("lock-open", theme::DARK.text2));
     }
 
     #[test]
@@ -9805,7 +11227,7 @@ mod tests {
         };
         assert_eq!(modes(&mut app), vec![Autonomy::Edit, Autonomy::Full, Autonomy::ReadOnly]);
         app.store.project_mut(pid).unwrap().agent = AgentKind::Slim;
-        assert_eq!(modes(&mut app), vec![Autonomy::Full, Autonomy::ReadOnly, Autonomy::Full], "o Slim não tem \"Editar\"");
+        assert_eq!(modes(&mut app), vec![Autonomy::Plan, Autonomy::Full, Autonomy::ReadOnly], "o Slim não tem \"Editar\" e tem o modo Plan");
     }
 
     #[test]
@@ -9830,7 +11252,7 @@ mod tests {
         pr.provider = "anthropic".into();
         pr.model = "claude-opus-5-5".into();
         assert_eq!(detail(&app), "Claude Opus 5.5");
-        assert_eq!(app.effort_levels(app.store.project(pid).unwrap()), AgentKind::Slim.effort_levels(), "a lista não diz: todos os do Slim");
+        assert_eq!(app.effort_levels(app.store.project(pid).unwrap()), vec!["low", "medium", "high", "xhigh", "max"], "Claude: os níveis da geração, sem o Ultra que a Anthropic recusa");
         app.store.project_mut(pid).unwrap().model.clear();
         assert_eq!(detail(&app), "Anthropic", "padrão de outro provedor: só o nome dele");
         app.store.project_mut(pid).unwrap().provider = "nao-existe".into();
@@ -9932,7 +11354,7 @@ mod tests {
     }
 
     #[test]
-    fn the_project_panel_slides_open_and_closed_and_the_chat_keeps_its_width() {
+    fn the_project_panel_slides_in_from_the_right_and_keeps_its_width() {
         let mut st = Store::default();
         let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
         let sid = st.add_session(pid);
@@ -9940,33 +11362,44 @@ mod tests {
         st.settings.show_workspace = true;
         let ctx = headless();
         let mut app = App::new(st, None, None);
-        let mut chat = Id::NULL;
+        let mut panel = Id::NULL;
         let mut frame = |app: &mut App, t: f64| {
             app.drawn.workspace = false;
             let mut out = ctx.run_ui(input(t, Vec::new()), |ui| {
                 app.frame(ui);
-                chat = ui.scope_id().with("chat");
+                panel = ui.scope_id().with("painel");
             });
             out.textures_delta.clear();
-            (egui::PanelState::load(&ctx, chat).map_or(0.0, |s| s.size().x), app.drawn.workspace)
+            let st = egui::PanelState::load(&ctx, panel);
+            (st.map_or(0.0, |s| s.size().x), app.drawn.workspace, st.map_or(0.0, |s| s.outer_rect.right()))
         };
-        assert_eq!(frame(&mut app, 0.0), (theme::CHAT_WIDTH, true));
+        let (w, shown, right) = frame(&mut app, 0.0);
+        assert_eq!((w, shown), (theme::PANEL_WIDTH, true));
+        assert_eq!(right, 1360.0, "o painel encosta na borda direita; a conversa fica no centro");
         app.store.settings.show_workspace = false;
         frame(&mut app, 1.0);
-        // No meio do deslize o painel ainda aparece, e a conversa já está mais larga.
-        let (mid, shown) = frame(&mut app, 1.0 + theme::MOTION_PAGE as f64 / 2.0);
-        assert!(shown && mid > theme::CHAT_WIDTH + 100.0, "{mid}");
+        // No meio do deslize o painel ainda aparece, mais estreito.
+        let (mid, shown, _) = frame(&mut app, 1.0 + theme::MOTION_PAGE as f64 / 2.0);
+        assert!(shown && mid > 10.0 && mid < theme::PANEL_WIDTH - 100.0, "{mid}");
         frame(&mut app, 2.0);
         assert!(!frame(&mut app, 2.1).1, "fechado, o painel some");
         app.store.settings.show_workspace = true;
         frame(&mut app, 3.0);
-        assert!(frame(&mut app, 3.05).0 > theme::CHAT_WIDTH + 100.0);
+        assert!(frame(&mut app, 3.05).0 < theme::PANEL_WIDTH - 100.0);
         frame(&mut app, 4.0);
-        assert_eq!(frame(&mut app, 4.1), (theme::CHAT_WIDTH, true), "a largura de antes volta");
+        let (w, shown, _) = frame(&mut app, 4.1);
+        assert_eq!((w, shown), (theme::PANEL_WIDTH, true), "a largura de antes volta");
+        // Trocar de aba não mexe na largura: o conteúdo mais largo (o terminal) não empurra o painel.
+        for (n, tab) in WS_TABS.into_iter().enumerate() {
+            app.ws.tab = Some(tab);
+            frame(&mut app, 5.0 + n as f64);
+            let (w, _, right) = frame(&mut app, 5.5 + n as f64);
+            assert_eq!((w, right), (theme::PANEL_WIDTH, 1360.0), "aba {n}");
+        }
     }
 
     #[test]
-    fn a_double_click_on_the_divider_slides_the_chat_back_to_its_width() {
+    fn a_double_click_on_the_divider_slides_the_panel_back_to_its_width() {
         let mut st = Store::default();
         let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
         let sid = st.add_session(pid);
@@ -9974,33 +11407,44 @@ mod tests {
         st.settings.show_workspace = true;
         let ctx = headless();
         let mut app = App::new(st, None, None);
-        let mut chat = Id::NULL;
+        let mut panel = Id::NULL;
         let mut frame = |app: &mut App, t: f64, events: Vec<egui::Event>| {
             let mut out = ctx.run_ui(input(t, events), |ui| {
                 app.frame(ui);
-                chat = ui.scope_id().with("chat");
+                panel = ui.scope_id().with("painel");
             });
             out.textures_delta.clear();
-            egui::PanelState::load(&ctx, chat).map_or(0.0, |s| s.size().x)
+            egui::PanelState::load(&ctx, panel).map_or(0.0, |s| s.size().x)
         };
         let at = |x: f32| egui::Event::PointerMoved(egui::pos2(x, 400.0));
         let button = |x: f32, pressed: bool| egui::Event::PointerButton { pos: egui::pos2(x, 400.0), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-        let edge = 1360.0 - theme::CHAT_WIDTH;
-        assert_eq!(frame(&mut app, 0.0, vec![at(edge)]), theme::CHAT_WIDTH);
+        let edge = 1360.0 - theme::PANEL_WIDTH;
+        assert_eq!(frame(&mut app, 0.0, vec![at(edge)]), theme::PANEL_WIDTH);
         frame(&mut app, 0.1, vec![button(edge, true)]);
-        frame(&mut app, 0.2, vec![at(edge - 75.0)]);
-        frame(&mut app, 0.3, vec![at(edge - 150.0)]);
-        let wide = frame(&mut app, 0.4, vec![button(edge - 150.0, false)]);
-        assert!((wide - (theme::CHAT_WIDTH + 150.0)).abs() < 2.0, "{wide}");
+        frame(&mut app, 0.2, vec![at(edge - 50.0)]);
+        frame(&mut app, 0.3, vec![at(edge - 100.0)]);
+        let wide = frame(&mut app, 0.4, vec![button(edge - 100.0, false)]);
+        assert!((wide - (theme::PANEL_WIDTH + 100.0)).abs() < 2.0, "{wide}");
         // Dois cliques na divisória: ela desliza de volta, sem pular.
         let edge = 1360.0 - wide;
         frame(&mut app, 1.0, vec![button(edge, true), button(edge, false)]);
         frame(&mut app, 1.1, vec![button(edge, true), button(edge, false)]);
         let mid = frame(&mut app, 1.15, Vec::new());
-        assert!(mid > theme::CHAT_WIDTH + 1.0 && mid < wide, "{mid}");
+        assert!(mid > theme::PANEL_WIDTH + 1.0 && mid < wide, "{mid}");
         frame(&mut app, 1.1 + theme::MOTION_MOVE as f64 + 0.05, Vec::new());
-        assert_eq!(frame(&mut app, 1.5, Vec::new()), theme::CHAT_WIDTH);
-        assert_eq!(frame(&mut app, 1.6, Vec::new()), theme::CHAT_WIDTH, "depois do deslize a largura fica");
+        assert_eq!(frame(&mut app, 1.5, Vec::new()), theme::PANEL_WIDTH);
+        assert_eq!(frame(&mut app, 1.6, Vec::new()), theme::PANEL_WIDTH, "depois do deslize a largura fica");
+    }
+
+    #[test]
+    fn a_provider_error_gets_a_title_and_keeps_the_raw_text_as_detail() {
+        let raw = "provider error: tools.2.custom.input_schema: no anyOf at the top level\nTask remains pending verification.";
+        assert_eq!(error_parts(raw), ("O provedor devolveu um erro".into(), "tools.2.custom.input_schema: no anyOf at the top level\nTask remains pending verification.".into()));
+        assert_eq!(error_parts("Provider Error: 529 overloaded"), ("O provedor devolveu um erro".into(), "529 overloaded".into()));
+        assert_eq!(error_parts("provider error:"), ("O provedor devolveu um erro".into(), String::new()));
+        assert_eq!(error_parts("  Não consegui criar o swarm: disco cheio  "), ("Não consegui criar o swarm: disco cheio".into(), String::new()));
+        assert_eq!(error_parts("Sem conexão\n\n detalhe "), ("Sem conexão".into(), "detalhe".into()));
+        assert_eq!(error_parts("ok"), ("ok".into(), String::new()), "texto curto não quebra o corte do prefixo");
     }
 
     #[test]
@@ -10303,6 +11747,10 @@ mod tests {
         assert_eq!(change_mark("R", &p).0, "R");
         assert_eq!(change_mark("UU", &p).0, "U");
         assert_eq!(change_mark("M", &p).0, "M");
+        // Cor só no que pede ação: conflito em vermelho; modificado neutro; nada em âmbar.
+        assert_eq!(change_mark("UU", &p).1, p.danger);
+        assert_eq!(change_mark("M", &p).1, p.text2);
+        assert!(["??", "D", "R", "UU", "M", "AM"].iter().all(|c| change_mark(c, &p).1 != p.warning));
     }
 
     #[test]
@@ -10338,7 +11786,6 @@ mod tests {
         assert_eq!(nearest_step(1.0), 1);
         assert_eq!(nearest_step(1.21), 3);
         assert_eq!(nearest_step(0.5), 0);
-        assert_eq!(name_color("Thiago Santos"), name_color("Thiago Santos"));
     }
 
     #[test]
@@ -10356,7 +11803,7 @@ mod tests {
         // Três alturas: ícone/pequeno, barra do campo, campo/botão; o campo é tão alto quanto o botão.
         assert_eq!((theme::ICON_BUTTON, theme::BUTTON_HEIGHT_SM), (28.0, 28.0));
         assert_eq!(theme::CONTROL_H, 32.0);
-        assert_eq!((theme::BUTTON_HEIGHT, FIELD_H), (36.0, 36.0));
+        assert_eq!(theme::BUTTON_HEIGHT, 36.0);
         // 9 + 18 (uma linha de texto) + 9 = 36.
         assert_eq!(FIELD_PAD.top + FIELD_PAD.bottom, 18);
     }
@@ -10368,9 +11815,40 @@ mod tests {
         assert_eq!(text, p.ink, "secundário em repouso com o texto cheio");
         let (_, _, ghost) = Btn::new("Editar", Kind::Ghost).colors(&p, 0.0, false);
         assert_eq!(ghost, p.text2, "fantasma continua mais apagado");
-        // A cor do principal desligado (fundo de destaque e texto apagado) tem contraste visível.
+        // O principal desligado não tem contorno (não vira um secundário) e o texto apagado ainda
+        // se lê sobre o fundo dele, nos dois temas. O fundo é translúcido (pré-multiplicado): soma
+        // com a página por baixo.
         let lum = |c: Color32| 0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32;
-        assert!((lum(p.highlight) - lum(p.text3)).abs() > 60.0);
+        for p in [theme::LIGHT, theme::DARK] {
+            let (fill, stroke, text) = disabled_solid(&p);
+            assert_eq!(stroke, Color32::TRANSPARENT, "sem contorno no {}", if p.dark { "escuro" } else { "claro" });
+            let bg = lum(fill) + lum(p.page) * (1.0 - fill.a() as f32 / 255.0);
+            assert!((bg - lum(text)).abs() > 50.0, "contraste {bg} × {}", lum(text));
+            assert!((bg - lum(p.page)).abs() > 8.0, "o fundo apagado ainda aparece na página");
+        }
+    }
+
+    #[test]
+    fn question_options_show_the_whole_description_and_answer_the_click() {
+        let ctx = headless();
+        let at = egui::pos2(30.0, 20.0);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let long = "Uma descrição comprida que não cabe numa linha só e precisa quebrar, em vez de sumir numa dica";
+        let (mut clicks, mut heights) = (0, (0.0, 0.0));
+        let frames = [vec![], vec![egui::Event::PointerMoved(at)], vec![press(true)], vec![press(false)], vec![]];
+        for (k, events) in frames.into_iter().enumerate() {
+            let mut out = ctx.run_ui(input(k as f64 * 0.03, events), |ui| {
+                ui.set_max_width(260.0);
+                let a = option_row(ui, &theme::DARK, "Seguir o sistema", long);
+                let b = option_row(ui, &theme::DARK, "Sempre escuro", "");
+                clicks += a.clicked() as u32;
+                heights = (a.rect.height(), b.rect.height());
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(clicks, 1, "a opção responde ao clique");
+        assert!(heights.0 > heights.1 + 30.0, "a descrição longa quebra e a linha cresce: {heights:?}");
+        assert!(heights.1 >= theme::ROW_H, "sem descrição, ao menos a altura de uma linha de menu");
     }
 
     #[test]
@@ -10524,6 +12002,117 @@ mod tests {
         out.viewport_commands.iter().any(|(_, cmds)| cmds.iter().any(|c| matches!(c, egui::ViewportCommand::RequestUserAttention(_))))
     }
 
+    #[test]
+    fn a_message_with_an_attachment_waits_for_the_agent_to_finish() {
+        let dir = std::env::temp_dir().join(format!("slim-desktop-steer-anexo-{}", store::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tela.png"), b"png").unwrap();
+        std::fs::write(dir.join("notas.txt"), b"notas").unwrap();
+        let mut st = Store::default();
+        let pid = st.add_project("p", dir.clone(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        let (h, _tx, steers) = crate::slim::scripted_run_with_steers();
+        app.runs.insert(sid, h);
+        // Com imagem ou `@arquivo`: vai para a fila, com o aviso, e não entra na resposta em curso.
+        assert!(app.steer(sid, "veja @tela.png".into()));
+        assert!(app.steer(sid, "e leia @notas.txt".into()));
+        assert_eq!(app.queued[&sid], ["veja @tela.png\n\ne leia @notas.txt"], "texto com texto junta, como na fila");
+        assert!(app.toasts.iter().any(|t| t.msg == ATTACHMENT_WAITS));
+        assert!(steers().is_empty());
+        // Texto puro (e um `@` que não é arquivo) vai para a resposta em curso.
+        assert!(app.steer(sid, "mais curto, @todos".into()));
+        assert_eq!(steers(), ["mais curto, @todos"]);
+        assert_eq!(app.queued[&sid].len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_queue_is_saved_with_the_conversation_and_comes_back_paused() {
+        let (mut app, sid, dir) = mock_app("fila-salva");
+        let other = app.store.add_session(app.store.sessions[0].project_id);
+        app.waiting.insert(sid, "esperando o anterior".into());
+        app.queued.insert(sid, vec!["um".into(), "/revisar".into()]);
+        app.dirty = false;
+        app.sync_saved_queues();
+        assert!(app.dirty);
+        assert_eq!(app.store.session(sid).unwrap().queued, ["esperando o anterior", "um", "/revisar"]);
+        assert!(app.store.session(other).unwrap().queued.is_empty());
+        app.dirty = false;
+        app.sync_saved_queues();
+        assert!(!app.dirty, "sem mudança, nada a salvar");
+        // Guardada no arquivo: volta igual; a conversa sem fila não grava o campo.
+        let json = serde_json::to_string(&app.store).unwrap();
+        assert_eq!(json.matches("\"queued\"").count(), 1, "{json}");
+        let saved: Store = serde_json::from_str(&json).unwrap();
+        // O app reabre: a fila volta pausada e a conversa diz por quê.
+        let reopened = App::new(saved, None, None);
+        assert_eq!(reopened.queued[&sid], ["esperando o anterior", "um", "/revisar"]);
+        assert!(reopened.queue_held.contains(&sid) && !reopened.queued.contains_key(&other));
+        assert!(reopened.store.session(sid).unwrap().messages.iter().any(|m| matches!(m, Msg::Status { text, is_error: false, .. } if text.starts_with("A fila desta conversa voltou pausada (3 mensagens)"))));
+        assert!(reopened.store.session(other).unwrap().messages.is_empty());
+        // A fila esvaziou: some do arquivo.
+        app.waiting.clear();
+        app.queued.clear();
+        app.sync_saved_queues();
+        assert!(app.dirty && app.store.session(sid).unwrap().queued.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_paused_connection_calls_the_person_and_is_not_a_stalled_agent() {
+        let (mut app, sid, dir) = mock_app("pausa");
+        let (h, tx) = crate::slim::scripted_run();
+        app.runs.insert(sid, h);
+        app.store.settings.notify_done = true;
+        tx.send(AgentEvent::Paused(Some("HTTP 529 overloaded".into()))).unwrap();
+        app.pump();
+        assert!(app.attention);
+        assert!(app.notices.iter().any(|(_, text)| text == "A conexão com o provedor pausou: tente de novo ou pare"), "{:?}", app.notices);
+        // Esperando a pessoa: o vigia não conta o tempo como agente parado.
+        let long_ago = app.now_s() - crate::watchdog::PROMPT_S - 5.0;
+        app.watch.insert(sid, crate::watchdog::Watch::new(long_ago));
+        app.tick_watch(true);
+        assert!(app.watch[&sid].stall(app.now_s()) < 1.0 && !app.watch[&sid].prompt_open());
+        // A pessoa desligou o aviso: a pausa não chama.
+        app.attention = false;
+        app.notices.clear();
+        app.store.settings.notify_done = false;
+        tx.send(AgentEvent::Paused(None)).unwrap();
+        tx.send(AgentEvent::Paused(Some("sem rede".into()))).unwrap();
+        app.pump();
+        assert!(!app.attention && app.notices.is_empty());
+        assert_eq!(app.paused.get(&sid).map(String::as_str), Some("sem rede"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_jobs_command_lists_running_and_finished_commands() {
+        let job = |id: &str, command: &str, elapsed_s, outcome: Option<&str>| crate::slim::JobView { id: id.into(), command: command.into(), state: String::new(), elapsed_s, user: true, outcome: outcome.map(str::to_string) };
+        assert_eq!(jobs_list(&[], &[]), "Nenhum comando em segundo plano nesta conversa.");
+        let running = [job("job_3", "npm test\n--watch", 75, None)];
+        let done = [job("job_2", "cargo build", 4, Some("falhou · exit 2")), job("job_1", "ls", 0, Some("concluído"))];
+        assert_eq!(
+            jobs_list(&running, &done),
+            "• job_3 · npm test · 1 min 15 s\nTerminados:\n• job_2 · cargo build · 4 s · falhou · exit 2\n• job_1 · ls · 0 s · concluído\nVer a saída, interromper e parar ficam na linha dos comandos, acima do campo (com a saída dos últimos que terminaram)."
+        );
+        assert_eq!(
+            jobs_list(&[], &done[1..]),
+            "Nenhum comando em segundo plano rodando nesta conversa.\nTerminados:\n• job_1 · ls · 0 s · concluído\nA saída dos últimos que terminaram fica na linha dos comandos, acima do campo."
+        );
+    }
+
+    #[test]
+    fn a_new_thinking_cycle_opens_a_new_block() {
+        let mut s = session();
+        let mut fin = false;
+        for ev in [AgentEvent::ThinkingDelta("vou editar".into()), AgentEvent::ThinkingDelta(" o arquivo".into()), AgentEvent::Thinking("Preciso corrigir".into()), AgentEvent::ThinkingDelta(" o JSON".into())] {
+            apply_event(&mut s, ev, Some(AgentKind::Slim), &mut fin);
+        }
+        let blocks: Vec<&str> = s.messages.iter().filter_map(|m| if let Msg::Thinking { text, .. } = m { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(blocks, ["vou editar o arquivo", "Preciso corrigir o JSON"]);
+    }
+
     fn mock_app(tag: &str) -> (App, u64, PathBuf) {
         let dir = std::env::temp_dir().join(format!("slim-desktop-{tag}-{}", store::now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -10540,7 +12129,7 @@ mod tests {
         app.store.selected_session = Some(other);
         let ctx = headless();
         app.send(sid, "um".into());
-        app.queued.insert(sid, "dois".into());
+        app.queued.insert(sid, vec!["dois".into()]);
         // Só a pintura: o agente de teste responde em milissegundos, mas ninguém lê.
         for k in 0..40 {
             let mut out = ctx.run_ui(input(k as f64 * 0.016, vec![]), |ui| app.frame(ui));
@@ -10549,7 +12138,7 @@ mod tests {
         }
         assert!(app.runs.contains_key(&sid), "`frame` não lê os eventos dos agentes");
         // Fila de uma sessão livre e uma sessão acabando de ser arquivada: o desenho não mexe.
-        app.queued.insert(other, "para a outra".into());
+        app.queued.insert(other, vec!["para a outra".into()]);
         app.archiving.insert(other, app.now_s() - 10.0);
         let mut out = ctx.run_ui(input(1.0, vec![]), |ui| app.frame(ui));
         out.textures_delta.clear();
@@ -10904,6 +12493,9 @@ mod tests {
         let in_json = serde_json::json!({"patch": patch}).to_string();
         assert_eq!(edit_diff("apply_patch", &in_json).unwrap().len(), 5);
         assert_eq!(kinds(&patch_lines("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b")), vec![(Hunk, "-1 +1".into()), (Del, "a".into()), (Add, "b".into())]);
+        // O diff que o Slim cortou termina com o aviso, e o aviso não conta como linha mudada.
+        let cut = serde_json::json!({"path": "a.rs", "patch": "@@ -1,1 +1,1 @@\n-a\n+b\n@@ diff cortado: linhas omitidas @@\n"}).to_string();
+        assert_eq!(kinds(&edit_diff("patch", &cut).unwrap()).last(), Some(&(Hunk, "diff cortado: linhas omitidas".into())));
         assert!(edit_diff("Read", &input).is_none(), "só passos de edição");
         assert!(edit_diff("Edit", "{}").is_none(), "sem linhas, sem diff");
     }
@@ -11063,7 +12655,7 @@ mod tests {
         assert_eq!(app.composer, "mude @src/app.rs  depois");
         let caret = egui::text_edit::TextEditState::load(&ctx, composer_id()).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0);
         assert_eq!(caret, Some("mude @src/app.rs ".chars().count()), "o cursor vai para depois do arquivo");
-        app.apply_menu_pick(&ctx, &ComposerMenu::Slash(vec![]), MenuPick::Command(SWARM_COMMAND));
+        app.apply_menu_pick(&ctx, &ComposerMenu::Slash(vec![]), MenuPick::Command(SWARM_COMMAND.into()));
         assert_eq!(app.composer, "/swarm ");
         // Texto que mudou por baixo (a faixa não cabe mais): nada é cortado.
         app.composer = "@x".into();
@@ -11079,6 +12671,8 @@ mod tests {
         let ctx = headless();
         let mut app = App::new(Store::default(), None, None);
         let pid = app.store.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        // Sem skills neste projeto (a lista já lida, para nada ser lido do disco aqui).
+        app.skills_index = Some((std::env::temp_dir(), Instant::now(), std::sync::Arc::new(Vec::new())));
         app.composer = "/sw".into();
         assert!(matches!(app.composer_menu(&ctx, None, pid), Some(ComposerMenu::Slash(c)) if c.len() == 1));
         app.composer = "/xyz".into();
@@ -11086,7 +12680,7 @@ mod tests {
         let sid = app.store.add_session(pid);
         app.store.session_mut(sid).unwrap().swarm = Some(store::SwarmLink { role: Default::default(), id: "s1".into(), member: "coordenador".into() });
         app.composer = "/".into();
-        assert!(app.composer_menu(&ctx, Some(sid), pid).is_none(), "numa sessão de swarm o /swarm não faz nada");
+        assert!(matches!(app.composer_menu(&ctx, Some(sid), pid), Some(ComposerMenu::Slash(c)) if c.iter().map(|(n, _)| n.as_str()).eq([COMPACT_COMMAND])), "numa sessão de swarm o /swarm não faz nada");
         // Esc fecha até o texto mudar.
         app.cmd_hidden = Some("/".into());
         assert!(app.composer_menu(&ctx, None, pid).is_none());
@@ -11132,5 +12726,35 @@ mod tests {
         assert!(!serde_json::to_string(&old).unwrap().contains("model"));
         let new = Msg::User { text: "oi".into(), at_ms: 5, model: "GPT-5.6 Sol".into() };
         assert_eq!(serde_json::from_str::<Msg>(&serde_json::to_string(&new).unwrap()).unwrap(), new);
+    }
+
+    #[test]
+    fn effort_follows_what_each_model_accepts() {
+        use slim_tui::api::LoginProvider as L;
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let mut app = App::new(st, None, None);
+        app.accounts = crate::accounts::Accounts::demo("");
+        let five = ["low", "medium", "high", "xhigh", "max"];
+        assert_eq!(app.effort_levels_for(AgentKind::Slim, Some(L::Anthropic), "claude-opus-5-5"), five, "a Anthropic não tem Ultra");
+        assert_eq!(app.effort_levels_for(AgentKind::Slim, Some(L::Anthropic), "claude-sonnet-4-6"), ["low", "medium", "high", "max"]);
+        assert!(app.effort_levels_for(AgentKind::Slim, Some(L::Anthropic), "claude-haiku-5-5").is_empty(), "o Haiku não tem o ajuste");
+        assert_eq!(app.effort_levels_for(AgentKind::Slim, Some(L::OpenAiCodex), "gpt-5.6-sol"), five, "o que o catálogo diz");
+        assert_eq!(app.effort_levels_for(AgentKind::Slim, Some(L::OpenAiCodex), "nome-digitado").len(), 6, "fora do catálogo: a escolha é da pessoa");
+        let mut proj = app.store.project(pid).unwrap().clone();
+        proj.provider = crate::accounts::meta(L::Anthropic).store_key.to_string();
+        proj.effort = "ultra".into();
+        assert_eq!(app.run_effort(&proj, "claude-opus-5-5"), "", "o Ultra do GPT não quebra o Claude");
+        proj.effort = "xhigh".into();
+        assert_eq!(app.run_effort(&proj, "claude-opus-5-5"), "xhigh");
+        assert_eq!(app.run_effort(&proj, "claude-haiku-5-5"), "");
+        // Sem modelo escolhido no provedor em uso: vale o padrão dele (gpt-5.6-sol na demonstração).
+        proj.provider = crate::accounts::meta(L::OpenAiCodex).store_key.to_string();
+        proj.effort = " max ".into();
+        assert_eq!(app.run_effort(&proj, ""), "max");
+        proj.effort = "ultra".into();
+        assert_eq!(app.run_effort(&proj, ""), "");
+        proj.effort = String::new();
+        assert_eq!(app.run_effort(&proj, "gpt-5.6-sol"), "", "padrão continua padrão");
     }
 }
