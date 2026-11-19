@@ -44,12 +44,12 @@ impl AgentKind {
         self == AgentKind::Slim
     }
 
-    /// Níveis que o agente distingue de verdade: o Slim tem só leitura, plano e automático (os
-    /// mesmos do `/mode` do terminal).
+    /// Níveis que o agente distingue de verdade: o Slim tem só leitura, plano, código e
+    /// automático (os mesmos do `/mode` do terminal, na ordem do ⇧Tab de lá).
     pub fn autonomy_choices(self) -> &'static [Autonomy] {
         match self {
             AgentKind::Mock => &Autonomy::ALL,
-            AgentKind::Slim => &[Autonomy::ReadOnly, Autonomy::Plan, Autonomy::Full],
+            AgentKind::Slim => &[Autonomy::ReadOnly, Autonomy::Plan, Autonomy::Code, Autonomy::Full],
             AgentKind::Legacy => &[Autonomy::ReadOnly, Autonomy::Full],
         }
     }
@@ -102,6 +102,9 @@ pub enum Autonomy {
     Full,
     /// Só investiga e relata um plano (o modo Plan do Slim): nada de editar nem de rodar comandos.
     Plan,
+    /// Acesso total exercido por programas (o modo Code do Slim): a cada passo o modelo escreve
+    /// um programa JavaScript que lê, edita, roda comandos e chama MCP, com chamadas em paralelo.
+    Code,
 }
 
 impl Autonomy {
@@ -114,6 +117,7 @@ impl Autonomy {
             Autonomy::Edit => "Editar",
             Autonomy::Full => "Acesso total",
             Autonomy::Plan => "Planejar",
+            Autonomy::Code => "Código",
         }
     }
 
@@ -123,11 +127,12 @@ impl Autonomy {
             Autonomy::Edit => "Edita os arquivos do projeto.",
             Autonomy::Full => "Edita e roda comandos sem pedir.",
             Autonomy::Plan => "Investiga e relata um plano. Não edita nem roda comandos.",
+            Autonomy::Code => "Acesso total por programas JavaScript.",
         }
     }
 
-    /// O nível que vale de fato neste agente: os que não têm "Editar" tratam-no como acesso total;
-    /// os que não têm "Planejar", como só leitura.
+    /// O nível que vale de fato neste agente: os que não têm "Editar" nem "Código" tratam-nos como
+    /// acesso total; os que não têm "Planejar", como só leitura.
     pub fn shown_for(self, kind: AgentKind) -> Autonomy {
         match self {
             _ if kind.autonomy_choices().contains(&self) => self,
@@ -213,6 +218,8 @@ pub struct RunRequest {
     pub swarm: Option<SwarmRun>,
     /// Provedor em uso no Slim (`store_key`): trocar de provedor abre outro motor.
     pub provider: String,
+    /// Mostra o resumo do raciocínio do modelo (o `--thinking-display` do Slim).
+    pub show_thinking: bool,
 }
 
 /// O que um agente de swarm recebe a mais em cada execução (ver `swarm/`).
@@ -565,6 +572,12 @@ mod tests {
         assert_eq!(Autonomy::Plan.shown_for(AgentKind::Legacy), Autonomy::ReadOnly);
         assert_eq!(Autonomy::Plan.shown_for(AgentKind::Mock), Autonomy::ReadOnly);
         assert_eq!(serde_json::from_str::<Autonomy>(&serde_json::to_string(&Autonomy::Plan).unwrap()).unwrap(), Autonomy::Plan);
+        // O modo Code também é só do Slim; nos outros ele é acesso total (o Code tem acesso total).
+        assert_eq!(Autonomy::Code.shown_for(AgentKind::Slim), Autonomy::Code);
+        assert_eq!(Autonomy::Code.shown_for(AgentKind::Legacy), Autonomy::Full);
+        assert_eq!(Autonomy::Code.shown_for(AgentKind::Mock), Autonomy::Full);
+        assert_eq!(serde_json::to_string(&Autonomy::Code).unwrap(), "\"Code\"");
+        assert_eq!(serde_json::from_str::<Autonomy>("\"Code\"").unwrap(), Autonomy::Code);
     }
 
     #[test]
@@ -699,7 +712,7 @@ mod tests {
     }
 
     fn req(cwd: PathBuf, prompt: &str) -> RunRequest {
-        RunRequest { kind: AgentKind::Mock, cwd, prompt: prompt.into(), resume: None, model: String::new(), effort: String::new(), autonomy: Autonomy::Edit, swarm: None, provider: String::new() }
+        RunRequest { kind: AgentKind::Mock, cwd, prompt: prompt.into(), resume: None, model: String::new(), effort: String::new(), autonomy: Autonomy::Edit, swarm: None, provider: String::new(), show_thinking: true }
     }
 
     #[test]

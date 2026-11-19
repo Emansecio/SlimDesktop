@@ -675,6 +675,28 @@ impl App {
         self.sync_engine_modes(pid);
     }
 
+    /// `/mode auto|read-only|plan|code`, como no terminal: troca o modo do projeto (o mesmo do
+    /// seletor do campo e do ⇧Tab). Sem modo, ou com um que não existe, diz o uso.
+    fn mode_command(&mut self, sid: u64, text: String) {
+        let Some(pid) = self.store.session(sid).map(|s| s.project_id) else { return };
+        let kind = self.store.project(pid).map_or(AgentKind::Slim, |pr| pr.agent);
+        let arg = text.split_whitespace().nth(1).unwrap_or("");
+        match mode_arg(arg).filter(|a| kind.autonomy_choices().contains(a)) {
+            Some(a) => {
+                if let Some(pr) = self.store.project_mut(pid) {
+                    pr.autonomy = a;
+                }
+                self.mark_dirty();
+                self.sync_engine_modes(pid);
+                self.toast(&format!("Modo: {}", a.short()));
+            }
+            None => {
+                self.push_command(sid, text);
+                self.push_status(sid, "Uso: /mode auto|read-only|plan|code".into(), false);
+            }
+        }
+    }
+
     /// O modo do Slim desta conversa agora: a autonomia dela (ou a do projeto); agente de swarm
     /// fica no automático (ver `slim::engine_mode`).
     fn session_mode(&self, sid: u64) -> slim_core::OperatingMode {
@@ -801,7 +823,8 @@ impl App {
     }
 
     /// `!comando` (roda no shell do projeto e a saída vai para o agente com a mensagem seguinte) e
-    /// `!& comando` (fica rodando em segundo plano), como no terminal: só no Acesso total.
+    /// `!& comando` (fica rodando em segundo plano), como no terminal: só no Acesso total e no
+    /// Código (os modos do Slim que alteram o projeto).
     fn bang(&mut self, sid: u64, text: String, background: bool, command: String) {
         self.push_command(sid, text);
         let usage = if background { "Use !& COMANDO." } else { "Use !COMANDO." };
@@ -811,8 +834,8 @@ impl App {
         });
         let refusal = if command.is_empty() {
             Some(usage.to_string())
-        } else if autonomy != Some(Autonomy::Full) {
-            Some(format!("Comandos com {} rodam só no modo Acesso total (o automático do Slim).", if background { "!&" } else { "!" }))
+        } else if !matches!(autonomy, Some(Autonomy::Full | Autonomy::Code)) {
+            Some(format!("Comandos com {} rodam só nos modos Acesso total e Código.", if background { "!&" } else { "!" }))
         } else {
             None
         };
@@ -875,7 +898,7 @@ impl App {
                 }
             }
             "model" | "models" => self.toast("Troque o modelo e o esforço no seletor do campo de mensagem."),
-            "mode" => self.toast("Troque o modo no seletor do campo de mensagem (⇧ Tab)."),
+            "mode" => self.mode_command(sid, text),
             "login" | "logout" => self.toast("Conecte e desconecte provedores em Configurações → Provedores."),
             "image" => self.toast("Cole a imagem no campo ou anexe pelo clipe: ela vai junto da próxima mensagem."),
             _ => self.toast(format!("O /{name} é um comando do Slim no terminal e ainda não existe no Slim Desktop.")),
@@ -959,6 +982,7 @@ impl App {
             swarm,
             // Depois da troca acima: o motor da conversa é o deste provedor.
             provider: self.accounts.active.map(|p| crate::accounts::meta(p).store_key.to_string()).unwrap_or_default(),
+            show_thinking: self.store.settings.show_thinking,
         };
         if let Some(name) = switched {
             self.toast(format!("O Slim passou a usar {name}, o provedor do modelo deste projeto (também no terminal)."));
@@ -3127,7 +3151,7 @@ impl App {
     /// "Desfazer" do aviso de troca de provedor: o Slim volta ao provedor de antes e o projeto
     /// ao modelo de antes. Se o provedor não voltar, o projeto fica como está (senão o modelo
     /// iria para o provedor errado).
-    fn restore_model(&mut self, pid: u64, agent: AgentKind, model: String, provider: String, active: Option<slim_tui::api::LoginProvider>) {
+    fn restore_model(&mut self, pid: u64, agent: AgentKind, model: String, provider: String, effort: String, active: Option<slim_tui::api::LoginProvider>) {
         if let Some(prev) = active
             && self.accounts.active != Some(prev)
         {
@@ -3141,6 +3165,7 @@ impl App {
             pr.agent = agent;
             pr.model = model;
             pr.provider = provider;
+            pr.effort = effort;
         }
         self.mark_dirty();
     }
@@ -4653,6 +4678,20 @@ impl App {
         all.iter().copied().filter(|l| allowed.contains(l)).collect()
     }
 
+    /// O esforço que vale quando a pessoa escolhe "Padrão" no menu. Só a Anthropic documenta o
+    /// padrão por geração; nos outros provedores a escolha continua sem rótulo.
+    fn default_effort(&self, proj: &store::Project) -> Option<&'static str> {
+        let provider = self.project_provider(proj);
+        self.default_effort_for(provider, self.project_model_id(proj, provider))
+    }
+
+    fn default_effort_for(&self, provider: Option<slim_tui::api::LoginProvider>, id: &str) -> Option<&'static str> {
+        match provider.map(|p| crate::accounts::meta(p).kind) {
+            Some(slim_core::provider::ProviderKind::Anthropic) => slim_core::provider::claude_default_effort(id),
+            _ => None,
+        }
+    }
+
     /// O esforço que vai para o Slim: o do projeto, se o modelo da execução aceita; senão o padrão
     /// do modelo. Assim um "Ultra" escolhido para um GPT não quebra a execução depois de trocar
     /// para um Claude (a escolha continua guardada e volta a valer no modelo que aceita).
@@ -4753,21 +4792,41 @@ impl App {
             ui.add_space(4.0);
             // Esforço de raciocínio do modelo do projeto.
             let levels = self.effort_levels(&proj);
+            let default = self.default_effort(&proj);
             if !levels.is_empty() {
                 menu_rule(ui, &p);
                 ui.add_space(8.0);
+                let at = levels.iter().position(|l| *l == proj.effort.trim()).map_or(0, |i| i + 1);
+                let selected = if at == 0 { None } else { levels.get(at - 1).copied() };
+                let position = |level: &str| levels.iter().position(|l| *l == level);
+                let (hint, hint_color) = match (selected, default) {
+                    (Some(selected), Some(default)) if position(selected) > position(default) => (
+                        format!("acima do padrão ({}): mais lento", AgentKind::effort_label(default)),
+                        p.warning,
+                    ),
+                    (Some(selected), Some(default)) if position(selected) < position(default) => (
+                        format!("abaixo do padrão ({}): mais rápido", AgentKind::effort_label(default)),
+                        p.text3,
+                    ),
+                    (Some(selected), Some(default)) if position(selected) == position(default) => (
+                        "padrão do modelo".to_string(),
+                        p.text3,
+                    ),
+                    _ => ("mais esforço, respostas mais lentas".to_string(), p.text3),
+                };
                 ui.horizontal(|ui| {
                     ui.add_space(MENU_PAD);
                     ui.label(RichText::new("Esforço de raciocínio").size(theme::FS_SMALL).color(p.text2));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(MENU_PAD);
-                        ui.label(RichText::new("mais esforço, respostas mais lentas").size(theme::FS_CAPTION).color(p.text3));
+                        ui.label(RichText::new(hint).size(theme::FS_CAPTION).color(hint_color));
                     });
                 });
                 ui.add_space(4.0);
-                let mut labels = vec!["Padrão"];
+                let default_label = default.map(|d| format!("Padrão ({})", AgentKind::effort_label(d)));
+                let default_label = default_label.as_deref().unwrap_or("Padrão");
+                let mut labels = vec![default_label];
                 labels.extend(levels.iter().map(|l| AgentKind::effort_label(l)));
-                let at = levels.iter().position(|l| *l == proj.effort.trim()).map_or(0, |i| i + 1);
                 if let Some(i) = fit_segmented(ui, &p, Id::unique("esforco"), &labels, at, 0.0, |_, _, _, _| {}) {
                     if let Some(pr) = self.store.project_mut(pid) {
                         pr.effort = if i == 0 { String::new() } else { levels[i - 1].to_string() };
@@ -4791,7 +4850,7 @@ impl App {
             if let Some((provider, id)) = pick {
                 // O provedor do Slim vale para tudo (até o Slim no terminal): trocar avisa e dá para desfazer.
                 let was = self.accounts.active;
-                let before = (proj.agent, proj.model.clone(), proj.provider.clone());
+                let before = (proj.agent, proj.model.clone(), proj.provider.clone(), proj.effort.clone());
                 let mut switched = None;
                 if let Some(pr) = provider.filter(|pr| self.accounts.active != Some(*pr)) {
                     self.accounts.use_provider(pr);
@@ -4801,18 +4860,40 @@ impl App {
                     }
                     switched = Some(pr);
                 }
+                // O esforço do projeto era do modelo antigo: no novo, só fica se ele aceita e não
+                // passa do padrão dele (senão um "Alto" de um GPT vira overthinking num Opus 5.5).
+                // Recolher o mesmo modelo não mexe na escolha já feita.
+                let new_provider = provider.or_else(|| self.project_provider(&proj));
+                let new_levels = self.effort_levels_for(AgentKind::Slim, new_provider, &id);
+                let new_default = self.default_effort_for(new_provider, &id);
+                let same_model = proj.model.trim() == id
+                    && provider.is_none_or(|prov| proj.provider == crate::accounts::meta(prov).store_key);
+                let kept_effort = if same_model {
+                    proj.effort.trim().to_string()
+                } else {
+                    effort_for_new_model(&proj.effort, &new_levels, new_default)
+                };
+                let effort_reset = !same_model && kept_effort != proj.effort.trim();
                 if let Some(pr) = self.store.project_mut(pid) {
                     pr.agent = AgentKind::Slim;
                     pr.model = id;
+                    pr.effort = kept_effort;
                     // Nome digitado ("Usar …") fica no provedor que o projeto já usava.
                     if let Some(prov) = provider {
                         pr.provider = crate::accounts::meta(prov).store_key.to_string();
                     }
                 }
                 if let Some(now) = switched {
-                    let (agent, model, provider) = before;
-                    let undo = ToastAction::RestoreModel { pid, agent, model, provider, active: was };
-                    self.toast_with(format!("O Slim passou a usar {}, também no terminal.", crate::accounts::meta(now).name), ToastIcon::Info, Some(("Desfazer", undo)));
+                    let (agent, model, provider, effort) = before;
+                    let undo = ToastAction::RestoreModel { pid, agent, model, provider, effort, active: was };
+                    let mut message = format!("O Slim passou a usar {}, também no terminal.", crate::accounts::meta(now).name);
+                    if effort_reset {
+                        message.push(' ');
+                        message.push_str(&effort_reset_note(new_default));
+                    }
+                    self.toast_with(message, ToastIcon::Info, Some(("Desfazer", undo)));
+                } else if effort_reset {
+                    self.toast_with(effort_reset_note(new_default), ToastIcon::Info, None);
                 }
                 self.mark_dirty();
                 ui.close();
@@ -5753,6 +5834,8 @@ impl App {
                             let total: u64 = durs[k..k + len].iter().sum();
                             let took = if total >= 1000 { fmt_ms(total) } else { String::new() };
                             let target = run_noun(&verb, len);
+                            // "Executou 3 programas", não "Executou programa 3 programas".
+                            let verb = verb.strip_suffix(" programa").unwrap_or(&verb).to_string();
                             let row = tool_row(ui, &p, StepRow { glyph, verb: &verb, target: &target, prose: true, error: false, running: false, took: &took, stats, enter: 1.0, flash: 0.0, indent: 0.0, note: None, share: share_of(total), slow: false });
                             guide_end = row.rect.center().y;
                             let focused = row.has_focus();
@@ -5798,6 +5881,8 @@ impl App {
                                 }
                                 let note = match output {
                                     Some(o) if !*is_error && verb == "Buscou" => search_hits(o).map(|n| if n == 0 { "nada encontrado".to_string() } else { plural(n, "resultado", "resultados") }),
+                                    // O programa diz o que houve: o que ele devolveu ou a primeira linha do console.
+                                    Some(o) if !*is_error && name == "codemode" => program_note(o),
                                     _ => None,
                                 };
                                 let d = durs[k];
@@ -5846,7 +5931,7 @@ impl App {
                                 }
                                 // Passo que falhou: o código de saída e a linha que explica, sem precisar abrir.
                                 if *is_error
-                                    && let Some((code, why)) = output.as_deref().map(failure_line).filter(|(c, w)| c.is_some() || w.is_some())
+                                    && let Some((code, why)) = output.as_deref().map(|o| step_failure(name, o)).filter(|(c, w)| c.is_some() || w.is_some())
                                 {
                                     // Colada ao passo: é a continuação dele, não outra linha da lista.
                                     ui.add_space(-ui.spacing().item_spacing.y);
@@ -7749,6 +7834,14 @@ impl App {
                 }
             });
             providers::hairline(ui, &p);
+            let show_thinking = self.store.settings.show_thinking;
+            setting_row(ui, &p, "Mostrar o raciocínio", "Desligado, o modelo continua pensando, mas o resumo não aparece e a resposta começa mais cedo.", SWITCH_W + 12.0, |ui| {
+                if switch(ui, &p, show_thinking, "Mostrar o raciocínio").clicked() {
+                    self.store.settings.show_thinking = !show_thinking;
+                    self.dirty = true;
+                }
+            });
+            providers::hairline(ui, &p);
             let reduce = self.store.settings.reduce_motion;
             setting_row(ui, &p, "Reduzir animações", "Tira os movimentos, o brilho do “Pensando…” e o cursor piscando.", SWITCH_W + 12.0, |ui| {
                 if switch(ui, &p, reduce, "Reduzir animações").clicked() {
@@ -8050,7 +8143,7 @@ impl App {
         if let Some((n, a)) = act {
             match a {
                 ToastAction::Unarchive(id) => self.undo_archive(id),
-                ToastAction::RestoreModel { pid, agent, model, provider, active } => self.restore_model(pid, agent, model, provider, active),
+                ToastAction::RestoreModel { pid, agent, model, provider, effort, active } => self.restore_model(pid, agent, model, provider, effort, active),
             }
             self.toasts.remove(n);
         } else if let Some(n) = close {
@@ -8080,7 +8173,7 @@ pub(crate) enum ToastIcon {
 pub(crate) enum ToastAction {
     Unarchive(u64),
     /// Volta o modelo do projeto e o provedor do Slim de antes da escolha no menu.
-    RestoreModel { pid: u64, agent: AgentKind, model: String, provider: String, active: Option<slim_tui::api::LoginProvider> },
+    RestoreModel { pid: u64, agent: AgentKind, model: String, provider: String, effort: String, active: Option<slim_tui::api::LoginProvider> },
 }
 
 struct Toast {
@@ -8989,6 +9082,7 @@ const COMPACT_COMMAND: &str = "/compact";
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     (SWARM_COMMAND, "Monta uma equipe de agentes Slim para a tarefa; esta sessão vira o coordenador"),
     (COMPACT_COMMAND, "Resume a conversa para liberar contexto; o que vier depois orienta o resumo"),
+    ("/mode", "Troca o modo do projeto: auto, read-only, plan ou code (o mesmo do ⇧ Tab)"),
 ];
 
 /// As instruções de um `/compact` (vazias: o resumo padrão). None quando o texto não é esse comando.
@@ -9019,6 +9113,33 @@ fn known_effort_levels(kind: slim_core::provider::ProviderKind, id: &str) -> Opt
         // Nos gateways, lista vazia é "aceita qualquer um".
         K::ClinePass | K::CommandCode | K::OpenDesign | K::Xai => Some(gateway_reasoning_levels(kind, id)).filter(|l| !l.is_empty()),
         _ => None,
+    }
+}
+
+/// O esforço que fica ao trocar de modelo: o mesmo, se o novo modelo o aceita e ele não está
+/// acima do padrão do modelo; senão vazio (o padrão). Evita herdar "Alto" de um GPT para um
+/// Opus 5.5, cujo padrão é Médio.
+fn effort_for_new_model(effort: &str, levels: &[&str], default: Option<&str>) -> String {
+    let effort = effort.trim();
+    if effort.is_empty() {
+        return String::new();
+    }
+    let Some(index) = levels.iter().position(|level| *level == effort) else {
+        return String::new();
+    };
+    if let Some(default) = default.and_then(|default| levels.iter().position(|level| *level == default)) {
+        if index > default {
+            return String::new();
+        }
+    }
+    effort.to_string()
+}
+
+/// O aviso de que o esforço voltou ao padrão ao trocar de modelo.
+fn effort_reset_note(default: Option<&str>) -> String {
+    match default {
+        Some(default) => format!("Esforço voltou ao padrão do modelo ({}).", AgentKind::effort_label(default)),
+        None => "Esforço voltou ao padrão do modelo.".to_string(),
     }
 }
 
@@ -9078,6 +9199,17 @@ const ATTACHMENT_WAITS: &str = "Mensagem com anexo vai quando o agente terminar:
 /// "N comandos em segundo plano param." (fechar o app, excluir a conversa ou o projeto).
 fn jobs_stop_text(n: usize) -> String {
     if n == 1 { "O comando em segundo plano que está rodando vai parar.".to_string() } else { format!("Os {n} comandos em segundo plano que estão rodando vão parar.") }
+}
+
+/// O modo de `/mode NOME`, com os nomes do terminal ("auto" é o Acesso total).
+fn mode_arg(name: &str) -> Option<Autonomy> {
+    match name.to_ascii_lowercase().as_str() {
+        "auto" => Some(Autonomy::Full),
+        "read-only" | "readonly" => Some(Autonomy::ReadOnly),
+        "plan" => Some(Autonomy::Plan),
+        "code" => Some(Autonomy::Code),
+        _ => None,
+    }
 }
 
 /// O nome de um comando do próprio Slim no começo do texto ("/mcp trust" → "mcp"). `/compact`
@@ -9428,6 +9560,11 @@ fn tool_icon(name: &str) -> (&'static str, String) {
         "grep" | "glob" | "ls" | "list" | "find" | "search" => ("⌕", "Buscou"),
         "webfetch" | "websearch" | "fetch" | "web_search" => ("🌐", "Web"),
         "task" | "agent" => ("◇", "Subagente"),
+        // O programa do modo Code: as chamadas que ele faz vêm logo abaixo, cada uma com o verbo dela.
+        "codemode" => ("code", "Executou programa"),
+        "code_intel" => ("⌕", "Analisou"),
+        // Uma ferramenta MCP chamada de dentro de um programa (o alvo é "servidor.tool").
+        "mcp" => ("plug", "Chamou"),
         "todowrite" | "todoread" | "update_plan" | "write_todos" | "todo_write" => ("☑", "Tarefas"),
         _ => ("•", ""),
     };
@@ -9445,6 +9582,9 @@ fn running_verb(done: &str) -> &str {
         "Rodou" => "Rodando",
         "Buscou" => "Buscando",
         "Web" => "Na web",
+        "Executou programa" => "Executando programa",
+        "Analisou" => "Analisando",
+        "Chamou" => "Chamando",
         other => other,
     }
 }
@@ -10022,14 +10162,16 @@ fn nearest_step(scale: f32) -> usize {
     ZOOM_STEPS.iter().enumerate().min_by(|a, b| (a.1 - scale).abs().total_cmp(&(b.1 - scale).abs())).map_or(1, |(i, _)| i)
 }
 
-/// Ícone de cada modo: olho (só lê), lista (planeja), lápis (edita) e cadeado aberto (acesso
-/// total). Todos na cor do texto: o modo se lê pelo ícone, não por uma cor de alerta.
+/// Ícone de cada modo: olho (só lê), lista (planeja), lápis (edita), `</>` (código: acesso total
+/// por programas) e cadeado aberto (acesso total). Todos na cor do texto: o modo se lê pelo
+/// ícone, não por uma cor de alerta.
 fn mode_icon(a: Autonomy, p: &Palette) -> (&'static str, Color32) {
     let glyph = match a {
         Autonomy::ReadOnly => "eye",
         Autonomy::Plan => "☑",
         Autonomy::Edit => "✏",
         Autonomy::Full => "lock-open",
+        Autonomy::Code => "code",
     };
     (glyph, p.text2)
 }
@@ -10273,6 +10415,11 @@ fn fit_segmented(ui: &mut Ui, p: &Palette, id: Id, labels: &[&str], selected: us
 /// centro de `r`. "■" (parar) é desenhado como quadrado cheio.
 fn paint_glyph(painter: &egui::Painter, r: egui::Rect, glyph: &str, c: Color32) {
     let size = (r.width().min(r.height()) * 0.66).clamp(14.0, 16.5);
+    // Os desenhos que a fonte de ícones não tem.
+    if matches!(glyph, "dot-ring" | "lock-open" | "code") {
+        paint_icon(painter, r.center(), glyph, size, c);
+        return;
+    }
     if glyph == "■" {
         let q = egui::Rect::from_center_size(r.center(), Vec2::splat(size * 0.6));
         painter.rect_filled(q, CornerRadius::same(2), c);
@@ -10292,7 +10439,8 @@ fn paint_glyph(painter: &egui::Painter, r: egui::Rect, glyph: &str, c: Color32) 
 
 /// Ícone Lucide num tamanho exato, centrado em `c` (o `paint_glyph` escolhe o tamanho pela caixa).
 pub(crate) fn paint_icon(painter: &egui::Painter, c: egui::Pos2, glyph: &str, size: f32, color: Color32) {
-    // Dois desenhos que a fonte de ícones não tem: o anel com ponto (não lida) e o cadeado aberto.
+    // Desenhos que a fonte de ícones não tem: o anel com ponto (não lida), o cadeado aberto e o
+    // `</>` (o modo Code e o programa que ele roda).
     match glyph {
         "dot-ring" => {
             painter.circle_stroke(c, size * 0.36, Stroke::new(1.3, color));
@@ -10310,6 +10458,15 @@ pub(crate) fn paint_icon(painter: &egui::Painter, c: egui::Pos2, glyph: &str, si
             let mut pts = vec![at(7.0, 11.0)];
             pts.extend((0..=16).map(|k| from + (to - from) * k as f32 / 16.0).map(|a| at(12.0 + 5.0 * a.cos(), 7.0 + 5.0 * a.sin())));
             painter.add(egui::Shape::line(pts, stroke));
+            return;
+        }
+        // O "code" do Lucide (grade de 24, traço 2): `<` de (8,6) a (8,18) e `>` de (16,6) a (16,18).
+        "code" => {
+            let u = size / 24.0;
+            let at = |x: f32, y: f32| c + Vec2::new((x - 12.0) * u, (y - 12.0) * u);
+            let stroke = Stroke::new((2.0 * u).max(1.1), color);
+            painter.add(egui::Shape::line(vec![at(8.0, 6.0), at(2.0, 12.0), at(8.0, 18.0)], stroke));
+            painter.add(egui::Shape::line(vec![at(16.0, 6.0), at(22.0, 12.0), at(16.0, 18.0)], stroke));
             return;
         }
         _ => {}
@@ -11188,6 +11345,9 @@ fn run_noun(verb: &str, n: usize) -> String {
         "Leu" | "Editou" => plural(n, "arquivo", "arquivos"),
         "Rodou" => plural(n, "comando", "comandos"),
         "Buscou" => plural(n, "busca", "buscas"),
+        "Executou programa" => plural(n, "programa", "programas"),
+        "Analisou" => plural(n, "análise", "análises"),
+        "Chamou" => plural(n, "ferramenta", "ferramentas"),
         _ => plural(n, "vez", "vezes"),
     }
 }
@@ -11456,6 +11616,26 @@ fn code_info(info: &str) -> (&str, Option<&str>) {
 /// O que dizer embaixo de um passo que falhou, sem abri-lo: o código de saída do shell
 /// ("exit 1") e a linha que explica. Procura primeiro uma linha de erro (no stderr, depois no
 /// resto); sem nenhuma, fica a última do stderr ou a primeira de uma mensagem solta.
+/// `failure_line` de um passo. O programa do modo Code que falhou abre com um recado para o
+/// modelo ("codemode failed after N tool call(s); …"): a linha que explica é o erro depois dele,
+/// como o terminal mostra.
+fn step_failure(name: &str, output: &str) -> (Option<String>, Option<String>) {
+    if name == "codemode" {
+        let why = slim_tui::api::tool_output_preview(name, output);
+        let why = why.trim();
+        return (None, (!why.is_empty()).then(|| elide_chars(why, 200)));
+    }
+    failure_line(output)
+}
+
+/// O que o programa do modo Code devolveu, curto, para a linha dele: o `return` ou, se ele não
+/// devolveu nada, a primeira linha do console (a prévia do terminal). Nada com "null" ou vazio.
+fn program_note(output: &str) -> Option<String> {
+    let preview = slim_tui::api::tool_output_preview("codemode", output);
+    let preview = preview.trim();
+    (!matches!(preview, "" | "null" | "undefined")).then(|| elide_chars(preview, 60))
+}
+
 fn failure_line(output: &str) -> (Option<String>, Option<String>) {
     #[derive(PartialEq)]
     enum Part { Loose, Out, Err }
@@ -13760,10 +13940,46 @@ mod tests {
         app.send(sid, "!& ".into());
         assert_eq!(last(&app), "Use !& COMANDO.");
         app.send(sid, "/jobs".into());
-        assert_eq!(last(&app), "Nenhum comando em segundo plano rodando nesta conversa.");
+        assert_eq!(last(&app), "Nenhum comando em segundo plano nesta conversa.");
         app.send(sid, "/mcp".into());
         assert!(last(&app).contains("use o /mcp depois"), "{}", last(&app));
+        // O modo Código também roda o "!" (ele tem acesso total).
+        app.store.project_mut(pid).unwrap().autonomy = Autonomy::Code;
+        app.send(sid, "!ls".into());
+        assert!(last(&app).contains("antes de usar o !"), "{}", last(&app));
+        app.store.project_mut(pid).unwrap().autonomy = Autonomy::Plan;
+        app.send(sid, "!ls".into());
+        assert!(last(&app).contains("Acesso total e Código"), "{}", last(&app));
         assert!(!app.runs.contains_key(&sid), "nenhum deles começou o agente");
+    }
+
+    #[test]
+    fn mode_command_switches_the_project_mode_like_the_terminal() {
+        assert_eq!(mode_arg("code"), Some(Autonomy::Code));
+        assert_eq!(mode_arg("auto"), Some(Autonomy::Full));
+        assert_eq!(mode_arg("Read-Only"), Some(Autonomy::ReadOnly));
+        assert_eq!(mode_arg("readonly"), Some(Autonomy::ReadOnly));
+        assert_eq!(mode_arg("plan"), Some(Autonomy::Plan));
+        assert_eq!(mode_arg(""), None);
+        assert_eq!(mode_arg("edit"), None);
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Full);
+        let sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        let mode = |app: &App| app.store.project(pid).unwrap().autonomy;
+        app.send(sid, "/mode code".into());
+        assert_eq!(mode(&app), Autonomy::Code);
+        assert_eq!(app.session_mode(sid), slim_core::OperatingMode::Code);
+        app.send(sid, "/mode auto".into());
+        assert_eq!(mode(&app), Autonomy::Full);
+        app.send(sid, "/mode turbo".into());
+        assert_eq!(mode(&app), Autonomy::Full, "modo que não existe não muda nada");
+        assert!(matches!(app.store.session(sid).unwrap().messages.last(), Some(Msg::Status { text, .. }) if text == "Uso: /mode auto|read-only|plan|code"));
+        // Num agente sem o modo Code, "/mode code" só explica o uso.
+        app.store.project_mut(pid).unwrap().agent = AgentKind::Mock;
+        app.send(sid, "/mode code".into());
+        assert_eq!(mode(&app), Autonomy::Full);
+        assert!(!app.runs.contains_key(&sid), "trocar de modo não começa o agente");
     }
 
     #[test]
@@ -14075,6 +14291,15 @@ mod tests {
         assert_eq!(tool_icon("shell_job"), (">_", "Leu a saída".to_string()));
         assert_eq!(running_verb("Leu a saída"), "Lendo a saída");
         assert_eq!(tool_icon("mcp__x__y").1, "mcp__x__y");
+        // O programa do modo Code e as chamadas que ele faz, com os verbos do terminal.
+        assert_eq!(tool_icon("codemode"), ("code", "Executou programa".to_string()));
+        assert_eq!(running_verb("Executou programa"), "Executando programa");
+        assert_eq!(run_noun("Executou programa", 3), "3 programas");
+        assert_eq!(tool_icon("code_intel"), ("⌕", "Analisou".to_string()));
+        assert_eq!(running_verb("Analisou"), "Analisando");
+        assert_eq!(tool_icon("mcp"), ("plug", "Chamou".to_string()));
+        assert_eq!(running_verb("Chamou"), "Chamando");
+        assert!(!is_edit_tool("codemode"), "o programa não é edição: as edições dele são passos próprios");
         assert_eq!(fmt_secs(5), "5 s");
         assert_eq!(fmt_secs(125), "2 min 5 s");
     }
@@ -14144,6 +14369,15 @@ mod tests {
         assert_eq!(failure_line("  \n"), (None, None));
         // "exit" que não é código fica como mensagem; linha enorme corta.
         assert_eq!(failure_line("exit now please"), own((None, Some("exit now please"))));
+        // O programa que falhou: o erro dele, sem o recado para o modelo.
+        let failed = "codemode failed after 0 tool call(s); stored values and prior tool effects remain, do not replay the cell automatically.\nError: Unexpected identifier 'pathsFound'\n    at eval_script:44:22";
+        assert_eq!(step_failure("codemode", failed), own((None, Some("Unexpected identifier 'pathsFound'"))));
+        assert_eq!(step_failure("shell", "exit 1\nstdout:\nstderr:\nruim\n"), own((Some("exit 1"), Some("ruim"))));
+        assert_eq!(program_note("null\nconsole:\n\npatched a.swift; 2 edits applied").as_deref(), Some("patched a.swift; 2 edits applied"));
+        assert_eq!(program_note("{\"ok\":true}\nconsole:\nlog").as_deref(), Some("{\"ok\":true}"));
+        assert_eq!(program_note("null"), None);
+        assert_eq!(program_note(""), None);
+        assert_eq!(program_note(&"x".repeat(200)).map(|n| n.chars().count()), Some(61));
         let long = "e".repeat(300);
         assert_eq!(failure_line(&long).1.map(|w| w.chars().count()), Some(201));
     }
@@ -14627,6 +14861,7 @@ mod tests {
     fn full_access_reads_as_a_choice_not_an_alert() {
         // Acesso total é uma escolha, não um alerta: cadeado aberto na cor do texto.
         assert_eq!(mode_icon(Autonomy::Full, &theme::DARK), ("lock-open", theme::DARK.text2));
+        assert_eq!(mode_icon(Autonomy::Code, &theme::DARK), ("code", theme::DARK.text2));
     }
 
     #[test]
@@ -14679,7 +14914,8 @@ mod tests {
         };
         assert_eq!(modes(&mut app), vec![Autonomy::Edit, Autonomy::Full, Autonomy::ReadOnly]);
         app.store.project_mut(pid).unwrap().agent = AgentKind::Slim;
-        assert_eq!(modes(&mut app), vec![Autonomy::Plan, Autonomy::Full, Autonomy::ReadOnly], "o Slim não tem \"Editar\" e tem o modo Plan");
+        assert_eq!(modes(&mut app), vec![Autonomy::Plan, Autonomy::Code, Autonomy::Full], "o Slim não tem \"Editar\" e tem os modos Plan e Code, na ordem do ⇧Tab do terminal");
+        assert_eq!(modes(&mut app), vec![Autonomy::ReadOnly, Autonomy::Plan, Autonomy::Code]);
     }
 
     #[test]
@@ -16234,11 +16470,11 @@ mod tests {
         }
         // O provedor de antes é o que já está em uso: só o projeto volta.
         let active = app.accounts.active;
-        app.restore_model(pid, AgentKind::Slim, "claude-sonnet".into(), "anthropic".into(), active);
+        app.restore_model(pid, AgentKind::Slim, "claude-sonnet".into(), "anthropic".into(), "high".into(), active);
         let pr = app.store.project(pid).unwrap();
-        assert_eq!((pr.model.as_str(), pr.provider.as_str()), ("claude-sonnet", "anthropic"));
+        assert_eq!((pr.model.as_str(), pr.provider.as_str(), pr.effort.as_str()), ("claude-sonnet", "anthropic", "high"));
         assert_eq!(app.accounts.active, active);
-        let undo = ToastAction::RestoreModel { pid, agent: AgentKind::Slim, model: String::new(), provider: String::new(), active: None };
+        let undo = ToastAction::RestoreModel { pid, agent: AgentKind::Slim, model: String::new(), provider: String::new(), effort: "high".into(), active: None };
         app.toast_with("O Slim passou a usar OpenAI, também no terminal.", ToastIcon::Info, Some(("Desfazer", undo.clone())));
         assert_eq!(app.toasts[0].action, Some(("Desfazer", undo)));
     }
@@ -16265,6 +16501,10 @@ mod tests {
         assert!(app.effort_levels_for(AgentKind::Slim, Some(L::Anthropic), "claude-haiku-5-5").is_empty(), "o Haiku não tem o ajuste");
         assert_eq!(app.effort_levels_for(AgentKind::Slim, Some(L::OpenAiCodex), "gpt-5.6-sol"), five, "o que o catálogo diz");
         assert_eq!(app.effort_levels_for(AgentKind::Slim, Some(L::OpenAiCodex), "nome-digitado").len(), 6, "fora do catálogo: a escolha é da pessoa");
+        assert_eq!(app.default_effort_for(Some(L::Anthropic), "claude-opus-5-5"), Some("medium"), "o padrão do Opus 5.5");
+        assert_eq!(app.default_effort_for(Some(L::Anthropic), "claude-sonnet-4-6"), Some("high"));
+        assert_eq!(app.default_effort_for(Some(L::Anthropic), "claude-haiku-5-5"), None, "o Haiku não tem o ajuste");
+        assert_eq!(app.default_effort_for(Some(L::OpenAiCodex), "gpt-5.6-sol"), None, "sem padrão documentado");
         let mut proj = app.store.project(pid).unwrap().clone();
         proj.provider = crate::accounts::meta(L::Anthropic).store_key.to_string();
         proj.effort = "ultra".into();
@@ -16280,6 +16520,19 @@ mod tests {
         assert_eq!(app.run_effort(&proj, ""), "");
         proj.effort = String::new();
         assert_eq!(app.run_effort(&proj, "gpt-5.6-sol"), "", "padrão continua padrão");
+    }
+
+    #[test]
+    fn effort_above_the_new_models_default_falls_back_to_it() {
+        let five = ["low", "medium", "high", "xhigh", "max"];
+        assert_eq!(effort_for_new_model("high", &five, Some("medium")), "", "Alto num Opus 5.5 volta ao Médio");
+        assert_eq!(effort_for_new_model("medium", &five, Some("medium")), "medium");
+        assert_eq!(effort_for_new_model("low", &five, Some("medium")), "low");
+        assert_eq!(effort_for_new_model("ultra", &five, Some("medium")), "", "nível que o modelo não aceita some");
+        assert_eq!(effort_for_new_model("", &five, Some("medium")), "");
+        assert_eq!(effort_for_new_model("high", &five, None), "high", "sem padrão documentado, a escolha fica");
+        assert_eq!(effort_reset_note(Some("medium")), "Esforço voltou ao padrão do modelo (Médio).");
+        assert_eq!(effort_reset_note(None), "Esforço voltou ao padrão do modelo.");
     }
 
     #[test]
