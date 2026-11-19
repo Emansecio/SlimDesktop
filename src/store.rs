@@ -190,6 +190,10 @@ pub struct Settings {
     /// Conversa compacta: menos espaço entre as linhas, os passos e os turnos.
     #[serde(default)]
     pub compact_chat: bool,
+    /// Mostra o resumo do raciocínio do modelo. Desligado, o modelo continua
+    /// pensando, mas o resumo não aparece e a resposta começa mais cedo.
+    #[serde(default = "default_true")]
+    pub show_thinking: bool,
 }
 
 fn default_scale() -> f32 {
@@ -219,6 +223,7 @@ impl Default for Settings {
             notify_done: true,
             sent_count: 0,
             compact_chat: false,
+            show_thinking: true,
         }
     }
 }
@@ -765,6 +770,7 @@ mod tests {
     fn settings_without_sidebar_width_load_with_default() {
         let s: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(s.sidebar_width, crate::theme::SIDEBAR_WIDTH);
+        assert!(s.show_thinking, "arquivos antigos continuam mostrando o raciocínio");
     }
 
     #[test]

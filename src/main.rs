@@ -164,7 +164,7 @@ fn main() {
                     Box::new(Shell { app: App::new(st, Some(path), notice), auto: None, pointer: None, scroll: 0.0, clicks: Vec::new(), tick: 0 })
                 }
                 Mode::Screenshot { out } => {
-                    // Só para conferência: SLIM_DESKTOP_SHOT_VIEW=new|settings|panel|stall|dialog|error|providers[-login|-key|-loading] mostra outra tela,
+                    // Só para conferência: SLIM_DESKTOP_SHOT_VIEW=new|settings|panel|code|stall|dialog|error|providers[-login|-key|-loading] mostra outra tela,
                     // SLIM_DESKTOP_SHOT_THEME=light|dark fixa o tema e SLIM_DESKTOP_SHOT_POINTER="x,y" deixa o mouse
                     // parado nesse ponto (para ver o estado "mouse em cima").
                     let view = std::env::var("SLIM_DESKTOP_SHOT_VIEW").unwrap_or_default();
@@ -183,6 +183,8 @@ fn main() {
                             st.selected_session = None;
                         }
                         "panel" => st.settings.show_workspace = true,
+                        // O projeto no modo Código: um programa, as chamadas que ele fez e um que falhou.
+                        "code" => code_mode_demo(&mut st),
                         // A sessão aberta termina num erro do provedor (o cartão de erro).
                         "error" => {
                             if let Some(s) = st.sessions.iter_mut().find(|s| Some(s.id) == st.selected_session) {
@@ -685,6 +687,41 @@ fn demo_store() -> Store {
     ];
     st.selected_session = Some(main);
     st
+}
+
+/// A sessão aberta da foto no modo Código: como o Slim projeta um turno com `codemode` (o
+/// programa primeiro, depois cada chamada que ele fez, com o verbo da ferramenta chamada).
+fn code_mode_demo(st: &mut Store) {
+    let Some(sid) = st.selected_session else { return };
+    let Some(pid) = st.session(sid).map(|s| s.project_id) else { return };
+    if let Some(pr) = st.project_mut(pid) {
+        pr.autonomy = Autonomy::Code;
+    }
+    let now = store::now_ms();
+    let tool = |id: &str, name: &str, input: &str, output: &str, is_error: bool, from_s: u64, to_s: u64| Msg::Tool {
+        id: id.into(),
+        name: name.into(),
+        input: input.into(),
+        output: Some(output.into()),
+        is_error,
+        started_ms: now - from_s * 1000,
+        ended_ms: now - to_s * 1000,
+    };
+    let Some(s) = st.session_mut(sid) else { return };
+    s.title = "Trocar o tema sem reiniciar".into();
+    s.messages = vec![
+        Msg::User { text: "Faça a troca de tema valer na hora, sem reiniciar o app.".into(), at_ms: now - 60_000, model: "GPT-5.6 Sol".into() },
+        tool("c1", "codemode", "const [theme, app] = await Promise.all([…", "{\"theme\":\"src/theme.rs\",\"calls\":2}", false, 58, 52),
+        tool("c1:1", "read", "{\"path\":\"src/theme.rs\"}", "pub fn apply(ctx: &egui::Context) {", false, 57, 56),
+        tool("c1:2", "search", "{\"query\":\"set_visuals\"}", "src/app.rs\n412: ctx.set_visuals(v);", false, 57, 55),
+        tool("c1:3", "mcp", "github.search_issues", "[]", false, 56, 54),
+        tool("c2", "codemode", "await slim.patch({ path: \"src/app.rs\", edits: […", "codemode failed after 1 tool call(s); stored values and prior tool effects remain, do not replay the cell automatically.\nError: Unexpected identifier 'pathsFound'\n    at eval_script:3:9", true, 50, 49),
+        tool("c3", "codemode", "const r = await slim.patch({ path: \"src/app.rs\"…", "null\nconsole:\npatched src/app.rs; 2 edits applied", false, 46, 38),
+        tool("c3:1", "patch", "{\"path\":\"src/app.rs\",\"added\":6,\"removed\":2,\"patch\":\"@@ -410,2 +410,6 @@\\n-    ctx.set_visuals(v);\\n-    self.restart = true;\\n+    ctx.set_visuals(v);\\n+    ctx.request_repaint();\\n+    self.theme_changed_at = now;\\n+    // sem reiniciar\\n+    self.dirty = true;\\n+    return;\\n\"}", "ok", false, 45, 44),
+        tool("c3:2", "shell", "{\"command\":\"cargo test theme\"}", "test result: ok. 6 passed", false, 44, 39),
+        Msg::Assistant { text: "Pronto: a troca de tema agora redesenha a janela na hora (`src/app.rs`), e os 6 testes de tema passam.".into() },
+        Msg::Status { text: "Concluído: 9.120 tokens de entrada, 640 de saída".into(), is_error: false, at_ms: now - 30_000 },
+    ];
 }
 
 /// Projeto temporário com o agente de teste (sem custo, sem rede).

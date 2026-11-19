@@ -151,7 +151,7 @@ pub fn prompt_text(req: &RunRequest) -> String {
     let rule = match req.autonomy {
         Autonomy::ReadOnly => Some(SWARM_READ_ONLY),
         Autonomy::Plan => Some(SWARM_PLAN),
-        Autonomy::Edit | Autonomy::Full => None,
+        Autonomy::Edit | Autonomy::Full | Autonomy::Code => None,
     };
     if let Some(rule) = rule {
         out.push_str(rule);
@@ -161,7 +161,8 @@ pub fn prompt_text(req: &RunRequest) -> String {
     out
 }
 
-/// O modo do Slim para a mensagem: só leitura, plano ou automático (edita e roda comandos).
+/// O modo do Slim para a mensagem: só leitura, plano, código (acesso total por programas) ou
+/// automático (edita e roda comandos).
 /// Agente de swarm fica no automático (ver `SWARM_READ_ONLY`).
 fn mode_of(req: &RunRequest) -> OperatingMode {
     engine_mode(req.autonomy, req.swarm.is_some())
@@ -173,6 +174,7 @@ pub fn engine_mode(autonomy: Autonomy, swarm: bool) -> OperatingMode {
         _ if swarm => OperatingMode::Auto,
         Autonomy::ReadOnly => OperatingMode::ReadOnly,
         Autonomy::Plan => OperatingMode::Plan,
+        Autonomy::Code => OperatingMode::Code,
         Autonomy::Edit | Autonomy::Full => OperatingMode::Auto,
     }
 }
@@ -353,6 +355,7 @@ pub fn build_args(req: &RunRequest, mcp_config: Option<&Path>) -> Result<Vec<Str
     match mode_of(req) {
         OperatingMode::ReadOnly => a.push("--read-only".into()),
         OperatingMode::Plan => a.push("--plan".into()),
+        OperatingMode::Code => a.push("--code".into()),
         OperatingMode::Auto => {}
     }
     let model = req.model.trim();
@@ -365,6 +368,10 @@ pub fn build_args(req: &RunRequest, mcp_config: Option<&Path>) -> Result<Vec<Str
         a.push("--effort".into());
         a.push(effort.into());
     }
+    // O resumo do raciocínio é uma preferência à parte do esforço: desligado, o modelo pensa
+    // igual, mas o texto não volta e a resposta começa mais cedo.
+    a.push("--thinking-display".into());
+    a.push(if req.show_thinking { "summarized" } else { "omitted" }.into());
     // O provedor da conversa, e não o que estiver ativo no Slim quando o motor abrir (outra
     // conversa pode ter trocado nesse meio-tempo).
     let provider = req.provider.trim();
@@ -393,11 +400,12 @@ struct EngineKey {
     effort: String,
     provider: String,
     board: Option<String>,
+    thinking: bool,
 }
 
 impl EngineKey {
     fn of(req: &RunRequest) -> Self {
-        EngineKey { model: req.model.trim().to_string(), effort: AgentKind::Slim.effort_for(&req.effort).to_string(), provider: req.provider.clone(), board: req.swarm.as_ref().map(mcp_toml) }
+        EngineKey { model: req.model.trim().to_string(), effort: AgentKind::Slim.effort_for(&req.effort).to_string(), provider: req.provider.clone(), board: req.swarm.as_ref().map(mcp_toml), thinking: req.show_thinking }
     }
 }
 
@@ -2451,6 +2459,8 @@ fn phase_label(phase: slim_core::ProviderPhase, label: &str) -> String {
         P::FirstByte => "Conexão aberta, esperando o conteúdo".into(),
         P::FirstSemantic => "O provedor está respondendo".into(),
         P::PreparingTool => match label.strip_prefix("Preparing tool") {
+            // O programa do modo Code, como o terminal diz ("Preparando programa · 1,2 KB").
+            Some(rest) if rest.starts_with(" · codemode") => format!("Preparando programa{}", &rest[" · codemode".len()..]),
             Some(rest) => format!("Preparando ferramenta{rest}"),
             None => label.into(),
         },
@@ -2685,6 +2695,16 @@ fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             let id = call_id.0.to_string();
             let input = diff_input(&diff, st.edit_stats.get(&id).copied());
             out.push(AgentEvent::ToolInput { id, input });
+        }
+        // Uma chamada que o programa do modo Code fez (`slim.read`, `mcp.servidor.tool`): a linha
+        // dela abriu com `ToolStarted`; o fim traz a saída, o diff de uma edição e o resultado,
+        // como o terminal aplica (saída, diff, fim).
+        UiEvent::ToolStepEnded { batch_id, call_id, name, success, duration_ms, output, diff } => {
+            project(UiEvent::ToolOutput { batch_id: batch_id.clone(), call_id: call_id.clone(), name: name.clone(), output, content_handle: None }, st, out);
+            if let Some(diff) = diff {
+                project(UiEvent::ToolDiff { batch_id: batch_id.clone(), call_id: call_id.clone(), diff }, st, out);
+            }
+            project(UiEvent::ToolEnded { batch_id, call_id, name, success, duration_ms }, st, out);
         }
         UiEvent::ToolEnded { call_id, name, success, .. } => {
             let id = call_id.0.to_string();
@@ -3042,6 +3062,7 @@ mod tests {
             autonomy,
             swarm: None,
             provider: String::new(),
+            show_thinking: true,
         }
     }
 
@@ -3063,19 +3084,23 @@ mod tests {
 
     #[test]
     fn args_cover_mode_model_and_resume() {
-        assert_eq!(build_args(&req(None, Autonomy::Edit, " ", "oi"), None).unwrap(), ["--prompt", "oi"]);
-        assert_eq!(build_args(&req(None, Autonomy::Full, "", "--plan"), None).unwrap(), ["--prompt", "--plan"]);
+        assert_eq!(build_args(&req(None, Autonomy::Edit, " ", "oi"), None).unwrap(), ["--prompt", "oi", "--thinking-display", "summarized"]);
+        assert_eq!(build_args(&req(None, Autonomy::Full, "", "--plan"), None).unwrap(), ["--prompt", "--plan", "--thinking-display", "summarized"]);
         assert_eq!(
             build_args(&req(Some("tui-1-2-3"), Autonomy::ReadOnly, "sol", "x"), None).unwrap(),
-            ["--prompt", "x", "--read-only", "--model", "sol", "--resume", "/proj/.slim/sessions/tui-1-2-3.jsonl"]
+            ["--prompt", "x", "--read-only", "--model", "sol", "--thinking-display", "summarized", "--resume", "/proj/.slim/sessions/tui-1-2-3.jsonl"]
         );
         // O modo Plan e o provedor da conversa (não o que estiver ativo quando o motor abrir).
         let mut r = req(None, Autonomy::Plan, "", "y");
         r.provider = " anthropic ".into();
-        assert_eq!(build_args(&r, None).unwrap(), ["--prompt", "y", "--plan", "--provider", "anthropic"]);
+        assert_eq!(build_args(&r, None).unwrap(), ["--prompt", "y", "--plan", "--thinking-display", "summarized", "--provider", "anthropic"]);
         // Aberto sem mensagem (um /compact ou um "!" sem motor): sem --prompt; retomando, com um vazio.
-        assert!(build_args(&req(None, Autonomy::Full, "", ""), None).unwrap().is_empty());
-        assert_eq!(build_args(&req(Some("s1"), Autonomy::Full, "", ""), None).unwrap(), ["--prompt", "", "--resume", "/proj/.slim/sessions/s1.jsonl"]);
+        assert_eq!(build_args(&req(None, Autonomy::Full, "", ""), None).unwrap(), ["--thinking-display", "summarized"]);
+        assert_eq!(build_args(&req(Some("s1"), Autonomy::Full, "", ""), None).unwrap(), ["--prompt", "", "--thinking-display", "summarized", "--resume", "/proj/.slim/sessions/s1.jsonl"]);
+        // O raciocínio escondido troca o valor, não o resto.
+        let mut quiet = req(None, Autonomy::Full, "", "oi");
+        quiet.show_thinking = false;
+        assert_eq!(build_args(&quiet, None).unwrap(), ["--prompt", "oi", "--thinking-display", "omitted"]);
     }
 
     #[test]
@@ -3084,9 +3109,54 @@ mod tests {
         assert_eq!(mode_of(&req(None, Autonomy::Plan, "", "")), OperatingMode::Plan);
         assert_eq!(mode_of(&req(None, Autonomy::Edit, "", "")), OperatingMode::Auto);
         assert_eq!(mode_of(&req(None, Autonomy::Full, "", "")), OperatingMode::Auto);
+        assert_eq!(mode_of(&req(None, Autonomy::Code, "", "")), OperatingMode::Code);
         let mut r = req(None, Autonomy::Plan, "", "");
         r.swarm = Some(board("/a", &[]));
         assert_eq!(mode_of(&r), OperatingMode::Auto);
+        // Agente de swarm fica no automático também quando o projeto está no modo Código.
+        r.autonomy = Autonomy::Code;
+        assert_eq!(mode_of(&r), OperatingMode::Auto);
+        assert_eq!(engine_mode(Autonomy::Code, false), OperatingMode::Code);
+        assert_eq!(engine_mode(Autonomy::Code, true), OperatingMode::Auto);
+    }
+
+    #[test]
+    fn code_mode_opens_the_engine_with_the_code_flag() {
+        let args = build_args(&req(None, Autonomy::Code, "", "oi"), None).unwrap();
+        assert_eq!(args, ["--prompt", "oi", "--code", "--thinking-display", "summarized"]);
+        // O agente do swarm não recebe a regra de só leitura nem de plano no modo Código.
+        let mut r = req(None, Autonomy::Code, "", "tarefa");
+        r.swarm = Some(board("/a", &["--swarm-mcp", "/d", "backend"]));
+        assert!(!prompt_text(&r).contains(SWARM_READ_ONLY) && !prompt_text(&r).contains(SWARM_PLAN));
+        assert!(!build_args(&r, None).unwrap().contains(&"--code".to_string()), "swarm fica no automático");
+    }
+
+    #[test]
+    fn each_call_of_a_code_program_becomes_a_step_with_output_diff_and_end() {
+        let (b, prog) = tool("code-1");
+        let step = ToolCallId("code-1:1".into());
+        let edit = ToolCallId("code-1:2".into());
+        let diff = slim_core::ToolEditDiff { path: "src/a.rs".into(), hunks: vec![slim_core::ToolEditHunk { start_line: 3, removed: vec!["a".into()], added: vec!["b".into()] }], truncated: false };
+        let (_, out) = feed(vec![
+            UiEvent::ToolStarted { batch_id: b.clone(), call_id: prog.clone(), name: "codemode".into(), arguments_summary: "const files = await slim.list({});…".into() },
+            UiEvent::ToolStarted { batch_id: b.clone(), call_id: step.clone(), name: "read".into(), arguments_summary: "path=src/a.rs".into() },
+            UiEvent::ToolStepEnded { batch_id: b.clone(), call_id: step, name: "read".into(), success: true, duration_ms: 3, output: "fn main() {}".into(), diff: None },
+            UiEvent::ToolStarted { batch_id: b.clone(), call_id: edit.clone(), name: "patch".into(), arguments_summary: "path=src/a.rs · +1 -1".into() },
+            UiEvent::ToolStepEnded { batch_id: b.clone(), call_id: edit, name: "patch".into(), success: false, duration_ms: 2, output: "match count 0".into(), diff: Some(diff) },
+            UiEvent::ToolOutput { batch_id: b.clone(), call_id: prog.clone(), name: "codemode".into(), output: "{\"ok\":true}".into(), content_handle: None },
+            UiEvent::ToolEnded { batch_id: b, call_id: prog, name: "codemode".into(), success: true, duration_ms: 9 },
+        ]);
+        let steps: Vec<_> = out.iter().filter(|e| !matches!(e, AgentEvent::Beat)).cloned().collect();
+        assert_eq!(steps[0], AgentEvent::ToolStart { id: "code-1".into(), name: "codemode".into(), input: "const files = await slim.list({});…".into() }, "o programa fica com a primeira instrução");
+        assert_eq!(steps[1], AgentEvent::ToolStart { id: "code-1:1".into(), name: "read".into(), input: r#"{"path":"src/a.rs"}"#.into() });
+        assert_eq!(steps[2], AgentEvent::ToolEnd { id: "code-1:1".into(), output: "fn main() {}".into(), is_error: false });
+        assert!(matches!(&steps[3], AgentEvent::ToolStart { id, name, .. } if id == "code-1:2" && name == "patch"));
+        let AgentEvent::ToolInput { id, input } = &steps[4] else { panic!("{steps:?}") };
+        assert_eq!(id, "code-1:2");
+        assert!(input.contains("+b"), "o diff da edição abre no passo: {input}");
+        assert_eq!(steps[5], AgentEvent::ToolEnd { id: "code-1:2".into(), output: "match count 0".into(), is_error: true });
+        assert_eq!(steps[6], AgentEvent::ToolEnd { id: "code-1".into(), output: "{\"ok\":true}".into(), is_error: false });
+        assert_eq!(steps.len(), 7, "{steps:?}");
     }
 
     #[test]
@@ -3098,6 +3168,9 @@ mod tests {
         assert_ne!(EngineKey::of(&a), EngineKey::of(&b));
         b.effort = "high; rm".into();
         assert_eq!(EngineKey::of(&a), EngineKey::of(&b), "esforço que o Slim não aceita é o padrão");
+        b.show_thinking = false;
+        assert_ne!(EngineKey::of(&a), EngineKey::of(&b), "mostrar o raciocínio separa motores");
+        b.show_thinking = true;
         b.provider = "anthropic".into();
         assert_ne!(EngineKey::of(&a), EngineKey::of(&b));
         let mut c = req(None, Autonomy::Full, "sol", "x");
@@ -3122,7 +3195,7 @@ mod tests {
         let mut r = req(None, Autonomy::Full, "", "Board: #3 calls you.");
         r.swarm = Some(board("/apps/Slim Desktop", &["--swarm-mcp", "/d", "backend"]));
         let args = build_args(&r, Some(Path::new("/tmp/q.toml"))).unwrap();
-        assert_eq!(args, ["--prompt", "You are the coordinator.\n\n---\n\nBoard: #3 calls you.", "--mcp-config", "/tmp/q.toml"]);
+        assert_eq!(args, ["--prompt", "You are the coordinator.\n\n---\n\nBoard: #3 calls you.", "--thinking-display", "summarized", "--mcp-config", "/tmp/q.toml"]);
         // Na conversa retomada o papel já está lá.
         r.resume = Some("tui-1".into());
         assert_eq!(prompt_text(&r), "Board: #3 calls you.");
@@ -3568,6 +3641,8 @@ mod tests {
             "o mesmo rótulo não se repete e a pausa some quando a execução anda"
         );
         assert_eq!(phase_label(ProviderPhase::PreparingTool, "Preparing tool · shell"), "Preparando ferramenta · shell");
+        assert_eq!(phase_label(ProviderPhase::PreparingTool, "Preparing tool · codemode · 1.2 KiB"), "Preparando programa · 1.2 KiB");
+        assert_eq!(phase_label(ProviderPhase::PreparingTool, "Preparing tool · codemode"), "Preparando programa");
         assert_eq!(paused_reason("Conexão pausada"), Some(String::new()));
         assert_eq!(paused_reason("Conectando"), None);
     }
