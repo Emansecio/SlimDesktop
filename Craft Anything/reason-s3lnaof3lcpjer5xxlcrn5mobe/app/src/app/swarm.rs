@@ -10,8 +10,9 @@ use crate::swarm::worktree::{self, Pending};
 
 /// Comando que começa um swarm na sessão.
 pub(super) const SWARM_COMMAND: &str = "/swarm";
-/// De quanto em quanto tempo o app olha o quadro enquanto um swarm trabalha.
-pub(super) const SWARM_POLL: Duration = Duration::from_millis(250);
+/// De quanto em quanto tempo o app olha o quadro enquanto um swarm trabalha (baixo para que
+/// pedidos MCP e novos posts apareçam quase em tempo real).
+pub(super) const SWARM_POLL: Duration = Duration::from_millis(100);
 /// Nome do servidor MCP do quadro (as ferramentas viram `mcp__slim_swarm__board_post`…).
 const MCP_SERVER: &str = "slim_swarm";
 const COORDINATOR_PROMPT: &str = include_str!("../swarm/prompts/coordinator.md");
@@ -117,7 +118,10 @@ impl App {
         let mut engine = engine;
         // O coordenador começa a trabalhar agora: não está dormindo à espera do quadro.
         engine.user_message(sid);
-        self.swarms.insert(engine.id().to_string(), engine);
+        let id = engine.id().to_string();
+        self.swarms.insert(id, engine);
+        // Abre o painel do swarm automaticamente para dar visibilidade imediata da equipe.
+        self.swarm_ui.open = true;
         self.mark_dirty();
         Some(format!("Start a swarm for this task.\n\n{task}"))
     }
@@ -170,14 +174,15 @@ impl App {
     }
 
     /// Depois de ler a saída dos agentes: turnos que acabaram (dormir ou acordar de novo) e o
-    /// quadro de cada swarm (pedidos, campainhas, teto de custo).
-    pub(super) fn swarm_pump(&mut self, ended: &[u64]) {
+    /// quadro de cada swarm (pedidos, campainhas, teto de custo). Com `immediate`, consulta o
+    /// quadro na hora (ex.: logo após um agente concluir uma chamada MCP do swarm).
+    pub(super) fn swarm_pump(&mut self, ended: &[u64], immediate: bool) {
         if self.swarms.is_empty() {
             // Sem swarm não há silêncio a vigiar (o app não fica acordando à toa).
             self.swarm_quiet = None;
             return;
         }
-        let due = !ended.is_empty() || self.swarm_polled.is_none_or(|t| t.elapsed() >= SWARM_POLL);
+        let due = immediate || !ended.is_empty() || self.swarm_polled.is_none_or(|t| t.elapsed() >= SWARM_POLL);
         if !due {
             return;
         }
@@ -241,43 +246,43 @@ fn budget_bar(ui: &mut Ui, p: &Palette, id: Id, used: f64) {
     resp.on_hover_text(format!("{pct}% do teto"));
 }
 
-/// Faixa acima do campo nas sessões de um swarm: nome, agentes, custo e "Parar o swarm".
+/// Faixa discreta acima do campo nas sessões de um swarm: uma única linha limpa com estado,
+/// contagem de agentes/tokens, atalho do painel e "Parar".
     pub(super) fn swarm_strip(&mut self, ui: &mut Ui, sid: u64) {
         let Some(link) = self.store.session(sid).and_then(|s| s.swarm.clone()) else { return };
         let Some(e) = self.swarms.get(&link.id) else { return };
         let p = self.palette;
-        let title = if e.title().is_empty() { "Swarm".to_string() } else { format!("Swarm \u{201c}{}\u{201d}", e.title()) };
+        let title = if e.title().is_empty() { "Swarm".to_string() } else { e.title().to_string() };
         let active = e.roster.active().count();
         let stopped = e.meta.stopped.then(|| e.meta.stop_reason.clone());
+        let done = !e.meta.stopped && e.is_done();
+        let working_count = e.roster.active().filter(|m| e.state(&m.spec.name, self) == crate::swarm::engine::State::Working).count();
+        let needs_count = e.roster.active().filter(|m| e.state(&m.spec.name, self) == crate::swarm::engine::State::NeedsYou).count();
+        let land_count = e.lands_asked().len();
+        let live = !e.meta.stopped && (working_count > 0 || needs_count > 0);
         let tokens = e.tokens(self);
         let budget_tokens = e.meta.budget_tokens;
-        // Ao retomar, o teto que parou o swarm sobe: diz qual.
         let raise = if e.meta.tokens_at_stop > 0 {
-            format!(" com mais {} tokens de teto", agent::int_br(crate::swarm::engine::DEFAULT_BUDGET_TOKENS))
+            format!(" com mais {}", fmt_tokens(crate::swarm::engine::DEFAULT_BUDGET_TOKENS))
         } else {
             String::new()
         };
-        let me = if link.member == COORDINATOR { "você fala com o coordenador".to_string() } else { format!("você fala com @{}", link.member) };
         let agents = if active == 1 { "1 agente".to_string() } else { format!("{active} agentes") };
-        let money = if budget_tokens > 0 { format!("{} de {} tokens", agent::int_br(tokens), agent::int_br(budget_tokens)) } else { format!("{} tokens", agent::int_br(tokens)) };
-        // Quanto do teto já foi: barra fina na faixa e, a partir de `BUDGET_WARN`, o aviso.
         let used = e.budget_used(self).filter(|_| !e.meta.stopped);
         let near = used.is_some_and(|u| u >= crate::swarm::engine::BUDGET_WARN);
-        let money = if near { format!("{money} (perto do teto)") } else { money };
-        let detail = format!("{agents}, {money}, {me}");
-        let lands: Vec<(String, String, u64, String)> = e
-            .lands_asked()
-            .into_iter()
-            .map(|(name, what)| {
-                let m = e.roster.get(&name);
-                let (sid, head) = m.map_or((0, String::new()), |m| (m.spec.session_id, m.land_head.clone()));
-                (name, what, sid, head)
-            })
-            .collect();
+        let meta = if near {
+            format!("{agents} · {} · perto do teto", fmt_tokens(tokens))
+        } else if tokens > 0 {
+            format!("{agents} · {}", fmt_tokens(tokens))
+        } else {
+            agents.clone()
+        };
+        let meta_tip = if budget_tokens > 0 {
+            format!("{agents} · {} de {} tokens", agent::int_br(tokens), agent::int_br(budget_tokens))
+        } else {
+            format!("{agents} · {} tokens", agent::int_br(tokens))
+        };
         let swarm_name = title.clone();
-        // Último post (de um agente) e quantos há; quem precisa de você ou travou é anunciado.
-        let posts = e.entries.iter().filter(|x| x.kind == crate::swarm::board::Kind::Post).count();
-        let last = e.entries.iter().rev().find(|x| x.kind == crate::swarm::board::Kind::Post).map(|x| format!("@{}: {}", x.from, agent::clip(x.text.lines().next().unwrap_or(""), 160)));
         let calls: Vec<String> = e
             .roster
             .active()
@@ -288,57 +293,62 @@ fn budget_bar(ui: &mut Ui, p: &Palette, id: Id, used: f64) {
             })
             .collect();
         let panel_open = self.swarm_panel_shown();
-        let mut land: Option<(String, bool)> = None;
+        let pending_total = needs_count + land_count;
         let mut stop = false;
         let mut open_panel = false;
         if !calls.is_empty() {
             announce(ui, Id::unique(("aviso-swarm", sid)), &calls.join("; "));
         }
         egui::Frame::new()
-            .fill(p.raised)
+            .fill(p.surface)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-            .inner_margin(Margin::symmetric(10, 6))
+            .corner_radius(CornerRadius::same(theme::ROW_RADIUS))
+            .inner_margin(Margin::symmetric(12, 7))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&title).color(p.ink).size(13.0));
+                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    let dot_c = dr.center();
+                    if pending_total > 0 {
+                        ui.painter().circle_filled(dot_c, 3.0, p.warning);
+                        crate::app::swarm_panel::paint_live_pulse(ui, ui.painter(), dot_c, 3.0, p.warning);
+                    } else if live {
+                        ui.painter().circle_filled(dot_c, 3.0, p.ink);
+                        crate::app::swarm_panel::paint_live_pulse(ui, ui.painter(), dot_c, 3.0, p.ink);
+                    } else if done {
+                        ui.painter().circle_filled(dot_c, 3.0, p.success);
+                    } else {
+                        ui.painter().circle_stroke(dot_c, 2.8, Stroke::new(1.2, p.text3));
+                    }
+                    ui.label(RichText::new(&title).font(theme::medium(theme::FS_SMALL)).color(p.ink));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         match &stopped {
-                            None => stop = text_link(ui, "Parar o swarm", 12.0, &p).clicked(),
+                            None => stop = text_link(ui, "Parar", theme::FS_CAPTION, &p).on_hover_text("Parar todos os agentes do swarm").clicked(),
                             Some(why) => {
-                                ui.label(RichText::new(format!("Parado: {why}. Escreva para retomar{raise}.")).color(p.text3).size(12.0));
+                                ui.label(RichText::new(format!("Parado ({why}) · escreva para retomar{raise}")).color(p.text3).size(theme::FS_CAPTION));
                             }
                         }
-                        ui.add_space(6.0);
-                        // O detalhe ocupa o que sobra e é cortado na coluna estreita, sem cobrir o botão.
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(crate::app::swarm_panel::tabular(ui, &detail, 12.0, p.text3)).truncate()).on_hover_text(&detail);
-                        });
-                    });
-                });
-                // Segunda linha: o que acabou de ser dito no quadro e o atalho para o painel.
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !panel_open {
-                            open_panel = text_link(ui, "Abrir o painel", 12.0, &p).clicked();
                             ui.add_space(10.0);
+                            let label = if pending_total > 0 {
+                                format!("Painel ({pending_total})")
+                            } else {
+                                "Painel".to_string()
+                            };
+                            open_panel = text_link(ui, &label, theme::FS_CAPTION, &p).clicked();
                         }
-                        ui.label(RichText::new(if posts == 1 { "1 post".to_string() } else { format!("{posts} posts") }).color(p.text3).size(12.0));
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let text = last.as_deref().unwrap_or("Nenhum post no quadro ainda.");
-                            ui.add(egui::Label::new(RichText::new(text).color(p.text2).size(12.0)).truncate());
+                            ui.add(egui::Label::new(crate::app::swarm_panel::tabular(ui, &meta, theme::FS_CAPTION, p.text3)).truncate()).on_hover_text(&meta_tip);
                         });
                     });
                 });
-                if let Some(u) = used {
-                    ui.add_space(4.0);
+                // A barra de teto só aparece quando já passou da metade ou está perto do limite.
+                if let Some(u) = used.filter(|u| *u >= 0.5) {
+                    ui.add_space(5.0);
                     Self::budget_bar(ui, &p, Id::unique(("swarm-budget", sid)), u);
                 }
             });
-        // O aviso de perto do teto sai uma vez (de novo só se o gasto voltar para baixo dele, com
-        // um teto maior).
         if near {
             if self.swarm_ui.warned.insert(link.id.clone()) {
                 self.toast_with(format!("{swarm_name} já gastou {}% do teto.", (crate::swarm::engine::BUDGET_WARN * 100.0).round() as u32), ToastIcon::Info, None);
@@ -346,38 +356,7 @@ fn budget_bar(ui: &mut Ui, p: &Palette, id: Id, used: f64) {
         } else {
             self.swarm_ui.warned.remove(&link.id);
         }
-        // Integração pedida por um agente: só entra no seu checkout com a sua confirmação. Com o
-        // painel do swarm aberto o pedido já está lá ("Precisa de você"): aqui não se repete.
-        let in_panel = self.swarm_panel_shown();
-        for (name, what, agent_sid, head) in lands.iter().filter(|_| !in_panel) {
-            ui.add_space(4.0);
-            egui::Frame::new().fill(p.raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::CARD_RADIUS)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if text_link(ui, "Recusar", 12.0, &p).clicked() {
-                            land = Some((name.clone(), false));
-                        }
-                        ui.add_space(10.0);
-                        if text_link(ui, "Integrar", 12.0, &p).clicked() {
-                            land = Some((name.clone(), true));
-                        }
-                        ui.add_space(6.0);
-                        // A pergunta ocupa o que sobra e é cortada na coluna estreita.
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(format!("Integrar o trabalho de @{name} na sua pasta?")).color(p.ink).size(13.0)).truncate());
-                        });
-                    });
-                });
-                ui.label(RichText::new(what).color(p.text3).size(12.0));
-                // O que entra no seu checkout, antes de você decidir.
-                self.swarm_land_preview(ui, *agent_sid, head);
-            });
-        }
         ui.add_space(6.0);
-        if let Some((name, accept)) = land {
-            self.swarm_land_answer(&link.id, &name, accept);
-        }
         if open_panel {
             self.swarm_ui.open = true;
         }
@@ -388,7 +367,7 @@ fn budget_bar(ui: &mut Ui, p: &Palette, id: Id, used: f64) {
     }
 
     fn swarm_coordinator(&self, swarm: &str) -> Option<&store::Session> {
-        self.store.sessions.iter().find(|s| s.swarm.as_ref().is_some_and(|l| l.id == swarm && l.member == COORDINATOR))
+        self.store.sessions.iter().map(std::sync::Arc::as_ref).find(|s| s.swarm.as_ref().is_some_and(|l| l.id == swarm && l.member == COORDINATOR))
     }
 
     /// O motor só age em sessões de swarm que ainda existem e não foram arquivadas: um número de
@@ -498,7 +477,7 @@ impl Host for App {
         let in_swarm = |s: &&store::Session| s.swarm.as_ref().is_some_and(|l| l.id == swarm);
         // A pasta: a de outro agente (`with`), uma cópia própria, ou a do projeto.
         let (work, cwd) = if !spec.with.is_empty() {
-            let host = self.store.sessions.iter().filter(in_swarm).find(|s| s.swarm.as_ref().is_some_and(|l| l.member == spec.with));
+            let host = self.store.sessions.iter().map(std::sync::Arc::as_ref).filter(in_swarm).find(|s| s.swarm.as_ref().is_some_and(|l| l.member == spec.with));
             let cwd = host.and_then(|s| s.cwd.clone()).ok_or_else(|| format!("@{} has no folder of its own", spec.with))?;
             (None, Some(cwd))
         } else if spec.workspace != Workspace::Same {
@@ -588,7 +567,7 @@ impl Host for App {
     }
 
     fn tokens(&self, session: u64) -> u64 {
-        self.store.session(session).filter(|s| s.swarm.is_some()).map_or(0, |s| session_tokens(&s.messages))
+        if self.store.session(session).is_some_and(|s| s.swarm.is_some()) { self.session_spend(session).0 } else { 0 }
     }
 
     fn silent_secs(&self, session: u64) -> f64 {

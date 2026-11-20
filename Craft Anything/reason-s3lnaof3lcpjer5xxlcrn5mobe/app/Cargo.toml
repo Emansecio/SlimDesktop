@@ -5,17 +5,20 @@ edition = "2024"
 
 [dependencies]
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 png = "0.18.1"
+portable-pty = "0.9"
 # Já vêm com o Slim; aqui só para a lista de modelos da Anthropic, que o Slim não consulta.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rfd = "0.18.0"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 # Harness nativo: o Slim roda dentro do processo do Slim Desktop (ver src/slim.rs).
 slim-cli = { path = "/Users/thiagomacbookpro/Slim/crates/slim-cli" }
 slim-core = { path = "/Users/thiagomacbookpro/Slim/crates/slim-core" }
 slim-tui = { path = "/Users/thiagomacbookpro/Slim/crates/slim-tui" }
 tokio = { version = "1", features = ["rt"] }
+vt100 = "0.15"
 winit = { version = "0.30", default-features = false }
 
 [profile.release]

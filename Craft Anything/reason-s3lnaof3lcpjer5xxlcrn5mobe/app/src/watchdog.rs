@@ -17,6 +17,7 @@ pub const SLEEP_GAP_S: f64 = 10.0;
 
 #[derive(Clone, Debug)]
 pub struct Watch {
+    started: f64,
     last_beat: f64,
     last_tick: f64,
     postpone_until: f64,
@@ -25,13 +26,18 @@ pub struct Watch {
 
 impl Watch {
     pub fn new(now: f64) -> Self {
-        Self { last_beat: now, last_tick: now, postpone_until: f64::NEG_INFINITY, prompt: false }
+        Self { started: now, last_beat: now, last_tick: now, postpone_until: f64::NEG_INFINITY, prompt: false }
     }
 
     /// O agente mandou algo: está vivo.
     pub fn beat(&mut self, now: f64) {
         self.last_beat = now;
         self.prompt = false;
+    }
+
+    /// Segundos desde o início do turno atual (nunca negativo).
+    pub fn elapsed(&self, now: f64) -> f64 {
+        (now - self.started).max(0.0)
     }
 
     /// Segundos sem nada do agente (nunca negativo).

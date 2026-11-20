@@ -3,9 +3,11 @@
 mod accounts;
 mod agent;
 mod app;
+mod backdrop;
 mod slim;
 mod store;
 mod swarm;
+mod terminal;
 mod theme;
 mod watchdog;
 mod workspace;
@@ -156,12 +158,17 @@ fn main() {
                 Mode::SwarmMcp { .. } => unreachable!("o servidor do swarm não abre janela"),
                 Mode::Normal => {
                     let path = store::data_dir().join("state.json");
-                    let (st, outcome) = store::load(&path);
+                    let (mut st, outcome) = store::load(&path);
+                    let bootstrapped = app::mcp::ensure_chrome_devtools_mcp_global(&mut st.settings);
                     let notice = match outcome {
                         store::LoadOutcome::Recovered(b) => Some(format!("Os dados salvos estavam ilegíveis; guardei uma cópia em {}.", b.display())),
                         _ => None,
                     };
-                    Box::new(Shell { app: App::new(st, Some(path), notice), auto: None, pointer: None, scroll: 0.0, clicks: Vec::new(), tick: 0 })
+                    let mut app = App::new(st, Some(path), notice);
+                    if bootstrapped {
+                        app.mark_dirty();
+                    }
+                    Box::new(Shell { app, auto: None, pointer: None, scroll: 0.0, clicks: Vec::new(), tick: 0 })
                 }
                 Mode::Screenshot { out } => {
                     // Só para conferência: SLIM_DESKTOP_SHOT_VIEW=new|settings|panel|code|stall|dialog|error|providers[-login|-key|-loading] mostra outra tela,
@@ -172,6 +179,16 @@ fn main() {
                     match std::env::var("SLIM_DESKTOP_SHOT_THEME").as_deref() {
                         Ok("light") => st.settings.theme = store::ThemePref::Light,
                         Ok("dark") => st.settings.theme = store::ThemePref::Dark,
+                        _ => {}
+                    }
+                    if let Ok(bg) = std::env::var("SLIM_DESKTOP_SHOT_BACKDROP")
+                        && !bg.trim().is_empty()
+                    {
+                        st.settings.backdrop.id = bg.trim().to_string();
+                    }
+                    match std::env::var("SLIM_DESKTOP_SHOT_BACKDROP_SCOPE").as_deref() {
+                        Ok("new") => st.settings.backdrop.scope = store::BackdropScope::NewSessionOnly,
+                        Ok("all") => st.settings.backdrop.scope = store::BackdropScope::Everywhere,
                         _ => {}
                     }
                     let pointer = std::env::var("SLIM_DESKTOP_SHOT_POINTER").ok().and_then(|v| parse_point(&v));
@@ -189,19 +206,21 @@ fn main() {
                         "error" => {
                             if let Some(s) = st.sessions.iter_mut().find(|s| Some(s.id) == st.selected_session) {
                                 let text = "provider error: tools.2.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level\nTask remains pending verification; this run did not confirm completion.".to_string();
-                                s.messages.push(store::Msg::Status { text, is_error: true, at_ms: store::now_ms() - 4 * 3_600_000 });
+                                std::sync::Arc::make_mut(s).messages.push(store::Msg::Status { text, is_error: true, at_ms: store::now_ms() - 4 * 3_600_000 });
                             }
                         }
                         _ => {}
                     }
                     let mut app = App::new(st, None, None);
+                    app.set_backdrop_fixed_time(Some(5.0));
                     app.use_demo_accounts();
                     match view.as_str() {
                         "settings" => app.open_settings(),
                         v if v.starts_with("settings-") => app.demo_settings(&v["settings-".len()..]),
                         v if v.starts_with("providers") => app.demo_providers(v),
                         "dialog" => app.open_new_project(),
-                        "find" | "search" | "search-filter" | "ask" | "question" | "context" | "plan" | "plan-open" => app.demo_view(&view),
+                        "find" | "search" | "search-filter" | "ask" | "question" | "context" | "plan" | "plan-open" | "terminal" | "terminal-empty" | "jobs" | "jobs-many" => app.demo_view(&view),
+                        v if v.starts_with("subagents") => app.demo_subagents(v),
                         // swarm-board|agents|graph|replay|summary|data|footer: o painel do swarm com um swarm de exemplo.
                         v if v.starts_with("swarm-") => {
                             let root = std::env::temp_dir().join(format!("slim-desktop-shot-swarm-{}", std::process::id()));
@@ -248,6 +267,7 @@ fn main() {
                 Mode::SelfTest { out } => {
                     let (st, dir, ids) = self_test_store();
                     let mut app = App::new(st, None, None);
+                    app.set_backdrop_fixed_time(Some(5.0));
                     app.use_demo_accounts();
                     Box::new(Shell { app, auto: Some(Auto::test(out, dir, ids)), pointer: None, scroll: 0.0, clicks: Vec::new(), tick: 0 })
                 }
@@ -370,7 +390,10 @@ impl eframe::App for Shell {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.app.destroy_gl(gl);
+        }
         agent::stop_all_blocking(self.app.runs.values().chain(self.app.closing.values().map(|(h, _)| h)));
         // Os motores vivos das conversas (jobs em segundo plano, servidores MCP, LSP) fecham junto.
         // Algum não fechou a tempo: os processos das ferramentas dele não ficam rodando sem o app.

@@ -285,6 +285,9 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     v.widgets.open.weak_bg_fill = p.highlight;
     v.popup_shadow = shadow_float(p);
     v.window_shadow = shadow_modal(p);
+    // Sem subpixel binning: evita rasterizar até 4 cópias do mesmo glifo por fração de pixel,
+    // cortando engasgos na primeira abertura de telas e reduzindo o aquecimento do atlas.
+    v.text_options.subpixel_binning = false;
     ctx.set_visuals(v);
 
     let mut style = (*ctx.global_style()).clone();
@@ -318,15 +321,25 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
     style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
     style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
+    style.animation_time = MOTION_MOVE;
     ctx.set_global_style(style);
 }
 
-/// Fontes que vão junto com o app (licença OFL/ISC, ver CREDITS.md): Figtree em pesos fixos
+/// Alinha `style.animation_time` do egui (usado por `CollapsingState` e widgets nativos) à
+/// preferência "Reduzir animações", só reescrevendo quando o valor realmente muda.
+pub fn sync_animation_time(ctx: &egui::Context, reduce: bool) {
+    let want = if reduce { 0.0 } else { MOTION_MOVE };
+    if (ctx.global_style().animation_time - want).abs() > f32::EPSILON {
+        ctx.global_style_mut(|s| s.animation_time = want);
+    }
+}
+
+/// Fontes que vão junto com o app (licença OFL/ISC, ver CREDITS.md): Inter em pesos fixos
 /// (a fonte variável do sistema saía inclinada no egui), JetBrains Mono para código e um recorte
 /// dos ícones Lucide. A fonte do sistema fica só como reserva para símbolos (⌘, ⇧…).
-const FIGTREE_400: &[u8] = include_bytes!("../assets/fonts/Figtree-400.ttf");
-const FIGTREE_500: &[u8] = include_bytes!("../assets/fonts/Figtree-500.ttf");
-const FIGTREE_600: &[u8] = include_bytes!("../assets/fonts/Figtree-600.ttf");
+const INTER_400: &[u8] = include_bytes!("../assets/fonts/Inter-400.ttf");
+const INTER_500: &[u8] = include_bytes!("../assets/fonts/Inter-500.ttf");
+const INTER_600: &[u8] = include_bytes!("../assets/fonts/Inter-600.ttf");
 const MONO_400: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-400.ttf");
 const ICONS: &[u8] = include_bytes!("../assets/fonts/lucide-subset.ttf");
 
@@ -338,6 +351,39 @@ pub fn semibold(size: f32) -> egui::FontId {
     egui::FontId::new(size, FontFamily::Name("semibold".into()))
 }
 
+/// Letras que a interface mostra (ASCII, português acentuado e símbolos de uso frequente).
+const WARM_CHARS: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~áàâãéêíóôõúüçÁÀÂÃÉÊÍÓÔÕÚÇ…·—–•✓×→←↑↓⌘⇧⌥⌃°ºª";
+
+/// Os 8 tamanhos/pesos de texto mais usados na interface (mantém o aquecimento total abaixo de
+/// ~30 ms distribuídos em 8 quadros, cada passo bem abaixo do orçamento de 120 Hz).
+fn warm_font(step: usize) -> Option<egui::FontId> {
+    match step {
+        0 => Some(egui::FontId::proportional(FS_UI)),
+        1 => Some(medium(FS_UI)),
+        2 => Some(egui::FontId::proportional(FS_SMALL)),
+        3 => Some(medium(FS_SMALL)),
+        4 => Some(egui::FontId::proportional(FS_CAPTION)),
+        5 => Some(egui::FontId::proportional(FS_READ)),
+        6 => Some(egui::FontId::monospace(MONO)),
+        7 => Some(egui::FontId::monospace(MONO_SMALL)),
+        _ => None,
+    }
+}
+
+/// Número de passos de `warm_glyphs`.
+pub const WARM_GLYPH_STEPS: usize = 8;
+
+/// Rasteriza de antemão, um tamanho por chamada, os glifos que a interface vai usar: sem isso,
+/// a primeira abertura de Configurações, paleta ou outra conversa paga a rasterização no meio
+/// da animação. `step` conta de 0; devolve `true` enquanto restam passos.
+pub fn warm_glyphs(ctx: &egui::Context, step: usize) -> bool {
+    let Some(font) = warm_font(step) else { return false };
+    ctx.fonts_mut(|f| {
+        f.layout(WARM_CHARS.to_string(), font, Color32::PLACEHOLDER, f32::INFINITY);
+    });
+    step + 1 < WARM_GLYPH_STEPS
+}
+
 pub fn icons(size: f32) -> egui::FontId {
     egui::FontId::new(size, FontFamily::Name("icons".into()))
 }
@@ -347,9 +393,9 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut add = |name: &str, bytes: &'static [u8]| {
         fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
     };
-    add("figtree", FIGTREE_400);
-    add("figtree-medium", FIGTREE_500);
-    add("figtree-semibold", FIGTREE_600);
+    add("inter", INTER_400);
+    add("inter-medium", INTER_500);
+    add("inter-semibold", INTER_600);
     add("mono", MONO_400);
     add("icons", ICONS);
     let symbols = std::fs::read("/System/Library/Fonts/SFNS.ttf").ok().map(|b| {
@@ -359,19 +405,19 @@ pub fn install_fonts(ctx: &egui::Context) {
     let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mono_defaults = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     let chain = |first: &str| -> Vec<String> {
-        let mut v = vec![first.to_string()];
-        if first != "figtree" {
-            v.push("figtree".into());
+        // Ícones Lucide vivem apenas em U+E041..U+E4A3 (Private Use Area). Ficam antes da Inter
+        // porque a Inter 4.1 também ocupa parte da PUA (ex.: U+E06D) com numerais alternativos.
+        let mut v = vec!["icons".into(), first.to_string()];
+        if first != "inter" {
+            v.push("inter".into());
         }
         v.extend(symbols.clone());
         v.extend(defaults.iter().cloned());
-        // Ícones Lucide ficam em códigos de uso privado (U+E0xx): dá para pô-los no meio do texto.
-        v.push("icons".into());
         v
     };
-    fonts.families.insert(FontFamily::Proportional, chain("figtree"));
-    fonts.families.insert(FontFamily::Name("medium".into()), chain("figtree-medium"));
-    fonts.families.insert(FontFamily::Name("semibold".into()), chain("figtree-semibold"));
+    fonts.families.insert(FontFamily::Proportional, chain("inter"));
+    fonts.families.insert(FontFamily::Name("medium".into()), chain("inter-medium"));
+    fonts.families.insert(FontFamily::Name("semibold".into()), chain("inter-semibold"));
     let mut mono = vec!["mono".to_string()];
     mono.extend(mono_defaults);
     fonts.families.insert(FontFamily::Monospace, mono);
@@ -397,3 +443,63 @@ pub const TRACK_PAGE: f32 = -0.2;
 pub const MOTION_FAST: f32 = 0.12;
 pub const MOTION_MOVE: f32 = 0.18;
 pub const MOTION_PAGE: f32 = 0.24;
+
+/// Ritmo vertical da timeline do chat (alinhado à escala `Density` do painel Swarm).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChatDensity {
+    pub item_spacing_y: f32,
+    pub turn_gap: f32,
+    pub after_model: f32,
+    pub after_narration: f32,
+    pub after_work_closed: f32,
+    pub after_work_open: f32,
+    pub before_changes: f32,
+    pub after_status: f32,
+    pub after_card: f32,
+    pub tool_row_h: f32,
+    pub md_block_gap: f32,
+    pub md_intro_list_gap: f32,
+    pub md_list_gap: f32,
+    pub md_heading_before: f32,
+    pub line_height: f32,
+}
+
+pub const CHAT_COMFY: ChatDensity = ChatDensity {
+    item_spacing_y: 6.0,
+    turn_gap: 28.0,
+    after_model: 4.0,
+    after_narration: 4.0,
+    after_work_closed: 12.0,
+    after_work_open: 14.0,
+    before_changes: 12.0,
+    after_status: 4.0,
+    after_card: 12.0,
+    tool_row_h: 24.0,
+    md_block_gap: 6.0,
+    md_intro_list_gap: 0.0,
+    md_list_gap: 0.0,
+    md_heading_before: 8.0,
+    line_height: 1.5,
+};
+
+pub const CHAT_COMPACT: ChatDensity = ChatDensity {
+    item_spacing_y: 4.0,
+    turn_gap: 18.0,
+    after_model: 2.0,
+    after_narration: 2.0,
+    after_work_closed: 8.0,
+    after_work_open: 10.0,
+    before_changes: 8.0,
+    after_status: 2.0,
+    after_card: 8.0,
+    tool_row_h: 22.0,
+    md_block_gap: 4.0,
+    md_intro_list_gap: 0.0,
+    md_list_gap: 0.0,
+    md_heading_before: 5.0,
+    line_height: 1.4,
+};
+
+pub fn chat_density(compact: bool) -> ChatDensity {
+    if compact { CHAT_COMPACT } else { CHAT_COMFY }
+}
