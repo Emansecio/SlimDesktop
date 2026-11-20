@@ -225,7 +225,7 @@ pub struct Accounts {
     /// Catálogos já pedidos nesta abertura (para não repetir o pedido a cada quadro).
     catalog_tried: [bool; 9],
     /// Sem tocar no login de verdade nem iniciar o motor (testes e fotos de conferência).
-    offline: bool,
+    pub offline: bool,
     runtime: Option<(TuiRuntimeHandle, UiChannels)>,
     service: Option<OAuthService>,
     /// Respostas das consultas feitas pelo próprio app (hoje, só a da Anthropic).
@@ -367,7 +367,9 @@ impl Accounts {
 
     /// Depois de mexer no arquivo de login por fora do motor: ele relê tudo ao reabrir.
     fn restart_runtime(&mut self) {
-        self.runtime = None;
+        if let Some(old) = self.runtime.take() {
+            let _ = std::thread::Builder::new().name("slim-accounts-drop".into()).spawn(move || drop(old));
+        }
         self.refresh_status();
     }
 

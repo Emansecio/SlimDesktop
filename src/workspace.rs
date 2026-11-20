@@ -16,7 +16,14 @@ pub struct Entry {
 }
 
 /// Lista uma pasta: pastas primeiro, depois arquivos, em ordem alfabética.
+#[cfg(test)]
 pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    list_dir_counted(dir).map(|(v, _)| v)
+}
+
+/// As entradas da pasta (pastas primeiro, por nome) e quantas ficaram de fora do limite por
+/// pasta: quem mostra a lista diz que há mais, em vez de a pasta parecer menor do que é.
+pub fn list_dir_counted(dir: &Path) -> std::io::Result<(Vec<Entry>, usize)> {
     let mut v: Vec<Entry> = std::fs::read_dir(dir)?
         .filter_map(Result::ok)
         .filter_map(|e| {
@@ -30,8 +37,9 @@ pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
         })
         .collect();
     v.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    let more = v.len().saturating_sub(MAX_ENTRIES_PER_DIR);
     v.truncate(MAX_ENTRIES_PER_DIR);
-    Ok(v)
+    Ok((v, more))
 }
 
 /// Lê o começo de um arquivo de texto para pré-visualização. Err traz o aviso de que não há o que
@@ -417,6 +425,23 @@ mod tests {
         assert_eq!(c[0], Change { code: "M".into(), path: "src/a.rs".into() });
         assert_eq!(c[1].code, "??");
         assert_eq!(c[2].path, "novo.rs");
+    }
+
+    #[test]
+    fn list_dir_counts_what_the_limit_left_out() {
+        let d = std::env::temp_dir().join(format!("slim-desktop-ws-many-{}", crate::store::now_ms()));
+        std::fs::create_dir_all(&d).unwrap();
+        for k in 0..MAX_ENTRIES_PER_DIR + 3 {
+            std::fs::write(d.join(format!("f{k:04}.txt")), "").unwrap();
+        }
+        let (shown, more) = list_dir_counted(&d).unwrap();
+        assert_eq!((shown.len(), more), (MAX_ENTRIES_PER_DIR, 3));
+        assert_eq!(shown[0].name, "f0000.txt", "ficam os primeiros pela ordem da lista");
+        std::fs::remove_file(d.join("f0000.txt")).unwrap();
+        std::fs::remove_file(d.join("f0001.txt")).unwrap();
+        std::fs::remove_file(d.join("f0002.txt")).unwrap();
+        assert_eq!(list_dir_counted(&d).unwrap().1, 0, "no limite exato, nada ficou de fora");
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

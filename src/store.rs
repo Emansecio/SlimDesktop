@@ -4,6 +4,7 @@ use crate::agent::{AgentKind, Autonomy};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> u64 {
@@ -116,6 +117,22 @@ pub struct Session {
     /// Quantas mensagens a pessoa já viu: ao voltar, "Novas mensagens" marca onde parou.
     #[serde(default)]
     pub seen: usize,
+    /// Sessão de origem quando esta conversa foi aberta com contexto herdado (handoff).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_from: Option<ContinuedFrom>,
+    /// Conta cada acesso para alterar a sessão (`Store::session_mut`). Não é salvo: a tela usa
+    /// para saber, sem reler as mensagens, que o que ela guardou desta conversa ainda vale.
+    #[serde(skip)]
+    pub rev: u64,
+}
+
+/// Referência leve à sessão anterior de onde esta conversa herdou contexto.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContinuedFrom {
+    pub session_id: u64,
+    pub title: String,
+    #[serde(default)]
+    pub files: usize,
 }
 
 fn is_worker(r: &crate::swarm::roster::Role) -> bool {
@@ -137,6 +154,90 @@ pub enum ThemePref {
     System,
     Light,
     Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BackdropScope {
+    NewSessionOnly,
+    #[default]
+    Everywhere,
+}
+
+impl BackdropScope {
+    pub const ALL: [BackdropScope; 2] = [BackdropScope::NewSessionOnly, BackdropScope::Everywhere];
+    pub fn label(self) -> &'static str {
+        match self {
+            BackdropScope::NewSessionOnly => "Tela inicial",
+            BackdropScope::Everywhere => "Inicial e conversas",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BackdropBlur {
+    #[default]
+    None,
+    Soft,
+    Strong,
+}
+
+impl BackdropBlur {
+    pub const ALL: [BackdropBlur; 3] = [BackdropBlur::None, BackdropBlur::Soft, BackdropBlur::Strong];
+    pub fn label(self) -> &'static str {
+        match self {
+            BackdropBlur::None => "Nenhum",
+            BackdropBlur::Soft => "Leve",
+            BackdropBlur::Strong => "Forte",
+        }
+    }
+}
+
+/// Preferências do plano de fundo (id estável para o catálogo escalar sem migrações).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackdropSettings {
+    #[serde(default = "default_backdrop_id")]
+    pub id: String,
+    #[serde(default)]
+    pub scope: BackdropScope,
+    /// Presença visual do fundo (0.2..=1.0). Na conversa o app aplica um véu extra de leitura.
+    #[serde(default = "default_backdrop_intensity")]
+    pub intensity: f32,
+    /// Permite pausar fundos animados individualmente mesmo sem ativar "Reduzir animações".
+    #[serde(default = "default_true")]
+    pub animate: bool,
+    /// Velocidade dos fundos animados (0.5 = calma, 1.0 = normal).
+    #[serde(default = "default_backdrop_speed")]
+    pub speed: f32,
+    /// Desfoque aplicado sobre imagens estáticas ou importadas.
+    #[serde(default)]
+    pub blur: BackdropBlur,
+}
+
+pub const DEFAULT_BACKDROP_ID: &str = "classic";
+
+fn default_backdrop_id() -> String {
+    DEFAULT_BACKDROP_ID.to_string()
+}
+
+fn default_backdrop_intensity() -> f32 {
+    0.75
+}
+
+fn default_backdrop_speed() -> f32 {
+    1.0
+}
+
+impl Default for BackdropSettings {
+    fn default() -> Self {
+        BackdropSettings {
+            id: default_backdrop_id(),
+            scope: BackdropScope::Everywhere,
+            intensity: default_backdrop_intensity(),
+            animate: true,
+            speed: default_backdrop_speed(),
+            blur: BackdropBlur::None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -173,7 +274,7 @@ pub struct Settings {
     pub sidebar_collapsed: bool,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub two_line_rows: bool,
     /// Menos movimento: sem brilho no "Pensando…", sem cursor piscando e sem rolagem suave.
     #[serde(default)]
@@ -194,6 +295,12 @@ pub struct Settings {
     /// pensando, mas o resumo não aparece e a resposta começa mais cedo.
     #[serde(default = "default_true")]
     pub show_thinking: bool,
+    /// Plano de fundo da tela inicial e das conversas (ver `backdrop/`).
+    #[serde(default)]
+    pub backdrop: BackdropSettings,
+    /// Já garantiu o servidor MCP global `chrome-devtools` uma vez no `slim.toml` global.
+    #[serde(default)]
+    pub chrome_devtools_mcp_bootstrapped: bool,
 }
 
 fn default_scale() -> f32 {
@@ -217,13 +324,15 @@ impl Default for Settings {
             show_workspace: false,
             sidebar_collapsed: false,
             sidebar_width: default_sidebar_width(),
-            two_line_rows: true,
+            two_line_rows: false,
             reduce_motion: false,
             text_scale: 1.0,
             notify_done: true,
             sent_count: 0,
             compact_chat: false,
             show_thinking: true,
+            backdrop: BackdropSettings::default(),
+            chrome_devtools_mcp_bootstrapped: false,
         }
     }
 }
@@ -238,7 +347,7 @@ pub struct Store {
     #[serde(default)]
     pub projects: Vec<Project>,
     #[serde(default)]
-    pub sessions: Vec<Session>,
+    pub sessions: Vec<Arc<Session>>,
     #[serde(default)]
     pub settings: Settings,
     #[serde(default)]
@@ -258,10 +367,17 @@ impl Store {
         self.projects.iter_mut().find(|p| p.id == id)
     }
     pub fn session(&self, id: u64) -> Option<&Session> {
-        self.sessions.iter().find(|s| s.id == id)
+        self.sessions.iter().find(|s| s.id == id).map(Arc::as_ref)
     }
     pub fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
-        self.sessions.iter_mut().find(|s| s.id == id)
+        let s = Arc::make_mut(self.sessions.iter_mut().find(|s| s.id == id)?);
+        s.rev = s.rev.wrapping_add(1);
+        Some(s)
+    }
+    /// A sessão compartilhada, para ler durante o desenho sem copiar nem tirar as mensagens dela.
+    /// Enquanto este `Arc` vive, um `session_mut` copia a sessão inteira: solte-o antes de alterar.
+    pub fn session_arc(&self, id: u64) -> Option<Arc<Session>> {
+        self.sessions.iter().find(|s| s.id == id).cloned()
     }
 
     /// O Slim é o único harness: projetos que rodavam num programa de fora (Claude Code, Codex,
@@ -277,7 +393,7 @@ impl Store {
             moved.insert(p.id);
         }
         for s in self.sessions.iter_mut().filter(|s| moved.contains(&s.project_id)) {
-            s.model_override = None;
+            Arc::make_mut(s).model_override = None;
         }
         !moved.is_empty()
     }
@@ -303,7 +419,7 @@ impl Store {
     pub fn add_session(&mut self, project_id: u64) -> u64 {
         let id = self.new_id();
         let t = now_ms();
-        self.sessions.push(Session {
+        self.sessions.push(Arc::new(Session {
             id,
             project_id,
             title: "Nova sessão".into(),
@@ -323,7 +439,9 @@ impl Store {
             cwd: None,
             queued: Vec::new(),
             seen: 0,
-        });
+            continued_from: None,
+            rev: 0,
+        }));
         if let Some(p) = self.project_mut(project_id) {
             p.collapsed = false;
         }
@@ -352,6 +470,7 @@ impl Store {
         let mut v: Vec<&Session> = self
             .sessions
             .iter()
+            .map(Arc::as_ref)
             // Fixadas aparecem na seção própria; arquivadas só na lista de arquivadas.
             .filter(|s| s.project_id == project_id && s.archived == archived && (archived || !s.pinned))
             .filter(|s| q.is_empty() || session_matches(s, &q))
@@ -473,6 +592,18 @@ pub fn relative_time(ms: u64, now: u64) -> String {
         3600..=86_399 => format!("{} h", d / 3600),
         86_400..=604_799 => format!("{} d", d / 86_400),
         _ => format!("{} sem", d / 604_800),
+    }
+}
+
+/// Tempo relativo compacto para a coluna direita das linhas de 1 linha na sidebar (`2m`, `4h`, `1d`).
+pub fn compact_relative_time(ms: u64, now: u64) -> String {
+    let d = now.saturating_sub(ms) / 1000;
+    match d {
+        0..=59 => "agora".into(),
+        60..=3599 => format!("{}m", d / 60),
+        3600..=86_399 => format!("{}h", d / 3600),
+        86_400..=604_799 => format!("{}d", d / 86_400),
+        _ => format!("{}s", d / 604_800),
     }
 }
 
@@ -771,6 +902,28 @@ mod tests {
         let s: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(s.sidebar_width, crate::theme::SIDEBAR_WIDTH);
         assert!(s.show_thinking, "arquivos antigos continuam mostrando o raciocínio");
+        assert_eq!(s.backdrop, BackdropSettings::default());
+        assert_eq!(s.backdrop.id, DEFAULT_BACKDROP_ID);
+    }
+
+    #[test]
+    fn backdrop_settings_round_trip_and_fill_missing_fields() {
+        let partial: BackdropSettings = serde_json::from_str(r#"{"id":"antigravity"}"#).unwrap();
+        assert_eq!(partial.id, "antigravity");
+        assert_eq!(partial.scope, BackdropScope::Everywhere);
+        assert!(partial.animate);
+        assert_eq!(partial.blur, BackdropBlur::None);
+
+        let custom = BackdropSettings {
+            id: "prisma".into(),
+            scope: BackdropScope::NewSessionOnly,
+            intensity: 0.5,
+            animate: false,
+            speed: 0.5,
+            blur: BackdropBlur::Soft,
+        };
+        let back: BackdropSettings = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(back, custom);
     }
 
     #[test]
@@ -841,5 +994,34 @@ mod tests {
         let mut m = Store::default();
         m.add_project("t", "/t".into(), AgentKind::Mock, Autonomy::Edit);
         assert!(!m.migrate_to_slim() && m.projects[0].agent == AgentKind::Mock);
+    }
+
+    #[test]
+    fn arc_session_store_clones_fast_and_round_trips_json() {
+        let mut st = Store::default();
+        let pid = st.add_project("grande", PathBuf::from("/p"), AgentKind::Slim, Autonomy::Full);
+        let payload = "x".repeat(8_000);
+        for k in 0..50 {
+            let sid = st.add_session(pid);
+            let s = st.session_mut(sid).unwrap();
+            s.title = format!("Sessão {k}");
+            for _ in 0..20 {
+                s.messages.push(Msg::Assistant { text: payload.clone() });
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let snap = st.clone();
+        let elapsed = t0.elapsed();
+        assert!(elapsed < std::time::Duration::from_millis(5), "clone com Arc<Session> levou {elapsed:?}");
+        assert_eq!(snap.sessions.len(), 50);
+
+        let d = tmpdir("arc-roundtrip");
+        let f = d.join("state.json");
+        save(&f, &snap).unwrap();
+        let (loaded, out) = load(&f);
+        assert!(matches!(out, LoadOutcome::Loaded));
+        assert_eq!(loaded.sessions.len(), 50);
+        assert_eq!(loaded.sessions[0].messages.len(), 20);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

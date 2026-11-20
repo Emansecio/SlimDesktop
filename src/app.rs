@@ -1,7 +1,8 @@
 //! A janela: sidebar com Projetos e sessões, conversa com o agente e painel do projeto.
 
 use crate::agent::{self, AgentEvent, AgentKind, AskKind, Autonomy, Reply, RunHandle, RunRequest, fmt_ms, fmt_secs};
-use crate::store::{self, Msg, Project, SortOrder, Store, ThemePref};
+use crate::backdrop::BackdropState;
+use crate::store::{self, BackdropBlur, BackdropScope, Msg, Project, SortOrder, Store, ThemePref};
 use crate::theme::{self, Palette};
 use crate::watchdog::Watch;
 use crate::workspace::{self, Change, Entry, TermRun};
@@ -12,17 +13,22 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub(crate) mod mcp;
 mod providers;
+mod subagents;
 mod swarm;
 mod swarm_panel;
 
+use subagents::SUBAGENTS_COMMAND;
 use swarm::{SWARM_COMMAND, SWARM_POLL};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WsTab {
     Files,
     Changes,
     Terminal,
+    /// Os subagentes avulsos da conversa aberta (só aparece quando ela tem algum).
+    Subagents,
 }
 
 /// Abas do painel do projeto, na ordem em que aparecem.
@@ -72,13 +78,14 @@ struct WsState {
     tab: Option<WsTab>,
     open_dirs: HashSet<PathBuf>,
     /// Pastas já lidas; compartilhadas para o desenho de cada quadro não copiar a lista.
-    dir_cache: HashMap<PathBuf, std::sync::Arc<[Entry]>>,
+    /// Por pasta aberta: as entradas e quantas ficaram de fora do limite por pasta.
+    dir_cache: HashMap<PathBuf, (std::sync::Arc<[Entry]>, usize)>,
     file: Option<PathBuf>,
     /// Linhas do arquivo aberto, ou o aviso de que não há o que mostrar (binário, sem acesso).
     file_lines: Result<Vec<String>, String>,
     /// "120 linhas, 4,2 KB".
     file_meta: String,
-    changes: Option<Vec<Change>>,
+    changes: Option<std::rc::Rc<Vec<Change>>>,
     /// Estado do git por caminho absoluto (para a árvore) e as pastas que têm algo mudado.
     changed: HashMap<PathBuf, String>,
     changed_dirs: HashSet<PathBuf>,
@@ -104,6 +111,11 @@ struct WsState {
     /// Todos os caminhos do projeto (para busca rápida por nome/caminho), lidos fora da tela.
     all_files: Option<Vec<String>>,
     all_files_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    /// A lista pode estar velha (o git mudou, ou pediram para atualizar): é lida de novo fora da
+    /// tela, e a anterior segue à vista até a nova chegar (sem "Indexando…" piscando).
+    all_files_stale: bool,
+    /// O filtro já aplicado: (texto, achados). Vale até o texto ou a lista mudarem.
+    files_hits: Option<(String, std::rc::Rc<[String]>)>,
     /// Prévia de imagem (PNG) quando o arquivo selecionado é imagem.
     file_image: Option<(egui::TextureHandle, [usize; 2])>,
     /// Fração da largura ocupada pela lista no painel dividido (padrão 0,36).
@@ -141,6 +153,8 @@ impl Default for WsState {
             changes_filter: String::new(),
             all_files: None,
             all_files_rx: None,
+            all_files_stale: false,
+            files_hits: None,
             file_image: None,
             split_frac: 0.36,
             code_wrap: false,
@@ -245,6 +259,12 @@ pub struct App {
     auto_open: HashSet<(u64, usize)>,
     /// Blocos que já recolheram sozinhos (uma vez só: depois, quem manda é a pessoa).
     auto_closed: HashSet<(u64, usize)>,
+    /// Blocos que a pessoa abriu ou fechou manualmente (o auto-recolhimento nunca sobrescreve).
+    user_toggled_work: HashSet<(u64, usize)>,
+    /// Auto-scroll cooperativo por sessão: `true` acompanha o fim; desengata ao subir o chat.
+    chat_pinned: HashMap<u64, bool>,
+    /// Último `(offset_y, content_h)` do transcript por sessão, para detectar arrasto da barra ou PageUp.
+    chat_scroll_prev: HashMap<u64, (f32, f32)>,
     settings_tab: SettingsTab,
     user_name: String,
     user_initials: String,
@@ -276,8 +296,8 @@ pub struct App {
     /// Tema de destino e, durante a troca, de onde a paleta veio e quando começou.
     palette_target: Option<Palette>,
     theme_fade: Option<(Palette, f64)>,
-    /// Quando cada menu flutuante apareceu e de que ponto ele cresce (para a entrada animada).
-    popup_seen: HashMap<Id, (f64, egui::Pos2)>,
+    /// Quando cada menu flutuante apareceu, de que ponto ele cresce e a direção vertical do slide.
+    popup_seen: HashMap<Id, (f64, egui::Pos2, f32)>,
     /// Zoom aplicado por último (para notar quando ⌘ + / ⌘ − o mudam).
     zoom_applied: f32,
     /// Um agente terminou: pedir atenção no próximo quadro, se a janela estiver em segundo plano.
@@ -327,10 +347,334 @@ pub struct App {
     attach_thumbs: HashMap<String, Option<egui::TextureHandle>>,
     /// Blocos de Markdown já analisados, para não re-analisar mensagens paradas a cada quadro.
     md_cache: HashMap<u64, (String, std::sync::Arc<[MdBlock]>)>,
-    /// Altura medida de mensagens finalizadas do agente, por `(sessão, índice)`: `(comprimento, hash, largura, altura)`.
-    msg_heights: HashMap<(u64, usize), (usize, u64, f32, f32)>,
+    /// Estado incremental da resposta que está chegando em streaming (evita re-analisar o prefixo estável).
+    stream_md: Option<StreamMdState>,
+    /// Altura medida de mensagens finalizadas do agente, por `(sessão, índice)`.
+    msg_heights: HashMap<(u64, usize), HeightEntry>,
+    /// Altura medida de mensagens da pessoa fora da tela, por `(sessão, índice)`.
+    user_heights: HashMap<(u64, usize), HeightEntry>,
+    /// Os turnos de cada conversa aberta e a altura estável de cada um: um turno inteiro fora da
+    /// tela vira um espaço só, sem passar por mensagem nenhuma dele (ver `TurnLayout`).
+    turn_layout: HashMap<u64, TurnLayout>,
+    /// Achados da busca na conversa: (sessão, `rev`, mensagens, texto buscado, índices).
+    find_hits: Option<(u64, u64, usize, String, std::rc::Rc<[usize]>)>,
+    /// Respostas recentes do disco (`fs_kind`).
+    fs_seen: std::cell::RefCell<HashMap<PathBuf, (Instant, FsKind)>>,
+    /// Gasto somado por sessão (`session_spend`).
+    spend: std::cell::RefCell<HashMap<u64, SpendCache>>,
     /// Barra de comandos em segundo plano aberta ou recolhida por sessão (`None` = aberta só se há comandos rodando).
     jobs_open: HashMap<u64, bool>,
+    /// IDs de comandos em segundo plano já terminados e dispensados pela pessoa (ou no turno seguinte).
+    jobs_dismissed: HashMap<u64, std::collections::HashSet<String>>,
+    /// Enquanto há comandos rodando, mostra os terminados abaixo só quando a pessoa expandir.
+    jobs_show_done: HashMap<u64, bool>,
+    /// Estado dos planos de fundo (shaders OpenGL, imagens e papéis importados).
+    backdrop: BackdropState,
+    /// Mistura suave entre tema claro (0.0) e escuro (1.0) durante `theme_fade`.
+    dark_t: f32,
+    /// Pedido único para pular direto a uma seção da aba Geral ao abrir Configurações.
+    settings_jump: Option<usize>,
+    /// Sugestão contextual acima do composer ao cruzar a fronteira `Code Mode ↔ Acesso total`.
+    mode_hints: HashMap<u64, ModeTransitionHint>,
+    /// Contexto herdado anexado como chip no composer de uma sessão nova (handoff).
+    handoffs: HashMap<u64, PendingHandoff>,
+    /// Próximo divisor sutil de modo a registrar na timeline se a pessoa continuar na mesma sessão.
+    pending_mode_marker: HashMap<u64, Autonomy>,
+    /// Instante da última troca de modo (dá um micro-destaque suave no chip do composer).
+    mode_changed_at: Option<Instant>,
+    /// Direção e instante da última troca de aba de provedor no menu de modelos (animação de transição).
+    model_tab_anim: Option<(f64, f32)>,
+    /// Estado da aba Configurações → MCP (snapshot, polling em tempo real e formulário de adição).
+    mcp_ui: mcp::McpUiState,
+    /// Estado de UI dos subagentes avulsos em tempo real (sidebar, faixa ativa e visão focada).
+    subagent_ui: subagents::SubagentUiState,
+    /// Quanto a área da conversa ainda vai perder (ou acabou de ganhar) com as colunas laterais
+    /// deslizando neste quadro. A coluna do texto usa a largura de "tudo aberto" enquanto isso:
+    /// a conversa só recentraliza em vez de quebrar as linhas de novo a cada quadro.
+    slide_pending: f32,
+    /// Passo atual do aquecimento gradual do atlas de fontes (`None` quando terminou para a escala atual).
+    glyph_warm_step: Option<usize>,
+    /// Escala (`pixels_per_point` em bits) para a qual o atlas de fontes já foi aquecido.
+    glyph_warm_scale: u32,
+    /// Sessões reais de terminal (PTY + VT100) mantidas vivas por projeto.
+    terminals: HashMap<u64, crate::terminal::TerminalSession>,
+    /// O projeto cujo terminal foi desenhado neste quadro.
+    term_shown: Option<u64>,
+    /// Último erro ao tentar abrir o terminal de um projeto.
+    term_errors: HashMap<u64, String>,
+}
+
+/// Alturas medidas de uma mensagem da conversa, guardando até duas larguras recentes (ex.: com o
+/// painel lateral aberto e fechado) para não refazer a quebra de linhas fora da tela ao deslizar.
+#[derive(Clone, Copy, Debug)]
+struct HeightEntry {
+    len: usize,
+    sig: u64,
+    flags: u8,
+    sizes: [(f32, f32); 2],
+}
+
+impl HeightEntry {
+    fn flags(a: bool, b: bool, c: bool) -> u8 {
+        u8::from(a) | (u8::from(b) << 1) | (u8::from(c) << 2)
+    }
+
+    fn get(&self, len: usize, sig: u64, flags: u8, avail_w: f32) -> Option<f32> {
+        if self.len != len || self.sig != sig || self.flags != flags {
+            return None;
+        }
+        self.sizes.iter().find_map(|&(cw, ch)| (cw > 0.0 && (cw - avail_w).abs() < 1.0).then_some(ch))
+    }
+
+    fn record(map: &mut HashMap<(u64, usize), Self>, key: (u64, usize), len: usize, sig: u64, flags: u8, avail_w: f32, h: f32) {
+        if map.len() >= 2000 && !map.contains_key(&key) {
+            map.clear();
+        }
+        match map.get_mut(&key) {
+            Some(e) if e.len == len && e.sig == sig && e.flags == flags => {
+                if (e.sizes[0].0 - avail_w).abs() < 1.0 {
+                    e.sizes[0] = (avail_w, h);
+                } else {
+                    e.sizes = [(avail_w, h), e.sizes[0]];
+                }
+            }
+            _ => {
+                map.insert(key, Self { len, sig, flags, sizes: [(avail_w, h), (0.0, 0.0)] });
+            }
+        }
+    }
+}
+
+/// Um turno da conversa: da mensagem da pessoa até a próxima (o que vem antes da primeira é um
+/// turno também). É a unidade que o transcript pula quando está fora da tela.
+#[derive(Clone, Copy, Debug)]
+struct TurnSeg {
+    start: u32,
+    len: u32,
+    /// Assinatura barata do conteúdo (tipo e tamanhos de cada mensagem): mudou, mede de novo.
+    sig: u64,
+    /// Tem erro ou passo que falhou: as ações deles mudam com o agente rodando ou parado.
+    busy_dep: bool,
+    /// Começa com uma mensagem da pessoa, e a hora dela (0 = sem hora): pular o turno não
+    /// precisa abrir a mensagem.
+    from_user: bool,
+    user_at: u64,
+    /// Alturas estáveis em até duas larguras (ex.: com o painel lateral aberto e fechado).
+    sizes: [(f32, f32); 2],
+    /// A última medida (largura, altura); repetida no quadro seguinte, vira estável.
+    last: (f32, f32),
+    /// O balão da pessoa, relativo ao canto do turno (⌥↑ / ⌥↓ acham turnos que não foram desenhados).
+    user: Option<egui::Rect>,
+}
+
+impl TurnSeg {
+    fn height(&self, w: f32) -> Option<f32> {
+        self.sizes.iter().find_map(|&(cw, ch)| (cw > 0.0 && (cw - w).abs() < 0.5).then_some(ch))
+    }
+
+    /// Guarda a medida deste quadro. Só a que se repete em dois quadros seguidos vale como
+    /// estável: uma animação (bloco abrindo, mensagem entrando) muda a altura a cada quadro.
+    fn measured(&mut self, w: f32, h: f32) {
+        let same = (self.last.0 - w).abs() < 0.5 && (self.last.1 - h).abs() < 0.01;
+        self.last = (w, h);
+        let slot = self.sizes.iter().position(|&(cw, _)| cw > 0.0 && (cw - w).abs() < 0.5);
+        match (same, slot) {
+            (true, Some(k)) => self.sizes[k] = (w, h),
+            (true, None) => self.sizes = [(w, h), self.sizes[0]],
+            (false, Some(k)) => self.sizes[k] = (0.0, 0.0),
+            (false, None) => {}
+        }
+    }
+}
+
+/// O que muda a altura de todos os turnos de uma vez (a largura fica em cada `TurnSeg`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TurnKey {
+    ppp: u32,
+    zoom: u32,
+    compact: bool,
+    /// O dia de hoje: os separadores de dia dependem dele.
+    today: i64,
+}
+
+/// Os turnos de uma conversa como o transcript os mediu. Com a conversa parada (`rev` igual),
+/// conferir isto custa O(1); o desenho passa só pelos turnos perto da tela.
+#[derive(Debug, Default)]
+struct TurnLayout {
+    rev: u64,
+    len: usize,
+    key: TurnKey,
+    busy: bool,
+    segs: Vec<TurnSeg>,
+    /// Mensagens da pessoa e respostas do agente (o botão "ir para o fim" conta as novas).
+    talk: usize,
+}
+
+impl TurnLayout {
+    /// Põe os turnos em dia com as mensagens. Só relê a conversa quando ela pode ter mudado; um
+    /// turno que continua igual (mesmo lugar, mesma assinatura) mantém as alturas.
+    fn sync(&mut self, msgs: &[Msg], rev: u64, key: TurnKey, busy: bool) {
+        let fresh = self.segs.is_empty() && !msgs.is_empty();
+        if fresh || self.rev != rev || self.len != msgs.len() {
+            self.rev = rev;
+            self.len = msgs.len();
+            let old = std::mem::take(&mut self.segs);
+            let mut segs: Vec<TurnSeg> = Vec::with_capacity(old.len() + 1);
+            let mut talk = 0;
+            let mut i = 0;
+            while i < msgs.len() {
+                let start = i;
+                let mut sig = 0xcbf29ce484222325u64 ^ (start as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                let mut busy_dep = false;
+                loop {
+                    let (tag, a, b, c) = match &msgs[i] {
+                        Msg::User { text, at_ms, model } => {
+                            talk += 1;
+                            (1u64, text.len() as u64, *at_ms, model.len() as u64)
+                        }
+                        Msg::Assistant { text } => {
+                            talk += 1;
+                            (2, text.len() as u64, 0, 0)
+                        }
+                        Msg::Thinking { text, at_ms } => (3, text.len() as u64, *at_ms, 0),
+                        Msg::Tool { name, input, output, is_error, ended_ms, .. } => {
+                            busy_dep |= *is_error;
+                            (4 | (u64::from(*is_error) << 8) | (name.len() as u64) << 16, input.len() as u64, output.as_ref().map_or(u64::MAX, |o| o.len() as u64), *ended_ms)
+                        }
+                        Msg::Status { text, is_error, at_ms } => {
+                            busy_dep |= *is_error;
+                            (5 | (u64::from(*is_error) << 8), text.len() as u64, *at_ms, 0)
+                        }
+                    };
+                    for v in [tag, a, b, c] {
+                        sig = (sig ^ v).wrapping_mul(0x100000001b3);
+                    }
+                    i += 1;
+                    if i >= msgs.len() || matches!(msgs[i], Msg::User { .. }) {
+                        break;
+                    }
+                }
+                let len = (i - start) as u32;
+                let (from_user, user_at) = match &msgs[start] {
+                    Msg::User { at_ms, .. } => (true, *at_ms),
+                    _ => (false, 0),
+                };
+                let kept = old.get(segs.len()).filter(|o| o.start as usize == start && o.len == len && o.sig == sig);
+                segs.push(match kept {
+                    Some(o) => TurnSeg { busy_dep, from_user, user_at, ..*o },
+                    None => TurnSeg { start: start as u32, len, sig, busy_dep, from_user, user_at, sizes: [(0.0, 0.0); 2], last: (0.0, 0.0), user: None },
+                });
+            }
+            self.segs = segs;
+            self.talk = talk;
+        }
+        if self.key != key {
+            self.key = key;
+            for s in &mut self.segs {
+                s.sizes = [(0.0, 0.0); 2];
+                s.last = (0.0, 0.0);
+            }
+        }
+        if self.busy != busy {
+            self.busy = busy;
+            for s in self.segs.iter_mut().filter(|s| s.busy_dep) {
+                s.sizes = [(0.0, 0.0); 2];
+                s.last = (0.0, 0.0);
+            }
+        }
+    }
+}
+
+/// Conversas com os turnos medidos guardados ao mesmo tempo (as outras medem de novo ao abrir).
+const TURN_LAYOUTS_MAX: usize = 8;
+
+/// Por quanto tempo vale a resposta do disco em `App::fs_kind`.
+const FS_KIND_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FsKind {
+    Dir,
+    File,
+    Other,
+    Missing,
+}
+
+/// Mensagens por pedaço do `SpendCache`.
+const SPEND_CHUNK: usize = 128;
+/// Sessões com o gasto guardado ao mesmo tempo (passou disso, soma de novo quando pedirem).
+const SPEND_SESSIONS_MAX: usize = 256;
+
+/// O gasto somado de uma sessão (tokens e US$), guardado por pedaços da conversa. Com a conversa
+/// parada (`rev` igual) responder custa O(1); quando ela muda, só o pedaço cujas linhas de status
+/// mudaram é lido de novo (o resto da conferência é uma passada só de inteiros).
+#[derive(Debug, Default)]
+struct SpendCache {
+    rev: u64,
+    len: usize,
+    /// Por pedaço: assinatura das linhas de status, tokens e custo.
+    chunks: Vec<(u64, u64, f64)>,
+    tokens: u64,
+    cost: f64,
+}
+
+impl SpendCache {
+    fn sync(&mut self, msgs: &[Msg], rev: u64) -> (u64, f64) {
+        if self.rev == rev && self.len == msgs.len() && self.chunks.len() == msgs.len().div_ceil(SPEND_CHUNK) {
+            return (self.tokens, self.cost);
+        }
+        self.rev = rev;
+        self.len = msgs.len();
+        self.chunks.truncate(msgs.len().div_ceil(SPEND_CHUNK));
+        for (k, chunk) in msgs.chunks(SPEND_CHUNK).enumerate() {
+            let mut sig = 0xcbf29ce484222325u64;
+            for (i, m) in chunk.iter().enumerate() {
+                if let Msg::Status { text, at_ms, .. } = m {
+                    for v in [i as u64 + 1, text.len() as u64, *at_ms] {
+                        sig = (sig ^ v).wrapping_mul(0x100000001b3);
+                    }
+                }
+            }
+            if self.chunks.get(k).is_none_or(|c| c.0 != sig) {
+                let fresh = (sig, session_tokens(chunk), session_cost(chunk));
+                match self.chunks.get_mut(k) {
+                    Some(c) => *c = fresh,
+                    None => self.chunks.push(fresh),
+                }
+            }
+        }
+        self.tokens = self.chunks.iter().fold(0, |a, c| a.saturating_add(c.1));
+        self.cost = self.chunks.iter().map(|c| c.2).sum();
+        (self.tokens, self.cost)
+    }
+}
+
+/// Transição recente entre `Code Mode` e outro modo numa sessão que já tem histórico de ferramentas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModeTransitionHint {
+    from: Autonomy,
+    to: Autonomy,
+}
+
+/// Contexto herdado de outra sessão, mantido como chip compacto no composer até o envio.
+#[derive(Clone, Debug)]
+struct PendingHandoff {
+    from_sid: u64,
+    from_title: String,
+    summary: String,
+    files: Vec<(String, bool)>,
+    expanded: bool,
+}
+
+/// Estado incremental do Markdown durante o streaming de uma mensagem do agente.
+struct StreamMdState {
+    sid: u64,
+    msg_idx: usize,
+    counted_bytes: usize,
+    counted_chars: usize,
+    stable_bytes: usize,
+    stable_blocks: Vec<MdBlock>,
+    last_shown_chars: usize,
+    last_shown_bytes: usize,
 }
 
 /// O que uma sessão era quando a busca a leu (ver `App::search_hits`).
@@ -345,6 +689,7 @@ struct SearchStamp {
 enum SettingsTab {
     General,
     Providers,
+    Mcp,
     Projects,
     About,
 }
@@ -408,6 +753,9 @@ impl App {
             swarm_ui: swarm_panel::SwarmUi::default(),
             auto_open: HashSet::new(),
             auto_closed: HashSet::new(),
+            user_toggled_work: HashSet::new(),
+            chat_pinned: HashMap::new(),
+            chat_scroll_prev: HashMap::new(),
             settings_tab: SettingsTab::General,
             user_name: user_name(),
             user_initials: String::new(),
@@ -456,8 +804,32 @@ impl App {
             palette_nav: ListNav::default(),
             attach_thumbs: HashMap::new(),
             md_cache: HashMap::new(),
+            stream_md: None,
             msg_heights: HashMap::new(),
+            user_heights: HashMap::new(),
+            turn_layout: HashMap::new(),
+            find_hits: None,
+            fs_seen: Default::default(),
+            spend: Default::default(),
             jobs_open: HashMap::new(),
+            jobs_dismissed: HashMap::new(),
+            jobs_show_done: HashMap::new(),
+            backdrop: BackdropState::new(store::data_dir().join("wallpapers"), None),
+            dark_t: 0.0,
+            settings_jump: None,
+            mode_hints: HashMap::new(),
+            handoffs: HashMap::new(),
+            pending_mode_marker: HashMap::new(),
+            mode_changed_at: None,
+            model_tab_anim: None,
+            mcp_ui: mcp::McpUiState::default(),
+            subagent_ui: subagents::SubagentUiState::default(),
+            slide_pending: 0.0,
+            glyph_warm_step: Some(0),
+            glyph_warm_scale: 0,
+            terminals: HashMap::new(),
+            term_shown: None,
+            term_errors: HashMap::new(),
         };
         a.user_initials = initials(&a.user_name);
         if let Some(n) = notice {
@@ -483,12 +855,44 @@ impl App {
 
     /// Guarda com cada conversa a fila dela (a mensagem que espera o agente anterior sair vem
     /// primeiro), para ela voltar se o app fechar ou cair. Só marca para salvar o que mudou.
+    /// O que há no caminho (pasta, arquivo ou nada), perguntado ao disco no máximo uma vez a cada
+    /// `FS_KIND_TTL`: a tela pergunta isso a cada quadro, e cada pergunta era uma chamada ao sistema.
+    fn fs_kind(&self, path: &Path) -> FsKind {
+        let mut seen = self.fs_seen.borrow_mut();
+        if let Some((at, kind)) = seen.get(path)
+            && at.elapsed() < FS_KIND_TTL
+        {
+            return *kind;
+        }
+        let kind = match std::fs::metadata(path) {
+            Ok(m) if m.is_dir() => FsKind::Dir,
+            Ok(m) if m.is_file() => FsKind::File,
+            Ok(_) => FsKind::Other,
+            Err(_) => FsKind::Missing,
+        };
+        if seen.len() >= 256 {
+            seen.clear();
+        }
+        seen.insert(path.to_path_buf(), (Instant::now(), kind));
+        kind
+    }
+
+    /// Tokens e custo (US$) somados da sessão, lidos das linhas de fim de turno.
+    pub(crate) fn session_spend(&self, sid: u64) -> (u64, f64) {
+        let Some(s) = self.store.session(sid) else { return (0, 0.0) };
+        let mut map = self.spend.borrow_mut();
+        if map.len() >= SPEND_SESSIONS_MAX && !map.contains_key(&sid) {
+            map.clear();
+        }
+        map.entry(sid).or_default().sync(&s.messages, s.rev)
+    }
+
     fn sync_saved_queues(&mut self) {
         let mut changed = false;
         for s in self.store.sessions.iter_mut() {
             let want = self.waiting.get(&s.id).into_iter().chain(self.queued.get(&s.id).into_iter().flatten());
             if !s.queued.iter().eq(want.clone()) {
-                s.queued = want.cloned().collect();
+                std::sync::Arc::make_mut(s).queued = want.cloned().collect();
                 changed = true;
             }
         }
@@ -571,12 +975,61 @@ impl App {
 
     pub fn select_session(&mut self, id: u64) {
         self.store.selected_session = Some(id);
+        self.subagent_ui.focus = None;
         if let Some(s) = self.store.session_mut(id) {
             s.unread = false;
             let pid = s.project_id;
             self.draft_project = Some(pid);
         }
         self.mark_dirty();
+        if let Some(req) = self.prewarm_request(id) {
+            crate::slim::prewarm(req);
+        }
+    }
+
+    /// Monta um pedido somente leitura para pré-aquecer o motor/conexão ao selecionar a conversa
+    /// (sem trocar o provedor global do Slim nem mostrar avisos).
+    fn prewarm_request(&self, sid: u64) -> Option<RunRequest> {
+        if self.accounts.offline || self.busy(sid) {
+            return None;
+        }
+        let session = self.store.session(sid)?;
+        let project = self.store.project(session.project_id)?;
+        if project.agent != AgentKind::Slim {
+            return None;
+        }
+        if !project.provider.is_empty()
+            && self.accounts.active.is_some()
+            && let Some(want) = crate::accounts::by_key(&project.provider)
+            && !self.accounts.is_connected(want)
+        {
+            return None;
+        }
+        let resume = match (&session.agent_session, session.agent_session_kind) {
+            (Some(id), Some(AgentKind::Slim)) => Some(id.clone()),
+            _ => None,
+        };
+        let model = session.model_override.clone().unwrap_or_else(|| project.model.clone());
+        let effort = self.run_effort(project, &model);
+        let autonomy = session.autonomy_override.unwrap_or(project.autonomy);
+        let swarm = session.swarm.clone().and_then(|l| self.swarm_run(&l));
+        let provider = if !project.provider.is_empty() {
+            project.provider.clone()
+        } else {
+            self.accounts.active.map(|p| crate::accounts::meta(p).store_key.to_string()).unwrap_or_default()
+        };
+        Some(RunRequest {
+            kind: project.agent,
+            cwd: self.run_cwd(session).unwrap_or_else(|| project.path.clone()),
+            prompt: String::new(),
+            resume,
+            model,
+            effort,
+            autonomy,
+            swarm,
+            provider,
+            show_thinking: self.store.settings.show_thinking,
+        })
     }
 
     pub fn new_session_in(&mut self, project_id: u64) {
@@ -597,9 +1050,13 @@ impl App {
 
     /// Envia o texto do campo de mensagem para a sessão aberta (ou cria uma nova).
     pub fn submit_composer(&mut self) {
-        let text = self.message_text();
-        if text.is_empty() {
+        let mut text = self.message_text();
+        let has_handoff = self.store.selected_session.is_some_and(|s| self.handoffs.contains_key(&s));
+        if text.is_empty() && !has_handoff {
             return;
+        }
+        if text.is_empty() && has_handoff {
+            text = "Siga de onde paramos.".to_string();
         }
         let sid = match self.store.selected_session {
             Some(s) if self.store.session(s).is_some() => s,
@@ -664,18 +1121,66 @@ impl App {
         }
     }
 
-    /// ⇧Tab no campo de mensagem: o próximo modo que o agente do projeto distingue.
-    fn cycle_autonomy(&mut self, pid: u64) {
-        let Some(pr) = self.store.project_mut(pid) else { return };
-        let choices = pr.agent.autonomy_choices();
-        let now = pr.autonomy.shown_for(pr.agent);
-        let at = choices.iter().position(|a| *a == now).unwrap_or(0);
-        pr.autonomy = choices[(at + 1) % choices.len()];
-        self.mark_dirty();
-        self.sync_engine_modes(pid);
+    /// Autonomia efetiva da conversa (ou padrão do projeto na tela de nova sessão), já ajustada
+    /// aos níveis que o agente do projeto distingue.
+    fn effective_autonomy(&self, sid: Option<u64>, pid: u64) -> Autonomy {
+        let Some(pr) = self.store.project(pid) else { return Autonomy::ReadOnly };
+        let raw = sid
+            .and_then(|id| self.store.session(id))
+            .and_then(|s| s.autonomy_override)
+            .unwrap_or(pr.autonomy);
+        raw.shown_for(pr.agent)
     }
 
-    /// `/mode auto|read-only|plan|code`, como no terminal: troca o modo do projeto (o mesmo do
+    /// Troca o modo: dentro de uma conversa vale só para ela (`autonomy_override`), sem afetar
+    /// outras sessões do projeto; na tela de nova sessão atualiza o padrão do projeto.
+    fn set_autonomy(&mut self, sid: Option<u64>, pid: u64, next: Autonomy) {
+        let Some(kind) = self.store.project(pid).map(|pr| pr.agent) else { return };
+        let next = next.shown_for(kind);
+        let prev = self.effective_autonomy(sid, pid);
+        if prev == next {
+            return;
+        }
+        self.mode_changed_at = Some(Instant::now());
+        if let Some(sid) = sid {
+            if let Some(s) = self.store.session_mut(sid) {
+                s.autonomy_override = Some(next);
+            }
+            self.mark_dirty();
+            self.sync_session_engine_mode(sid);
+            let has_tools = self.store.session(sid).is_some_and(|s| s.messages.iter().any(|m| matches!(m, Msg::Tool { .. })));
+            let jobs = self.session_jobs(sid);
+            // Se voltou ao modo anterior antes de enviar, dispensa a faixa contextual.
+            if self.mode_hints.get(&sid).is_some_and(|h| h.from == next) {
+                self.mode_hints.remove(&sid);
+                self.pending_mode_marker.remove(&sid);
+            } else if should_suggest_mode_handoff(prev, next, has_tools, jobs) {
+                let origin = self.mode_hints.get(&sid).map_or(prev, |h| h.from);
+                self.mode_hints.insert(sid, ModeTransitionHint { from: origin, to: next });
+                self.pending_mode_marker.insert(sid, next);
+            } else if has_tools && (prev == Autonomy::Code) != (next == Autonomy::Code) {
+                self.pending_mode_marker.insert(sid, next);
+            }
+        } else {
+            if let Some(pr) = self.store.project_mut(pid) {
+                pr.autonomy = next;
+            }
+            self.mark_dirty();
+            self.sync_engine_modes(pid);
+        }
+    }
+
+    /// ⇧Tab no campo de mensagem: o próximo modo que o agente do projeto distingue.
+    fn cycle_autonomy(&mut self, sid: Option<u64>, pid: u64) {
+        let Some(kind) = self.store.project(pid).map(|pr| pr.agent) else { return };
+        let choices = kind.autonomy_choices();
+        let now = self.effective_autonomy(sid, pid);
+        let at = choices.iter().position(|a| *a == now).unwrap_or(0);
+        let next = choices[(at + 1) % choices.len()];
+        self.set_autonomy(sid, pid, next);
+    }
+
+    /// `/mode auto|read-only|plan|code`, como no terminal: troca o modo desta conversa (o mesmo do
     /// seletor do campo e do ⇧Tab). Sem modo, ou com um que não existe, diz o uso.
     fn mode_command(&mut self, sid: u64, text: String) {
         let Some(pid) = self.store.session(sid).map(|s| s.project_id) else { return };
@@ -683,12 +1188,8 @@ impl App {
         let arg = text.split_whitespace().nth(1).unwrap_or("");
         match mode_arg(arg).filter(|a| kind.autonomy_choices().contains(a)) {
             Some(a) => {
-                if let Some(pr) = self.store.project_mut(pid) {
-                    pr.autonomy = a;
-                }
-                self.mark_dirty();
-                self.sync_engine_modes(pid);
-                self.toast(&format!("Modo: {}", a.short()));
+                self.set_autonomy(Some(sid), pid, a);
+                self.toast(&format!("Modo desta conversa: {}", a.short()));
             }
             None => {
                 self.push_command(sid, text);
@@ -705,14 +1206,21 @@ impl App {
         crate::slim::engine_mode(autonomy, s.is_some_and(|s| s.swarm.is_some()))
     }
 
-    /// O modo do projeto mudou: os motores parados das conversas dele trocam já, como o `/mode`
-    /// do terminal (um job que acordar o agente roda no modo novo; os ocupados trocam ao parar).
+    /// Sincroniza apenas o motor de uma sessão específica (troca de modo por conversa).
+    fn sync_session_engine_mode(&self, sid: u64) {
+        if let Some((id, cwd)) = self.slim_session(sid) {
+            crate::slim::set_mode(&cwd, &id, self.session_mode(sid));
+        }
+    }
+
+    /// O modo padrão do projeto mudou: sincroniza apenas as conversas que herdam o padrão do
+    /// projeto (`autonomy_override.is_none()`), preservando quem escolheu um modo próprio.
     fn sync_engine_modes(&self, pid: u64) {
         let Some(pr) = self.store.project(pid) else { return };
         if pr.agent != AgentKind::Slim {
             return;
         }
-        for s in self.store.sessions.iter().filter(|s| s.project_id == pid) {
+        for s in self.store.sessions.iter().filter(|s| s.project_id == pid && s.autonomy_override.is_none()) {
             if let Some((id, cwd)) = self.slim_session(s.id) {
                 crate::slim::set_mode(&cwd, &id, self.session_mode(s.id));
             }
@@ -776,17 +1284,63 @@ impl App {
             self.native_command(sid, text, &name);
             return;
         }
+        let forced_subagents = subagents::subagents_task(&text).map(str::to_string);
+        if forced_subagents.as_deref() == Some("") {
+            self.push_status(sid, "Escreva a tarefa depois de /subagents (ex.: /subagents analise os módulos em paralelo).".into(), false);
+            return;
+        }
         let model = self.turn_model(sid);
+        let handoff = self.handoffs.remove(&sid);
+        self.mode_hints.remove(&sid);
+        let mode_marker = self.pending_mode_marker.remove(&sid);
+        self.dismiss_finished_subagents(sid);
+        // Comandos já concluídos de turnos anteriores saem da barra ao enviar nova mensagem (evita acúmulo).
+        if let Some((agent_sid, cwd)) = self.store.session(sid).and_then(|s| Some((s.agent_session.clone()?, self.run_cwd(s)?))) {
+            let (_, done_prev) = crate::slim::jobs_snapshot(&cwd, &agent_sid);
+            if !done_prev.is_empty() {
+                let dismissed = self.jobs_dismissed.entry(sid).or_default();
+                for j in done_prev {
+                    dismissed.insert(j.id);
+                }
+                self.jobs_open.remove(&sid);
+                self.jobs_show_done.remove(&sid);
+            }
+        }
+        let now_ms = store::now_ms();
         let Some(s) = self.store.session_mut(sid) else { return };
         if s.messages.is_empty() && s.swarm.is_none() {
-            s.title = store::title_from(text.strip_prefix(SWARM_COMMAND).unwrap_or(&text).trim());
+            let base_title = if let Some(h) = &handoff
+                && (text.trim().is_empty() || text.trim() == "Siga de onde paramos.")
+            {
+                h.from_title.as_str()
+            } else {
+                text.strip_prefix(SWARM_COMMAND)
+                    .or_else(|| text.strip_prefix(SUBAGENTS_COMMAND))
+                    .unwrap_or(&text)
+                    .trim()
+            };
+            s.title = store::title_from(base_title);
         }
-        s.messages.push(Msg::User { text: text.clone(), at_ms: store::now_ms(), model });
-        s.updated_ms = store::now_ms();
+        if let Some(m) = mode_marker
+            && !s.messages.is_empty()
+        {
+            s.messages.push(Msg::Status { text: format!("{MODE_SWITCH_PREFIX}{}", m.short()), is_error: false, at_ms: now_ms });
+        }
+        s.messages.push(Msg::User { text: text.clone(), at_ms: now_ms, model });
+        s.updated_ms = now_ms;
+        self.chat_pinned.insert(sid, true);
         self.store.settings.sent_count = self.store.settings.sent_count.saturating_add(1);
         self.mark_dirty();
         // `/swarm`: esta sessão vira o coordenador; nos agentes, a sua mensagem os acorda.
         let Some(prompt) = self.swarm_on_send(sid, &text) else { return };
+        let prompt = match forced_subagents {
+            Some(task) => subagents::compose_subagents_prompt(&task),
+            None => prompt,
+        };
+        let prompt = match handoff {
+            Some(h) => compose_handoff_prompt(&h, &prompt),
+            None => prompt,
+        };
         self.start_run(sid, prompt);
     }
 
@@ -824,7 +1378,7 @@ impl App {
 
     /// `!comando` (roda no shell do projeto e a saída vai para o agente com a mensagem seguinte) e
     /// `!& comando` (fica rodando em segundo plano), como no terminal: só no Acesso total e no
-    /// Código (os modos do Slim que alteram o projeto).
+    /// Code Mode (os modos do Slim que alteram o projeto).
     fn bang(&mut self, sid: u64, text: String, background: bool, command: String) {
         self.push_command(sid, text);
         let usage = if background { "Use !& COMANDO." } else { "Use !COMANDO." };
@@ -835,7 +1389,7 @@ impl App {
         let refusal = if command.is_empty() {
             Some(usage.to_string())
         } else if !matches!(autonomy, Some(Autonomy::Full | Autonomy::Code)) {
-            Some(format!("Comandos com {} rodam só nos modos Acesso total e Código.", if background { "!&" } else { "!" }))
+            Some(format!("Comandos com {} rodam só nos modos Acesso total e Code Mode.", if background { "!&" } else { "!" }))
         } else {
             None
         };
@@ -1011,11 +1565,14 @@ impl App {
                 notice_body(ui, |ui| {
                     // Permissão sem marcação costuma ser o próprio comando: vai toda em fonte fixa,
                     // para ler cada caractere. Com `código` no meio, só o código vai em fonte fixa.
-                    if ask.kind == AskKind::Approval && !ask.text.contains('`') {
-                        ui.add(egui::Label::new(RichText::new(&ask.text).font(FontId::monospace(theme::MONO)).color(p.ink)).wrap().selectable(true));
-                    } else {
-                        md_text(ui, &ask.text, &p, p.ink);
-                    }
+                    // Preso acima do campo: um pedido longo rola dentro do cartão em vez de empurrar a conversa.
+                    egui::ScrollArea::vertical().id_salt(("pedido-texto", sid)).max_height(ASK_TEXT_MAX_H).auto_shrink([false, true]).show(ui, |ui| {
+                        if ask.kind == AskKind::Approval && !ask.text.contains('`') {
+                            ui.add(egui::Label::new(RichText::new(&ask.text).font(FontId::monospace(theme::MONO)).color(p.ink)).wrap().selectable(true));
+                        } else {
+                            md_text(ui, &ask.text, &p, p.ink);
+                        }
+                    });
                     ui.add_space(8.0);
                     match ask.kind {
                         AskKind::Approval => {
@@ -1212,114 +1769,249 @@ impl App {
     }
 
     /// Comandos em segundo plano desta conversa (do agente ou `!&`): o motor dela fica vivo pelos
-    /// que rodam e, quando terminam, o Slim continua sozinho. Cada um que roda pode mostrar a
-    /// saída, receber um Ctrl-C ou ser parado; os que terminaram (os últimos, enquanto o motor
-    /// vive) mostram como terminaram e a saída, como no `/jobs` do terminal.
+    /// que rodam e, quando terminam, o Slim continua sozinho. Quando só restam comandos terminados,
+    /// recolhe numa pílula discreta e dispensável para não poluir acima do campo.
     fn jobs_line(&mut self, ui: &mut Ui, sid: u64) {
         let Some((id, cwd)) = self.store.session(sid).and_then(|s| Some((s.agent_session.clone()?, self.run_cwd(s)?))) else { return };
-        let mut jobs = crate::slim::jobs(&cwd, &id);
-        let done = crate::slim::finished_jobs(&cwd, &id);
-        if jobs.is_empty() && done.is_empty() {
+        let (running, done_all) = crate::slim::jobs_snapshot(&cwd, &id);
+        let dismissed = self.jobs_dismissed.get(&sid);
+        let done: Vec<_> = done_all
+            .iter()
+            .filter(|j| !dismissed.is_some_and(|set| set.contains(&j.id)))
+            .take(JOBS_DONE_SHOWN)
+            .collect();
+        if running.is_empty() && done.is_empty() {
             return;
         }
         let p = self.palette;
-        let running_n = jobs.len();
-        // Os que terminaram vêm depois, os mais recentes, sem ocupar a tela toda.
-        jobs.extend(done.into_iter().take(JOBS_DONE_SHOWN));
-        let total = jobs.len();
+        let running_n = running.len();
+        let done_n = done.len();
+        let failed_done = done.iter().filter(|j| j.outcome.as_deref().is_some_and(|o| o.starts_with("falhou") || o.contains("erro"))).count();
         let open = self.jobs_open.get(&sid).copied().unwrap_or(running_n > 0);
-        let text = match running_n {
-            0 if open => "Comandos em segundo plano terminados".to_string(),
-            0 => format!("Comandos em segundo plano terminados ({total})"),
-            1 => "1 comando em segundo plano rodando".to_string(),
-            n => format!("{n} comandos em segundo plano rodando"),
-        };
+        let show_done_while_running = self.jobs_show_done.get(&sid).copied().unwrap_or(false);
         // (job, None: ver a saída; Some(true): Ctrl-C; Some(false): parar)
         let mut act: Option<(String, Option<bool>)> = None;
         let mut toggle = false;
-        egui::Frame::new()
-            .fill(p.raised)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-            .inner_margin(Margin { left: 6, right: 6, top: 4, bottom: 4 })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let (hr, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
-                hresp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, &text));
-                let hh = anim(ui, hresp.id.with("hover"), hresp.hovered());
-                let ho = anim(ui, Id::unique(("jobs-open-anim", sid)), open);
-                if hh > 0.0 {
-                    ui.painter().rect_filled(hr, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(hh));
-                }
-                let icon_c = egui::pos2(hr.left() + 13.0, hr.center().y);
-                if running_n > 0 {
-                    spinner(ui, icon_c, 4.0, p.accent);
+        let mut dismiss_all_done = false;
+        let mut dismiss_one: Option<String> = None;
+        let mut toggle_done_sub = false;
+
+        // Uma linha por comando: o estado, o comando em mono e, à direita, o tempo; com o mouse
+        // em cima, as ações no lugar do tempo (links curtos, sem botões ocupando a linha toda).
+        let draw_job_row = |ui: &mut Ui, j: &crate::slim::JobView, act: &mut Option<(String, Option<bool>)>, dismiss_one: &mut Option<String>| {
+            let (r, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), JOB_ROW_H), Sense::hover());
+            let hovered = ui.rect_contains_pointer(r);
+            let h = anim(ui, row.id.with(("job-hover", &j.id)), hovered);
+            if h > 0.0 {
+                ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
+            }
+            let failed = j.outcome.as_deref().is_some_and(|o| o.starts_with("falhou") || o.contains("erro"));
+            let meta = match &j.outcome {
+                Some(outcome) => format!("{} · {outcome}", fmt_secs(j.elapsed_s)),
+                None if j.state != "running" => format!("{} · parando", fmt_secs(j.elapsed_s)),
+                None => fmt_secs(j.elapsed_s),
+            };
+            let right_edge = if hovered {
+                let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(8.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
+                bar.spacing_mut().item_spacing.x = 12.0;
+                if j.outcome.is_some() {
+                    if text_link(&mut bar, "Dispensar", theme::FS_CAPTION, &p).on_hover_text("Tira este comando da lista").clicked() {
+                        *dismiss_one = Some(j.id.clone());
+                    }
                 } else {
-                    paint_icon(ui.painter(), icon_c, ">_", 13.0, p.text3.lerp_to_gamma(p.text2, hh));
+                    if text_link(&mut bar, "Parar", theme::FS_CAPTION, &p).on_hover_text("Encerra o comando (só no Acesso total)").clicked() {
+                        *act = Some((j.id.clone(), Some(false)));
+                    }
+                    if text_link(&mut bar, "Ctrl-C", theme::FS_CAPTION, &p).on_hover_text("Interrompe o comando como um Ctrl-C (só no Acesso total)").clicked() {
+                        *act = Some((j.id.clone(), Some(true)));
+                    }
                 }
-                paint_chevron(ui.painter(), egui::pos2(hr.right() - 12.0, hr.center().y), ho, p.text3.lerp_to_gamma(p.ink, hh));
-                let title_c = (if running_n > 0 { p.text2 } else { p.text3 }).lerp_to_gamma(p.ink, hh);
-                paint_elided(ui.painter(), egui::pos2(hr.left() + 26.0, hr.center().y), &text, theme::medium(theme::FS_SMALL), title_c, (hr.width() - 48.0).max(0.0));
-                focus_ring(ui, &hresp, hr, theme::ROW_RADIUS, &p);
-                let tip = if open { "Recolher os comandos em segundo plano" } else { "Expandir os comandos em segundo plano" };
-                toggle = hresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{tip}. Quando terminarem, o Slim continua a conversa sozinho.")).clicked();
-                if ho > 0.01 {
-                    ui.scope(|ui| {
-                        ui.multiply_opacity(ho);
-                        for j in &jobs {
-                            let (r, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
-                            let h = anim(ui, row.id.with(("job-hover", &j.id)), ui.rect_contains_pointer(r));
-                            if h > 0.0 {
-                                ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
+                if text_link(&mut bar, "Ver saída", theme::FS_CAPTION, &p).on_hover_text("Mostra o fim da saída na conversa").clicked() {
+                    *act = Some((j.id.clone(), None));
+                }
+                bar.min_rect().left() - 12.0
+            } else {
+                let meta_r = ui.painter().text(egui::pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, meta, FontId::proportional(theme::FS_CAPTION), if failed { p.danger } else { p.text3 });
+                meta_r.left() - 12.0
+            };
+            let mark = egui::pos2(r.left() + 10.0, r.center().y);
+            if j.outcome.is_none() {
+                spinner(ui, mark, 3.5, p.accent);
+            } else {
+                ui.painter().circle_filled(mark, 2.5, if failed { p.danger } else { p.text3 });
+            }
+            let cmd_left = r.left() + 22.0;
+            let first = j.command.lines().next().unwrap_or("").trim();
+            let cmd_c = if j.outcome.is_some() { p.text2 } else { p.ink };
+            paint_elided(ui.painter(), egui::pos2(cmd_left, r.center().y), first, FontId::monospace(theme::MONO), cmd_c, (right_edge - cmd_left).max(0.0));
+            let who = if j.user { "Começado por você (!&)" } else { "Começado pelo agente" };
+            row.on_hover_text(format!("{}\n{who}", j.command));
+        };
+
+        if running_n == 0 && !open {
+            // Nenhum comando rodando: pílula discreta alinhada à esquerda com dispensa em 1 clique.
+            let label = if failed_done > 0 {
+                format!("{} · {}", plural(done_n, "comando terminado", "comandos terminados"), plural(failed_done, "falhou", "falharam"))
+            } else {
+                plural(done_n, "comando terminado", "comandos terminados")
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let pill_fill = if p.dark { p.surface.gamma_multiply(0.75) } else { p.surface };
+                let pill_stroke = if failed_done > 0 { p.danger.gamma_multiply(0.35) } else { p.border.gamma_multiply(0.85) };
+                egui::Frame::new()
+                    .fill(pill_fill)
+                    .stroke(Stroke::new(1.0, pill_stroke))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin { left: 9, right: 4, top: 2, bottom: 2 })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let galley = ui.painter().layout_no_wrap(label.clone(), FontId::proportional(theme::FS_CAPTION), p.text3);
+                            let hit_w = 14.0 + 6.0 + galley.size().x + 6.0 + 10.0;
+                            let (hr, hresp) = ui.allocate_exact_size(Vec2::new(hit_w, 20.0), Sense::click());
+                            let hh = anim(ui, hresp.id.with("hover"), hresp.hovered());
+                            let icon_c = if failed_done > 0 { p.danger } else { p.text3.lerp_to_gamma(p.text2, hh) };
+                            paint_icon(ui.painter(), egui::pos2(hr.left() + 7.0, hr.center().y), ">_", 11.5, icon_c);
+                            let text_c = (if failed_done > 0 { p.text2 } else { p.text3 }).lerp_to_gamma(p.ink, hh);
+                            ui.painter().galley(egui::pos2(hr.left() + 20.0, hr.center().y - galley.size().y / 2.0), galley, text_c);
+                            paint_chevron(ui.painter(), egui::pos2(hr.right() - 5.0, hr.center().y), 0.0, p.text3.lerp_to_gamma(p.ink, hh));
+                            if hresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Expandir comandos em segundo plano terminados").clicked() {
+                                toggle = true;
                             }
-                            let failed = j.outcome.as_deref().is_some_and(|o| o.starts_with("falhou") || o.contains("erro"));
-                            let meta = match &j.outcome {
-                                Some(outcome) => format!("{} · {outcome}", fmt_secs(j.elapsed_s)),
-                                None if j.state != "running" => format!("{} · parando", fmt_secs(j.elapsed_s)),
-                                None => fmt_secs(j.elapsed_s),
-                            };
-                            let meta_color = if failed { p.danger } else { p.text3 };
-                            let right_edge;
-                            {
-                                let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(4.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
-                                bar.spacing_mut().item_spacing.x = 4.0;
-                                if j.outcome.is_none() {
-                                    if Btn::new("Parar", Kind::Ghost).small().show(&mut bar, &p).on_hover_text("Encerra o comando (só no Acesso total)").clicked() {
-                                        act = Some((j.id.clone(), Some(false)));
-                                    }
-                                    if Btn::new("Interromper", Kind::Ghost).small().show(&mut bar, &p).on_hover_text("Manda Ctrl-C ao comando (só no Acesso total)").clicked() {
-                                        act = Some((j.id.clone(), Some(true)));
-                                    }
-                                }
-                                if Btn::new("Ver saída", Kind::Ghost).small().show(&mut bar, &p).on_hover_text("Mostra o fim da saída na conversa").clicked() {
-                                    act = Some((j.id.clone(), None));
-                                }
-                                bar.add_space(6.0);
-                                let meta_resp = bar.add(egui::Label::new(RichText::new(meta).size(theme::FS_CAPTION).color(meta_color)).extend());
-                                right_edge = meta_resp.rect.left() - 10.0;
+                            let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                            xresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Limpar comandos terminados"));
+                            let xh = anim(ui, xresp.id.with("hover"), xresp.hovered());
+                            if xh > 0.0 {
+                                ui.painter().rect_filled(xr, CornerRadius::same(10), p.hover.gamma_multiply(xh));
                             }
-                            let dot_c = if j.outcome.is_none() {
-                                p.accent
-                            } else if failed {
-                                p.danger
-                            } else {
-                                p.text3
-                            };
-                            ui.painter().circle_filled(egui::pos2(r.left() + 8.0, r.center().y), 2.5, dot_c);
-                            let cmd_left = r.left() + 18.0;
-                            let cmd_w = (right_edge - cmd_left).max(0.0);
-                            let first = j.command.lines().next().unwrap_or("").trim();
-                            let cmd_c = if j.outcome.is_some() { p.text2 } else { p.ink };
-                            paint_elided(ui.painter(), egui::pos2(cmd_left, r.center().y), first, FontId::proportional(theme::FS_SMALL), cmd_c, cmd_w);
-                            let who = if j.user { "Começado por você (!&)" } else { "Começado pelo agente" };
-                            row.on_hover_text(format!("{}\n{who}", j.command));
-                        }
+                            paint_icon(ui.painter(), xr.center(), "✕", 10.5, p.text3.lerp_to_gamma(p.ink, xh));
+                            if xresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Limpar comandos terminados").clicked() {
+                                dismiss_all_done = true;
+                            }
+                        });
                     });
-                }
             });
+        } else if running_n == 1 && done_n == 0 {
+            // Um comando só: a própria linha dele, sem título repetindo o que ela já diz.
+            egui::Frame::new()
+                .fill(p.raised)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
+                .inner_margin(Margin::same(3))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    draw_job_row(ui, &running[0], &mut act, &mut dismiss_one);
+                });
+        } else {
+            let text = match running_n {
+                0 => format!("Comandos terminados ({done_n})"),
+                1 => "1 comando em segundo plano rodando".to_string(),
+                n => format!("{n} comandos em segundo plano rodando"),
+            };
+            egui::Frame::new()
+                .fill(p.raised)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
+                .inner_margin(Margin { left: 6, right: 6, top: 4, bottom: 4 })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let (hr, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), JOB_ROW_H), Sense::hover());
+                    let ho = anim(ui, Id::unique(("jobs-open-anim", sid)), open);
+                    let clear_w = if running_n == 0 { 54.0 } else { 0.0 };
+                    let header_click_rect = egui::Rect::from_min_max(hr.min, egui::pos2(hr.right() - clear_w, hr.bottom()));
+                    let click_resp = ui.interact(header_click_rect, hresp.id.with("toggle"), Sense::click());
+                    click_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, &text));
+                    let hh = anim(ui, click_resp.id.with("hover"), click_resp.hovered());
+                    if hh > 0.0 {
+                        ui.painter().rect_filled(header_click_rect, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(hh));
+                    }
+                    // Na mesma coluna do estado de cada linha; o giro fica nas linhas que rodam
+                    // (e no título só quando elas estão recolhidas).
+                    let icon_c = egui::pos2(hr.left() + 10.0, hr.center().y);
+                    if running_n > 0 && ho < 0.5 {
+                        spinner(ui, icon_c, 3.5, p.accent);
+                    } else {
+                        paint_icon(ui.painter(), icon_c, ">_", 12.0, p.text3.lerp_to_gamma(p.text2, hh));
+                    }
+                    let chev_x = if running_n == 0 { hr.right() - clear_w - 10.0 } else { hr.right() - 12.0 };
+                    paint_chevron(ui.painter(), egui::pos2(chev_x, hr.center().y), ho, p.text3.lerp_to_gamma(p.ink, hh));
+                    let title_c = (if running_n > 0 { p.text2 } else { p.text3 }).lerp_to_gamma(p.ink, hh);
+                    paint_elided(ui.painter(), egui::pos2(hr.left() + 22.0, hr.center().y), &text, theme::medium(theme::FS_SMALL), title_c, (chev_x - hr.left() - 32.0).max(0.0));
+                    if running_n == 0 {
+                        let clear_rect = egui::Rect::from_min_max(egui::pos2(hr.right() - clear_w, hr.top()), hr.max);
+                        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(clear_rect).layout(Layout::right_to_left(Align::Center)));
+                        if text_link(&mut bar, "Limpar", theme::FS_CAPTION, &p).on_hover_text("Dispensar todos os comandos terminados").clicked() {
+                            dismiss_all_done = true;
+                        }
+                    }
+                    focus_ring(ui, &click_resp, header_click_rect, theme::ROW_RADIUS, &p);
+                    let tip = if open { "Recolher os comandos em segundo plano" } else { "Expandir os comandos em segundo plano" };
+                    toggle = click_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{tip}. Quando terminarem, o Slim continua a conversa sozinho.")).clicked();
+
+                    if ho > 0.01 {
+                        ui.scope(|ui| {
+                            ui.multiply_opacity(ho);
+                            if running_n > 0 {
+                                for j in &running {
+                                    draw_job_row(ui, j, &mut act, &mut dismiss_one);
+                                }
+                                if done_n > 0 {
+                                    let (fr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
+                                    let mut foot = ui.new_child(egui::UiBuilder::new().max_rect(fr).layout(Layout::left_to_right(Align::Center)));
+                                    foot.horizontal(|ui| {
+                                        ui.add_space(22.0);
+                                        let sub_lbl = if show_done_while_running {
+                                            format!("Ocultar {}", plural(done_n, "concluído", "concluídos"))
+                                        } else {
+                                            format!("+ {}", plural(done_n, "concluído", "concluídos"))
+                                        };
+                                        if text_link(ui, &sub_lbl, theme::FS_CAPTION, &p).clicked() {
+                                            toggle_done_sub = true;
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.add_space(8.0);
+                                            if text_link(ui, "Limpar concluídos", theme::FS_CAPTION, &p).clicked() {
+                                                dismiss_all_done = true;
+                                            }
+                                        });
+                                    });
+                                    if show_done_while_running {
+                                        for j in &done {
+                                            draw_job_row(ui, j, &mut act, &mut dismiss_one);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for j in &done {
+                                    draw_job_row(ui, j, &mut act, &mut dismiss_one);
+                                }
+                            }
+                        });
+                    }
+                });
+        }
+
         if toggle {
             self.jobs_open.insert(sid, !open);
+        }
+        if toggle_done_sub {
+            self.jobs_show_done.insert(sid, !show_done_while_running);
+        }
+        if dismiss_all_done {
+            let set = self.jobs_dismissed.entry(sid).or_default();
+            for j in &done_all {
+                set.insert(j.id.clone());
+            }
+            if running_n == 0 {
+                self.jobs_open.remove(&sid);
+            }
+            self.jobs_show_done.remove(&sid);
+            ui.ctx().request_repaint();
+        } else if let Some(jid) = dismiss_one {
+            self.jobs_dismissed.entry(sid).or_default().insert(jid);
+            ui.ctx().request_repaint();
         }
         if let Some((job, what)) = act {
             // A resposta (a saída ou a recusa do Slim) chega como aviso na conversa.
@@ -1495,7 +2187,8 @@ impl App {
                 let t = store::now_ms();
                 let command = if command.is_empty() { job.clone() } else { command };
                 let input = serde_json::json!({ "command": command }).to_string();
-                let output = if text.trim().is_empty() { "(sem saída até agora)".to_string() } else { agent::clip(&text, agent::MAX_TOOL_OUTPUT) };
+                // O começo e o fim, como nas outras saídas: o que o comando escreveu por último é o fim.
+                let output = if text.trim().is_empty() { "(sem saída até agora)".to_string() } else { crate::slim::clip_ends(&text, agent::MAX_TOOL_OUTPUT) };
                 if let Some(s) = self.store.session_mut(sid) {
                     s.messages.push(Msg::Tool { id: format!("saida-{job}-{t}"), name: "shell".into(), input, output: Some(output), is_error: false, started_ms: t, ended_ms: t });
                     s.updated_ms = t;
@@ -1564,6 +2257,31 @@ impl App {
                     s.context = (172_000, 200_000);
                 }
             }
+            // Comandos em segundo plano acima do campo: um só, ou vários com terminados.
+            "jobs" | "jobs-many" => {
+                let Some((cwd, agent_id)) = self.store.session(sid).and_then(|s| Some((self.run_cwd(s)?, s.agent_session.clone().unwrap_or_else(|| "demo".into())))) else { return };
+                if let Some(s) = self.store.session_mut(sid) {
+                    s.agent_session = Some(agent_id.clone());
+                }
+                let list: &[(&str, &str, u64, Option<i32>)] = if view == "jobs" {
+                    &[("python3 << 'PYEOF'", "running", 75_000, None)]
+                } else {
+                    &[("cargo build --release", "running", 75_000, None), ("npm run test -- --watch=false", "running", 12_000, None), ("git fetch --all", "completed", 3_000, Some(0)), ("pytest tests/api", "failed", 41_000, Some(2))]
+                };
+                crate::slim::demo_jobs(&cwd, &agent_id, list);
+            }
+            // A aba Terminal do painel: vazia ou com três comandos (um falhou).
+            "terminal" | "terminal-empty" => {
+                self.store.settings.show_workspace = true;
+                self.ws.project = self.store.session(sid).map(|s| s.project_id);
+                self.ws.tab = Some(WsTab::Terminal);
+                if view == "terminal" {
+                    let out = "On branch main\nChanges not staged for commit:\n\tmodified:   src/app.rs\n\tmodified:   src/theme.rs\n\nno changes added to commit (use \"git add\" and/or \"git commit -a\")";
+                    self.ws.term_log.push(TermEntry { cmd: "git status".into(), out: out.into(), code: Some(0), ms: 38 });
+                    self.ws.term_log.push(TermEntry { cmd: "cargo test parser".into(), out: "error[E0425]: cannot find value `tokens` in this scope\n  --> src/parser.rs:42:9".into(), code: Some(101), ms: 4_200 });
+                    self.ws.term_log.push(TermEntry { cmd: "git diff --stat".into(), out: " src/app.rs   | 18 +++++++++++-------\n src/theme.rs |  4 ++--\n 2 files changed, 13 insertions(+), 9 deletions(-)".into(), code: Some(0), ms: 21 });
+                }
+            }
             // O agente trabalhando com um plano de cinco tarefas; "plan-open" com a lista aberta.
             #[cfg(unix)]
             "plan" | "plan-open" => {
@@ -1608,12 +2326,23 @@ impl App {
         announce(ui, Id::unique(("aviso-parado", sid)), "O agente está sem mandar novidades. Dá para esperar ou parar.");
         let mut wait = false;
         let mut stop = false;
+        let active_phase = self.activity.get(&sid).map(|a| friendly_live_activity(a));
+        let (title, detail) = match active_phase.as_deref() {
+            Some(phase) if phase.starts_with("Escrevendo arquivo") || phase.starts_with("Editando arquivo") || phase.starts_with("Preparando") => (
+                format!("{phase} há {} (sem novos bytes)", fmt_secs(stall as u64)),
+                "O provedor pode estar montando um arquivo ou bloco grande antes de enviar. Esperar dá mais tempo; parar encerra a execução e salva a conversa.",
+            ),
+            _ => (
+                format!("O agente não manda nada há {}", fmt_secs(stall as u64)),
+                "Pode estar num comando demorado. Parar encerra o agente e o que ele abriu; a conversa fica salva.",
+            ),
+        };
         ui.scope(|ui| {
             ui.multiply_opacity(t);
-            notice_card(ui, &p, |ui| {
-                notice_head(ui, &p, "alert", p.warning, &format!("O agente não manda nada há {}", fmt_secs(stall as u64)), None);
+            notice_card_tinted(ui, &p, Some(p.warning), |ui| {
+                notice_head(ui, &p, "alert", p.warning, &title, None);
                 notice_body(ui, |ui| {
-                    notice_detail(ui, &p, "Pode estar num comando demorado. Parar encerra o agente e o que ele abriu; a conversa fica salva.");
+                    notice_detail(ui, &p, detail);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         wait = Btn::new("Esperar", Kind::Secondary).show(ui, &p).clicked();
@@ -1672,8 +2401,10 @@ impl App {
         self.take_notices();
         let ids: Vec<u64> = self.runs.keys().chain(self.closing.keys()).copied().collect();
         let mut events = Vec::new();
-        // Turnos que acabaram agora (o swarm decide se o agente dorme ou é acordado de novo).
+        // Turnos que acabaram agora (o swarm decide se o agente dorme ou é acordado de novo) e
+        // ferramentas de swarm concluídas (lê o quadro na hora sem esperar o próximo tick).
         let mut ended = Vec::new();
+        let mut swarm_immediate = false;
         for sid in ids {
             events.clear();
             let open = self.runs.contains_key(&sid);
@@ -1699,12 +2430,14 @@ impl App {
             // O que passa (atividade, conexão pausada) fica fora da conversa e não precisa ser salvo.
             let mut paused_now = false;
             // O progresso do comando que roda ("shell: Compiling a") guarda as últimas linhas dele.
-            let running_tool = self.store.session(sid).and_then(|s| {
+            // Só é lido quando chega atividade: sem ela, a conversa não é varrida à toa.
+            let running_tool = events.iter().any(|e| matches!(e, AgentEvent::Activity(_))).then(|| self.store.session(sid)).flatten().and_then(|s| {
                 s.messages.iter().rev().find_map(|m| match m {
                     Msg::Tool { name, output: None, .. } => Some(name.clone()),
                     _ => None,
                 })
             });
+            let is_swarm_sess = self.store.session(sid).is_some_and(|s| s.swarm.is_some());
             events.retain(|e| match e {
                 AgentEvent::Activity(a) => {
                     if let Some(line) = running_tool.as_deref().and_then(|t| a.strip_prefix(t)).and_then(|r| r.strip_prefix(": ")) {
@@ -1713,7 +2446,14 @@ impl App {
                     self.activity.insert(sid, a.clone());
                     false
                 }
-                AgentEvent::ToolStart { .. } | AgentEvent::ToolEnd { .. } | AgentEvent::Done { .. } | AgentEvent::Exited { .. } => {
+                AgentEvent::ToolStart { .. } | AgentEvent::ToolEnd { .. } => {
+                    if is_swarm_sess {
+                        swarm_immediate = true;
+                    }
+                    self.live_tail.remove(&sid);
+                    true
+                }
+                AgentEvent::Done { .. } | AgentEvent::Exited { .. } => {
                     self.live_tail.remove(&sid);
                     true
                 }
@@ -1848,7 +2588,7 @@ impl App {
             }
             self.dirty = true;
         }
-        self.swarm_pump(&ended);
+        self.swarm_pump(&ended, swarm_immediate);
     }
 
     /// Mantém o zoom e o ajuste "Tamanho do texto" juntos: quem mudou por último manda.
@@ -1893,6 +2633,7 @@ impl App {
         let now = ctx.input(|i| i.time);
         // "Reduzir animações" vale também para os desenhos que não enxergam o `App`.
         ctx.data_mut(|d| d.insert_temp(reduce_motion_id(), self.store.settings.reduce_motion));
+        theme::sync_animation_time(&ctx, self.store.settings.reduce_motion);
         // Troca de tema: as cores passam de uma paleta para a outra em 240 ms (na primeira
         // abertura, ou com animações reduzidas, troca direto).
         if self.palette_target != Some(want) {
@@ -1904,16 +2645,40 @@ impl App {
             Some((from, since)) if now - since < THEME_FADE_S => {
                 ctx.request_repaint();
                 let t = ((now - since) / THEME_FADE_S) as f32;
-                theme::mix(&from, &want, t * t * (3.0 - 2.0 * t))
+                let s = t * t * (3.0 - 2.0 * t);
+                let a = if from.dark { 1.0 } else { 0.0 };
+                let b = if want.dark { 1.0 } else { 0.0 };
+                self.dark_t = a + (b - a) * s;
+                theme::mix(&from, &want, s)
             }
             _ => {
                 self.theme_fade = None;
+                self.dark_t = if want.dark { 1.0 } else { 0.0 };
                 want
             }
         };
         if pal != self.palette || ctx.global_style().visuals.panel_fill != pal.page {
             self.palette = pal;
             theme::apply(&ctx, &self.palette);
+        }
+        let (focused, visible) = ctx.input(|i| {
+            (
+                i.raw.focused,
+                i.viewport().minimized != Some(true) && i.viewport().occluded != Some(true),
+            )
+        });
+        self.backdrop.set_window_state(focused, visible);
+        self.backdrop.preview_active = false;
+        if let Some(outcome) = self.backdrop.poll(&ctx, &mut self.store.settings.backdrop) {
+            match outcome {
+                Ok(msg) => {
+                    self.mark_dirty();
+                    self.toast_with(msg, ToastIcon::Ok, None);
+                }
+                Err(err) => {
+                    self.toast_with(err, ToastIcon::Error, None);
+                }
+            }
         }
         self.ensure_logos(&ctx);
         self.shortcuts(&ctx);
@@ -1931,6 +2696,7 @@ impl App {
         // A sidebar desliza ao esconder/mostrar (⌘B) e pode ser redimensionada com duplo clique para restaurar.
         let sb_want = !self.store.settings.sidebar_collapsed;
         let sb_open = ease_to(&ctx, Id::unique("sidebar-aberta"), if sb_want { 1.0 } else { 0.0 }, theme::MOTION_PAGE);
+        self.slide_pending = 0.0;
         let sb_id = ui.scope_id().with("sidebar");
         let sb_rest_id = sb_id.with("descanso");
         if (sb_open == 0.0 || sb_open == 1.0)
@@ -1951,6 +2717,7 @@ impl App {
             let rest_w = if sb_open < 1.0 {
                 let rest = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(sb_rest_id, || stored_sb.unwrap_or(self.store.settings.sidebar_width).clamp(theme::SIDEBAR_MIN, max_sb)));
                 sb = sb.exact_size(rest * sb_open);
+                self.slide_pending += rest * (1.0 - sb_open);
                 Some(rest)
             } else {
                 None
@@ -2001,6 +2768,8 @@ impl App {
         }
 
         let has_session = self.store.selected_session.and_then(|s| self.store.session(s)).is_some();
+        // Subagentes começando na conversa aberta abrem o painel direito na aba deles.
+        self.auto_open_subagents_panel();
         // O painel do swarm, quando aberto, fica no lugar do painel do projeto.
         let swarm_panel = self.swarm_panel_shown();
         let show_ws = (self.store.settings.show_workspace || swarm_panel) && has_session;
@@ -2029,9 +2798,14 @@ impl App {
             // A conversa nunca fica mais estreita que CHAT_MIN.
             let max = (ui.available_width() - theme::CHAT_MIN).max(theme::PANEL_MIN);
             let mut panel = egui::Panel::right("painel").default_size(theme::PANEL_WIDTH.min(max)).size_range(theme::PANEL_MIN..=max).resizable(true);
+            // Largura de descanso enquanto desliza: o conteúdo é montado nela (só o corte muda), e não
+            // na largura do momento, que faria abas, caminhos e nomes se recortarem a cada quadro.
+            let mut slide_w = None;
             if open < 1.0 {
                 let rest = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(rest_id, || stored.unwrap_or(theme::PANEL_WIDTH).min(max)));
                 panel = panel.exact_size(rest * open);
+                self.slide_pending += rest * (1.0 - open);
+                slide_w = Some(rest);
             }
             // Duplo clique na divisória (que o egui já acende sob o mouse) volta à largura padrão,
             // deslizando.
@@ -2059,7 +2833,10 @@ impl App {
                 // O conteúdo desenha numa área do tamanho exato do painel, sem ocupar espaço no
                 // painel: uma aba mais larga (terminal, agentes do swarm) não o alarga sozinha.
                 let rect = ui.available_rect_before_wrap();
-                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
+                // Deslizando, a borda esquerda puxa o painel inteiro (como uma gaveta): o conteúdo fica
+                // preso a ela na largura cheia e o que ainda está fora da janela só é cortado.
+                let content = slide_w.map_or(rect, |w| egui::Rect::from_min_size(rect.min, Vec2::new(w.max(rect.width()), rect.height())));
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)));
                 inner.set_clip_rect(rect.intersect(ui.clip_rect()));
                 inner.multiply_opacity(fade);
                 if self.panel_swarm { self.swarm_panel(&mut inner) } else { self.workspace_panel(&mut inner) }
@@ -2074,6 +2851,32 @@ impl App {
         self.dialogs(&ctx);
         self.draw_toasts(&ctx);
         self.animate_popups(&ctx);
+
+        // Aquece os 8 tamanhos principais no atlas de fontes, um por quadro após os dois quadros
+        // iniciais de assentamento (e novamente se a escala da tela ou do texto mudar).
+        let scale_bits = ctx.pixels_per_point().to_bits();
+        if self.glyph_warm_scale != scale_bits {
+            self.glyph_warm_scale = scale_bits;
+            self.glyph_warm_step = Some(0);
+            ctx.request_repaint();
+        } else if let Some(step) = self.glyph_warm_step {
+            if step == 0 {
+                // Deixa o quadro seguinte assentar o scroll inicial antes de começar o aquecimento.
+                self.glyph_warm_step = Some(1);
+                ctx.request_repaint();
+            } else if theme::warm_glyphs(&ctx, step - 1) {
+                self.glyph_warm_step = Some(step + 1);
+                ctx.request_repaint();
+            } else {
+                self.glyph_warm_step = None;
+            }
+        }
+
+        // Só o terminal que está na tela acorda a tela quando o shell escreve.
+        let term_shown = self.term_shown.take();
+        for (pid, t) in &self.terminals {
+            t.set_visible(term_shown == Some(*pid));
+        }
 
         // A tela mudou o que o `background` precisa acompanhar (um agente começou, um comando
         // foi rodado): ele roda de novo e pede a espera certa.
@@ -2302,14 +3105,14 @@ impl App {
             });
         });
         if lights > 0.0 {
-            ui.add_space(6.0);
+            ui.add_space(3.0);
             ui.horizontal(|ui| {
                 ui.add_space(ROW_PAD);
                 wordmark(ui, &p);
             });
-            ui.add_space(10.0);
+            ui.add_space(6.0);
         } else {
-            ui.add_space(12.0);
+            ui.add_space(8.0);
         }
 
         let pid = self.selected_project_id();
@@ -2317,6 +3120,7 @@ impl App {
         let has_projects = !self.store.projects.is_empty();
         let on_new = self.store.selected_session.is_none() && pid.is_some();
         const NEEDS_PROJECT: &str = "Crie um projeto primeiro: o agente trabalha na pasta dele";
+        ui.spacing_mut().item_spacing.y = 2.0;
         let new_clicked = ui.add_enabled_ui(has_projects, |ui| sidebar_action_key(ui, "＋", "Nova sessão", "⌘ N", &p, on_new).on_hover_text("⌘ N").on_disabled_hover_text(NEEDS_PROJECT).clicked()).inner;
         if new_clicked && let Some(pid) = pid {
             self.new_session_in(pid);
@@ -2330,7 +3134,7 @@ impl App {
         if sidebar_action_key(ui, "▣", "Novo projeto", "", &p, false).clicked() {
             self.open_new_project();
         }
-        ui.add_space(14.0);
+        ui.add_space(8.0);
 
         let bottom_h = 52.0;
         let avail = ui.available_height() - bottom_h;
@@ -2589,13 +3393,13 @@ impl App {
             }
         }
         pinned.sort_by_key(|&(_, t)| std::cmp::Reverse(t));
+        ui.spacing_mut().item_spacing.y = 2.0;
         if !pinned.is_empty() {
             section_label(ui, "Fixadas", &p);
             for (id, _) in pinned {
                 self.session_row(ui, id, now);
             }
-            // 20 px antes de cada rótulo de seção (com os 6 do egui): os grupos se separam.
-            ui.add_space(14.0);
+            ui.add_space(8.0);
         }
 
         if self.store.projects.is_empty() {
@@ -2698,21 +3502,21 @@ impl App {
             let r = self.project_row(ui, &proj, (b.any_running, b.any_attention, b.any_unread, b.count));
             row_rects.push((proj.id, r));
             providers::reveal(ui, Id::unique(("proj-sessions", proj.id)), !proj.collapsed || searching, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
                 for id in &sessions {
                     self.session_row(ui, *id, now);
                 }
                 if b.count == 0 && !searching {
-                    ui.add_space(2.0);
+                    ui.add_space(1.0);
                     ui.horizontal(|ui| {
-                        ui.add_space(ROW_PAD);
+                        ui.add_space(ROW_PAD + 8.0);
                         if text_link(ui, "Nenhuma sessão. Começar uma", 12.5, &p).clicked() {
                             self.new_session_in(proj.id);
                         }
                     });
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(if proj.collapsed && !searching { 2.0 } else { 6.0 });
         }
         // Reordenação manual por arraste: linha guia e aplicação ao soltar.
         if let Some(drag_id) = self.drag_project {
@@ -2754,7 +3558,7 @@ impl App {
                 }
             });
             providers::reveal(ui, Id::unique("arquivadas"), self.show_archived, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
                 for id in &archived {
                     self.session_row(ui, *id, now);
                 }
@@ -2765,7 +3569,7 @@ impl App {
     fn project_row(&mut self, ui: &mut Ui, proj: &Project, status: (bool, bool, bool, usize)) -> egui::Rect {
         let p = self.palette;
         self.drawn.project_rows += 1;
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click_and_drag());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click_and_drag());
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, !proj.collapsed, &proj.name));
         if resp.drag_started() {
             self.drag_project = Some(proj.id);
@@ -2911,7 +3715,7 @@ impl App {
             return;
         }
         ui.ctx().request_repaint();
-        let base = if self.store.settings.two_line_rows || self.search_snippet(id).is_some() { 44.0 } else { 30.0 };
+        let base = if self.store.settings.two_line_rows || self.search_snippet(id).is_some() { 38.0 } else { 28.0 };
         ui.scope(|ui| {
             let clip = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), base * f));
             ui.set_clip_rect(clip.intersect(ui.clip_rect()));
@@ -2922,19 +3726,34 @@ impl App {
 
     fn session_row_body(&mut self, ui: &mut Ui, id: u64, now: u64, scale: f32) {
         let p = self.palette;
-        let Some(s) = self.store.session(id) else { return };
-        let (title, at, unread, is_archived) = (s.title.clone(), s.updated_ms, s.unread, s.archived);
-        let last_error = s.messages.last().is_some_and(|m| matches!(m, Msg::Status { is_error: true, .. }));
+        // A sessão compartilhada, achada uma vez: a linha lê dela (título, swarm, modo) sem
+        // copiar o texto nem procurar a sessão de novo a cada pergunta.
+        let Some(sess) = self.store.session_arc(id) else { return };
+        let (title, at, unread, is_archived) = (sess.title.as_str(), sess.updated_ms, sess.unread, sess.archived);
         self.drawn.session_rows += 1;
         let selected = self.store.selected_session == Some(id);
-        let running = self.busy(id);
         // Achada pela busca dentro de uma mensagem: a segunda linha mostra o trecho.
         let snippet = self.search_snippet(id).map(str::to_owned);
         let two = self.store.settings.two_line_rows || snippet.is_some();
-        let h = if two { 44.0 } else { 30.0 };
+        let h = if two { 38.0 } else { 28.0 };
         let (alloc, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h * scale), Sense::click());
         // Durante a animação a linha ocupa menos altura; o desenho segue no tamanho cheio, cortado.
         let row = egui::Rect::from_min_size(alloc.min, Vec2::new(alloc.width(), h));
+        // Agente de swarm: recuado, com fio guia e bolinha de estado pulsante; coordenador leva ícone ◇.
+        let swarm = sess.swarm.as_ref().filter(|l| self.swarms.contains_key(&l.id));
+        let agent = swarm.filter(|l| l.member != crate::swarm::mentions::COORDINATOR).and_then(|l| Some(self.swarms.get(&l.id)?.state(&l.member, self)));
+        // O leitor de tela diz o estado do agente junto do nome ("@backend, precisa de você").
+        let spoken = || match agent {
+            Some(st) => format!("{title}, {}", swarm_panel::state_label(st).to_lowercase()),
+            None => title.to_owned(),
+        };
+        // Fora da área visível da lista: a linha ocupa o lugar e segue alcançável pelo teclado e
+        // pelo leitor de tela, mas nada dela é medido nem pintado.
+        if scale >= 1.0 && !ui.is_rect_visible(row) && !resp.has_focus() {
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, spoken()));
+            return;
+        }
+        let running = self.busy(id);
         let hovered = ui.rect_contains_pointer(row);
         let menu_id = Id::unique(("sess-menu", id));
         // Com o menu aberto a linha continua marcada: fica claro de qual sessão ele é.
@@ -2953,34 +3772,48 @@ impl App {
                 ui.painter().add(sh);
             }
         }
-        let title_y = if two { row.top() + 14.0 } else { row.center().y };
-        // Agente de swarm: recuado, com fio guia e bolinha de estado antes do nome.
-        let agent = self.swarm_agent_state(id);
+        let title_y = if two { row.top() + 12.0 } else { row.center().y };
+        let is_swarm_coord = agent.is_none() && swarm.is_some();
         let x0 = match agent {
             Some(st) => {
                 ui.painter().vline(row.left() + ROW_PAD + 3.0, row.y_range(), Stroke::new(1.0, p.border));
-                swarm_panel::paint_state_dot(ui.painter(), egui::pos2(row.left() + ROW_PAD + 14.0, title_y), 3.6, st, &p, Color32::TRANSPARENT);
+                let dot_c = egui::pos2(row.left() + ROW_PAD + 14.0, title_y);
+                swarm_panel::paint_state_dot(ui.painter(), dot_c, 3.6, st, &p, Color32::TRANSPARENT);
+                if st == crate::swarm::engine::State::Working {
+                    swarm_panel::paint_live_pulse(ui, ui.painter(), dot_c, 3.6, p.ink);
+                }
                 row.left() + ROW_PAD + 25.0
             }
-            None => row.left() + ROW_PAD,
+            None if is_swarm_coord => {
+                paint_icon(ui.painter(), egui::pos2(row.left() + ROW_PAD + 6.0, title_y), "◇", 13.0, if selected { p.ink } else { p.text2 });
+                row.left() + ROW_PAD + 18.0
+            }
+            None => row.left() + ROW_PAD + 8.0,
         };
-        // O leitor de tela diz o estado do agente junto do nome ("@backend, precisa de você").
-        let spoken = match agent {
-            Some(st) => format!("{title}, {}", swarm_panel::state_label(st).to_lowercase()),
-            None => title.clone(),
-        };
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &spoken));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, spoken()));
         let color = if selected || unread || running { p.ink } else { p.text2.lerp_to_gamma(p.ink, ht) };
         let q = self.search.trim();
-        let title_trail = if is_archived && hovered { 50.0 } else { 26.0 };
-        paint_match(ui.painter(), egui::pos2(x0, title_y), &title, q, FontId::proportional(theme::FS_UI), color, search_mark(&p), row.right() - title_trail - x0);
-        // À direita: trabalhando / não lida. Ao passar o mouse dá lugar ao "⋯" (e desarquivar rápido se arquivada).
+        // O tempo compacto é medido uma vez: o mesmo texto já montado dá a largura e é pintado.
+        let compact_time = (!two && !running && !unread).then(|| ui.painter().layout_no_wrap(store::compact_relative_time(at, now), FontId::proportional(theme::FS_CAPTION), Color32::PLACEHOLDER));
+        let time_w = compact_time.as_ref().map_or(0.0, |g| g.size().x + 12.0);
+        let title_trail = if is_archived && hovered {
+            50.0
+        } else if !two && ht < 1.0 && time_w > 0.0 {
+            time_w.max(26.0)
+        } else {
+            26.0
+        };
+        paint_match(ui.painter(), egui::pos2(x0, title_y), title, q, FontId::proportional(theme::FS_UI), color, search_mark(&p), row.right() - title_trail - x0);
+        // À direita: trabalhando / não lida / tempo compacto (1 linha). Ao passar o mouse dá lugar ao "⋯".
         let ind = egui::pos2(row.right() - 14.0, title_y);
         if ht < 1.0 {
             if running {
                 spinner(ui, ind, 4.0, p.text2.gamma_multiply(1.0 - ht));
             } else if unread {
                 ui.painter().circle_filled(ind, 3.5, p.info.gamma_multiply(1.0 - ht));
+            } else if let Some(g) = compact_time {
+                let at = egui::Align2::RIGHT_CENTER.anchor_size(egui::pos2(row.right() - 10.0, title_y), g.size()).min;
+                ui.painter().galley(at, g, p.text3.gamma_multiply(1.0 - ht));
             }
         }
         let dots = egui::Rect::from_center_size(ind, Vec2::splat(22.0));
@@ -3013,29 +3846,35 @@ impl App {
         }
         focus_ring(ui, &resp, row, theme::ROW_RADIUS, &p);
         if two {
-            let y = row.top() + 32.0;
+            let y = row.top() + 27.0;
             // Trabalhando: o que o agente faz agora ("Editando app.rs"), quando dá para dizer.
             if let Some(snip) = &snippet {
                 paint_match(ui.painter(), egui::pos2(x0, y), snip, q, FontId::proportional(theme::FS_SMALL), p.text3, search_mark(&p), row.right() - x0 - 30.0);
             }
-            let status = if snippet.is_some() {
-                String::new()
+            let (status, status_color) = if snippet.is_some() {
+                (String::new(), p.text3)
+            } else if agent == Some(crate::swarm::engine::State::NeedsYou) {
+                ("Precisa de você".to_string(), p.warning)
+            } else if agent == Some(crate::swarm::engine::State::Stuck) {
+                ("Parece travado".to_string(), p.danger)
             } else if running {
-                self.store.session(id).and_then(|s| activity_label(&s.messages)).unwrap_or_else(|| "Trabalhando".to_string())
-            } else if last_error {
-                format!("Com erro, {}", store::relative_time(at, now))
+                let live = self.swarm_live_info(id);
+                let label = live.headline.unwrap_or_else(|| "Trabalhando".to_string());
+                (label, p.text2)
             } else {
-                store::relative_time(at, now)
+                (store::relative_time(at, now), p.text3)
             };
-            // Toda sessão é local: o ícone só aparece quando diz algo (erro).
+            // Ícone discreto apenas para Code Mode.
             let mut x = x0;
-            if last_error && !running {
-                paint_icon(ui.painter(), egui::pos2(x0 + 6.0, y), "alert", 12.0, p.danger);
-                x += 17.0;
+            let is_code_sess = sess.autonomy_override == Some(Autonomy::Code)
+                || (sess.autonomy_override.is_none() && self.store.project(sess.project_id).is_some_and(|pr| pr.autonomy.shown_for(pr.agent) == Autonomy::Code));
+            if is_code_sess && snippet.is_none() && agent.is_none() {
+                paint_icon(ui.painter(), egui::pos2(x0 + 6.0, y), "code", 11.0, p.text3);
+                x += 16.0;
             }
-            paint_elided(ui.painter(), egui::pos2(x, y), &status, FontId::proportional(theme::FS_SMALL), p.text3, row.right() - x - 30.0);
+            paint_elided(ui.painter(), egui::pos2(x, y), &status, FontId::proportional(theme::FS_SMALL), status_color, row.right() - x - 30.0);
         }
-        let resp = resp.on_hover_text(&title);
+        let resp = resp.on_hover_text(title);
         if unarch_clicked {
             self.toggle_archive(id);
         } else if resp.clicked() && !open_menu {
@@ -3193,8 +4032,8 @@ impl App {
         }
     }
 
-    /// Entrada dos menus flutuantes: crescem de 96 % para 100 % a partir do centro em 140 ms,
-    /// junto com o esmaecimento que o egui já faz. Diálogos e avisos têm a entrada própria.
+    /// Entrada dos menus flutuantes: crescem suavemente (97,2% → 100%) com leve deslizamento
+    /// direcional de 5 px saindo do chip/ponto de abertura em 160 ms (cubic-out).
     fn animate_popups(&mut self, ctx: &egui::Context) {
         if self.store.settings.reduce_motion {
             return;
@@ -3213,14 +4052,29 @@ impl App {
             if rect.width() > screen.width() * 0.8 || rect.height() > screen.height() * 0.8 {
                 continue;
             }
-            // O menu cresce a partir de onde foi aberto: o ponto da borda dele mais perto do clique
-            // (o botão que o abriu fica em cima, embaixo ou ao lado; um menu de contexto, no ponteiro).
-            let (since, pivot) = self.popup_seen.get(&layer.id).copied().unwrap_or_else(|| (now, ctx.input(|i| i.pointer.interact_pos()).map_or(rect.center_top(), |at| rect.clamp(at))));
-            seen.insert(layer.id, (since, pivot));
+            // O menu cresce a partir da borda mais perto do clique e desliza suavemente na direção em que abriu.
+            // Para o menu de "/" e "@" (aberto pelo teclado no campo), ancora sempre na borda colada ao campo.
+            let (since, pivot, slide_y) = self.popup_seen.get(&layer.id).copied().unwrap_or_else(|| {
+                if layer.id == Id::unique("menu-do-campo") {
+                    let above = self.composer_rect.is_none_or(|c| rect.center().y <= c.center().y);
+                    return if above { (now, rect.left_bottom(), 4.0) } else { (now, rect.left_top(), -4.0) };
+                }
+                let trigger = ctx.input(|i| i.pointer.interact_pos());
+                let pivot = trigger.map_or(rect.center_bottom(), |at| rect.clamp(at));
+                // Se o clique está abaixo do centro do popup (ex.: chips do composer no rodapé), o menu sobe (+5 → 0).
+                let dir = match trigger {
+                    Some(at) if at.y >= rect.center().y => 5.0,
+                    _ => -5.0,
+                };
+                (now, pivot, dir)
+            });
+            seen.insert(layer.id, (since, pivot, slide_y));
             let t = ((now - since) / POPUP_ANIM_S).min(1.0) as f32;
             if t < 1.0 {
-                let scale = 0.96 + 0.04 * egui::emath::easing::cubic_out(t);
-                let tr = egui::emath::TSTransform::new(pivot.to_vec2() * (1.0 - scale), scale);
+                let eased = egui::emath::easing::cubic_out(t);
+                let scale = 0.972 + 0.028 * eased;
+                let dy = slide_y * (1.0 - eased);
+                let tr = egui::emath::TSTransform::new(pivot.to_vec2() * (1.0 - scale) + Vec2::new(0.0, dy), scale);
                 ctx.transform_layer_shapes_after_rounding(layer, tr);
                 ctx.request_repaint();
             }
@@ -3229,6 +4083,7 @@ impl App {
     }
 
     pub fn open_settings(&mut self) {
+        self.mcp_ui.on_open(self.selected_project_id());
         self.dialog = Some(Dialog::Settings);
     }
 
@@ -3238,13 +4093,25 @@ impl App {
         self.accounts = crate::accounts::Accounts::demo("");
     }
 
+    pub fn set_backdrop_fixed_time(&mut self, t: Option<f32>) {
+        self.backdrop.set_fixed_time(t);
+    }
+
+    pub fn destroy_gl(&mut self, gl: &eframe::glow::Context) {
+        self.backdrop.destroy(gl);
+    }
+
     pub fn demo_settings(&mut self, tab: &str) {
         self.settings_tab = match tab {
             "providers" => SettingsTab::Providers,
+            "mcp" => SettingsTab::Mcp,
             "projects" => SettingsTab::Projects,
             "about" => SettingsTab::About,
             _ => SettingsTab::General,
         };
+        if tab == "backdrop" {
+            self.settings_jump = Some(1);
+        }
         self.open_settings();
     }
 
@@ -3262,50 +4129,68 @@ impl App {
 
     fn chat_column(&mut self, ui: &mut Ui) {
         let sid = self.store.selected_session.filter(|s| self.store.session(*s).is_some());
+        let p = self.palette;
+        self.backdrop.paint(ui, &p, &self.store.settings.backdrop, sid.is_some(), self.store.settings.reduce_motion, self.dark_t);
         let Some(sid) = sid else {
             self.new_session_screen(ui);
             return;
         };
         self.header(ui, Some(sid));
         self.find_bar(ui);
+        if self.subagent_detail_view(ui, sid) {
+            return;
+        }
         // Altura do campo medida no quadro anterior: ele cresce com o texto e vira duas linhas na coluna estreita.
         let h_id = Id::unique("composer-height");
         let composer_h = ui.data(|d| d.get_temp::<f32>(h_id)).unwrap_or(80.0) + 28.0;
         let transcript_h = (ui.available_height() - composer_h).max(80.0);
         let full = ui.available_width();
-        let col = (full - 48.0).min(theme::TRANSCRIPT_MAX);
+        let col = chat_col(full, self.slide_pending);
         let side = ((full - col) / 2.0).max(16.0);
         // Ao trocar de sessão a conversa aparece suavemente, subindo alguns pixels.
         let t = self.view_t(ui.ctx());
-        // Com o agente escrevendo, a conversa desce suavemente atrás do texto (em vez de pular),
-        // enquanto a pessoa estiver no fim. Rolar para cima pausa; voltar ao fim retoma.
-        let follow_id = Id::unique(("segue-o-fim", sid));
-        let smooth = self.runs.contains_key(&sid) && !self.store.settings.reduce_motion;
-        let follow = smooth && ui.data(|d| d.get_temp::<bool>(follow_id)).unwrap_or(true) && ui.input(|i| i.smooth_scroll_delta.y == 0.0);
+        let reduce = self.store.settings.reduce_motion;
         // Pedido do botão "ir para o fim" (vale uma vez).
         let jump_id = Id::unique(("ir-para-o-fim", sid));
         let jump = ui.data_mut(|d| d.remove_temp::<bool>(jump_id)).unwrap_or(false);
+        // Auto-scroll cooperativo: qualquer rolagem para cima desengata na hora, sem brigar com o usuário.
+        let wheel_y = ui.input(|i| {
+            let raw_y: f32 = i.raw.events.iter().filter_map(|e| match e {
+                egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                _ => None,
+            }).sum();
+            if raw_y != 0.0 { raw_y } else { i.smooth_scroll_delta.y }
+        });
+        let mut pinned = *self.chat_pinned.get(&sid).unwrap_or(&true);
+        if jump {
+            pinned = true;
+        } else if wheel_y > 0.0 {
+            pinned = false;
+        }
+        let live = self.busy(sid) || self.stream_md.as_ref().is_some_and(|s| s.sid == sid);
+        let smooth = live && !reduce;
+        let follow = pinned && live && wheel_y <= 0.0;
+        let initial_stick = pinned && !smooth;
         ui.scope(|ui| {
             ui.multiply_opacity(t);
-            let rise = (1.0 - t) * PAGE_RISE_PX;
+            let rise = if reduce { 0.0 } else { (1.0 - t) * PAGE_RISE_PX };
             ui.add_space(rise);
             let out = egui::ScrollArea::vertical()
                 .id_salt(("transcript", sid))
                 .max_height(transcript_h - rise)
                 .auto_shrink([false, false])
-                .stick_to_bottom(!smooth)
+                .stick_to_bottom(initial_stick)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(side);
                         ui.vertical(|ui| {
                             ui.set_width(col);
                             ui.add_space(12.0);
+                            self.swarm_agent_banner(ui, sid);
                             self.transcript(ui, sid);
                             self.swarm_footer(ui, sid);
                             // O aviso de agente parado fica no fim da conversa, junto do bloco que trabalha.
                             ui.add_space(8.0);
-                            self.ask_card(ui, sid);
-                            self.pause_card(ui, sid);
                             self.recover_card(ui, sid);
                             self.stall_notice(ui, sid);
                             ui.add_space(16.0);
@@ -3321,13 +4206,29 @@ impl App {
                         f.scroll = false;
                     }
                 });
-            scroll_fades_h(ui, &out, self.palette.page, BIG_FADE);
-            let hidden = out.content_size.y - out.state.clamped_offset().y - out.inner_rect.height();
-            ui.data_mut(|d| d.insert_temp(follow_id, hidden < 40.0));
+            if self.backdrop.is_rich_on(&self.store.settings.backdrop, true) {
+                // Com fundo rico ativo, evita faixas opacas de `p.page` sobre o papel de parede:
+                // uma linha sutil marca o topo apenas quando a conversa rolou.
+                if out.state.clamped_offset().y > 2.0 {
+                    ui.painter().hline(out.inner_rect.x_range(), out.inner_rect.top(), Stroke::new(1.0, self.palette.border));
+                }
+            } else {
+                scroll_fades_h(ui, &out, self.palette.page, BIG_FADE);
+            }
+            let cur_off = out.state.clamped_offset().y;
+            let cur_h = out.content_size.y;
+            let hidden = (cur_h - cur_off - out.inner_rect.height()).max(0.0);
+            let prev = self.chat_scroll_prev.insert(sid, (cur_off, cur_h));
+            let next_pin = update_chat_pin(pinned, prev, cur_off, cur_h, hidden, wheel_y, jump);
+            self.chat_pinned.insert(sid, next_pin);
             // Longe do fim: um botão volta para lá e conta as mensagens que chegaram desde então.
             let p = self.palette;
             let seen_id = Id::unique(("mensagens-vistas", sid));
-            let count = self.store.session(sid).map_or(0, |s| s.messages.iter().filter(|m| matches!(m, Msg::User { .. } | Msg::Assistant { .. })).count());
+            // O transcript acabou de contar (junto dos turnos); só conta de novo se a sessão mudou depois.
+            let count = self.store.session(sid).map_or(0, |s| match self.turn_layout.get(&sid) {
+                Some(l) if l.rev == s.rev && l.len == s.messages.len() => l.talk,
+                _ => s.messages.iter().filter(|m| matches!(m, Msg::User { .. } | Msg::Assistant { .. })).count(),
+            });
             if hidden < 40.0 {
                 ui.data_mut(|d| d.insert_temp(seen_id, count));
             }
@@ -3341,7 +4242,8 @@ impl App {
                 };
                 let galley = ui.painter().layout_no_wrap(label.clone(), FontId::proportional(theme::FS_SMALL), Color32::PLACEHOLDER);
                 let size = Vec2::new(galley.size().x + 44.0, 30.0);
-                let center = egui::pos2(out.inner_rect.center().x, out.inner_rect.bottom() - 14.0 - size.y / 2.0 + (1.0 - show) * 8.0);
+                let pill_rise = if reduce { 0.0 } else { (1.0 - show) * 8.0 };
+                let center = egui::pos2(out.inner_rect.center().x, out.inner_rect.bottom() - 14.0 - size.y / 2.0 + pill_rise);
                 let r = egui::Rect::from_center_size(center, size);
                 let resp = ui.interact(r, seen_id.with("ir"), Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
@@ -3370,8 +4272,14 @@ impl App {
                 self.swarm_strip(ui, sid);
                 self.plan_strip(ui, sid);
                 self.queued_chip(ui, sid);
+                self.subagents_strip(ui, sid);
                 self.jobs_line(ui, sid);
                 self.context_notice(ui, sid);
+                self.mode_transition_notice(ui, sid);
+                // O que espera a sua resposta fica preso logo acima do campo (como o plano), não
+                // perdido no meio da conversa.
+                self.pause_card(ui, sid);
+                self.ask_card(ui, sid);
                 self.composer_box(ui, Some(sid));
                 let h = ui.min_rect().bottom() - top;
                 if ui.data(|d| d.get_temp::<f32>(h_id)) != Some(h) {
@@ -3440,11 +4348,12 @@ impl App {
                 let title = s.title.clone();
                 let ctx_pair = (s.context.1 > 0).then_some(s.context);
                 let proj = self.store.project(s.project_id).cloned();
-                // À direita do título: o modelo que responde e os tokens somados da sessão, em cinza
-                // (somem se faltar espaço).
-                let info = proj.as_ref().map(|_| header_info(&self.turn_model(id), &s.messages, ctx_pair.is_none())).unwrap_or_default();
-                // Com o anel, os tokens vão para a dica dele (sem o anel, `header_info` já os soma).
-                let tokens = if ctx_pair.is_some() { session_tokens(&s.messages) } else { 0 };
+                // À direita do título: o que a sessão já gastou, em cinza (some se faltar espaço).
+                // O modelo não: ele já está no seletor do campo, logo abaixo.
+                let (spent_tokens, spent_cost) = self.session_spend(id);
+                let info = proj.as_ref().map(|_| spend_label(spent_tokens, spent_cost, ctx_pair.is_none())).unwrap_or_default();
+                // Com o anel, os tokens vão para a dica dele (sem o anel, `spend_label` já os mostra).
+                let tokens = if ctx_pair.is_some() { spent_tokens } else { 0 };
                 // Trilha: projeto › sessão. O projeto abre o menu dele; o título renomeia com dois cliques.
                 if let Some(pr) = &proj {
                     let galley = ui.painter().layout_no_wrap(elide_chars(&pr.name, 24), FontId::proportional(theme::FS_UI), Color32::PLACEHOLDER);
@@ -3475,7 +4384,7 @@ impl App {
                 let ctx_w = if ctx_pct.is_some() { 54.0 } else { 0.0 };
                 // À direita ficam os botões de ícone (um a mais nas sessões de swarm).
                 let room = ui.available_width() - if self.swarm_of(id).is_some() { 126.0 } else { 90.0 };
-                let show_info = !info.is_empty() && room - info_g.size().x - ctx_w - 16.0 > 180.0;
+                let show_info = (!info.is_empty() || ctx_pct.is_some()) && room - info_g.size().x - ctx_w - 16.0 > 180.0;
                 let text_w = (room - if show_info { info_g.size().x + ctx_w + 16.0 } else { 0.0 }).max(80.0);
                 let label = ui
                     .scope(|ui| {
@@ -3522,8 +4431,30 @@ impl App {
                     }
                     if show_info && let Some(pr) = &proj {
                         ui.add_space(8.0);
-                        let tip = format!("{}, modo {}. Os tokens somam a entrada e a saída de todas as respostas desta sessão.", pr.agent.label(), pr.autonomy.shown_for(pr.agent).short().to_lowercase());
-                        ui.add(egui::Label::new(RichText::new(&info).size(theme::FS_SMALL).color(p.text3)).selectable(false)).on_hover_text(tip);
+                        let eff_mode = self.effective_autonomy(Some(id), pr.id);
+                        let proj_mode = pr.autonomy.shown_for(pr.agent);
+                        let tip = format!("{}, modo {}. Os tokens somam a entrada e a saída de todas as respostas desta sessão.", pr.agent.label(), eff_mode.short().to_lowercase());
+                        if !info.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&info).size(theme::FS_SMALL).color(p.text3)).selectable(false)).on_hover_text(tip);
+                        }
+                        if eff_mode == Autonomy::Code || eff_mode != proj_mode {
+                            ui.add_space(6.0);
+                            let tag = if eff_mode == Autonomy::Code { "Code" } else { eff_mode.short() };
+                            let (glyph, _) = mode_icon(eff_mode, &p);
+                            let font = FontId::proportional(theme::FS_CAPTION);
+                            let g = ui.painter().layout_no_wrap(tag.to_string(), font, Color32::PLACEHOLDER);
+                            let w = g.size().x + 26.0;
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
+                            ui.painter().rect(r, CornerRadius::same(theme::RADIUS_S), p.hover.gamma_multiply(0.75), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                            paint_icon(ui.painter(), egui::pos2(r.left() + 11.0, r.center().y), glyph, 11.0, p.text2);
+                            ui.painter().galley(egui::pos2(r.left() + 20.0, r.center().y - g.size().y / 2.0), g, p.text2);
+                            let mode_tip = if eff_mode != proj_mode {
+                                format!("Modo desta conversa: {} (padrão do projeto: {})", eff_mode.short(), proj_mode.short())
+                            } else {
+                                format!("Modo desta conversa: {}", eff_mode.short())
+                            };
+                            resp.on_hover_text(mode_tip);
+                        }
                     }
                 });
             });
@@ -3532,7 +4463,6 @@ impl App {
 
     fn new_session_screen(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        paint_backdrop(ui, &p, 0.42);
         self.header(ui, None);
         let t = self.view_t(ui.ctx());
         ui.multiply_opacity(t);
@@ -3599,12 +4529,14 @@ impl App {
         }
         items.push(("◇", "Monte um swarm", "/swarm "));
         ui.add_space(12.0);
+        let rich_bg = self.backdrop.is_rich_on(&self.store.settings.backdrop, false);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
             for (glyph, label, text) in items {
                 let tip = if text.starts_with(SWARM_COMMAND) { "Começa a mensagem com /swarm: descreva a tarefa e esta sessão vira o coordenador de uma equipe de agentes" } else { text };
-                // Sem contorno: as sugestões ficam um degrau abaixo do campo e só ganham fundo com o mouse.
-                if Btn::new(label, Kind::Ghost).small().icon(glyph, p.text3).show(ui, &p).on_hover_text(tip).clicked() {
+                // Sobre um fundo rico, os botões de sugestão ganham superfície leve para manter contraste.
+                let kind = if rich_bg { Kind::Secondary } else { Kind::Ghost };
+                if Btn::new(label, kind).small().icon(glyph, p.text3).show(ui, &p).on_hover_text(tip).clicked() {
                     self.composer = text.to_string();
                     focus_composer_at_end(ui.ctx(), text);
                 }
@@ -3750,19 +4682,27 @@ impl App {
         let pid = self.selected_project_id();
         let edit_id = composer_id();
         let has_focus = ui.memory(|m| m.has_focus(edit_id));
+        // Pré-aquece as skills do projeto em segundo plano assim que o campo ganha foco: ao digitar "/"
+        // a lista já está pronta na memória, sem pausa nem salto de altura.
+        if has_focus
+            && let Some(pid) = pid
+        {
+            let _ = self.project_skills(pid);
+        }
         // Menu de "/" e "@": segue aberto com o mouse sobre ele (clicar nele tira o foco do campo).
         let over_menu = self.cmd_menu_rect.is_some_and(|r| ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| r.contains(at)));
-        let menu = match pid {
+        let mut menu = match pid {
             Some(pid) if has_focus || over_menu => self.composer_menu(ui.ctx(), sid, pid),
             _ => None,
         };
         let rows = menu.as_ref().map_or(0, ComposerMenu::rows);
         if let Some(m) = &menu {
-            // Com linhas para escolher, ↑ ↓ andam por elas e Enter (ou Tab) escolhe em vez de enviar.
-            let (up, down, pick, esc) = ui.input_mut(|i| {
-                let keys = |i: &mut egui::InputState, k| rows > 0 && i.consume_key(egui::Modifiers::NONE, k);
-                (keys(i, Key::ArrowUp), keys(i, Key::ArrowDown), keys(i, Key::Enter) | keys(i, Key::Tab), i.consume_key(egui::Modifiers::NONE, Key::Escape))
-            });
+            // Com linhas para escolher, ↑ ↓ andam por elas e Enter puro (ou Tab) escolhe em vez de enviar.
+            // Shift+Enter nunca é capturado aqui, para continuar quebrando linha normalmente.
+            let up = rows > 0 && consume_exact_key(ui, egui::Modifiers::NONE, Key::ArrowUp);
+            let down = rows > 0 && consume_exact_key(ui, egui::Modifiers::NONE, Key::ArrowDown);
+            let pick = rows > 0 && (consume_exact_key(ui, egui::Modifiers::NONE, Key::Enter) || consume_exact_key(ui, egui::Modifiers::NONE, Key::Tab));
+            let esc = consume_exact_key(ui, egui::Modifiers::NONE, Key::Escape);
             self.cmd_nav.begin(up, down, false);
             if m.key() != self.cmd_seen {
                 self.cmd_seen = m.key();
@@ -3776,36 +4716,51 @@ impl App {
                 self.cmd_hidden = Some(self.composer.clone());
             }
         }
+        // ⌥ Enter com o agente trabalhando: manda agora, sem esperar ele acabar (como no terminal).
+        let steer_now = has_focus && rows == 0 && running && consume_exact_key(ui, egui::Modifiers::ALT, Key::Enter);
+        // Enter puro envia; Shift+Enter passa direto para o TextEdit::multiline e insere quebra de linha.
         let mut send = false;
-        if has_focus && rows == 0 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+        if has_focus && rows == 0 && consume_exact_key(ui, egui::Modifiers::NONE, Key::Enter) {
             send = true;
         }
-        // ⌥ Enter com o agente trabalhando: manda agora, sem esperar ele acabar (como no terminal).
-        let steer_now = has_focus && rows == 0 && running && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, Key::Enter));
+        let composer_before = self.composer.clone();
         if std::mem::take(&mut self.cycle_mode)
             && let Some(pid) = pid
         {
-            self.cycle_autonomy(pid);
+            self.cycle_autonomy(sid, pid);
         }
         let in_session = sid.is_some();
+        let in_code_mode = pid.is_some_and(|p| self.effective_autonomy(sid, p) == Autonomy::Code);
+        let has_handoff = sid.is_some_and(|s| self.handoffs.contains_key(&s));
         let dropping = pid.is_some() && ui.input(|i| !i.raw.hovered_files.is_empty());
         let hint = if dropping {
             "Solte para anexar à mensagem"
         } else if running {
             "Oriente o agente: Enter põe na fila, ⌥ Enter manda agora"
+        } else if has_handoff {
+            if in_code_mode {
+                "Próximo passo em Code Mode (ou Enter para continuar de onde parou)…"
+            } else {
+                "Próximo passo (ou Enter para continuar de onde parou)…"
+            }
+        } else if in_code_mode {
+            if in_session { "Responder em Code Mode…" } else { "Descreva a tarefa em Code Mode…" }
         } else if in_session {
             "Responder ao agente…"
         } else {
             "Descreva a tarefa para o agente…"
         };
         let font = FontId::proportional(theme::FS_READ);
-        // Pílula de uma linha só quando o texto cabe nela; anexos, quebras de linha, texto longo
-        // ou a coluna estreita (painel aberto) usam o campo de várias linhas, que cresce até 8 linhas.
+        // Pílula de uma linha só quando o texto cabe nela; anexos, contexto herdado, quebras de linha,
+        // texto longo ou a coluna estreita (painel aberto) usam o campo de várias linhas.
         let text_w = (ui.available_width() - COMPOSER_CONTROLS_W).max(120.0);
         // `/swarm <tarefa>` numa sessão que ainda não é de swarm: a etiqueta avisa o que vai acontecer.
         let swarm_tag = swarm::swarm_task(&self.composer).is_some() && !sid.is_some_and(|s| self.store.session(s).is_some_and(|x| x.swarm.is_some()));
+        let subagents_tag = !swarm_tag && subagents::subagents_task(&self.composer).is_some();
         let fits = self.attachments.is_empty()
+            && !has_handoff
             && !swarm_tag
+            && !subagents_tag
             && !self.composer.contains('\n')
             && self.composer.len() < 400
             && ui.painter().layout_no_wrap(self.composer.clone(), font.clone(), Color32::PLACEHOLDER).size().x <= text_w - 8.0;
@@ -3865,6 +4820,16 @@ impl App {
                                 });
                             });
                         }
+                        if subagents_tag {
+                            egui::Frame::NONE.inner_margin(Margin { left: TEXT_INSET as i8, right: 0, top: 0, bottom: 8 }).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (r, resp) = ui.allocate_exact_size(Vec2::new(tag_width(ui.painter(), "subagents"), TAG_H), Sense::hover());
+                                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, "Subagentes paralelos: esta mensagem paraleliza a tarefa com subagentes avulsos"));
+                                    paint_tag(ui.painter(), r.left_center(), "subagents", p.text2, p.border);
+                                    ui.label(RichText::new("O agente vai paralelizar esta tarefa com até 6 subagentes avulsos nesta conversa.").size(theme::FS_SMALL).color(p.text3));
+                                });
+                            });
+                        }
                         if !self.attach_thumbs.is_empty() {
                             self.attach_thumbs.retain(|k, _| self.attachments.iter().any(|a| a == k));
                         }
@@ -3879,6 +4844,72 @@ impl App {
                                     }
                                 });
                             });
+                        }
+                        if let Some(cur_sid) = sid
+                            && let Some(h) = self.handoffs.get_mut(&cur_sid)
+                        {
+                            let mut drop_handoff = false;
+                            let mut open_origin = false;
+                            let origin_id = h.from_sid;
+                            egui::Frame::NONE.inner_margin(Margin { left: TEXT_INSET as i8, right: 4, top: 0, bottom: 8 }).show(ui, |ui| {
+                                egui::Frame::new()
+                                    .fill(p.surface)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .corner_radius(CornerRadius::same(theme::ROW_RADIUS))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.label(RichText::new("↳").size(theme::FS_SMALL).color(p.text3));
+                                            let files_lbl = if h.files.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" · {}", plural(h.files.len(), "arquivo", "arquivos"))
+                                            };
+                                            let title = format!("Contexto de \"{}\"{files_lbl}", elide_chars(&h.from_title, 34));
+                                            let lbl = ui.add(egui::Label::new(RichText::new(title).size(theme::FS_SMALL).color(p.text2)).truncate().sense(Sense::click()));
+                                            if lbl.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Voltar para a conversa de origem").clicked() {
+                                                open_origin = true;
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                if text_link(ui, "×", theme::FS_SMALL, &p).on_hover_text("Remover o contexto herdado").clicked() {
+                                                    drop_handoff = true;
+                                                }
+                                                let toggle_lbl = if h.expanded { "Ocultar" } else { "Ver" };
+                                                if text_link(ui, toggle_lbl, theme::FS_CAPTION, &p).clicked() {
+                                                    h.expanded = !h.expanded;
+                                                }
+                                            });
+                                        });
+                                        if h.expanded {
+                                            ui.add_space(6.0);
+                                            ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
+                                            ui.add_space(6.0);
+                                            if !h.files.is_empty() {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                                    for (path, edited) in &h.files {
+                                                        let tag = if *edited { format!("{path} (editado)") } else { path.clone() };
+                                                        ui.label(RichText::new(tag).font(FontId::monospace(theme::MONO_SMALL)).color(p.text3));
+                                                    }
+                                                });
+                                                ui.add_space(4.0);
+                                            }
+                                            let preview = elide_chars(h.summary.trim(), 420);
+                                            ui.add(egui::Label::new(RichText::new(preview).size(theme::FS_CAPTION).color(p.text3)).wrap());
+                                        }
+                                    });
+                            });
+                            if drop_handoff {
+                                self.handoffs.remove(&cur_sid);
+                                if let Some(s) = self.store.session_mut(cur_sid) {
+                                    s.continued_from = None;
+                                }
+                            } else if open_origin && self.store.session(origin_id).is_some() {
+                                self.select_session(origin_id);
+                            }
                         }
                         let out = egui::ScrollArea::vertical().id_salt("composer-scroll").max_height(COMPOSER_MAX_H).auto_shrink([false, true]).show(ui, |ui| {
                             text_edit(ui, &mut self.composer, if in_session { 1 } else { 2 }, f32::INFINITY, 0.0, TEXT_INSET);
@@ -3915,6 +4946,20 @@ impl App {
             }
         }
         self.composer_rect = Some(r);
+        // Se o texto mudou neste quadro (ex.: acabou de digitar "/" ou "@"), atualiza o menu no mesmo
+        // quadro para aparecer instantaneamente sem atraso de 1 frame.
+        if self.composer != composer_before
+            && let Some(pid) = pid
+            && (has_focus || ui.memory(|m| m.has_focus(edit_id)))
+        {
+            menu = self.composer_menu(ui.ctx(), sid, pid);
+            if let Some(m) = &menu {
+                if m.key() != self.cmd_seen {
+                    self.cmd_seen = m.key();
+                    self.cmd_nav.cursor = (m.rows() > 0).then_some(0);
+                }
+            }
+        }
         match &menu {
             Some(m) if self.cmd_hidden.is_none() => {
                 if let Some(pick) = self.composer_menu_ui(ui.ctx(), r, m) {
@@ -4053,7 +5098,7 @@ impl App {
     /// a primeira leitura não chega.
     fn project_index(&mut self, ctx: &egui::Context, pid: u64) -> Option<std::sync::Arc<Vec<String>>> {
         let dir = self.store.project(pid)?.path.clone();
-        if !dir.is_dir() {
+        if self.fs_kind(&dir) != FsKind::Dir {
             return Some(std::sync::Arc::new(Vec::new()));
         }
         if let Some(rx) = &self.files_rx {
@@ -4091,8 +5136,10 @@ impl App {
     /// O menu do campo, colado na borda de cima dele (ou na de baixo, quando não cabe em cima).
     fn composer_menu_ui(&mut self, ctx: &egui::Context, anchor: egui::Rect, menu: &ComposerMenu) -> Option<MenuPick> {
         let p = self.palette;
+        const MENU_LIST_MAX_H: f32 = 280.0;
         let row_h = if matches!(menu, ComposerMenu::Slash(_)) { theme::ROW_H_DESC } else { theme::ROW_H };
-        let tall = menu.rows().max(1) as f32 * (row_h + 2.0) + 30.0 + 2.0 * theme::MENU_MARGIN as f32 + 8.0;
+        let list_h = (menu.rows().max(1) as f32 * (row_h + 2.0)).min(MENU_LIST_MAX_H);
+        let tall = list_h + 30.0 + 2.0 * theme::MENU_MARGIN as f32 + 8.0;
         let (pos, pivot) = if anchor.top() - tall > 8.0 { (egui::pos2(anchor.left(), anchor.top() - 6.0), egui::Align2::LEFT_BOTTOM) } else { (egui::pos2(anchor.left(), anchor.bottom() + 6.0), egui::Align2::LEFT_TOP) };
         let w = anchor.width().min(460.0) - 2.0 * theme::MENU_MARGIN as f32;
         let mut pick = None;
@@ -4108,32 +5155,40 @@ impl App {
                         ui.label(RichText::new(text).size(theme::FS_SMALL).color(p.text3));
                     });
                 };
-                match menu {
-                    ComposerMenu::Slash(cmds) => {
-                        for (name, desc) in cmds {
-                            let row = MenuRow { lead: Some(("◇", p.accent)), title: name, desc, ..MenuRow::default() };
-                            if nav_row(ui, &p, nav, row).0 {
-                                pick = Some(MenuPick::Command(name.clone()));
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt("menu-do-campo-scroll")
+                    .max_height(MENU_LIST_MAX_H)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        match menu {
+                            ComposerMenu::Slash(cmds) => {
+                                for (name, desc) in cmds {
+                                    let row = MenuRow { lead: Some(("◇", p.accent)), title: name, desc, ..MenuRow::default() };
+                                    if nav_row(ui, &p, nav, row).0 {
+                                        pick = Some(MenuPick::Command(name.clone()));
+                                    }
+                                }
+                            }
+                            ComposerMenu::Mention { query, hits, loading, .. } => {
+                                if hits.is_empty() {
+                                    let text = if *loading { "Lendo os arquivos do projeto…".to_string() } else { format!("Nenhum arquivo com “{}”.", elide_chars(query, 32)) };
+                                    note(ui, &text);
+                                }
+                                for f in hits {
+                                    let (dir, name) = f.rsplit_once('/').unwrap_or(("", f.as_str()));
+                                    let dir = elide_middle(dir, 36);
+                                    let row = MenuRow { lead: Some(("📄", p.text3)), title: name, trailing: &dir, ..MenuRow::default() };
+                                    let (hit, resp) = nav_row(ui, &p, nav, row);
+                                    resp.on_hover_text(f);
+                                    if hit {
+                                        pick = Some(MenuPick::File(f.clone()));
+                                    }
+                                }
                             }
                         }
-                    }
-                    ComposerMenu::Mention { query, hits, loading, .. } => {
-                        if hits.is_empty() {
-                            let text = if *loading { "Lendo os arquivos do projeto…".to_string() } else { format!("Nenhum arquivo com “{}”.", elide_chars(query, 32)) };
-                            note(ui, &text);
-                        }
-                        for f in hits {
-                            let (dir, name) = f.rsplit_once('/').unwrap_or(("", f.as_str()));
-                            let dir = elide_middle(dir, 36);
-                            let row = MenuRow { lead: Some(("📄", p.text3)), title: name, trailing: &dir, ..MenuRow::default() };
-                            let (hit, resp) = nav_row(ui, &p, nav, row);
-                            resp.on_hover_text(f);
-                            if hit {
-                                pick = Some(MenuPick::File(f.clone()));
-                            }
-                        }
-                    }
-                }
+                    });
+                scroll_fades(ui, &scroll, p.menu);
                 ui.add_space(2.0);
                 menu_rule(ui, &p);
                 menu_footer(ui, |ui| {
@@ -4183,7 +5238,7 @@ impl App {
         let mut close = false;
         // A barra começa onde a conversa começa (mesma conta da coluna em `chat_column`).
         let full = ui.available_width();
-        let col = (full - 48.0).min(theme::TRANSCRIPT_MAX);
+        let col = chat_col(full, self.slide_pending);
         let side = ((full - col) / 2.0).max(16.0);
         egui::Frame::new().inner_margin(Margin { left: 0, right: 12, top: 0, bottom: 6 }).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -4287,14 +5342,18 @@ impl App {
                         ui.spacing_mut().item_spacing.x = NOTICE_GAP;
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(NOTICE_ICON), Sense::hover());
                         paint_icon(ui.painter(), r.center(), "alert", 15.0, p.warning);
-                        // O texto começa junto do ícone e é cortado antes do botão, na ponta direita.
+                        // O texto começa junto do ícone e quebra em linhas antes do botão: cortado,
+                        // sumia justo o porquê do aviso.
                         let btn = Btn::new("Continuar em sessão nova", Kind::Secondary).small();
                         let bw = btn.width(ui, &p);
                         let pct = (share * 100.0).round() as u32;
-                        ui.scope(|ui| {
-                            ui.set_max_width((ui.available_width() - bw - NOTICE_GAP).max(0.0));
-                            ui.add(egui::Label::new(RichText::new(format!("A conversa já usa {pct}% do contexto do modelo; perto do limite o agente esquece o começo.")).size(theme::FS_SMALL).color(p.text2)).truncate());
-                        });
+                        let text_w = (ui.available_width() - bw - NOTICE_GAP).max(0.0);
+                        // Medido antes: o bloco inteiro entra na linha e fica centrado com o ícone e o botão.
+                        let msg = format!("A conversa já usa {pct}% do contexto. Perto do limite, o agente esquece o começo.");
+                        let g = ui.painter().layout(msg.clone(), FontId::proportional(theme::FS_SMALL), p.text2, text_w);
+                        let (tr, tresp) = ui.allocate_exact_size(Vec2::new(text_w, g.size().y), Sense::hover());
+                        tresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &msg));
+                        ui.painter().galley(tr.left_top(), g, p.text2);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             fresh = btn.show(ui, &p).on_hover_text("Abre uma sessão neste projeto com o resumo desta conversa no campo, para você revisar e mandar").clicked();
                         });
@@ -4307,15 +5366,130 @@ impl App {
         }
     }
 
-    /// Abre uma sessão nova no mesmo projeto com a conversa resumida no campo (só as mensagens,
-    /// sem os passos; o começo é cortado se for grande).
+    /// Faixa contextual ao cruzar a fronteira `Code Mode ↔ Acesso total` numa conversa com histórico
+    /// de ferramentas ou jobs ativos: oferece abrir uma conversa limpa com o contexto herdado.
+    fn mode_transition_notice(&mut self, ui: &mut Ui, sid: u64) {
+        let hint = self.mode_hints.get(&sid).copied();
+        let t = ui.ctx().animate_bool_with_time(Id::unique(("aviso-modo", sid)), hint.is_some(), MODAL_ANIM_S as f32);
+        if t <= 0.0 {
+            return;
+        }
+        let Some(hint) = hint else { return };
+        let p = self.palette;
+        let jobs = self.session_jobs(sid);
+        let to_code = hint.to == Autonomy::Code;
+        let has_job_risk = to_code && jobs > 0;
+        let (bar_c, glyph, glyph_c, msg, cta) = if has_job_risk {
+            (
+                p.warning,
+                "alert",
+                p.warning,
+                format!("Há {} em segundo plano; no Code Mode o agente não acompanha esses jobs.", plural(jobs, "comando", "comandos")),
+                "Nova conversa em Code Mode",
+            )
+        } else if to_code {
+            (
+                p.border_strong,
+                "code",
+                p.text2,
+                "Alternou para Code Mode · uma conversa nova mantém o cache limpo.".to_string(),
+                "Nova conversa com contexto",
+            )
+        } else {
+            (
+                p.border_strong,
+                "lock-open",
+                p.text2,
+                format!("Alternou para {} · uma conversa nova evita insistir em programas JS.", hint.to.short()),
+                "Nova conversa com contexto",
+            )
+        };
+        let mut open_fresh = false;
+        let mut dismiss = false;
+        ui.scope(|ui| {
+            ui.multiply_opacity(t);
+            let tint = if has_job_risk {
+                p.raised.lerp_to_gamma(p.warning, if p.dark { 0.045 } else { 0.035 })
+            } else {
+                p.raised
+            };
+            let stroke = if has_job_risk { p.border.lerp_to_gamma(p.warning, 0.25) } else { p.border };
+            let r = egui::Frame::new()
+                .fill(tint)
+                .stroke(Stroke::new(1.0, stroke))
+                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
+                .inner_margin(Margin { left: 14, right: 6, top: 6, bottom: 6 })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = NOTICE_GAP;
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(NOTICE_ICON), Sense::hover());
+                        paint_icon(ui.painter(), ir.center(), glyph, 14.0, glyph_c);
+                        let btn = Btn::new(cta, Kind::Secondary).small();
+                        let bw = btn.width(ui, &p) + 28.0;
+                        ui.scope(|ui| {
+                            ui.set_max_width((ui.available_width() - bw - NOTICE_GAP).max(40.0));
+                            ui.add(egui::Label::new(RichText::new(&msg).size(theme::FS_SMALL).color(p.text2)).truncate());
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if icon_button(ui, "✕", "Continuar nesta conversa", &p).clicked() {
+                                dismiss = true;
+                            }
+                            if btn.show(ui, &p).on_hover_text("Abre uma sessão nova já neste modo com o resumo e os arquivos desta conversa anexados").clicked() {
+                                open_fresh = true;
+                            }
+                        });
+                    });
+                })
+                .response
+                .rect;
+            let bar = egui::Rect::from_min_max(egui::pos2(r.left() + 1.0, r.top() + 5.0), egui::pos2(r.left() + 3.5, r.bottom() - 5.0));
+            ui.painter().rect_filled(bar, CornerRadius::same(2), bar_c.gamma_multiply(0.75));
+        });
+        ui.add_space(6.0);
+        if dismiss {
+            self.mode_hints.remove(&sid);
+        }
+        if open_fresh {
+            // Reverte a sessão antiga para o modo em que ela já estava trabalhando (preserva o cache dela)
+            // e abre a sessão nova já no modo alvo com contexto herdado limpo.
+            let target = hint.to;
+            let restore = hint.from;
+            self.mode_hints.remove(&sid);
+            self.pending_mode_marker.remove(&sid);
+            if let Some(s) = self.store.session_mut(sid) {
+                s.autonomy_override = Some(restore);
+            }
+            self.sync_session_engine_mode(sid);
+            self.continue_in_new_session_in_mode(sid, Some(target));
+        }
+    }
+
+    /// Abre uma sessão nova no mesmo projeto herdando o contexto desta conversa como chip compacto.
     fn continue_in_new_session(&mut self, sid: u64) {
-        let Some(s) = self.store.session(sid) else { return };
+        let mode = self.store.session(sid).and_then(|s| s.autonomy_override);
+        self.continue_in_new_session_in_mode(sid, mode);
+    }
+
+    /// Abre uma sessão nova no mesmo projeto já no modo alvo (`target_mode`) com chip de contexto herdado.
+    fn continue_in_new_session_in_mode(&mut self, sid: u64, target_mode: Option<Autonomy>) {
+        let Some(s) = self.store.session(sid).cloned() else { return };
         let pid = s.project_id;
-        let text = handoff_text(s);
+        let bundle = handoff_bundle(&s);
+        let origin = store::ContinuedFrom {
+            session_id: sid,
+            title: bundle.from_title.clone(),
+            files: bundle.files.len(),
+        };
         let new = self.store.add_session(pid);
-        self.drafts.insert(Some(new), (text, Vec::new()));
+        if let Some(ns) = self.store.session_mut(new) {
+            ns.autonomy_override = target_mode;
+            ns.continued_from = Some(origin);
+        }
+        self.handoffs.insert(new, bundle);
         self.select_session(new);
+        self.focus_key = true;
         self.mark_dirty();
     }
 
@@ -4384,17 +5558,25 @@ impl App {
                     focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
                     toggle = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if open { "Mostrar só a tarefa atual" } else { "Mostrar o plano inteiro" }).clicked();
                     if open {
-                        // Listas longas rolam em vez de empurrar a conversa para cima. O espaço é
-                        // dado à parte: a área do campo ainda tem a altura do quadro anterior e
-                        // cortaria a lista no quadro em que ela abre.
-                        ui.allocate_ui(Vec2::new(ui.available_width(), PLAN_LIST_MAX_H), |ui| {
-                            let out = egui::ScrollArea::vertical().id_salt(("plano-lista", sid)).max_height(PLAN_LIST_MAX_H).show(ui, |ui| {
-                                ui.multiply_opacity(o);
-                                ui.add_space(2.0);
-                                egui::Frame::new().inner_margin(Margin { left: 6, right: 6, top: 0, bottom: 4 }).show(ui, |ui| todo_rows(ui, &p, &items));
-                            });
+                        // Cresce só até a altura real dos itens (teto de `PLAN_LIST_MAX_H`), sem colapsar
+                        // no `ScrollArea` e sem reservar espaço morto quando há poucos itens.
+                        let est_h = items.len() as f32 * 24.0 + 10.0;
+                        let draw = |ui: &mut Ui| {
+                            ui.multiply_opacity(o);
+                            ui.add_space(2.0);
+                            egui::Frame::new().inner_margin(Margin { left: 6, right: 6, top: 0, bottom: 4 }).show(ui, |ui| todo_rows(ui, &p, &items));
+                        };
+                        if est_h <= PLAN_LIST_MAX_H {
+                            draw(ui);
+                        } else {
+                            let out = egui::ScrollArea::vertical()
+                                .id_salt(("plano-lista", sid))
+                                .min_scrolled_height(PLAN_LIST_MAX_H)
+                                .max_height(PLAN_LIST_MAX_H)
+                                .auto_shrink([false, false])
+                                .show(ui, draw);
                             scroll_fades(ui, &out, p.raised);
-                        });
+                        }
                     }
                 });
         });
@@ -4442,8 +5624,9 @@ impl App {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        paint_icon(ui.painter(), ui.cursor().left_center() + Vec2::new(7.0, 12.0), "⏱", 13.0, p.text3);
-                        ui.add_space(20.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (ir, _) = ui.allocate_exact_size(Vec2::new(15.0, theme::BUTTON_HEIGHT_SM), Sense::hover());
+                        paint_icon(ui.painter(), ir.center(), "⏱", 13.0, p.text3);
                         ui.label(RichText::new(&label).size(theme::FS_SMALL).color(p.text3));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             cancel = Btn::new("Cancelar", Kind::Ghost).small().show(ui, &p).on_hover_text("Tira a mensagem da fila").clicked();
@@ -4545,50 +5728,102 @@ impl App {
             }
             false
         } else {
-            let enabled = !self.composer.trim().is_empty() || !self.attachments.is_empty();
-            let tip = if enabled { "Enviar (Enter)" } else { "Escreva uma mensagem para enviar" };
+            let has_handoff = sid.is_some_and(|s| self.handoffs.contains_key(&s));
+            let enabled = !self.composer.trim().is_empty() || !self.attachments.is_empty() || has_handoff;
+            let tip = if has_handoff && self.composer.trim().is_empty() {
+                "Enviar com o contexto herdado (Enter)"
+            } else if enabled {
+                "Enviar (Enter)"
+            } else {
+                "Escreva uma mensagem para enviar"
+            };
             round_button(ui, "↑", tip, &p, enabled).clicked() && enabled
         }
     }
 
-    /// Menu de um chip do campo de mensagem: a borda direita alinha com a do campo, e ele abre
-    /// abaixo do campo (ou acima, quando não cabe, como na conversa com o campo lá embaixo).
+    /// Menu de um chip do campo de mensagem: alinha a borda direita diretamente ao próprio chip
+    /// (com a altura vertical do campo para respirar fora da moldura), abrindo acima ou abaixo.
     fn composer_popup<'a>(&self, resp: &egui::Response) -> egui::Popup<'a> {
         let anchor = self
             .composer_rect
             .filter(|c| c.intersects(resp.rect))
-            .map_or(resp.rect, |c| egui::Rect::from_min_max(egui::pos2(resp.rect.left(), c.top()), c.max));
-        egui::Popup::menu(resp).anchor(anchor).align(egui::RectAlign::BOTTOM_END).align_alternatives(&[egui::RectAlign::TOP_END]).gap(6.0)
+            .map_or(resp.rect, |c| egui::Rect::from_min_max(egui::pos2(resp.rect.left(), c.top()), egui::pos2(resp.rect.right(), c.bottom())));
+        egui::Popup::menu(resp).anchor(anchor).align(egui::RectAlign::BOTTOM_END).align_alternatives(&[egui::RectAlign::TOP_END]).gap(8.0)
     }
 
-    /// Chip do modo: "Só leitura", "Editar" ou "Acesso total". Vale para o projeto, a partir
-    /// da próxima mensagem; só aparecem os níveis que o agente distingue.
-    /// Chip do modo: a permissão do agente (⇧ Tab alterna) e, à parte, o swarm da próxima
-    /// mensagem. Com o swarm ligado o chip mostra "Swarm"; a permissão continua marcada no menu e
-    /// vale para os agentes da equipe.
+    /// Opacidade suave de entrada (0 → 1 em 120 ms) para os popups do composer ao abrir.
+    fn popup_fade(&self, ui: &Ui, id: Id) -> f32 {
+        if self.store.settings.reduce_motion {
+            return 1.0;
+        }
+        let now = ui.input(|i| i.time);
+        let since = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(now);
+        anim_progress(ui.ctx(), since, 0.12)
+    }
+
+    /// Chip do modo: vale só para esta conversa (ou como padrão do projeto na tela de nova sessão).
+    /// Com o swarm ligado o chip mostra "Swarm"; em Code Mode ganha uma superfície discreta.
     fn mode_chip(&mut self, ui: &mut Ui, sid: Option<u64>, pid: u64) {
         let p = self.palette;
-        let Some((kind, current)) = self.store.project(pid).map(|pr| (pr.agent, pr.autonomy.shown_for(pr.agent))) else { return };
+        let Some((kind, proj_default)) = self.store.project(pid).map(|pr| (pr.agent, pr.autonomy.shown_for(pr.agent))) else { return };
+        let current = self.effective_autonomy(sid, pid);
         let offer = self.swarm_offer(sid);
         let swarm_on = offer.is_some() && swarm::swarm_task(&self.composer).is_some();
         let (label, (glyph, color), tip) = if swarm_on {
             ("Swarm", ("◇", p.text2), format!("Swarm: a próxima mensagem monta uma equipe de agentes\nPermissão: {}", current.short()))
         } else {
-            (current.short(), mode_icon(current, &p), format!("{}\n⇧ Tab troca o modo", current.hint()))
+            let scope = if sid.is_some() { "Vale para esta conversa" } else { "Padrão para novas conversas neste projeto" };
+            (current.short(), mode_icon(current, &p), format!("{}\n{scope} · ⇧ Tab troca o modo", current.hint()))
         };
-        let chip = Btn::new(label, Kind::Ghost).small().height(theme::CONTROL_H).icon(glyph, color).chevron();
+        // Em Code Mode, o chip ganha destaque discreto (superfície suave nos dois temas) para orientação imediata.
+        let chip_kind = if !swarm_on && current == Autonomy::Code { Kind::Secondary } else { Kind::Ghost };
+        let chip = Btn::new(label, chip_kind).small().height(theme::CONTROL_H).icon(glyph, color).chevron();
         let resp = chip.show(ui, &p).on_hover_text(tip);
+        // Micro-pulso sutil no chip ao trocar de modo (por ⇧Tab ou menu) para confirmar a troca.
+        if let Some(at) = self.mode_changed_at {
+            let dt = at.elapsed().as_secs_f32();
+            if dt < 0.28 && !self.store.settings.reduce_motion {
+                let k = (1.0 - dt / 0.28).powi(2);
+                let c = if current == Autonomy::Code { p.border_strong } else { p.ink };
+                ui.painter().rect_stroke(resp.rect, CornerRadius::same(theme::BUTTON_RADIUS), Stroke::new(1.2, c.gamma_multiply(0.35 * k)), egui::StrokeKind::Inside);
+                ui.ctx().request_repaint();
+            } else {
+                self.mode_changed_at = None;
+            }
+        }
+        let fade_id = resp.id.with("popup-fade");
+        if resp.clicked() {
+            // A hora vem antes: `input` dentro de `data_mut` pega a mesma trava do contexto (trava o app).
+            let now = ui.input(|i| i.time);
+            ui.data_mut(|d| d.insert_temp(fade_id, now));
+        }
         let mut swarm_clicked = false;
+        let mut picked_mode: Option<Autonomy> = None;
+        let mut make_default = false;
         self.composer_popup(&resp).show(|ui| {
             ui.set_width(theme::MENU_WIDTH - 2.0 * theme::MENU_MARGIN as f32);
+            ui.multiply_opacity(self.popup_fade(ui, fade_id));
             ui.spacing_mut().item_spacing.y = 2.0;
+            let scope_hdr = if sid.is_some() { "Modo desta conversa" } else { "Padrão de novas conversas" };
+            ui.horizontal(|ui| {
+                ui.add_space(MENU_PAD);
+                ui.label(RichText::new(scope_hdr).size(theme::FS_CAPTION).color(p.text3));
+            });
+            ui.add_space(2.0);
             for &a in kind.autonomy_choices() {
                 if pick_row(ui, &p, Some(mode_icon(a, &p)), a.short(), a.hint(), current == a).clicked() {
-                    if let Some(pr) = self.store.project_mut(pid) {
-                        pr.autonomy = a;
-                    }
-                    self.mark_dirty();
-                    self.sync_engine_modes(pid);
+                    picked_mode = Some(a);
+                }
+            }
+            if sid.is_some() && current != proj_default {
+                ui.add_space(2.0);
+                menu_rule(ui, &p);
+                ui.add_space(2.0);
+                let title = format!("Definir {} como padrão", current.short());
+                let trail = format!("atual: {}", proj_default.short());
+                let row = MenuRow { lead: Some(("✓", p.text3)), title: &title, trailing: &trail, ..MenuRow::default() };
+                if row.show(ui, &p).on_hover_text("Aplica este modo como padrão para novas conversas neste projeto").clicked() {
+                    make_default = true;
                 }
             }
             // O swarm não é um nível de permissão: fica num bloco à parte e liga/desliga.
@@ -4601,8 +5836,20 @@ impl App {
             }
             ui.add_space(2.0);
             menu_rule(ui, &p);
-            menu_footer(ui, |ui| key_hint(ui, "⇧ Tab", "alterna o modo direto no campo", &p));
+            let footer_text = if sid.is_some() { "trocar modo" } else { "trocar padrão" };
+            menu_footer(ui, |ui| key_hint(ui, "⇧ Tab", footer_text, &p));
         });
+        if let Some(a) = picked_mode {
+            self.set_autonomy(sid, pid, a);
+        }
+        if make_default {
+            if let Some(pr) = self.store.project_mut(pid) {
+                pr.autonomy = current;
+            }
+            self.mark_dirty();
+            self.sync_engine_modes(pid);
+            self.toast(&format!("Padrão do projeto: {}", current.short()));
+        }
         if swarm_clicked {
             self.toggle_swarm(sid, pid);
             focus_composer_at_end(ui.ctx(), &self.composer);
@@ -4670,8 +5917,15 @@ impl App {
         let listed = provider.and_then(|p| self.accounts.catalog(p)).and_then(|c| c.models.iter().find(|m| m.id == id)).map(|m| m.efforts.clone());
         let allowed = match listed {
             Some(levels) => levels,
-            None => match provider.and_then(|p| known_effort_levels(crate::accounts::meta(p).kind, id)) {
-                Some(levels) => levels.to_vec(),
+            None => match provider.map(|p| crate::accounts::meta(p).kind) {
+                Some(slim_core::provider::ProviderKind::OpenCodeGo) => match slim_core::provider::resolve_open_code_model(id) {
+                    Some(m) => all.iter().copied().filter(|l| m.reasoning_levels.iter().any(|r| r == l)).collect(),
+                    None => return all.to_vec(),
+                },
+                Some(kind) => match known_effort_levels(kind, id) {
+                    Some(levels) => levels.to_vec(),
+                    None => return all.to_vec(),
+                },
                 None => return all.to_vec(),
             },
         };
@@ -4722,23 +5976,41 @@ impl App {
             chip = chip.bars(i + 1, levels.len());
         }
         let resp = chip.show(ui, &p).on_hover_text(tip);
+        let fade_id = resp.id.with("popup-fade");
         let just_opened = resp.clicked();
         if just_opened {
             self.model_query.clear();
             self.model_query_seen.clear();
             self.model_nav = ListNav::default();
             self.model_more = false;
+            self.model_tab_anim = None;
             self.accounts.ensure_status();
             self.model_open = self.project_provider(&proj);
+            // A hora vem antes: `input` dentro de `data_mut` pega a mesma trava do contexto (trava o app).
+            let now = ui.input(|i| i.time);
+            ui.data_mut(|d| {
+                d.insert_temp(fade_id, now);
+                // Evita a pastilha do esforço ou da aba de provedor deslizar de um estado antigo ao abrir.
+                let eff_id = Id::unique("esforco");
+                d.remove_temp::<(f32, f32, f64)>(eff_id.with("l"));
+                d.remove_temp::<(f32, f32, f64)>(eff_id.with("w"));
+                let tab_id = Id::unique("provedor-aba");
+                d.remove_temp::<(f32, f32, f64)>(tab_id.with("l"));
+                d.remove_temp::<(f32, f32, f64)>(tab_id.with("w"));
+            });
         }
         self.composer_popup(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_width(theme::MENU_WIDTH - 2.0 * theme::MENU_MARGIN as f32);
+            ui.multiply_opacity(self.popup_fade(ui, fade_id));
             ui.spacing_mut().item_spacing.y = 2.0;
-            // Teclado: ↑/↓ andam pela lista sem sair da busca, Enter escolhe, Esc fecha.
-            let (up, down, enter, esc) = ui.input_mut(|i| {
+            // Teclado: ↑/↓ andam pela lista sem sair da busca, ←/→ trocam o provedor (busca vazia), Enter escolhe, Esc fecha.
+            let query_empty = self.model_query.is_empty();
+            let (up, down, left, right, enter, esc) = ui.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
                     i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                    query_empty && i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft),
+                    query_empty && i.consume_key(egui::Modifiers::NONE, Key::ArrowRight),
                     i.consume_key(egui::Modifiers::NONE, Key::Enter),
                     i.consume_key(egui::Modifiers::NONE, Key::Escape),
                 )
@@ -4765,10 +6037,12 @@ impl App {
             let mut pick: Option<(Option<slim_tui::api::LoginProvider>, String)> = None;
             let mut exact = false;
             let mut found = false;
+            let current = proj.agent.is_native().then(|| (self.project_provider(&proj), proj.model.as_str()));
+            if q.is_empty() {
+                self.slim_provider_tabs(ui, left, right);
+            }
             let list = egui::ScrollArea::vertical().id_salt("modelos").max_height(MODEL_LIST_H).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                // Projeto que ainda não era do Slim: nada aparece como escolhido.
-                let current = proj.agent.is_native().then(|| (self.project_provider(&proj), proj.model.as_str()));
                 if let Some(got) = self.slim_model_list(ui, &q, current, &mut exact, &mut found) {
                     pick = Some(got);
                 }
@@ -4801,18 +6075,22 @@ impl App {
                 let position = |level: &str| levels.iter().position(|l| *l == level);
                 let (hint, hint_color) = match (selected, default) {
                     (Some(selected), Some(default)) if position(selected) > position(default) => (
-                        format!("acima do padrão ({}): mais lento", AgentKind::effort_label(default)),
+                        format!("Acima do padrão ({}): mais lento", AgentKind::effort_label(default)),
                         p.warning,
                     ),
                     (Some(selected), Some(default)) if position(selected) < position(default) => (
-                        format!("abaixo do padrão ({}): mais rápido", AgentKind::effort_label(default)),
+                        format!("Abaixo do padrão ({}): mais rápido", AgentKind::effort_label(default)),
                         p.text3,
                     ),
                     (Some(selected), Some(default)) if position(selected) == position(default) => (
-                        "padrão do modelo".to_string(),
+                        "Padrão do modelo".to_string(),
                         p.text3,
                     ),
-                    _ => ("mais esforço, respostas mais lentas".to_string(), p.text3),
+                    (None, Some(default)) => (
+                        format!("Padrão: {}", AgentKind::effort_label(default)),
+                        p.text3,
+                    ),
+                    _ => ("Mais esforço, respostas mais lentas".to_string(), p.text3),
                 };
                 ui.horizontal(|ui| {
                     ui.add_space(MENU_PAD);
@@ -4823,7 +6101,12 @@ impl App {
                     });
                 });
                 ui.add_space(4.0);
-                let default_label = default.map(|d| format!("Padrão ({})", AgentKind::effort_label(d)));
+                // Com 4+ níveis, "Padrão" sem parênteses dá respiro confortável a todos os segmentos.
+                let default_label = if levels.len() >= 4 {
+                    None
+                } else {
+                    default.map(|d| format!("Padrão ({})", AgentKind::effort_label(d)))
+                };
                 let default_label = default_label.as_deref().unwrap_or("Padrão");
                 let mut labels = vec![default_label];
                 labels.extend(levels.iter().map(|l| AgentKind::effort_label(l)));
@@ -4836,12 +6119,21 @@ impl App {
                 ui.add_space(8.0);
             }
             menu_rule(ui, &p);
+            let multi_provider = crate::accounts::PROVIDERS.iter().filter(|m| self.accounts.is_connected(m.login)).count() >= 2;
             menu_footer(ui, |ui| {
                 key_hint(ui, "↑ ↓", "navegar", &p);
-                ui.add_space(8.0);
+                if multi_provider && q.is_empty() {
+                    ui.add_space(6.0);
+                    key_hint(ui, "← →", "provedor", &p);
+                }
+                ui.add_space(6.0);
                 key_hint(ui, "Enter", "escolher", &p);
+                // Com as três dicas o texto não cabe (ficava por cima de "Enter escolher"): só a engrenagem.
+                let link_w = ICON + 6.0 + ui.painter().layout_no_wrap("Gerenciar provedores".into(), FontId::proportional(theme::FS_SMALL), Color32::PLACEHOLDER).size().x + 12.0;
+                let fits = ui.available_width() >= link_w + 8.0;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_link(ui, "⚙", "Gerenciar provedores", &p).clicked() {
+                    let r = if fits { icon_link(ui, "⚙", "Gerenciar provedores", &p) } else { icon_button(ui, "⚙", "Gerenciar provedores", &p) };
+                    if r.clicked() {
                         self.open_providers();
                         ui.close();
                     }
@@ -4903,18 +6195,28 @@ impl App {
 
     fn transcript(&mut self, ui: &mut Ui, sid: u64) {
         let p = self.palette;
-        let Some(s) = self.store.session_mut(sid) else { return };
-        if s.messages.is_empty() {
+        // O modelo de agora: o rótulo de cada resposta só repete o nome quando ele foi outro.
+        let cur_model = self.turn_model(sid);
+        let Some((seen, len)) = self.store.session(sid).map(|s| (s.seen, s.messages.len())) else { return };
+        if len == 0 {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("Envie a primeira mensagem para o agente começar.").color(p.text3));
             });
             return;
         }
-        // O que a pessoa já tinha visto desta conversa; daqui em diante, ela vê tudo.
-        let seen = std::mem::replace(&mut s.seen, s.messages.len());
-        // Empresta as mensagens durante o desenho em vez de copiá-las a cada quadro.
-        let msgs = std::mem::take(&mut s.messages);
+        // O que a pessoa já tinha visto desta conversa; daqui em diante, ela vê tudo. Só altera a
+        // sessão quando chegou algo: alterar a cada quadro copiava a conversa inteira sempre que
+        // um salvamento ainda segurava o retrato dela (`Arc::make_mut`).
+        if seen != len
+            && let Some(s) = self.store.session_mut(sid)
+        {
+            s.seen = len;
+        }
+        // Lê as mensagens da própria sessão compartilhada durante o desenho, sem copiar nem tirar
+        // nada dela. Solto antes de qualquer alteração da sessão, no fim.
+        let Some(sess) = self.store.session_arc(sid) else { return };
+        let msgs: &[Msg] = &sess.messages;
         // Ao abrir a conversa: "Novas mensagens" onde a pessoa tinha parado (some quando ela responde).
         let new_from = match self.new_from {
             Some((id, from)) if id == sid => from,
@@ -4926,15 +6228,21 @@ impl App {
         };
         let new_from = new_from.filter(|&f| f < msgs.len() && !msgs[f..].iter().any(|m| matches!(m, Msg::User { .. })));
         let mut drew_new = false;
-        // Conversa compacta: menos espaço entre tudo (volta ao normal no fim, para o que vem depois).
+        // Conversa compacta ou confortável: mesma régua de densidade do painel Swarm.
         let compact = self.store.settings.compact_chat;
+        let den = theme::chat_density(compact);
         let spacing_before = ui.spacing().item_spacing;
-        if compact {
-            ui.spacing_mut().item_spacing.y = 4.0;
-        }
+        ui.spacing_mut().item_spacing.y = den.item_spacing_y;
+        // Onde está cada pedido da pessoa: só o ⌥↑ / ⌥↓ usa, então só é montado com a seta apertada.
+        let want_user_rects = ui.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowDown));
         let mut user_rects: Vec<egui::Rect> = Vec::new();
         self.drawn.messages = msgs.len();
         let running = self.busy(sid);
+        let plan_visible = self.runs.contains_key(&sid)
+            && msgs.iter().rev().take_while(|m| !matches!(m, Msg::User { .. })).find_map(|m| match m {
+                Msg::Tool { name, input, .. } => todo_items(name, input),
+                _ => None,
+            }).is_some_and(|items| items.iter().any(|(_, st)| *st != TodoState::Done));
         let reduce = self.store.settings.reduce_motion;
         let now = store::now_ms();
         let mut edit = None;
@@ -4954,7 +6262,19 @@ impl App {
         let today = store::local_day(now, offset);
         // Busca na conversa: as mensagens que têm o texto, e a que está em foco.
         let find_q = self.find.as_ref().map(|f| f.query.trim().to_string()).filter(|q| !q.is_empty());
-        let hits = self.find.as_ref().map(|f| find_hits(&msgs, &f.query)).unwrap_or_default();
+        // Com a conversa e o texto iguais aos do quadro anterior, os achados são os mesmos.
+        let hits_rc: Option<std::rc::Rc<[usize]>> = match &self.find {
+            Some(f) => Some(match &self.find_hits {
+                Some((id, rev, len, q, h)) if *id == sid && *rev == sess.rev && *len == msgs.len() && *q == f.query => h.clone(),
+                _ => {
+                    let h: std::rc::Rc<[usize]> = find_hits(msgs, &f.query).into();
+                    self.find_hits = Some((sid, sess.rev, msgs.len(), f.query.clone(), h.clone()));
+                    h
+                }
+            }),
+            None => None,
+        };
+        let hits: &[usize] = hits_rc.as_deref().unwrap_or(&[]);
         let (focus_hit, scroll_hit) = match &mut self.find {
             Some(f) => {
                 f.total = hits.len();
@@ -4967,6 +6287,23 @@ impl App {
             ui.data_mut(|d| d.insert_temp(find_highlight_id(), q.clone()));
         } else {
             ui.data_mut(|d| d.remove::<String>(find_highlight_id()));
+        }
+        let mut jump_to_session: Option<u64> = None;
+        if let Some(origin) = self.store.session(sid).and_then(|s| s.continued_from.clone()) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let files_part = if origin.files > 0 { format!(" · {}", plural(origin.files, "arquivo", "arquivos")) } else { String::new() };
+                let label = format!("↳ Continuado de \"{}\"{files_part}", elide_chars(&origin.title, 44));
+                let exists = self.store.session(origin.session_id).is_some();
+                if exists {
+                    if text_link(ui, &label, theme::FS_SMALL, &p).on_hover_text("Abrir a conversa original").clicked() {
+                        jump_to_session = Some(origin.session_id);
+                    }
+                } else {
+                    ui.label(RichText::new(label).size(theme::FS_SMALL).color(p.text3));
+                }
+            });
+            ui.add_space(6.0);
         }
         let mark = |ui: &mut Ui, i: usize, r: egui::Rect| {
             if hits.binary_search(&i).is_ok() {
@@ -4983,8 +6320,59 @@ impl App {
         let mut last_day: Option<i64> = None;
         let mut last_at: Option<u64> = None;
         let mut open_file: Option<String> = None;
+        // Turnos inteiros fora da tela viram um espaço só, com a altura estável já medida: o
+        // quadro passa pelos turnos perto da tela, não pela conversa toda. O último turno (onde o
+        // agente trabalha) e o do achado em foco na busca são sempre desenhados.
+        let mut layout = self.turn_layout.remove(&sid).unwrap_or_default();
+        layout.sync(msgs, sess.rev, TurnKey { ppp: ui.ctx().pixels_per_point().to_bits(), zoom: ui.ctx().zoom_factor().to_bits(), compact, today }, running);
+        let turn_w = ui.available_width();
+        let turn_left = ui.max_rect().left();
+        let turn_gap = ui.spacing().item_spacing.y;
+        let turn_clip = ui.clip_rect().expand(160.0);
+        let mut next_seg = 0usize;
+        let mut open_seg: Option<(usize, f32)> = None;
+        let mut skipped_h = 0.0f32;
+        let mut day_stale = false;
         let mut i = 0;
         while i < msgs.len() {
+            if layout.segs.get(next_seg).is_some_and(|s| s.start as usize == i) {
+                if let Some((k, top)) = open_seg.take() {
+                    layout.segs[k].measured(turn_w, ui.cursor().top() - top);
+                }
+                let k = next_seg;
+                next_seg += 1;
+                let seg = layout.segs[k];
+                let end = i + seg.len as usize;
+                let top = ui.cursor().top() + skipped_h;
+                let off_screen = k + 1 < layout.segs.len() && !focus_hit.is_some_and(|f| (i..end).contains(&f));
+                if let Some(h) = seg.height(turn_w).filter(|h| off_screen && (top > turn_clip.bottom() || top + h < turn_clip.top())) {
+                    // O que o desenho do turno deixaria para os seguintes (o dia sai de `last_at`
+                    // quando o próximo turno desenhado abrir).
+                    if seg.from_user {
+                        if seg.user_at > 0 {
+                            last_at = Some(seg.user_at);
+                            day_stale = true;
+                        }
+                        turn_user = Some(i);
+                        work_start = None;
+                        reply = None;
+                    }
+                    if want_user_rects && let Some(r) = seg.user {
+                        user_rects.push(r.translate(Vec2::new(turn_left, top)));
+                    }
+                    skipped_h += h;
+                    i = end;
+                    continue;
+                }
+                if skipped_h > 0.0 {
+                    ui.allocate_exact_size(Vec2::new(turn_w, (skipped_h - turn_gap).max(0.0)), Sense::hover());
+                    skipped_h = 0.0;
+                }
+                if std::mem::take(&mut day_stale) {
+                    last_day = last_at.map(|at| store::local_day(at, offset));
+                }
+                open_seg = Some((k, ui.cursor().top()));
+            }
             if !drew_new && new_from.is_some_and(|f| starts_new(&msgs, i, f)) {
                 drew_new = true;
                 ui.add_space(6.0);
@@ -4994,7 +6382,7 @@ impl App {
             match &msgs[i] {
                 Msg::User { text, at_ms, model } => {
                     // Cada turno novo ganha mais respiro: separa da resposta (e do status) anterior.
-                    ui.add_space(if i == 0 { 6.0 } else if compact { 16.0 } else { 26.0 });
+                    ui.add_space(if i == 0 { 6.0 } else { den.turn_gap });
                     // Turno de outro dia: o dia no meio da conversa ("Ontem", "12 de nov.").
                     if *at_ms > 0 {
                         let day = store::local_day(*at_ms, offset);
@@ -5023,14 +6411,42 @@ impl App {
                     turn_user = Some(i);
                     work_start = None;
                     reply = None;
+                    let avail_w = ui.available_width();
+                    let live = running && !msgs[i + 1..].iter().any(|m| matches!(m, Msg::User { .. }));
+                    let long_id = Id::unique(("msg-longa", sid, i));
+                    let open_long = ui.data(|d| d.get_temp::<bool>(long_id)).unwrap_or(false) || focus_hit == Some(i);
+                    let ulen = text.len();
+                    let usig = fast_msg_sig(text);
+                    let uflags = HeightEntry::flags(open_long, !model.is_empty(), compact);
+                    if !live
+                        && enter >= 1.0
+                        && !open_long
+                        && !(focus_hit == Some(i) && scroll_hit)
+                        && let Some(ch) = self.user_heights.get(&(sid, i)).and_then(|e| e.get(ulen, usig, uflags, avail_w))
+                        && {
+                            let top = ui.cursor().top();
+                            let clip = ui.clip_rect().expand(160.0);
+                            top > clip.bottom() || top + ch < clip.top()
+                        }
+                    {
+                        let r = ui.allocate_exact_size(Vec2::new(avail_w, ch), Sense::hover()).0;
+                        mark(ui, i, r);
+                        user_rects.push(r);
+                        if let Some((k, top)) = open_seg {
+                            layout.segs[k].user = Some(r.translate(-Vec2::new(turn_left, top)));
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    let user_y0 = ui.cursor().top();
                     let bubble = ui
                         .with_layout(Layout::right_to_left(Align::Min), |ui| {
                             ui.multiply_opacity(enter);
                             egui::Frame::new()
-                                .outer_margin(Margin { top: ((1.0 - enter) * 8.0) as i8, bottom: 0, left: 0, right: 0 })
+                                .outer_margin(Margin { top: if reduce { 0 } else { ((1.0 - enter) * 8.0) as i8 }, bottom: 0, left: 0, right: 0 })
                                 .fill(p.highlight)
                                 .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-                                .inner_margin(Margin::symmetric(16, 12))
+                                .inner_margin(Margin::symmetric(16, if compact { 9 } else { 12 }))
                                 .show(ui, |ui| {
                                     ui.set_max_width(ui.available_width() * 0.8);
                                     // A mensagem que começou o swarm: a etiqueta no lugar do comando.
@@ -5047,8 +6463,6 @@ impl App {
                                         None => text.as_str(),
                                     };
                                     // Mensagem longa: o começo e "Mostrar tudo" embaixo (abre sozinha num achado da busca).
-                                    let long_id = Id::unique(("msg-longa", sid, i));
-                                    let open_long = ui.data(|d| d.get_temp::<bool>(long_id)).unwrap_or(false) || focus_hit == Some(i);
                                     let cut = user_preview(shown);
                                     // Recolhida, o texto vai sumindo embaixo, até o "Mostrar tudo".
                                     let fades = cut.is_some() && !open_long;
@@ -5060,7 +6474,7 @@ impl App {
                                         // O balão encosta à direita, mas as linhas dele começam à esquerda.
                                         let mut job = egui::text::LayoutJob::simple(body, FontId::proportional(theme::FS_READ), p.ink, ui.available_width());
                                         for s in &mut job.sections {
-                                            s.format.line_height = Some(theme::FS_READ * 1.5);
+                                            s.format.line_height = Some(theme::FS_READ * den.line_height);
                                         }
                                         let galley = ui.painter().layout_job(job);
                                         let slot = ui.painter().add(egui::Shape::Noop);
@@ -5071,7 +6485,7 @@ impl App {
                                             ui.painter().set(slot, egui::Shape::Vec(shapes));
                                         }
                                         if fades {
-                                            let h = (theme::FS_READ * 1.5 * 1.6).min(resp.rect.height());
+                                            let h = (theme::FS_READ * den.line_height * 1.6).min(resp.rect.height());
                                             let r = egui::Rect::from_min_max(egui::pos2(resp.rect.left(), resp.rect.bottom() - h), resp.rect.right_bottom());
                                             paint_fade(ui.painter(), r, p.highlight, false);
                                         }
@@ -5095,38 +6509,40 @@ impl App {
                         .inner;
                     mark(ui, i, bubble);
                     user_rects.push(bubble);
+                    if let Some((k, top)) = open_seg {
+                        layout.segs[k].user = Some(bubble.translate(-Vec2::new(turn_left, top)));
+                    }
                     if *at_ms > 0 {
                         let when = if store::local_day(*at_ms, offset) == today { format!("Enviada às {}", store::clock(*at_ms, offset)) } else { format!("Enviada em {}, {}", store::day_label(*at_ms, now, offset), store::clock(*at_ms, offset)) };
                         ui.interact(bubble, Id::unique(("hora-msg", sid, i)), Sense::hover()).on_hover_text(when);
                     }
-                    // Ações da mensagem: aparecem embaixo do balão ao passar o mouse por ele.
+                    // Ações da mensagem: altura estável para evitar layout shift ao passar o mouse.
                     let near = ui.rect_contains_pointer(bubble.expand2(Vec2::new(0.0, 24.0)));
                     let id = Id::unique(("acoes-msg", sid, i));
                     let t = anim(ui, id, near);
-                    let row_h = if !model.is_empty() { 24.0 } else { ease_to(ui.ctx(), id.with("h"), if near { 24.0 } else { 4.0 }, theme::MOTION_FAST) };
+                    let row_h = if !model.is_empty() { 24.0 } else { 22.0 };
                     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
                     // À esquerda, abrindo a resposta que vem embaixo: quem respondeu (o modelo daquele turno).
                     if !model.is_empty() {
                         let mark = egui::Rect::from_center_size(egui::pos2(row.left() + 7.0, row.center().y), Vec2::splat(14.0));
                         paint_agent_mark(ui.painter(), mark, AgentKind::Slim, p.text3);
                         // Turno em andamento: um arco gira sobre o anel (parado com "Reduzir animações").
-                        let live = running && !msgs[i + 1..].iter().any(|m| matches!(m, Msg::User { .. }));
                         if live && !reduce {
                             let turn = (ui.input(|inp| inp.time) * LOGO_SPIN_HZ).fract() as f32;
                             paint_logo_arc(ui.painter(), mark.center(), mark.width() * 0.5, turn, p.ink);
-                            ui.ctx().request_repaint();
+                            ui.ctx().request_repaint_after(Duration::from_millis(33));
                         }
                         let max_w = (bubble.right() - row.left() - 90.0).max(60.0);
-                        let label = format!("Slim · {model}");
+                        let label = answer_label(model, &cur_model);
                         let r = paint_elided(ui.painter(), egui::pos2(row.left() + 20.0, row.center().y), &label, FontId::proportional(theme::FS_SMALL), p.text3, max_w);
                         let who = ui.interact(mark.union(r), Id::unique(("quem-respondeu", sid, i)), Sense::hover());
                         who.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Resposta do Slim com {model}")));
-                        who.on_hover_text("Modelo que respondeu a esta mensagem");
+                        who.on_hover_text(format!("Respondida com {model}"));
                     } else if *at_ms > 0 && t > 0.0 {
                         let clock = store::clock(*at_ms, offset);
                         ui.painter().text(egui::pos2(bubble.left(), row.center().y), egui::Align2::LEFT_CENTER, clock, FontId::proportional(theme::FS_CAPTION), p.text3.gamma_multiply(t));
                     }
-                    if t > 0.0 && row_h >= 18.0 {
+                    if t > 0.0 {
                         let area = egui::Rect::from_min_max(egui::pos2(row.left(), row.top()), egui::pos2(bubble.right(), row.bottom()));
                         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::right_to_left(Align::Center)));
                         bar.multiply_opacity(t);
@@ -5139,148 +6555,268 @@ impl App {
                             copied = true;
                         }
                     }
+                    if !model.is_empty() && den.after_model > 0.0 {
+                        ui.add_space(den.after_model);
+                    }
+                    if !near && t == 0.0 && !live && enter >= 1.0 {
+                        let total_h = (ui.cursor().top() - user_y0 - ui.spacing().item_spacing.y).max(0.0);
+                        HeightEntry::record(&mut self.user_heights, (sid, i), ulen, usig, uflags, avail_w, total_h);
+                    }
                     i += 1;
                 }
                 Msg::Assistant { text } => {
                     let streaming = running && i + 1 == msgs.len();
-                    // Narração no meio do turno (o agente seguiu trabalhando depois dela): um tom
-                    // abaixo, para a resposta final se destacar. Escurece suave quando vira narração.
-                    let dim = anim(ui, Id::unique(("narracao", sid, i)), is_narration(&msgs, i));
+                    let narration = is_narration(&msgs, i);
+                    // Narração no meio do turno: corpo ligeiramente menor (FS_UI) e cor suavizada
+                    // (`p.text2`) para a resposta final (`FS_READ`, `p.ink`) saltar aos olhos.
+                    let dim = anim(ui, Id::unique(("narracao", sid, i)), narration);
                     let pal = if dim > 0.0 { Palette { ink: p.ink.lerp_to_gamma(p.text2, dim), ..p } } else { p };
+                    let font_sz = if narration { theme::FS_UI } else { theme::FS_READ };
+                    let line_h = if narration { (den.line_height - 0.05).max(1.35) } else { den.line_height };
                     // Resposta chegando: as letras aparecem num ritmo constante (que acelera se o
                     // texto que chegou ficar para trás), e continuam depois do fim até alcançá-lo.
                     let id = Id::unique(("chegou", sid, i));
-                    let now_t = ui.input(|inp| inp.time);
-                    let total = text.chars().count();
-                    let mut shown_n = total;
-                    let prev = ui.data(|d| d.get_temp::<(f32, f64)>(id));
-                    if !reduce && (streaming || prev.is_some_and(|(n, _)| (n as usize) < total)) {
-                        let (n, last) = prev.unwrap_or((0.0, now_t));
-                        let next = reveal_step(n, total, (now_t - last) as f32);
-                        ui.data_mut(|d| d.insert_temp(id, (next, now_t)));
-                        shown_n = next as usize;
-                        // Só repinta enquanto há letras por mostrar: com tudo à vista, quem acorda a
-                        // tela é o texto novo chegando (e o cursor, devagar).
-                        if shown_n < total {
-                            ui.ctx().request_repaint();
+                    let prev = if reduce { None } else { ui.data(|d| d.get_temp::<(f32, f64)>(id)) };
+                    if streaming || prev.is_some() {
+                        let now_t = ui.input(|inp| inp.time);
+                        let reset_stream = self.stream_md.as_ref().is_none_or(|s| s.sid != sid || s.msg_idx != i || text.len() < s.counted_bytes);
+                        if reset_stream {
+                            self.stream_md = Some(StreamMdState {
+                                sid,
+                                msg_idx: i,
+                                counted_bytes: 0,
+                                counted_chars: 0,
+                                stable_bytes: 0,
+                                stable_blocks: Vec::new(),
+                                last_shown_chars: 0,
+                                last_shown_bytes: 0,
+                            });
                         }
-                    }
-                    let revealing = shown_n < total;
-                    if streaming || revealing {
-                        let since = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id.with("desde"), || now_t));
-                        let t = if reduce { 1.0 } else { anim_progress(ui.ctx(), since, PAGE_ANIM_S) };
-                        // Cursor parado enquanto o texto corre; com o agente quieto, pisca devagar.
-                        let grew = id.with("cresceu");
-                        let (len, at) = ui.data(|d| d.get_temp::<(usize, f64)>(grew)).unwrap_or((0, now_t));
-                        if len != total {
-                            ui.data_mut(|d| d.insert_temp(grew, (total, now_t)));
+                        let state = self.stream_md.as_mut().expect("stream_md inicializado");
+                        if state.counted_bytes < text.len() && text.is_char_boundary(state.counted_bytes) {
+                            state.counted_chars += text[state.counted_bytes..].chars().count();
+                            state.counted_bytes = text.len();
+                        } else if state.counted_bytes != text.len() {
+                            state.counted_chars = text.chars().count();
+                            state.counted_bytes = text.len();
                         }
-                        let flowing = revealing || len != total || now_t - at < CARET_HOLD_S;
-                        let on = reduce || flowing || ((now_t - at) * CARET_BLINK_HZ).fract() < 0.6;
-                        let body = trim_partial_fence(text.char_indices().nth(shown_n).map_or(text.as_str(), |(b, _)| &text[..b]));
-                        let caret = if !streaming { "" } else if on { CARET } else { CARET_OFF };
-                        let shown = format!("{body}{caret}");
-                        ui.scope(|ui| {
-                            ui.multiply_opacity(t);
-                            markdown_lite_cached(ui, &shown, &pal, &mut self.md_cache);
-                        });
-                        if !reduce {
-                            // Parado: o cursor troca a cada piscada. Correndo: acorda quando a pausa
-                            // do cursor aceso acaba.
-                            let wait = if flowing { CARET_HOLD_S } else { 0.09 };
-                            ui.ctx().request_repaint_after(Duration::from_secs_f64(wait));
+                        let total = state.counted_chars;
+                        let mut shown_n = total;
+                        if !reduce && (streaming || prev.is_some_and(|(n, _)| (n as usize) < total)) {
+                            let next = match prev {
+                                Some((n, last)) => reveal_step(n, total, (now_t - last) as f32),
+                                None => initial_reveal_step(total),
+                            };
+                            ui.data_mut(|d| d.insert_temp(id, (next, now_t)));
+                            shown_n = next as usize;
+                            // Só repinta enquanto há letras por mostrar: com tudo à vista, quem acorda a
+                            // tela é o texto novo chegando (e o cursor, devagar).
+                            if shown_n < total {
+                                ui.ctx().request_repaint();
+                            }
                         }
-                    } else {
-                        // Resposta longa (a final do turno): os títulos dela num índice no alto e
-                        // "Recolher", que deixa só o começo.
-                        // Só as grandes passam pela conta (o texto curto nunca chega a 24 blocos).
-                        let parsed = (text.len() > 1200 && !is_narration(&msgs, i)).then(|| md_blocks_cached(&mut self.md_cache, text));
-                        let blocks: &[MdBlock] = parsed.as_deref().unwrap_or(&[]);
-                        let long = parsed.is_some() && long_reply(text, blocks);
-                        let fold_id = Id::unique(("resposta-recolhida", sid, i));
-                        let tops_id = Id::unique(("titulos-da-resposta", sid, i));
-                        let folded = long && focus_hit != Some(i) && ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false);
-                        let mut jump: Option<usize> = None;
-                        if long {
-                            let heads: Vec<&str> = blocks.iter().filter_map(|b| if let MdBlock::Heading(h) = b { Some(h.as_str()) } else { None }).collect();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
-                                if heads.len() >= 3 && !folded {
-                                    ui.label(RichText::new("Nesta resposta").size(theme::FS_SMALL).color(p.text3));
-                                    for (k, h) in heads.iter().enumerate() {
-                                        if text_link(ui, &elide_chars(h, 40), theme::FS_SMALL, &p).on_hover_text("Ir para esta parte").clicked() {
-                                            jump = Some(k);
-                                        }
+                        let revealing = !reduce && shown_n < total;
+                        if streaming || revealing {
+                            let since = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id.with("desde"), || now_t));
+                            let t = if reduce { 1.0 } else { anim_progress(ui.ctx(), since, PAGE_ANIM_S) };
+                            // Cursor parado enquanto o texto corre; com o agente quieto, respira suave em alpha.
+                            let grew = id.with("cresceu");
+                            let (len, at) = ui.data(|d| d.get_temp::<(usize, f64)>(grew)).unwrap_or((0, now_t));
+                            if len != total {
+                                ui.data_mut(|d| d.insert_temp(grew, (total, now_t)));
+                            }
+                            let flowing = revealing || len != total || now_t - at < CARET_HOLD_S;
+                            let caret_alpha = if reduce {
+                                0.75
+                            } else if flowing {
+                                0.90
+                            } else {
+                                let phase = ((now_t - at) * CARET_BLINK_HZ * std::f64::consts::TAU).cos() as f32;
+                                0.30 + 0.60 * (0.5 + 0.5 * phase)
+                            };
+                            let shown_bytes = if shown_n >= total {
+                                text.len()
+                            } else if shown_n >= state.last_shown_chars && state.last_shown_bytes <= text.len() && text.is_char_boundary(state.last_shown_bytes) {
+                                let extra = shown_n - state.last_shown_chars;
+                                let b = text[state.last_shown_bytes..].char_indices().nth(extra).map_or(text.len(), |(o, _)| state.last_shown_bytes + o);
+                                state.last_shown_chars = shown_n;
+                                state.last_shown_bytes = b;
+                                b
+                            } else {
+                                let b = text.char_indices().nth(shown_n).map_or(text.len(), |(o, _)| o);
+                                state.last_shown_chars = shown_n;
+                                state.last_shown_bytes = b;
+                                b
+                            };
+                            let body = trim_partial_fence(&text[..shown_bytes]);
+                            let split = find_stable_md_split(body);
+                            if split < state.stable_bytes || !body.is_char_boundary(state.stable_bytes) {
+                                state.stable_bytes = 0;
+                                state.stable_blocks.clear();
+                            }
+                            if split > state.stable_bytes {
+                                state.stable_blocks.extend(md_blocks(&body[state.stable_bytes..split]));
+                                state.stable_bytes = split;
+                            }
+                            let tail = &body[state.stable_bytes..];
+                            let tail_blocks = md_blocks(tail);
+                            let post_tool_phase = live_post_assistant_phase(self.activity.get(&sid));
+                            let caret_ok = streaming && post_tool_phase.is_none() && !matches!(tail_blocks.last(), Some(MdBlock::Table { .. } | MdBlock::Rule | MdBlock::Code { .. }));
+                            if caret_ok {
+                                ui.data_mut(|d| d.insert_temp::<Option<egui::Rect>>(caret_sink_id(), None));
+                            }
+                            let fallback_pos = ui.cursor().min;
+                            ui.scope(|ui| {
+                                ui.multiply_opacity(t);
+                                if !state.stable_blocks.is_empty() {
+                                    markdown_lite_blocks_styled(ui, &state.stable_blocks, &pal, 0, tail_blocks.first(), font_sz, line_h);
+                                }
+                                if !tail_blocks.is_empty() {
+                                    markdown_lite_blocks_styled(ui, &tail_blocks, &pal, state.stable_blocks.len(), None, font_sz, line_h);
+                                }
+                            });
+                            if caret_ok {
+                                let caret_pos = ui.data_mut(|d| d.remove_temp::<Option<egui::Rect>>(caret_sink_id())).flatten();
+                                let caret_h = font_sz * 1.05;
+                                let caret_rect = match caret_pos {
+                                    Some(r) => {
+                                        let cy = r.center().y;
+                                        egui::Rect::from_min_size(egui::pos2(r.right() + 2.0, cy - caret_h / 2.0), Vec2::new(2.0, caret_h))
                                     }
-                                }
-                                let label = if folded { "Mostrar a resposta inteira" } else { "Recolher" };
-                                if text_link(ui, label, theme::FS_SMALL, &p).clicked() {
-                                    ui.data_mut(|d| d.insert_temp(fold_id, !folded));
-                                }
-                            });
-                            ui.add_space(2.0);
-                        }
-                        let md_top = ui.cursor().top();
-                        if let Some(k) = jump
-                            && let Some(off) = ui.data(|d| d.get_temp::<Vec<f32>>(tops_id)).and_then(|v| v.get(k).copied())
-                        {
-                            let at = egui::Rect::from_min_size(egui::pos2(ui.cursor().left(), md_top + off), Vec2::new(1.0, 28.0));
-                            ui.scroll_to_rect(at.expand(8.0), Some(Align::TOP));
-                        }
-                        if folded {
-                            let cut = fold_cut(blocks);
-                            let r = ui.scope(|ui| markdown_lite_blocks(ui, &blocks[..cut], &pal)).response.rect;
-                            ui.horizontal(|ui| {
-                                if text_link(ui, &format!("Mostrar o resto ({})", plural(blocks.len() - cut, "bloco", "blocos")), theme::FS_SMALL, &p).clicked() {
-                                    ui.data_mut(|d| d.insert_temp(fold_id, false));
-                                }
-                            });
-                            mark(ui, i, r);
-                            reply = Some((i, r));
+                                    None => egui::Rect::from_min_size(egui::pos2(fallback_pos.x, fallback_pos.y + 2.0), Vec2::new(2.0, caret_h)),
+                                };
+                                ui.painter().rect_filled(caret_rect, CornerRadius::same(1), pal.ink.gamma_multiply(caret_alpha * t));
+                            }
+                            if !reduce {
+                                // Parado: respiração suave a 30 Hz. Correndo: acorda quando a pausa do cursor aceso acaba.
+                                let wait = if flowing { CARET_HOLD_S } else { 0.033 };
+                                ui.ctx().request_repaint_after(Duration::from_secs_f64(wait));
+                            }
                             ui.add_space(4.0);
                             i += 1;
                             continue;
                         }
-                        if long {
-                            ui.data_mut(|d| d.insert_temp(heading_sink_id(), Vec::<f32>::new()));
+                        if prev.is_some() {
+                            ui.data_mut(|d| d.remove::<(f32, f64)>(id));
                         }
-                        let avail_w = ui.available_width();
-                        let len = text.len();
-                        let sig = text_sig(text);
-                        let r = if let Some(&(clen, csig, cw, ch)) = self.msg_heights.get(&(sid, i))
-                            && clen == len
-                            && csig == sig
-                            && (cw - avail_w).abs() < 1.0
-                            && !(focus_hit == Some(i) && scroll_hit)
-                            && {
-                                let top = ui.cursor().top();
-                                let clip = ui.clip_rect().expand(160.0);
-                                top > clip.bottom() || top + ch < clip.top()
-                            }
-                        {
-                            ui.allocate_exact_size(Vec2::new(avail_w, ch), Sense::hover()).0
-                        } else {
-                            let rect = ui.scope(|ui| markdown_lite_cached(ui, text, &pal, &mut self.md_cache)).response.rect;
-                            if self.msg_heights.len() >= 2000 {
-                                self.msg_heights.clear();
-                            }
-                            self.msg_heights.insert((sid, i), (len, sig, avail_w, rect.height()));
-                            rect
-                        };
-                        // Onde ficou cada título (para o índice), relativo ao começo da resposta.
-                        if long && let Some(tops) = ui.data_mut(|d| d.remove_temp::<Vec<f32>>(heading_sink_id())) && !tops.is_empty() {
-                            let offs: Vec<f32> = tops.iter().map(|t| t - md_top).collect();
-                            ui.data_mut(|d| d.insert_temp(tops_id, offs));
-                        }
-                        mark(ui, i, r);
-                        reply = Some((i, r));
                     }
-                    // Até o que vem embaixo (outro bloco de passos, a linha do fim): 10 px com os 6
-                    // entre itens; o bloco fica a 2 px do texto que ele abre.
-                    ui.add_space(4.0);
+                    if self.stream_md.as_ref().is_some_and(|s| s.sid == sid && s.msg_idx == i) {
+                        self.stream_md = None;
+                    }
+                    // Resposta longa (a final do turno): culling de viewport ANTES de analisar o Markdown.
+                    let avail_w = ui.available_width();
+                    let len = text.len();
+                    let sig = fast_msg_sig(text);
+                    let fold_id = Id::unique(("resposta-recolhida", sid, i));
+                    let tops_id = Id::unique(("titulos-da-resposta", sid, i));
+                    let folded_pref = focus_hit != Some(i) && ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false);
+                    let mflags = HeightEntry::flags(folded_pref, compact, narration);
+                    let r = if let Some(ch) = self.msg_heights.get(&(sid, i)).and_then(|e| e.get(len, sig, mflags, avail_w))
+                        && !(focus_hit == Some(i) && scroll_hit)
+                        && {
+                            let top = ui.cursor().top();
+                            let clip = ui.clip_rect().expand(160.0);
+                            top > clip.bottom() || top + ch < clip.top()
+                        }
+                    {
+                        ui.allocate_exact_size(Vec2::new(avail_w, ch), Sense::hover()).0
+                    } else {
+                        let scope_r = ui.scope(|ui| {
+                            // Só as grandes passam pela conta (o texto curto nunca chega a 24 blocos).
+                            let parsed = (len > 1200 && !narration).then(|| md_blocks_cached(&mut self.md_cache, text));
+                            let blocks: &[MdBlock] = parsed.as_deref().unwrap_or(&[]);
+                            let long = parsed.is_some() && long_reply(text, blocks);
+                            let folded = long && folded_pref;
+                            let mut jump: Option<usize> = None;
+                            if long {
+                                let heads: Vec<&str> = blocks.iter().filter_map(|b| if let MdBlock::Heading(h) = b { Some(h.as_str()) } else { None }).collect();
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
+                                    if heads.len() >= 3 && !folded {
+                                        ui.label(RichText::new("Nesta resposta").size(theme::FS_SMALL).color(p.text3));
+                                        for (k, h) in heads.iter().enumerate() {
+                                            if text_link(ui, &elide_chars(h, 40), theme::FS_SMALL, &p).on_hover_text("Ir para esta parte").clicked() {
+                                                jump = Some(k);
+                                            }
+                                        }
+                                    }
+                                    let label = if folded { "Mostrar a resposta inteira" } else { "Recolher" };
+                                    if text_link(ui, label, theme::FS_SMALL, &p).clicked() {
+                                        ui.data_mut(|d| d.insert_temp(fold_id, !folded));
+                                    }
+                                });
+                                ui.add_space(2.0);
+                            }
+                            let md_top = ui.cursor().top();
+                            if let Some(k) = jump
+                                && let Some(off) = ui.data(|d| d.get_temp::<Vec<f32>>(tops_id)).and_then(|v| v.get(k).copied())
+                            {
+                                let at = egui::Rect::from_min_size(egui::pos2(ui.cursor().left(), md_top + off), Vec2::new(1.0, 28.0));
+                                ui.scroll_to_rect(at.expand(8.0), Some(Align::TOP));
+                            }
+                            if folded {
+                                let cut = fold_cut(blocks);
+                                markdown_lite_blocks_styled(ui, &blocks[..cut], &pal, 0, None, font_sz, line_h);
+                                ui.horizontal(|ui| {
+                                    if text_link(ui, &format!("Mostrar o resto ({})", plural(blocks.len() - cut, "bloco", "blocos")), theme::FS_SMALL, &p).clicked() {
+                                        ui.data_mut(|d| d.insert_temp(fold_id, false));
+                                    }
+                                });
+                            } else {
+                                if long {
+                                    ui.data_mut(|d| d.insert_temp(heading_sink_id(), Vec::<f32>::new()));
+                                }
+                                if let Some(blocks) = &parsed {
+                                    markdown_lite_blocks_styled(ui, blocks, &pal, 0, None, font_sz, line_h);
+                                } else {
+                                    markdown_lite_cached_styled(ui, text, &pal, &mut self.md_cache, font_sz, line_h);
+                                }
+                                // Onde ficou cada título (para o índice), relativo ao começo da resposta.
+                                if long && let Some(tops) = ui.data_mut(|d| d.remove_temp::<Vec<f32>>(heading_sink_id())) && !tops.is_empty() {
+                                    let offs: Vec<f32> = tops.iter().map(|t| t - md_top).collect();
+                                    ui.data_mut(|d| d.insert_temp(tops_id, offs));
+                                }
+                            }
+                        }).response.rect;
+                        HeightEntry::record(&mut self.msg_heights, (sid, i), len, sig, mflags, avail_w, scope_r.height());
+                        scope_r
+                    };
+                    mark(ui, i, r);
+                    reply = Some((i, r));
+                    // Narração aproxima-se do bloco de passos que introduz; resposta final ganha respiro antes do cartão de mudanças.
+                    let next_is_status = matches!(msgs.get(i + 1), Some(Msg::Status { is_error: false, .. }));
+                    ui.add_space(if narration { den.after_narration } else if next_is_status { (den.before_changes - den.item_spacing_y).max(2.0) } else { 4.0 });
                     i += 1;
                 }
                 Msg::Status { text, is_error, at_ms } => {
+                    // Divisor discreto de mudança de modo quando a pessoa optou por continuar na mesma conversa.
+                    if !*is_error && let Some(mode_name) = mode_switch_label(text) {
+                        ui.add_space(6.0);
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
+                        let caption = format!("Alternou para {mode_name}");
+                        let font = FontId::proportional(theme::FS_CAPTION);
+                        let g = ui.painter().layout_no_wrap(caption, font, Color32::PLACEHOLDER);
+                        let is_code = mode_name == "Code Mode";
+                        let pill_w = g.size().x + if is_code { 16.0 } else { 0.0 };
+                        let mid = r.center();
+                        let left_end = (mid.x - pill_w / 2.0 - 10.0).max(r.left());
+                        let right_start = (mid.x + pill_w / 2.0 + 10.0).min(r.right());
+                        if left_end > r.left() + 8.0 {
+                            ui.painter().hline(r.left()..=left_end, mid.y, Stroke::new(1.0, p.border));
+                        }
+                        if right_start < r.right() - 8.0 {
+                            ui.painter().hline(right_start..=r.right(), mid.y, Stroke::new(1.0, p.border));
+                        }
+                        let mut tx = mid.x - pill_w / 2.0;
+                        if is_code {
+                            paint_icon(ui.painter(), egui::pos2(tx + 6.0, mid.y), "code", 11.0, p.text3);
+                            tx += 16.0;
+                        }
+                        ui.painter().galley(egui::pos2(tx, mid.y - g.size().y / 2.0), g, p.text3);
+                        ui.add_space(4.0);
+                        i += 1;
+                        continue;
+                    }
                     // O que foi junto com a mensagem: etiquetas, uma por arquivo ou comando.
                     if !*is_error && let Some(items) = attachment_items(text) {
                         ui.horizontal_wrapped(|ui| {
@@ -5298,9 +6834,28 @@ impl App {
                     if !*is_error && let Some(job) = job_notice(text) {
                         let target = format!("{} · {}", job.id, job.outcome);
                         let took = job.secs.map(fmt_secs).unwrap_or_default();
-                        // Recuado como os passos de um bloco (que ficam 8 px para dentro): o ícone cai na mesma coluna.
-                        let step = StepRow { glyph: ">_", verb: "Segundo plano", target: &target, prose: false, error: job.failed, running: false, took: &took, stats: None, enter: 1.0, flash: 0.0, indent: 8.0, note: None, share: 0.0, slow: false };
-                        if tool_row(ui, &p, step).on_hover_text("Comando que o agente deixou em segundo plano. Clique para ver a saída.").clicked() {
+                        // Recuado como os passos de um bloco (12 px para dentro): o ícone cai na mesma coluna.
+                        let step = StepRow {
+                            glyph: ">_",
+                            verb: "Segundo plano",
+                            target: &target,
+                            prose: false,
+                            error: job.failed,
+                            recovered: false,
+                            running: false,
+                            took: &took,
+                            stats: None,
+                            enter: 1.0,
+                            flash: 0.0,
+                            indent: 12.0,
+                            note: None,
+                            share: 0.0,
+                            slow: false,
+                            row_h: den.tool_row_h,
+                            chevron: None,
+                            open_file: None,
+                        };
+                        if tool_row(ui, &p, step).resp.on_hover_text("Comando que o agente deixou em segundo plano. Clique para ver a saída.").clicked() {
                             job_out = Some(job.id.to_string());
                         }
                         ui.add_space(4.0);
@@ -5387,23 +6942,24 @@ impl App {
                                     (n, Some(a)) => Some(format!("{}× · {a}", n + 1)),
                                     (n, None) => Some(format!("{}×", n + 1)),
                                 };
-                                notice_card(ui, &p, |ui| {
+                                notice_card_tinted(ui, &p, Some(p.danger), |ui| {
                                     notice_head(ui, &p, "alert", p.danger, &title, right.as_deref());
                                     notice_body(ui, |ui| {
                                         if !detail.is_empty() {
-                                            notice_detail(ui, &p, &detail);
+                                            notice_error_detail(ui, &p, Id::unique(("erro-detalhe", sid, i)), &detail);
                                         }
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
-                                            // A saída que cada tipo de erro pede, antes de tentar de novo. A
-                                            // primeira ação do cartão é a principal (fundo cheio); as outras, contorno.
+                                            // A saída que cada tipo de erro pede, antes de tentar de novo.
+                                            // `Kind::Soft` evita clarão branco no escuro mantendo destaque claro no claro.
                                             let own_action = matches!(kind, ErrorKind::Login) || (matches!(kind, ErrorKind::Context) && can_retry);
+                                            let soft_icon = if p.dark { p.ink } else { p.page };
                                             match kind {
-                                                ErrorKind::Login if Btn::new("Conectar provedor", Kind::Primary).small().icon("plug", p.page).show(ui, &p).on_hover_text("Abre Configurações → Provedores").clicked() => {
+                                                ErrorKind::Login if Btn::new("Conectar provedor", Kind::Soft).small().icon("plug", soft_icon).show(ui, &p).on_hover_text("Abre Configurações → Provedores").clicked() => {
                                                     open_providers = true;
                                                 }
-                                                ErrorKind::Context if can_retry && Btn::new("Resumir a conversa", Kind::Primary).small().show(ui, &p).on_hover_text("Roda /compact: resume o histórico para caber na janela do modelo").clicked() => {
+                                                ErrorKind::Context if can_retry && Btn::new("Resumir a conversa", Kind::Soft).small().show(ui, &p).on_hover_text("Roda /compact: resume o histórico para caber na janela do modelo").clicked() => {
                                                     retry = Some(COMPACT_COMMAND.to_string());
                                                 }
                                                 _ => {}
@@ -5419,7 +6975,7 @@ impl App {
                                                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                                                 }
                                                 // Esperando o tempo do limite, o principal fica desligado (fundo neutro): o ícone acompanha o texto apagado.
-                                                let (kind_btn, icon_c) = if own_action { (Kind::Secondary, p.text2) } else if wait > 0 { (Kind::Primary, p.text3) } else { (Kind::Primary, p.page) };
+                                                let (kind_btn, icon_c) = if own_action { (Kind::Secondary, p.text2) } else if wait > 0 { (Kind::Soft, p.text3) } else { (Kind::Soft, soft_icon) };
                                                 let btn = Btn::new(&label, kind_btn).small().icon("↻", icon_c).enabled(wait == 0);
                                                 if btn.show(ui, &p).on_hover_text("Manda a mesma mensagem outra vez").clicked()
                                                     && let Some(u) = turn_user
@@ -5498,7 +7054,7 @@ impl App {
                             }
                         }
                     }
-                    ui.add_space(if *is_error || in_card { if compact { 8.0 } else { 12.0 } } else { 4.0 });
+                    ui.add_space(if *is_error || in_card { den.after_card } else { den.after_status });
                     i += 1 + reps;
                 }
                 Msg::Tool { .. } | Msg::Thinking { .. } => {
@@ -5508,18 +7064,31 @@ impl App {
                         i += 1;
                     }
                     let active = running && i == msgs.len();
+                    let turn_recovered = msgs[i..]
+                        .iter()
+                        .take_while(|m| !matches!(m, Msg::User { .. }))
+                        .any(|m| matches!(m, Msg::Assistant { .. } | Msg::Status { is_error: false, .. }));
                     work_start = Some(start);
-                    self.work_group(ui, sid, start, &msgs[start..i], active, now, None);
+                    self.work_group(ui, sid, start, &msgs[start..i], active, turn_recovered, plan_visible, den, now, None);
                 }
             }
         }
-        // Sem passos ainda: o mesmo bloco "Trabalhando", já aberto, em vez de um "Pensando…" solto.
-        if running && !matches!(msgs.last(), Some(Msg::Tool { .. } | Msg::Thinking { .. } | Msg::Assistant { .. })) {
-            let since = turn_user.and_then(|u| match &msgs[u] {
-                Msg::User { at_ms, .. } if *at_ms > 0 => Some(*at_ms),
-                _ => None,
-            });
-            self.work_group(ui, sid, msgs.len(), &[], true, now, since);
+        // Sem passos ainda — ou logo após uma narração do agente quando o provedor já entrou em
+        // preparação de ferramenta / escrita de arquivo / raciocínio: mostra o bloco vivo em vez de
+        // parecer que o agente parou.
+        let post_assistant_phase = running
+            && matches!(msgs.last(), Some(Msg::Assistant { .. }))
+            && live_post_assistant_phase(self.activity.get(&sid)).is_some();
+        if (running && !matches!(msgs.last(), Some(Msg::Tool { .. } | Msg::Thinking { .. } | Msg::Assistant { .. }))) || post_assistant_phase {
+            let since = if post_assistant_phase {
+                None
+            } else {
+                turn_user.and_then(|u| match &msgs[u] {
+                    Msg::User { at_ms, .. } if *at_ms > 0 => Some(*at_ms),
+                    _ => None,
+                })
+            };
+            self.work_group(ui, sid, msgs.len(), &[], true, false, plan_visible, den, now, since);
         }
         // ⌥↑ / ⌥↓: o pedido anterior ou o próximo, a partir do alto da tela. Com o campo de mensagem
         // em foco, só se ele estiver vazio (lá o ⌥↑ anda pelo texto).
@@ -5539,8 +7108,14 @@ impl App {
             }
         }
         ui.spacing_mut().item_spacing = spacing_before;
-        if let Some(s) = self.store.session_mut(sid) {
-            s.messages = msgs;
+        if self.turn_layout.len() >= TURN_LAYOUTS_MAX {
+            self.turn_layout.clear();
+        }
+        self.turn_layout.insert(sid, layout);
+        // Daqui em diante a sessão pode ser alterada (reenviar, abrir outra): solta a leitura.
+        drop(sess);
+        if let Some(target_sid) = jump_to_session {
+            self.select_session(target_sid);
         }
         if copied {
             self.toast_with("Mensagem copiada.", ToastIcon::Ok, None);
@@ -5554,6 +7129,7 @@ impl App {
             let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
             state.toggle(ui);
             state.store(ui.ctx());
+            self.user_toggled_work.insert((sid, start));
         }
         if let Some(text) = retry {
             self.send(sid, text);
@@ -5619,7 +7195,7 @@ impl App {
 
     /// Põe o comando no campo do terminal do painel do projeto, com o foco nele: a pessoa confere
     /// e roda com Enter (nada roda sozinho).
-    fn take_to_terminal(&mut self, ctx: &egui::Context, cmd: String) {
+    fn take_to_terminal(&mut self, _ctx: &egui::Context, cmd: String) {
         let Some(pid) = self.selected_project_id() else { return };
         if self.ws.project != Some(pid) {
             self.ws = WsState { project: Some(pid), ..Default::default() };
@@ -5628,19 +7204,33 @@ impl App {
         self.swarm_ui.open = false;
         self.ws.tab = Some(WsTab::Terminal);
         self.ws.focus_term = true;
-        self.ws.term_hist = None;
-        let id = Id::unique("term-input");
-        let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(cmd.chars().count()))));
-        st.store(ctx, id);
-        self.ws.term_input = cmd;
-        ctx.memory_mut(|m| m.request_focus(id));
+        if let Some(session) = self.terminals.get_mut(&pid) {
+            session.queue_text(cmd);
+        } else if let Some(proj) = self.store.project(pid).cloned()
+            && let Ok(mut session) = crate::terminal::TerminalSession::spawn(&proj.path, 24, 80)
+        {
+            session.queue_text(cmd);
+            self.terminals.insert(pid, session);
+            self.term_errors.remove(&pid);
+        }
         self.mark_dirty();
     }
 
     /// Bloco de passos do agente. `since` marca o começo quando ainda não há passo (o envio da mensagem).
     #[allow(clippy::too_many_arguments)]
-    fn work_group(&mut self, ui: &mut Ui, sid: u64, start: usize, steps: &[Msg], active: bool, now: u64, since: Option<u64>) {
+    fn work_group(
+        &mut self,
+        ui: &mut Ui,
+        sid: u64,
+        start: usize,
+        steps: &[Msg],
+        active: bool,
+        turn_recovered: bool,
+        plan_visible: bool,
+        den: theme::ChatDensity,
+        now: u64,
+        since: Option<u64>,
+    ) {
         let p = self.palette;
         let first = steps
             .iter()
@@ -5664,80 +7254,98 @@ impl App {
             _ => None,
         };
         let n = steps.iter().filter(|m| matches!(m, Msg::Tool { .. })).count();
-        let failed = steps.iter().filter(|m| matches!(m, Msg::Tool { is_error: true, .. })).count();
+        let mut unrecovered_failed = 0usize;
+        let mut recovered_failed = 0usize;
+        for (k, m) in steps.iter().enumerate() {
+            if matches!(m, Msg::Tool { is_error: true, .. }) {
+                if step_is_recovered(steps, k, turn_recovered) {
+                    recovered_failed += 1;
+                } else {
+                    unrecovered_failed += 1;
+                }
+            }
+        }
         let reduce = self.store.settings.reduce_motion;
         let waiting_on = if active && steps.is_empty() { self.turn_model(sid) } else { String::new() };
         let mut copied = false;
         let mut open_diff: Option<String> = None;
         let id = ui.make_persistent_id(("work", sid, start));
         let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, active);
-        // Aberto sozinho enquanto trabalha; quando o agente segue adiante (a resposta começa a
-        // chegar, ou ele termina), o bloco que abriu sozinho recolhe com a mesma animação.
+        // Aberto sozinho enquanto trabalha; quando o agente termina, recolhe sozinho — a menos que
+        // a pessoa já tenha clicado manualmente neste bloco.
         let key = (sid, start);
         if active {
-            if self.auto_open.insert(key) && !state.is_open() {
+            if self.auto_open.insert(key) && !self.user_toggled_work.contains(&key) && !state.is_open() {
                 state.set_open(true);
             }
-        } else if self.auto_open.contains(&key) && self.auto_closed.insert(key) {
+        } else if self.auto_open.contains(&key) && !self.user_toggled_work.contains(&key) && self.auto_closed.insert(key) {
             state.set_open(false);
         }
-        // O tempo e a contagem do turno ficam só aqui (a linha "Concluído" não repete).
-        // Sem passo para dizer (ou com o bloco aberto), vale o que o Slim informa agora
-        // ("conectando ao provedor"), que passa e não fica na conversa.
-        let doing = if active {
-            let step = if state.is_open() { None } else { activity_label(steps) };
-            step.or_else(|| self.activity.get(&sid).cloned()).map(|a| lower_first(&a))
+        // Quando aberto, o shimmer logo embaixo já mostra a fase atual — evita repetir o texto no cabeçalho.
+        let doing = if active && !state.is_open() {
+            activity_label(steps)
+                .or_else(|| self.activity.get(&sid).map(|a| friendly_live_activity(a)))
+                .map(|a| lower_first(&a))
         } else {
             None
         };
         let title = work_title(active, secs, n, doing.as_deref());
         // Fechado e pronto: os tipos de passo e o arquivo mais mexido, sem precisar abrir.
         let summary = if active || n == 0 { None } else { Some(self.work_summary(sid, start, steps)) };
+        let open_f = state.openness(ui.ctx());
+        let shut = 1.0 - open_f;
         let header = ui.horizontal(|ui| {
             let font = FontId::proportional(theme::FS_UI);
             let small = FontId::proportional(theme::FS_SMALL);
             let text_w = if active { tabular_width(ui.painter(), &title, &font) } else { ui.painter().layout_no_wrap(title.clone(), font.clone(), Color32::PLACEHOLDER).size().x };
-            // Passo que falhou: o título segue neutro e só o aviso no fim fica vermelho (falhar um
-            // grep ou um teste é comum e não faz o bloco todo virar erro).
-            let fail_g = (failed > 0).then(|| ui.painter().layout_no_wrap(format!(" · {}", plural(failed, "falhou", "falharam")), font.clone(), p.danger));
+            // Falha não recuperada fica vermelha; falha recuperada no mesmo turno fica neutra/discreta.
+            let (fail_g, fail_color) = if unrecovered_failed > 0 {
+                (Some(ui.painter().layout_no_wrap(format!(" · {}", plural(unrecovered_failed, "falhou", "falharam")), font.clone(), p.danger)), p.danger)
+            } else if recovered_failed > 0 {
+                (Some(ui.painter().layout_no_wrap(format!(" · {}", plural(recovered_failed, "falha recuperada", "falhas recuperadas")), font.clone(), p.text3)), p.text3)
+            } else {
+                (None, p.text3)
+            };
             let fail_w = fail_g.as_ref().map_or(0.0, |g| g.size().x);
             let file_g = summary.as_ref().and_then(|(_, f)| f.as_ref()).map(|f| ui.painter().layout_no_wrap(elide_middle(f, 32), small.clone(), Color32::PLACEHOLDER));
             let extra = summary.as_ref().map_or(0.0, |(g, _)| 8.0 + g.len() as f32 * SUMMARY_ICON_STEP + file_g.as_ref().map_or(0.0, |g| g.size().x + 4.0));
-            let (r, resp) = ui.allocate_exact_size(Vec2::new((text_w + fail_w + 36.0 + extra).min(ui.available_width()), 22.0), Sense::click());
-            let said = if failed > 0 { format!("{title}, {}", plural(failed, "passo falhou", "passos falharam")) } else { title.clone() };
+            // Quando aberto, o resumo recolhe junto com `shut`: sem cauda fantasma na pílula de hover.
+            let shown_extra = extra * shut;
+            let (r, resp) = ui.allocate_exact_size(Vec2::new((text_w + fail_w + 28.0 + shown_extra).min(ui.available_width()), 22.0), Sense::click());
+            let said = if unrecovered_failed > 0 {
+                format!("{title}, {}", plural(unrecovered_failed, "passo falhou", "passos falharam"))
+            } else if recovered_failed > 0 {
+                format!("{title}, {}", plural(recovered_failed, "falha recuperada", "falhas recuperadas"))
+            } else {
+                title.clone()
+            };
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, state.is_open(), &said));
             let h = anim(ui, resp.id.with("hover"), resp.hovered());
-            // Trabalhando: um fundo leve marca o bloco vivo; some quando o agente termina.
             let live = anim(ui, resp.id.with("vivo"), active);
             let fill = p.hover.gamma_multiply((0.7 * live).max(h));
             if fill.a() > 0 {
                 ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), fill);
             }
-            // A seta gira junto com o bloco que abre/fecha.
-            paint_chevron(ui.painter(), r.left_center() + Vec2::new(10.0, 0.0), state.openness(ui.ctx()), p.text3.lerp_to_gamma(p.ink, h));
+            // Seta centrada em +7 px (alinha exatamente com o anel de "Slim · Modelo" e a linha-guia).
+            paint_chevron(ui.painter(), r.left_center() + Vec2::new(7.0, 0.0), open_f, p.text3.lerp_to_gamma(p.ink, h));
             let c = p.text3.lerp_to_gamma(p.text2, live).lerp_to_gamma(p.ink, h);
             let fail_at = |x: f32| {
                 if let Some(g) = fail_g.clone() {
-                    ui.painter().galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, p.danger);
+                    ui.painter().galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, fail_color);
                 }
                 x + fail_w
             };
-            // Com o tempo correndo, algarismos de largura fixa: o texto não treme a cada segundo.
             if active {
-                let w = paint_tabular(ui.painter(), r.left_center() + Vec2::new(24.0, 0.0), &title, &font, c);
-                fail_at(r.left() + 24.0 + w);
+                let w = paint_tabular(ui.painter(), r.left_center() + Vec2::new(18.0, 0.0), &title, &font, c);
+                fail_at(r.left() + 18.0 + w);
             } else {
-                let t = paint_elided(ui.painter(), r.left_center() + Vec2::new(24.0, 0.0), &title, font, c, r.width() - 30.0 - extra - fail_w);
+                let t = paint_elided(ui.painter(), r.left_center() + Vec2::new(18.0, 0.0), &title, font, c, r.width() - 24.0 - shown_extra - fail_w);
                 let t_right = fail_at(t.right());
-                // O resumo some enquanto o bloco abre: aberto, os próprios passos dizem isso.
-                let shut = 1.0 - state.openness(ui.ctx());
                 if let Some((glyphs, _)) = &summary
-                    && shut > 0.0
+                    && shut > 0.01
                 {
-                    // Os ícones um tom abaixo do nome do arquivo e com mais ar entre eles: leem como
-                    // um resumo, não como uma fileira de botões.
                     let ink = p.text3.lerp_to_gamma(p.text2, h).gamma_multiply(shut);
-                    let mut x = t_right + 8.0 + 9.0;
+                    let mut x = t_right + 8.0 + 7.0;
                     for g in glyphs {
                         paint_icon(ui.painter(), egui::pos2(x, r.center().y), g, 12.0, ink.gamma_multiply(0.75));
                         x += SUMMARY_ICON_STEP;
@@ -5752,17 +7360,19 @@ impl App {
         });
         if header.inner.clicked() {
             state.toggle(ui);
+            self.user_toggled_work.insert(key);
         }
-        // Com o foco no cabeçalho: → abre, ← fecha (↑ ↓ andam entre as linhas).
         if header.inner.has_focus() {
             if ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
                 state.set_open(true);
+                self.user_toggled_work.insert(key);
             }
             if ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
                 state.set_open(false);
+                self.user_toggled_work.insert(key);
             }
         }
-        // Trabalho longo: enquanto roda, só os últimos passos; o resto abre num clique.
+        // Trabalho longo: enquanto roda, só os últimos passos; o resto dobra num resumo clicável.
         let drawn = steps.len();
         let all_id = id.with("todos");
         let show_all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
@@ -5770,37 +7380,96 @@ impl App {
             self.activity
                 .get(&sid)
                 .filter(|a| !a.starts_with("Conectando") && !a.starts_with("Esperando o primeiro byte") && !a.starts_with("Conexão aberta"))
-                .map(|a| format!("{}…", a.trim_end_matches(['.', '…'])))
+                .map(|a| {
+                    let clean = friendly_live_activity(a);
+                    format!("{}…", clean.trim_end_matches(['.', '…']))
+                })
         } else {
             None
         };
         let hidden = if active && !show_all && drawn > KEEP_STEPS + 1 { drawn - KEEP_STEPS } else { 0 };
+        // Deduplica `TodoWrite`: enquanto `plan_strip` está visível, oculta no bloco ativo; em blocos
+        // concluídos, mantém apenas o último snapshot da lista de tarefas.
+        let last_todo = steps.iter().rposition(|m| matches!(m, Msg::Tool { name, .. } if is_todo_tool(name)));
+        let hidden_mask: Vec<bool> = steps
+            .iter()
+            .enumerate()
+            .map(|(k, m)| {
+                matches!(m, Msg::Tool { name, .. } if is_todo_tool(name))
+                    && ((active && plan_visible) || (!active && Some(k) != last_todo))
+            })
+            .collect();
+        // Pré-calcula os grupos semânticos (Code Mode pai/filhos, edições no mesmo arquivo, exploração mista).
+        let single_files: Vec<Option<String>> = steps
+            .iter()
+            .enumerate()
+            .map(|(k, m)| match m {
+                Msg::Tool { name, input, .. } if is_edit_tool(name) => {
+                    let f = self.facts(sid, start + k, name, input);
+                    if f.files.len() == 1 { f.files.first().cloned() } else { None }
+                }
+                _ => None,
+            })
+            .collect();
+        let groups = smart_step_groups(steps, &hidden_mask, |k, _, _| single_files.get(k).cloned().flatten());
         state.show_body_unindented(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add_space(8.0);
+                ui.add_space(12.0);
                 let top = ui.cursor().top();
                 // A linha-guia vai do cabeçalho até o último passo, sem sobrar embaixo dele.
                 let mut guide_end = top;
                 ui.vertical(|ui| {
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     if hidden > 0 {
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            if text_link(ui, &format!("Mostrar mais {}", plural(hidden, "passo", "passos")), theme::FS_SMALL, &p).clicked() {
-                                ui.data_mut(|d| d.insert_temp(all_id, true));
-                            }
-                        });
-                        ui.add_space(4.0);
+                        let note_str = hidden_steps_summary(&steps[..hidden]);
+                        let target = format!("{} anteriores", plural(hidden, "passo", "passos"));
+                        let fold = tool_row(
+                            ui,
+                            &p,
+                            StepRow {
+                                glyph: "ok",
+                                verb: "Concluiu",
+                                target: &target,
+                                prose: true,
+                                error: false,
+                                recovered: false,
+                                running: false,
+                                took: "",
+                                stats: None,
+                                enter: 1.0,
+                                flash: 0.0,
+                                indent: 0.0,
+                                note: (!note_str.is_empty()).then_some(note_str.as_str()),
+                                share: 0.0,
+                                slow: false,
+                                row_h: den.tool_row_h,
+                                chevron: Some(0.0),
+                                open_file: None,
+                            },
+                        );
+                        guide_end = fold.resp.rect.center().y;
+                        if fold.resp.on_hover_text("Clique para expandir todos os passos anteriores").clicked() {
+                            ui.data_mut(|d| d.insert_temp(all_id, true));
+                        }
                     }
-                    // Passos iguais em sequência viram uma linha ("Leu 6 arquivos") que abre.
-                    let runs = step_runs(steps);
                     let mut skip_to = 0;
                     let mut group_end = 0;
+                    let mut nested_guide: Option<(f32, f32, f32)> = None;
+                    let flush_nested = |ui: &mut Ui, guide: &mut Option<(f32, f32, f32)>| {
+                        if let Some((gx, gtop, gbot)) = guide.take()
+                            && gbot > gtop
+                        {
+                            ui.painter().vline(gx, gtop..=gbot, Stroke::new(1.0, p.border));
+                        }
+                    };
                     // O mais demorado do bloco (com 3 passos ou mais e 2 s ou mais) marca a régua dos tempos.
-                    let durs: Vec<u64> = steps.iter().map(|m| match m {
-                        Msg::Tool { started_ms, ended_ms, output: Some(_), .. } if *started_ms > 0 => ended_ms.saturating_sub(*started_ms),
-                        _ => 0,
-                    }).collect();
+                    let durs: Vec<u64> = steps
+                        .iter()
+                        .map(|m| match m {
+                            Msg::Tool { started_ms, ended_ms, output: Some(_), .. } if *started_ms > 0 => ended_ms.saturating_sub(*started_ms),
+                            _ => 0,
+                        })
+                        .collect();
                     let max_ms = durs.iter().copied().max().unwrap_or(0);
                     let ruler = n >= 3 && max_ms >= 2000;
                     let share_of = |d: u64| if ruler { d as f32 / max_ms as f32 } else { 0.0 };
@@ -5808,55 +7477,351 @@ impl App {
                     let idle = !self.busy(sid);
                     let last_tool = steps.iter().rposition(|m| matches!(m, Msg::Tool { .. }));
                     for (k, m) in steps.iter().enumerate().take(drawn).skip(hidden) {
-                        if k < skip_to {
+                        if k >= group_end {
+                            flush_nested(ui, &mut nested_guide);
+                        }
+                        if k < skip_to || hidden_mask[k] {
                             continue;
                         }
-                        if let Some(&(_, len)) = runs.iter().find(|(g, _)| *g == k) {
-                            let gid = id.with(("grupo", k));
-                            let open_g = ui.data(|d| d.get_temp::<bool>(gid)).unwrap_or(false);
-                            let run = &steps[k..k + len];
-                            let (glyph, verb) = match &run[0] {
-                                Msg::Tool { name, .. } => tool_icon(name),
-                                _ => ("•", String::new()),
-                            };
-                            let mut lines = Vec::new();
-                            let mut stats: Option<(usize, usize)> = None;
-                            for (j, m) in run.iter().enumerate() {
-                                if let Msg::Tool { name, input, .. } = m {
-                                    let f = self.facts(sid, start + k + j, name, input);
-                                    lines.push(f.summary.clone());
-                                    if let Some((a, d)) = f.stats {
-                                        let (sa, sd) = stats.unwrap_or((0, 0));
-                                        stats = Some((sa + a, sd + d));
+                        if let Some((_, grp)) = groups.iter().find(|(g, _)| *g == k) {
+                            match grp {
+                                SmartGroup::CodeMode { children } => {
+                                    let child_slice = &steps[k + 1..k + 1 + *children];
+                                    let has_action = child_slice.iter().any(|cm| {
+                                        matches!(cm, Msg::Tool { name, is_error, output, .. }
+                                            if *is_error || output.is_none() || is_edit_tool(name) || matches!(tool_icon(name).1.as_str(), "Rodou"))
+                                    });
+                                    let gid = id.with(("cm-grp", k));
+                                    let open_g = ui.data(|d| d.get_temp::<bool>(gid)).unwrap_or(has_action);
+                                    let open_anim = anim(ui, gid.with("anim"), open_g);
+                                    let script_id = ui.make_persistent_id(("tool", sid, start + k));
+                                    let mut script_st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), script_id, false);
+                                    let (input, output, is_error, started_ms, ended_ms) = match m {
+                                        Msg::Tool { input, output, is_error, started_ms, ended_ms, .. } => (input, output, *is_error, *started_ms, *ended_ms),
+                                        _ => unreachable!(),
+                                    };
+                                    let running = output.is_none() && active;
+                                    let end = if running { now } else { ended_ms };
+                                    let took = step_took(started_ms, end);
+                                    let mut stats: Option<(usize, usize)> = None;
+                                    let mut child_sums = Vec::with_capacity(*children);
+                                    for (j, cm) in child_slice.iter().enumerate() {
+                                        if let Msg::Tool { name: cn, input: ci, .. } = cm {
+                                            let f = self.facts(sid, start + k + 1 + j, cn, ci);
+                                            child_sums.push(f.summary.clone());
+                                            if let Some((a, d)) = f.stats {
+                                                let (sa, sd) = stats.unwrap_or((0, 0));
+                                                stats = Some((sa + a, sd + d));
+                                            }
+                                        } else {
+                                            child_sums.push(String::new());
+                                        }
                                     }
+                                    let target = codemode_summary(child_slice, |j, _, _| child_sums.get(j).cloned().unwrap_or_default());
+                                    let recovered = is_error && step_is_recovered(steps, k, turn_recovered);
+                                    let note = match output {
+                                        Some(o) if !is_error => program_note(o).filter(|nt| {
+                                            let t = nt.trim();
+                                            !is_trivial_edit_output(t) && !t.starts_with('{') && !t.starts_with('[')
+                                        }),
+                                        _ => None,
+                                    };
+                                    let d = durs[k];
+                                    let row_out = tool_row(
+                                        ui,
+                                        &p,
+                                        StepRow {
+                                            glyph: "code",
+                                            verb: if running { "Executando" } else { "Programa" },
+                                            target: &target,
+                                            prose: true,
+                                            error: is_error,
+                                            recovered,
+                                            running,
+                                            took: &took,
+                                            stats: if open_g { None } else { stats },
+                                            enter: 1.0,
+                                            flash: 0.0,
+                                            indent: 0.0,
+                                            note: note.as_deref(),
+                                            share: share_of(d),
+                                            slow: ruler && d == max_ms,
+                                            row_h: den.tool_row_h,
+                                            chevron: Some(open_anim),
+                                            open_file: None,
+                                        },
+                                    );
+                                    let row = row_out.resp;
+                                    let row_rect = row.rect;
+                                    guide_end = row_rect.center().y;
+                                    let focused = row.has_focus();
+                                    let tip = if open_g {
+                                        "Clique para recolher os passos · Alt+clique para ver o script JS"
+                                    } else {
+                                        "Clique para ver os passos executados · Alt+clique para ver o script JS"
+                                    };
+                                    let clicked = row.on_hover_text(tip).clicked();
+                                    let alt = ui.input(|i| i.modifiers.alt);
+                                    if clicked && alt {
+                                        script_st.toggle(ui);
+                                    } else if clicked {
+                                        ui.data_mut(|d| d.insert_temp(gid, !open_g));
+                                    }
+                                    if focused {
+                                        let (right, left) = ui.input_mut(|inp| (inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight), inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)));
+                                        if (right && !open_g) || (left && open_g) {
+                                            ui.data_mut(|d| d.insert_temp(gid, !open_g));
+                                        }
+                                    }
+                                    script_st.show_body_unindented(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(32.0);
+                                            ui.vertical(|ui| {
+                                                let (c, _) = tool_output_box(ui, &p, Id::unique(("cm-in", sid, start + k)), "Programa · JS", input, Some("js"), input, None);
+                                                if c {
+                                                    copied = true;
+                                                }
+                                                if let Some(o) = output
+                                                    && !o.trim().is_empty()
+                                                {
+                                                    ui.add_space(4.0);
+                                                    let shown = if is_error { codemode_clean_failure(o) } else { o.as_str() };
+                                                    let lbl = if is_error { "Erro" } else { "Retorno" };
+                                                    let (c, _) = tool_output_box(ui, &p, Id::unique(("saida", sid, start + k)), lbl, shown, None, o, None);
+                                                    if c {
+                                                        copied = true;
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    });
+                                    if !open_g {
+                                        skip_to = k + 1 + *children;
+                                        continue;
+                                    }
+                                    group_end = k + 1 + *children;
+                                    nested_guide = Some((row_rect.left() + 6.0, row_rect.bottom() - 2.0, row_rect.bottom() - 2.0));
+                                    continue;
+                                }
+                                SmartGroup::SameFileEdit { len, file } => {
+                                    let gid = id.with(("grupo", k));
+                                    let open_g = ui.data(|d| d.get_temp::<bool>(gid)).unwrap_or(false);
+                                    let open_anim = anim(ui, gid.with("anim"), open_g);
+                                    let run = &steps[k..k + *len];
+                                    let mut stats: Option<(usize, usize)> = None;
+                                    for (j, rm) in run.iter().enumerate() {
+                                        if let Msg::Tool { name, input, .. } = rm
+                                            && let Some((a, d)) = self.facts(sid, start + k + j, name, input).stats
+                                        {
+                                            let (sa, sd) = stats.unwrap_or((0, 0));
+                                            stats = Some((sa + a, sd + d));
+                                        }
+                                    }
+                                    let total: u64 = durs[k..k + *len].iter().sum();
+                                    let took = if total >= 1000 { fmt_ms(total) } else { String::new() };
+                                    let target = format!("{file} ({len}×)");
+                                    let row_out = tool_row(
+                                        ui,
+                                        &p,
+                                        StepRow {
+                                            glyph: "✏",
+                                            verb: "Editou",
+                                            target: &target,
+                                            prose: false,
+                                            error: false,
+                                            recovered: false,
+                                            running: false,
+                                            took: &took,
+                                            stats,
+                                            enter: 1.0,
+                                            flash: 0.0,
+                                            indent: 0.0,
+                                            note: None,
+                                            share: share_of(total),
+                                            slow: false,
+                                            row_h: den.tool_row_h,
+                                            chevron: Some(open_anim),
+                                            open_file: Some(file.as_str()),
+                                        },
+                                    );
+                                    let row = row_out.resp;
+                                    let row_rect = row.rect;
+                                    guide_end = row_rect.center().y;
+                                    let focused = row.has_focus();
+                                    let tip = if open_g { "Clique para juntar as edições" } else { "Clique para ver cada edição" };
+                                    let mut flip = !row_out.opened_file && row.on_hover_text(tip).clicked();
+                                    if focused {
+                                        let (right, left) = ui.input_mut(|inp| (inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight), inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)));
+                                        flip |= (right && !open_g) || (left && open_g);
+                                    }
+                                    if flip {
+                                        ui.data_mut(|d| d.insert_temp(gid, !open_g));
+                                    }
+                                    if !open_g {
+                                        skip_to = k + *len;
+                                        continue;
+                                    }
+                                    group_end = k + *len;
+                                    nested_guide = Some((row_rect.left() + 6.0, row_rect.bottom() - 2.0, row_rect.bottom() - 2.0));
+                                }
+                                SmartGroup::Explore { len, reads, searches, analyses } => {
+                                    let gid = id.with(("grupo", k));
+                                    let open_g = ui.data(|d| d.get_temp::<bool>(gid)).unwrap_or(false);
+                                    let open_anim = anim(ui, gid.with("anim"), open_g);
+                                    let run = &steps[k..k + *len];
+                                    let mut lines = Vec::new();
+                                    for (j, rm) in run.iter().enumerate() {
+                                        if let Msg::Tool { name, input, .. } = rm {
+                                            lines.push(self.facts(sid, start + k + j, name, input).summary.clone());
+                                        }
+                                    }
+                                    let total: u64 = durs[k..k + *len].iter().sum();
+                                    let took = if total >= 1000 { fmt_ms(total) } else { String::new() };
+                                    let (glyph, verb, target) = if *searches == 0 && *analyses == 0 {
+                                        ("📄", "Leu", plural(*reads, "arquivo", "arquivos"))
+                                    } else if *reads == 0 && *analyses == 0 {
+                                        ("⌕", "Buscou", run_noun("Buscou", *searches))
+                                    } else if *reads == 0 && *searches == 0 {
+                                        ("⌕", "Analisou", run_noun("Analisou", *analyses))
+                                    } else {
+                                        let mut parts = Vec::new();
+                                        if *reads > 0 {
+                                            parts.push(plural(*reads, "arquivo", "arquivos"));
+                                        }
+                                        if *searches > 0 {
+                                            parts.push(plural(*searches, "busca", "buscas"));
+                                        }
+                                        if *analyses > 0 {
+                                            parts.push(plural(*analyses, "análise", "análises"));
+                                        }
+                                        ("⌕", "Explorou", parts.join(", "))
+                                    };
+                                    let row_out = tool_row(
+                                        ui,
+                                        &p,
+                                        StepRow {
+                                            glyph,
+                                            verb,
+                                            target: &target,
+                                            prose: true,
+                                            error: false,
+                                            recovered: false,
+                                            running: false,
+                                            took: &took,
+                                            stats: None,
+                                            enter: 1.0,
+                                            flash: 0.0,
+                                            indent: 0.0,
+                                            note: None,
+                                            share: share_of(total),
+                                            slow: false,
+                                            row_h: den.tool_row_h,
+                                            chevron: Some(open_anim),
+                                            open_file: None,
+                                        },
+                                    );
+                                    let row = row_out.resp;
+                                    let row_rect = row.rect;
+                                    guide_end = row_rect.center().y;
+                                    let focused = row.has_focus();
+                                    let tip = if row.hovered() {
+                                        format!("{}\n\n{}", lines.join("\n"), if open_g { "Clique para juntar de novo" } else { "Clique para ver cada passo" })
+                                    } else {
+                                        String::new()
+                                    };
+                                    let mut flip = row.on_hover_text(tip).clicked();
+                                    if focused {
+                                        let (right, left) = ui.input_mut(|inp| (inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight), inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)));
+                                        flip |= (right && !open_g) || (left && open_g);
+                                    }
+                                    if flip {
+                                        ui.data_mut(|d| d.insert_temp(gid, !open_g));
+                                    }
+                                    if !open_g {
+                                        skip_to = k + *len;
+                                        continue;
+                                    }
+                                    group_end = k + *len;
+                                    nested_guide = Some((row_rect.left() + 6.0, row_rect.bottom() - 2.0, row_rect.bottom() - 2.0));
+                                }
+                                SmartGroup::Homogeneous { len } => {
+                                    let gid = id.with(("grupo", k));
+                                    let open_g = ui.data(|d| d.get_temp::<bool>(gid)).unwrap_or(false);
+                                    let open_anim = anim(ui, gid.with("anim"), open_g);
+                                    let run = &steps[k..k + *len];
+                                    let (glyph, verb) = match &run[0] {
+                                        Msg::Tool { name, .. } => tool_icon(name),
+                                        _ => ("•", String::new()),
+                                    };
+                                    let mut lines = Vec::new();
+                                    let mut stats: Option<(usize, usize)> = None;
+                                    for (j, rm) in run.iter().enumerate() {
+                                        if let Msg::Tool { name, input, .. } = rm {
+                                            let f = self.facts(sid, start + k + j, name, input);
+                                            lines.push(f.summary.clone());
+                                            if let Some((a, d)) = f.stats {
+                                                let (sa, sd) = stats.unwrap_or((0, 0));
+                                                stats = Some((sa + a, sd + d));
+                                            }
+                                        }
+                                    }
+                                    let total: u64 = durs[k..k + *len].iter().sum();
+                                    let took = if total >= 1000 { fmt_ms(total) } else { String::new() };
+                                    let target = run_noun(&verb, *len);
+                                    let verb = verb.strip_suffix(" programa").unwrap_or(&verb).to_string();
+                                    let row_out = tool_row(
+                                        ui,
+                                        &p,
+                                        StepRow {
+                                            glyph,
+                                            verb: &verb,
+                                            target: &target,
+                                            prose: true,
+                                            error: false,
+                                            recovered: false,
+                                            running: false,
+                                            took: &took,
+                                            stats,
+                                            enter: 1.0,
+                                            flash: 0.0,
+                                            indent: 0.0,
+                                            note: None,
+                                            share: share_of(total),
+                                            slow: false,
+                                            row_h: den.tool_row_h,
+                                            chevron: Some(open_anim),
+                                            open_file: None,
+                                        },
+                                    );
+                                    let row = row_out.resp;
+                                    let row_rect = row.rect;
+                                    guide_end = row_rect.center().y;
+                                    let focused = row.has_focus();
+                                    let tip = if row.hovered() {
+                                        format!("{}\n\n{}", lines.join("\n"), if open_g { "Clique para juntar de novo" } else { "Clique para ver cada passo" })
+                                    } else {
+                                        String::new()
+                                    };
+                                    let mut flip = row.on_hover_text(tip).clicked();
+                                    if focused {
+                                        let (right, left) = ui.input_mut(|inp| (inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight), inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)));
+                                        flip |= (right && !open_g) || (left && open_g);
+                                    }
+                                    if flip {
+                                        ui.data_mut(|d| d.insert_temp(gid, !open_g));
+                                    }
+                                    if !open_g {
+                                        skip_to = k + *len;
+                                        continue;
+                                    }
+                                    group_end = k + *len;
+                                    nested_guide = Some((row_rect.left() + 6.0, row_rect.bottom() - 2.0, row_rect.bottom() - 2.0));
                                 }
                             }
-                            let total: u64 = durs[k..k + len].iter().sum();
-                            let took = if total >= 1000 { fmt_ms(total) } else { String::new() };
-                            let target = run_noun(&verb, len);
-                            // "Executou 3 programas", não "Executou programa 3 programas".
-                            let verb = verb.strip_suffix(" programa").unwrap_or(&verb).to_string();
-                            let row = tool_row(ui, &p, StepRow { glyph, verb: &verb, target: &target, prose: true, error: false, running: false, took: &took, stats, enter: 1.0, flash: 0.0, indent: 0.0, note: None, share: share_of(total), slow: false });
-                            guide_end = row.rect.center().y;
-                            let focused = row.has_focus();
-                            let tip = if row.hovered() { format!("{}\n\n{}", lines.join("\n"), if open_g { "Clique para juntar de novo" } else { "Clique para ver cada passo" }) } else { String::new() };
-                            let mut flip = row.on_hover_text(tip).clicked();
-                            if focused {
-                                let (right, left) = ui.input_mut(|inp| (inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight), inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)));
-                                flip |= (right && !open_g) || (left && open_g);
-                            }
-                            if flip {
-                                ui.data_mut(|d| d.insert_temp(gid, !open_g));
-                            }
-                            if !open_g {
-                                skip_to = k + len;
-                                continue;
-                            }
-                            group_end = k + len;
                         }
                         match m {
                             Msg::Tool { name, input, output, is_error, started_ms, ended_ms, .. } => {
-                                let (glyph, verb) = tool_icon(name);
+                                let (glyph, raw_verb) = tool_icon(name);
                                 let tid = ui.make_persistent_id(("tool", sid, start + k));
                                 let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), tid, false);
                                 let running = output.is_none() && active;
@@ -5864,15 +7829,23 @@ impl App {
                                 let took = step_took(*started_ms, end);
                                 let facts = self.facts(sid, start + k, name, input);
                                 let todos = &facts.todos;
-                                let mut target = match todos {
-                                    Some(items) => format!("{} de {} feitas", items.iter().filter(|(_, s)| *s == TodoState::Done).count(), items.len()),
-                                    None => elide_chars(&facts.summary, 80),
+                                let is_cm = name.eq_ignore_ascii_case("codemode");
+                                let cm_label = if is_cm { codemode_script_label(input) } else { None };
+                                let mut target = match (todos, &cm_label) {
+                                    (Some(items), _) => format!("{} de {} feitas", items.iter().filter(|(_, s)| *s == TodoState::Done).count(), items.len()),
+                                    (None, Some(lbl)) => lbl.clone(),
+                                    (None, None) => elide_chars(&facts.summary, 80),
                                 };
-                                let verb = if running { running_verb(&verb).to_string() } else { verb };
+                                let disp_verb = if is_cm {
+                                    if running { "Executando".to_string() } else { "Programa".to_string() }
+                                } else if running {
+                                    running_verb(&raw_verb).to_string()
+                                } else {
+                                    raw_verb.clone()
+                                };
                                 if running {
                                     target.push('…');
                                 }
-                                // O passo novo entra; o que acabou de terminar mostra um ✓ por um instante.
                                 let since = |at: u64| if at > 0 { now.saturating_sub(at) as f32 / 1000.0 } else { f32::MAX };
                                 let enter = if reduce { 1.0 } else { egui::emath::easing::cubic_out((since(*started_ms) / theme::MOTION_PAGE).min(1.0)) };
                                 let flash = if reduce || running { 0.0 } else { 1.0 - (since(*ended_ms) / STEP_FLASH_S).min(1.0) };
@@ -5880,31 +7853,46 @@ impl App {
                                     ui.ctx().request_repaint();
                                 }
                                 let note = match output {
-                                    Some(o) if !*is_error && verb == "Buscou" => search_hits(o).map(|n| if n == 0 { "nada encontrado".to_string() } else { plural(n, "resultado", "resultados") }),
-                                    // O programa diz o que houve: o que ele devolveu ou a primeira linha do console.
-                                    Some(o) if !*is_error && name == "codemode" => program_note(o),
+                                    Some(o) if !*is_error && raw_verb == "Buscou" => search_hits(o).map(|n| if n == 0 { "nada encontrado".to_string() } else { plural(n, "resultado", "resultados") }),
+                                    Some(o) if !*is_error && is_cm => program_note(o),
                                     _ => None,
                                 };
                                 let d = durs[k];
+                                let recovered = *is_error && step_is_recovered(steps, k, turn_recovered);
+                                let quick_open = if raw_verb == "Leu" || is_edit_tool(name) {
+                                    facts.files.first().map(String::as_str)
+                                } else {
+                                    None
+                                };
+                                let row_indent = if k < group_end { 16.0 } else { 0.0 };
                                 let step = StepRow {
                                     glyph,
-                                    verb: &verb,
+                                    verb: &disp_verb,
                                     target: &target,
-                                    prose: todos.is_some(),
+                                    prose: todos.is_some() || cm_label.is_some(),
                                     error: *is_error,
+                                    recovered,
                                     running,
                                     took: &took,
                                     stats: facts.stats,
                                     enter,
                                     flash,
-                                    indent: if k < group_end { 16.0 } else { 0.0 },
+                                    indent: row_indent,
                                     note: note.as_deref(),
                                     share: share_of(d),
                                     slow: ruler && d == max_ms,
+                                    row_h: den.tool_row_h,
+                                    chevron: None,
+                                    open_file: quick_open,
                                 };
-                                let row = tool_row(ui, &p, step);
+                                let row_out = tool_row(ui, &p, step);
+                                let row = row_out.resp;
                                 guide_end = row.rect.center().y;
-                                // Com o foco no passo: → abre a entrada e a saída, ← fecha.
+                                if let Some((_, _, ref mut gbot)) = nested_guide
+                                    && k < group_end
+                                {
+                                    *gbot = row.rect.center().y;
+                                }
                                 if row.has_focus() {
                                     if ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
                                         st.set_open(true);
@@ -5914,42 +7902,50 @@ impl App {
                                     }
                                 }
                                 let tip = if row.hovered() && *started_ms > 0 { format!("{name} · começou {}", when_label(*started_ms, now, store::local_offset_s())) } else { name.clone() };
-                                if row.on_hover_text(tip).clicked() {
+                                if !row_out.opened_file && row.on_hover_text(tip).clicked() {
                                     st.toggle(ui);
                                 }
-                                // Comando rodando: as últimas linhas que ele escreveu, embaixo dele.
+                                // Comando rodando: as últimas linhas num container limpo com barra lateral.
                                 if running && Some(k) == last_tool && !tail.is_empty() {
-                                    ui.add_space(-ui.spacing().item_spacing.y);
-                                    for line in &tail {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(36.0);
-                                            ui.add(egui::Label::new(RichText::new(line).font(FontId::monospace(theme::MONO_SMALL)).color(p.text3)).truncate());
-                                        });
-                                        ui.add_space(-4.0);
-                                    }
-                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(36.0 + row_indent);
+                                        let fr = egui::Frame::new()
+                                            .fill(p.code_bg)
+                                            .stroke(Stroke::new(1.0, p.border))
+                                            .corner_radius(CornerRadius::same(theme::RADIUS_S))
+                                            .inner_margin(Margin::symmetric(8, 4))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                for line in &tail {
+                                                    ui.add(egui::Label::new(RichText::new(line).font(FontId::monospace(theme::MONO_SMALL)).color(p.text3)).truncate());
+                                                }
+                                            })
+                                            .response
+                                            .rect;
+                                        ui.painter().vline(fr.left() + 1.5, (fr.top() + 3.0)..=(fr.bottom() - 3.0), Stroke::new(2.0, p.border_strong));
+                                    });
                                 }
                                 // Passo que falhou: o código de saída e a linha que explica, sem precisar abrir.
                                 if *is_error
                                     && let Some((code, why)) = output.as_deref().map(|o| step_failure(name, o)).filter(|(c, w)| c.is_some() || w.is_some())
                                 {
-                                    // Colada ao passo: é a continuação dele, não outra linha da lista.
-                                    ui.add_space(-ui.spacing().item_spacing.y);
+                                    ui.add_space(-ui.spacing().item_spacing.y + 1.0);
                                     ui.horizontal(|ui| {
-                                        ui.add_space(36.0);
+                                        ui.add_space(36.0 + row_indent);
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         let mono = FontId::monospace(theme::MONO_SMALL);
                                         if let Some(code) = &code {
-                                            ui.label(RichText::new(code).font(mono.clone()).color(p.danger));
+                                            ui.label(RichText::new(code).font(mono.clone()).color(if recovered { p.warning } else { p.danger }));
                                         }
-                                        // O pedido de correção fica na ponta direita, só com o agente parado.
-                                        let fix = idle;
+                                        // Só mostra "Pedir para corrigir" na linha principal se a falha NÃO foi recuperada.
+                                        let fix = idle && !recovered;
                                         if let Some(why) = &why {
                                             ui.scope(|ui| {
                                                 if fix {
                                                     ui.set_max_width((ui.available_width() - 130.0).max(40.0));
                                                 }
-                                                ui.add(egui::Label::new(RichText::new(why).font(mono).color(p.text2)).truncate());
+                                                ui.add(egui::Label::new(RichText::new(why).font(mono).color(if recovered { p.text3 } else { p.text2 })).truncate());
                                             });
                                         }
                                         if fix {
@@ -5965,36 +7961,115 @@ impl App {
                                 }
                                 st.show_body_unindented(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.add_space(30.0);
+                                        ui.add_space(36.0 + row_indent);
                                         ui.vertical(|ui| {
-                                            // Edição: as linhas tiradas e acrescentadas, no lugar do JSON cru.
-                                            match (&todos, edit_diff(name, input)) {
-                                                (Some(items), _) => todo_list(ui, &p, items),
-                                                (None, Some(lines)) => {
-                                                    inline_diff(ui, &p, Id::unique(("diff-passo", sid, start + k)), &lines);
-                                                    if let Some(f) = facts.files.first() {
-                                                        ui.add_space(4.0);
-                                                        if text_link(ui, "Ver no painel do projeto", theme::FS_SMALL, &p).clicked() {
-                                                            open_diff = Some(f.clone());
-                                                        }
+                                            if let Some(items) = todos {
+                                                todo_list(ui, &p, items);
+                                            } else if let Some(lines) = edit_diff(name, input) {
+                                                let file_ref = facts.files.first().map(String::as_str);
+                                                if inline_diff(ui, &p, Id::unique(("diff-passo", sid, start + k)), &lines, file_ref, facts.stats)
+                                                    && let Some(f) = facts.files.first()
+                                                {
+                                                    open_diff = Some(f.clone());
+                                                }
+                                                if let Some(o) = output
+                                                    && !o.trim().is_empty()
+                                                    && (*is_error || !is_trivial_edit_output(o))
+                                                {
+                                                    ui.add_space(4.0);
+                                                    let lbl = if *is_error { "Erro" } else { "Saída" };
+                                                    let (c, _) = tool_output_box(ui, &p, Id::unique(("saida", sid, start + k)), lbl, o, None, o, None);
+                                                    if c {
+                                                        copied = true;
                                                     }
                                                 }
-                                                (None, None) => tool_input_view(ui, input, &p),
-                                            }
-                                            if let Some(o) = output
-                                                && !o.trim().is_empty()
+                                            } else if raw_verb == "Rodou"
+                                                && let Some((cmd, cwd)) = shell_input_parts(input)
                                             {
-                                                // Saída longa rola dentro de uma caixa de até 240 px; o botão copia tudo.
-                                                ui.add_space(2.0);
-                                                let out = egui::ScrollArea::vertical().id_salt(("saida", sid, start + k)).max_height(240.0).auto_shrink([false, true]).show(ui, |ui| code_block(ui, o, None, &p));
-                                                scroll_fades(ui, &out, p.code_bg);
-                                                let r = out.inner_rect;
-                                                let slot = egui::Rect::from_min_size(egui::pos2(r.right() - 32.0, r.top() + 4.0), Vec2::splat(26.0));
-                                                let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(slot));
-                                                if icon_button(&mut corner, "⧉", "Copiar a saída", &p).clicked() {
-                                                    ui.ctx().copy_text(o.clone());
+                                                let out_clean = output.as_deref().map(str::trim_end).filter(|o| !o.is_empty());
+                                                let body = match out_clean {
+                                                    Some(o) => format!("$ {cmd}\n{o}"),
+                                                    None => format!("$ {cmd}"),
+                                                };
+                                                let lbl = match &cwd {
+                                                    Some(d) => format!("Terminal · {d}"),
+                                                    None => "Terminal".to_string(),
+                                                };
+                                                let copy_src = out_clean.unwrap_or(&cmd);
+                                                let (c, act) = tool_output_box(ui, &p, Id::unique(("saida", sid, start + k)), &lbl, &body, None, copy_src, Some((">_", "Terminal")));
+                                                if c {
                                                     copied = true;
                                                 }
+                                                if act {
+                                                    ui.data_mut(|d| d.insert_temp(terminal_request_id(), cmd));
+                                                }
+                                            } else if raw_verb == "Leu"
+                                                && let Some((path, range)) = read_input_parts(input)
+                                            {
+                                                let lbl = match &range {
+                                                    Some(r) => format!("{path} ({r})"),
+                                                    None => path.clone(),
+                                                };
+                                                let lang = path_lang(Path::new(&path));
+                                                if let Some(o) = output
+                                                    && !o.trim().is_empty()
+                                                {
+                                                    let (c, act) = tool_output_box(
+                                                        ui,
+                                                        &p,
+                                                        Id::unique(("saida", sid, start + k)),
+                                                        &lbl,
+                                                        o,
+                                                        (!lang.is_empty()).then_some(lang),
+                                                        o,
+                                                        Some(("↗", "Abrir")),
+                                                    );
+                                                    if c {
+                                                        copied = true;
+                                                    }
+                                                    if act {
+                                                        ui.data_mut(|d| d.insert_temp(file_request_id(), path));
+                                                    }
+                                                } else {
+                                                    tool_input_view(ui, input, &p);
+                                                }
+                                            } else if is_cm {
+                                                let (c, _) = tool_output_box(ui, &p, Id::unique(("cm-in", sid, start + k)), "Programa · JS", input, Some("js"), input, None);
+                                                if c {
+                                                    copied = true;
+                                                }
+                                                if let Some(o) = output
+                                                    && !o.trim().is_empty()
+                                                {
+                                                    ui.add_space(4.0);
+                                                    let shown = if *is_error { codemode_clean_failure(o) } else { o.as_str() };
+                                                    let lbl = if *is_error { "Erro" } else { "Retorno" };
+                                                    let (c, _) = tool_output_box(ui, &p, Id::unique(("saida", sid, start + k)), lbl, shown, None, o, None);
+                                                    if c {
+                                                        copied = true;
+                                                    }
+                                                }
+                                            } else {
+                                                tool_input_view(ui, input, &p);
+                                                if let Some(o) = output
+                                                    && !o.trim().is_empty()
+                                                {
+                                                    ui.add_space(4.0);
+                                                    let lbl = if *is_error { "Erro" } else { "Saída" };
+                                                    let (c, _) = tool_output_box(ui, &p, Id::unique(("saida", sid, start + k)), lbl, o, None, o, None);
+                                                    if c {
+                                                        copied = true;
+                                                    }
+                                                }
+                                            }
+                                            if *is_error && recovered && idle {
+                                                ui.add_space(2.0);
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if text_link(ui, "Pedir para corrigir", theme::FS_SMALL, &p).clicked() {
+                                                        let ask = fix_request_text(&target, output.as_deref().unwrap_or(""));
+                                                        ui.data_mut(|d| d.insert_temp(fix_request_id(), ask));
+                                                    }
+                                                });
                                             }
                                         });
                                     });
@@ -6002,8 +8077,6 @@ impl App {
                             }
                             Msg::Thinking { text, at_ms } => {
                                 let streaming_now = active && k + 1 == steps.len();
-                                // Raciocínio: duas linhas (ao vivo, o trecho mais recente) que abrem num
-                                // clique e, na coluna da direita como nos passos, quanto tempo levou.
                                 let next = steps.get(k + 1).and_then(|m| match m {
                                     Msg::Tool { started_ms, .. } if *started_ms > 0 => Some(*started_ms),
                                     Msg::Thinking { at_ms, .. } if *at_ms > 0 => Some(*at_ms),
@@ -6023,7 +8096,6 @@ impl App {
                                     (false, false) => ui.painter().layout_no_wrap(took.clone(), cap.clone(), Color32::PLACEHOLDER).size().x,
                                 };
                                 let right = ui.cursor().left() + ui.available_width();
-                                // O respiro de uma linha de passo (24 px com o texto no meio), em cima e embaixo.
                                 ui.add_space(4.0);
                                 let mut first_row = 0.0;
                                 ui.horizontal(|ui| {
@@ -6047,7 +8119,6 @@ impl App {
                                             let resp = ui.add(egui::Label::new(galley).selectable(true));
                                             first_row = resp.rect.top() + row_h / 2.0;
                                         } else {
-                                            // Cortado: o próprio texto abre o resto (o "…" no fim avisa).
                                             let slot = ui.painter().add(egui::Shape::Noop);
                                             let resp = ui.add(egui::Label::new(galley).selectable(false).sense(Sense::click()));
                                             first_row = resp.rect.top() + row_h / 2.0;
@@ -6080,13 +8151,11 @@ impl App {
                             _ => {}
                         }
                     }
-                    // Com o raciocínio correndo, ele mesmo (e o tempo dele) diz que o agente pensa: o
-                    // "Pensando…" embaixo só repetiria. Outra fase ("Preparando ferramenta") aparece.
+                    flush_nested(ui, &mut nested_guide);
                     let thinking_now = matches!(steps.last(), Some(Msg::Thinking { .. })) && live_phase.as_deref().is_none_or(|ph| ph.starts_with("Pensando"));
                     if active && !thinking_now && steps.last().is_none_or(|m| !matches!(m, Msg::Tool { output: None, .. })) {
                         let r = ui.horizontal(|ui| {
                             ui.add_space(12.0);
-                            // Mostra a fase viva (pensando / preparando ferramenta) antes de cair no texto genérico.
                             let idle = if let Some(phase) = &live_phase {
                                 phase.clone()
                             } else if !steps.is_empty() {
@@ -6102,17 +8171,16 @@ impl App {
                     }
                     ui.add_space(4.0);
                 });
-                let x = ui.min_rect().left() + 8.0;
+                let x = ui.min_rect().left() + 7.0;
                 // A linha-guia cresce até o passo novo em vez de saltar.
                 let end = top + ease_to(ui.ctx(), id.with("guia"), guide_end - top, theme::MOTION_MOVE);
                 if end > top {
-                    // Um tom acima da borda dos cartões: no escuro, a borda comum quase some.
                     ui.painter().vline(x, top..=end, Stroke::new(1.0, p.border.lerp_to_gamma(p.border_strong, 0.6)));
                 }
             });
         });
-        // Colado ao texto que vem depois (2 px, com o espaço entre itens descontado): o bloco é o caminho até ele.
-        ui.add_space(2.0 - ui.spacing().item_spacing.y);
+        let after = if state.is_open() { den.after_work_open } else { den.after_work_closed };
+        ui.add_space((after - ui.spacing().item_spacing.y).max(2.0));
         if copied {
             self.toast_with("Saída copiada.", ToastIcon::Ok, None);
         }
@@ -6148,7 +8216,7 @@ impl App {
             let tab = self.ws.tab;
             self.ws = WsState { project: Some(proj.id), tab, ..Default::default() };
         }
-        if proj.path.is_dir() {
+        if self.fs_kind(&proj.path) == FsKind::Dir {
             self.poll_changes(ctx, &proj);
         }
         let p = self.palette;
@@ -6187,9 +8255,15 @@ impl App {
             let tab = self.ws.tab;
             self.ws = WsState { project: Some(pid), tab, ..Default::default() };
         }
-        let tab = self.ws.tab.unwrap_or(WsTab::Files);
+        // A aba dos subagentes só existe enquanto a conversa aberta tem algum (ou está escolhida).
+        let sub_n = self.store.selected_session.map_or(0, |sid| self.session_subagents(sid).len());
+        let mut tabs = WS_TABS.to_vec();
+        if sub_n > 0 || self.ws.tab == Some(WsTab::Subagents) {
+            tabs.push(WsTab::Subagents);
+        }
+        let tab = self.ws.tab.filter(|t| tabs.contains(t)).unwrap_or(WsTab::Files);
         // O git é lido em todas as abas: a árvore marca os arquivos mudados e a aba mostra quantos.
-        if proj.path.is_dir() {
+        if self.fs_kind(&proj.path) == FsKind::Dir {
             self.poll_changes(ui.ctx(), &proj);
         }
         // Topo a 7 px: as abas (36 px) ficam na mesma altura do título da conversa ao lado.
@@ -6197,20 +8271,24 @@ impl App {
             ui.horizontal(|ui| {
                 // Abas no mesmo seletor das Configurações; "Mudanças" mostra quantas já foram lidas,
                 // num número cinza à parte.
-                let changes = match self.ws.changes.as_ref().map(Vec::len) {
+                let changes = match self.ws.changes.as_ref().map(|c| c.len()) {
                     Some(n) if n > 0 => format!("Mudanças\t{n}"),
                     _ => "Mudanças".to_string(),
                 };
-                let labels = ["Arquivos", changes.as_str(), "Terminal"];
-                let items: Vec<(&str, Option<(&str, Color32)>)> = labels.iter().map(|l| (*l, None)).collect();
-                let now = WS_TABS.iter().position(|t| *t == tab).unwrap_or(0);
-                let w = seg_fit_width(ui, &items).clamp(220.0, (ui.available_width() * 0.65).max(220.0));
+                let subs = if sub_n > 0 { format!("Subagentes\t{sub_n}") } else { "Subagentes".to_string() };
+                let labels = ["Arquivos", changes.as_str(), "Terminal", subs.as_str()];
+                let items: Vec<(&str, Option<(&str, Color32)>)> = labels.iter().take(tabs.len()).map(|l| (*l, None)).collect();
+                let now = tabs.iter().position(|t| *t == tab).unwrap_or(0);
+                // Reserva espaço para os dois botões de ícone à direita (↻ e ✕) para as abas
+                // nunca encavalarem neles nem no nome da pasta.
+                let max_tabs_w = (ui.available_width() - (theme::ICON_BUTTON * 2.0 + 24.0)).max(220.0);
+                let w = seg_fit_width(ui, &items).clamp(220.0, max_tabs_w);
                 if let Some(k) = segmented(ui, &p, Id::unique("ws-tabs"), w, &items, now) {
-                    self.ws.tab = Some(WS_TABS[k]);
-                    match WS_TABS[k] {
+                    self.ws.tab = Some(tabs[k]);
+                    match tabs[k] {
                         WsTab::Changes => self.ws.changes_at = None,
                         WsTab::Terminal => self.ws.focus_term = true,
-                        WsTab::Files => {}
+                        WsTab::Files | WsTab::Subagents => {}
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -6221,30 +8299,36 @@ impl App {
                     // Em todas as abas, para o caminho não mudar de lugar nem de corte ao trocar.
                     if icon_button(ui, "↻", "Atualizar arquivos e mudanças", &p).clicked() {
                         self.ws.dir_cache.clear();
-                        self.ws.all_files = None;
+                        self.ws.all_files_stale = true;
                         self.ws.changes_at = None;
                     }
-                    // Em largura apertada, mostra a pasta final legível; o caminho inteiro fica na dica e copia ao clicar.
-                    let full = agent::short_path(&proj.path);
-                    let font = FontId::proportional(theme::FS_CAPTION);
-                    let avail = (ui.available_width() - 8.0).max(40.0);
-                    let shown = elide_path(&full, |t| ui.painter().layout_no_wrap(t.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x <= avail);
-                    let r = ui.add(egui::Label::new(RichText::new(&shown).font(font).color(p.text3)).sense(Sense::click()));
-                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{full}\nClique para copiar")).clicked() {
-                        ui.ctx().copy_text(proj.path.display().to_string());
-                        self.toast_with("Caminho copiado.", ToastIcon::Ok, None);
+                    // Só mostra o nome da pasta se realmente houver espaço livre entre as abas e ↻;
+                    // com truncamento no limite exato para nunca sobrepor a última aba (ex.: Subagentes).
+                    let avail = ui.available_width() - 8.0;
+                    if avail >= 36.0 {
+                        let full = agent::short_path(&proj.path);
+                        let font = FontId::proportional(theme::FS_CAPTION);
+                        let shown = elide_path(&full, |t| ui.painter().layout_no_wrap(t.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x <= avail);
+                        ui.allocate_ui_with_layout(Vec2::new(avail, theme::ICON_BUTTON), Layout::right_to_left(Align::Center), |ui| {
+                            let r = ui.add(egui::Label::new(RichText::new(&shown).font(font).color(p.text3)).truncate().sense(Sense::click()));
+                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{full}\nClique para copiar")).clicked() {
+                                ui.ctx().copy_text(proj.path.display().to_string());
+                                self.toast_with("Caminho copiado.", ToastIcon::Ok, None);
+                            }
+                        });
                     }
                 });
             });
             ui.add_space(8.0);
-            if !proj.path.is_dir() {
+            if self.fs_kind(&proj.path) != FsKind::Dir {
                 ui.label(RichText::new("A pasta deste projeto não foi encontrada. Edite o projeto e escolha a pasta de novo.").color(p.danger));
                 return;
             }
-            tab_enter(ui, Id::unique("ws-tabs"), WS_TABS.iter().position(|t| *t == tab).unwrap_or(0), |ui| match tab {
+            tab_enter(ui, Id::unique("ws-tabs"), tabs.iter().position(|t| *t == tab).unwrap_or(0), |ui| match tab {
                 WsTab::Files => self.files_tab(ui, &proj),
                 WsTab::Changes => self.changes_tab(ui, &proj),
                 WsTab::Terminal => self.terminal_tab(ui, &proj),
+                WsTab::Subagents => self.subagents_tab(ui),
             });
         });
     }
@@ -6253,7 +8337,10 @@ impl App {
         if let Some(rx) = &self.ws.all_files_rx {
             match rx.try_recv() {
                 Ok(files) => {
-                    self.ws.all_files = Some(files);
+                    if self.ws.all_files.as_ref() != Some(&files) {
+                        self.ws.all_files = Some(files);
+                        self.ws.files_hits = None;
+                    }
                     self.ws.all_files_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -6261,11 +8348,11 @@ impl App {
             }
             return;
         }
-        if self.ws.all_files.is_none() {
+        if self.ws.all_files.is_none() || std::mem::take(&mut self.ws.all_files_stale) {
             let (tx, rx) = std::sync::mpsc::channel();
             let (dir, ctx) = (proj.path.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(workspace::project_files(&dir, 5_000));
+                let _ = tx.send(workspace::project_files(&dir, FILES_INDEX_MAX));
                 ctx.request_repaint();
             });
             self.ws.all_files_rx = Some(rx);
@@ -6298,21 +8385,30 @@ impl App {
                     this.tree(ui, &proj.path.clone(), 0);
                     return;
                 }
-                let Some(files) = this.ws.all_files.clone() else {
+                let Some(files) = &this.ws.all_files else {
                     ui.horizontal(|ui| {
                         spinner_inline(ui, &p);
                         ui.label(RichText::new("Indexando arquivos…").size(theme::FS_SMALL).color(p.text3));
                     });
                     return;
                 };
-                let hits = workspace::match_files(&files, &q, 120);
+                // O filtro só roda de novo quando o texto ou a lista mudam (antes: a lista inteira
+                // copiada e filtrada a cada quadro).
+                let hits: std::rc::Rc<[String]> = match &this.ws.files_hits {
+                    Some((hq, h)) if *hq == q => h.clone(),
+                    _ => {
+                        let h: std::rc::Rc<[String]> = workspace::match_files(files, &q, 120).into();
+                        this.ws.files_hits = Some((q.clone(), h.clone()));
+                        h
+                    }
+                };
                 if hits.is_empty() {
                     empty_note(ui, &p, "⌕", "Nenhum arquivo encontrado.");
                     return;
                 }
                 let mut ctx_act: Option<(PathBuf, String, u8)> = None;
-                for rel in hits {
-                    let full = proj.path.join(&rel);
+                for rel in hits.iter() {
+                    let full = proj.path.join(rel);
                     let selected = this.ws.file.as_ref() == Some(&full);
                     let change = this.ws.changed.get(&full).cloned();
                     let trail = if change.is_some() { 22.0 } else { 0.0 };
@@ -6323,7 +8419,7 @@ impl App {
                         ui.painter().text(row.rect.right_center() - Vec2::new(12.0, 0.0), egui::Align2::CENTER_CENTER, letter, FontId::monospace(theme::MONO_SMALL), color);
                         row = row.on_hover_text(format!("{rel}\n{what}"));
                     } else {
-                        row = row.on_hover_text(&rel);
+                        row = row.on_hover_text(rel);
                     }
                     if row.clicked() {
                         this.open_preview(ui.ctx(), &full);
@@ -6424,7 +8520,7 @@ impl App {
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.add(egui::Label::new(RichText::new(&rel).font(theme::medium(theme::FS_SMALL))).truncate()).on_hover_text(&rel);
+                    path_label(ui, &rel);
                     if !self.ws.file_meta.is_empty() {
                         ui.add(egui::Label::new(RichText::new(&self.ws.file_meta).size(theme::FS_CAPTION).color(p.text3)).truncate());
                     }
@@ -6455,19 +8551,33 @@ impl App {
 
     fn tree(&mut self, ui: &mut Ui, dir: &PathBuf, depth: usize) {
         let p = self.palette;
-        let Some(root) = self.selected_project_id().and_then(|id| self.store.project(id)).map(|pr| pr.path.clone()) else { return };
-        if depth > 12 {
+        if self.selected_project_id().and_then(|id| self.store.project(id)).is_none() || depth > 12 {
             return;
         }
         if !self.ws.dir_cache.contains_key(dir) {
-            let entries = workspace::list_dir(dir).unwrap_or_default();
-            self.ws.dir_cache.insert(dir.clone(), entries.into());
+            let (entries, more) = workspace::list_dir_counted(dir).unwrap_or_default();
+            self.ws.dir_cache.insert(dir.clone(), (entries.into(), more));
         }
-        let Some(entries) = self.ws.dir_cache.get(dir).cloned() else { return };
+        let Some((entries, more)) = self.ws.dir_cache.get(dir).cloned() else { return };
         let mut ctx_act: Option<(PathBuf, u8)> = None;
         for e in entries.iter() {
-            let open = self.ws.open_dirs.contains(&e.path);
+            // Só pastas ficam em `open_dirs`.
+            let open = e.is_dir && self.ws.open_dirs.contains(&e.path);
             let selected = self.ws.file.as_ref() == Some(&e.path);
+            // Fora da área visível (e sem filhos à vista para desenhar): a linha só ocupa o lugar,
+            // ainda alcançável pelo teclado e pelo leitor de tela; ícone, marcas do git e cor não
+            // são calculados para o que ninguém vê.
+            if !open && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 26.0))) {
+                // (Com o foco do teclado nela, Enter ainda abre.)
+                if list_row_with(ui, &p, 0.0, Lead::Icon(""), &e.name, None, false, 0.0, selected, None).clicked() {
+                    if e.is_dir {
+                        self.ws.open_dirs.insert(e.path.clone());
+                    } else {
+                        self.open_preview(ui.ctx(), &e.path);
+                    }
+                }
+                continue;
+            }
             let icon = ws_file_icon(&e.name, e.is_dir, open);
             // Pastas ganham a seta (que gira ao abrir); arquivos ficam na mesma vertical do nome.
             let indent = depth as f32 * 14.0 + 14.0;
@@ -6527,7 +8637,15 @@ impl App {
                 }
             }
         }
+        // A pasta tem mais itens do que a lista mostra: diz quantos, e por onde achá-los.
+        if more > 0 {
+            ui.horizontal(|ui| {
+                ui.add_space(depth as f32 * 14.0 + 38.0);
+                ui.label(RichText::new(format!("… e mais {} (o filtro acima acha todos)", plural(more, "item", "itens"))).size(theme::FS_CAPTION).color(p.text3));
+            });
+        }
         if let Some((path, kind)) = ctx_act {
+            let root = self.selected_project_id().and_then(|id| self.store.project(id)).map(|pr| pr.path.clone()).unwrap_or_default();
             let rel = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
             match kind {
                 1 => {
@@ -6558,12 +8676,12 @@ impl App {
             self.ws.changes_loaded = true;
             self.ws.changes_at = Some(Instant::now());
             // Nada mudou desde a última leitura: as marcas e o diff aberto continuam valendo.
-            if let Some(found) = got.filter(|f| *f != self.ws.changes) {
+            if let Some(found) = got.filter(|f| f.as_ref() != self.ws.changes.as_deref()) {
                 let (changed, dirs) = changed_paths(&proj.path, found.as_deref().unwrap_or_default());
                 self.ws.changed = changed;
                 self.ws.changed_dirs = dirs;
-                self.ws.changes = found;
-                self.ws.all_files = None;
+                self.ws.changes = found.map(std::rc::Rc::new);
+                self.ws.all_files_stale = true;
                 self.ws.dir_cache.clear();
                 if let Some(f) = self.ws.diff_file.clone() {
                     self.load_diff(ctx, proj, f);
@@ -6687,7 +8805,10 @@ impl App {
                     let (letter, color, what) = change_mark(&c.code, &p);
                     let sel = this.ws.diff_file.as_deref() == Some(c.path.as_str());
                     if list_row_with(ui, &p, 0.0, Lead::Code(letter, color), &c.path, (!q.is_empty()).then_some(q.as_str()), true, 0.0, sel, None)
-                        .on_hover_text(format!("{}\n{what}", c.path))
+                        // A dica só é montada quando aparece.
+                        .on_hover_ui(|ui| {
+                            ui.label(format!("{}\n{what}", c.path));
+                        })
                         .clicked()
                         && !sel
                     {
@@ -6763,10 +8884,11 @@ impl App {
                     ui.ctx().copy_text(out);
                     copied = true;
                 }
-                if full.is_file() && icon_button(ui, "📄", "Abrir arquivo inteiro", &p).clicked() {
+                let kind = self.fs_kind(&full);
+                if kind == FsKind::File && icon_button(ui, "📄", "Abrir arquivo inteiro", &p).clicked() {
                     open_in_files = true;
                 }
-                if full.exists() && icon_button(ui, "📂", "Mostrar no Finder", &p).clicked() {
+                if kind != FsKind::Missing && icon_button(ui, "📂", "Mostrar no Finder", &p).clicked() {
                     reveal_in_finder(&full);
                 }
                 if icon_toggle(ui, "☰", if self.ws.code_wrap { "Rolar linhas longas" } else { "Quebrar linhas longas" }, &p, self.ws.code_wrap).clicked() {
@@ -6774,7 +8896,7 @@ impl App {
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add(egui::Label::new(RichText::new(&file).font(theme::medium(theme::FS_SMALL))).truncate()).on_hover_text(&file);
+                    path_label(ui, &file);
                     if let Ok(d) = &self.ws.diff
                         && !d.lines.is_empty()
                     {
@@ -6837,171 +8959,63 @@ impl App {
 
     fn terminal_tab(&mut self, ui: &mut Ui, proj: &Project) {
         let p = self.palette;
-        let branch = self.project_branch(proj.id);
-        let input_h = 66.0;
-        let mut run_cmd: Option<String> = None;
-        let mut copied = false;
-        let ctrl_c = ui.input_mut(|i| i.modifiers.ctrl && !i.modifiers.mac_cmd && i.consume_key(egui::Modifiers::CTRL, Key::C));
-        let out = egui::ScrollArea::vertical()
-            .id_salt("term")
-            .max_height((ui.available_height() - input_h).max(60.0))
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                if self.ws.term_log.is_empty() && self.ws.term_run.is_none() {
-                    ui.vertical_centered(|ui| {
-                        let top = ((ui.available_height() - 120.0) * 0.42).max(24.0);
-                        ui.add_space(top);
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                        paint_icon(ui.painter(), r.center(), ">_", 20.0, p.text3);
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("Rode comandos na pasta do projeto, como git status ou cargo test.").size(theme::FS_SMALL).color(p.text3));
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            let s1 = Btn::new("git status", Kind::Secondary).small();
-                            let s2 = Btn::new("git diff --stat", Kind::Secondary).small();
-                            let row_w = s1.width(ui, &p) + 6.0 + s2.width(ui, &p);
-                            ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if s1.show(ui, &p).clicked() {
-                                run_cmd = Some("git status".to_string());
-                            }
-                            if s2.show(ui, &p).clicked() {
-                                run_cmd = Some("git diff --stat".to_string());
-                            }
-                        });
-                    });
+        // Se o projeto mudou de pasta, recria a sessão PTY na pasta nova.
+        if self.terminals.get(&proj.id).is_some_and(|s| s.cwd != proj.path) {
+            self.terminals.remove(&proj.id);
+        }
+        if !self.terminals.contains_key(&proj.id) && !self.term_errors.contains_key(&proj.id) {
+            match crate::terminal::TerminalSession::spawn(&proj.path, 24, 80) {
+                Ok(session) => {
+                    self.terminals.insert(proj.id, session);
                 }
-                for (k, e) in self.ws.term_log.iter().enumerate() {
-                    // Cabeçalho do bloco: o comando à esquerda; resultado, tempo e ações à direita.
-                    ui.push_id(("term-entry", k), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if icon_button(ui, "↻", "Rodar de novo", &p).clicked() {
-                                    run_cmd = Some(e.cmd.clone());
-                                }
-                                if !e.out.trim().is_empty() && icon_button(ui, "⧉", "Copiar a saída", &p).clicked() {
-                                    ui.ctx().copy_text(e.out.clone());
-                                    copied = true;
-                                }
-                                ui.add_space(4.0);
-                                if e.ms > 0 {
-                                    ui.label(RichText::new(fmt_ms(e.ms)).size(theme::FS_CAPTION).color(p.text3));
-                                }
-                                let (glyph, color, word) = match e.code {
-                                    Some(0) => ("ok", p.success, String::new()),
-                                    Some(c) => ("fail", p.danger, format!("código {c}")),
-                                    None => ("fail", p.danger, "não rodou".to_string()),
-                                };
-                                if !word.is_empty() {
-                                    ui.label(RichText::new(word).size(theme::FS_CAPTION).color(color));
-                                }
-                                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                paint_icon(ui.painter(), r.center(), glyph, 13.0, color);
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(RichText::new("$").monospace().color(p.text3));
-                                    ui.add(egui::Label::new(RichText::new(&e.cmd).monospace().color(p.ink)).truncate());
-                                });
-                            });
-                        });
-                        if !e.out.trim().is_empty() {
-                            terminal_output_block(ui, e.out.trim_end(), e.code != Some(0), &p);
-                        }
-                    });
-                    ui.add_space(12.0);
+                Err(err) => {
+                    self.term_errors.insert(proj.id, err);
                 }
-                if let Some((cmd, run, at)) = &self.ws.term_run {
-                    if ctrl_c {
-                        run.stop();
-                    }
-                    ui.horizontal(|ui| {
-                        spinner_inline(ui, &p);
-                        ui.label(RichText::new(format!("$ {cmd}")).monospace().color(p.text2));
-                        ui.label(RichText::new(fmt_secs(at.elapsed().as_secs())).size(theme::FS_CAPTION).color(p.text3));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if Btn::new("Parar", Kind::Secondary).small().show(ui, &p).on_hover_text("Interrompe o comando (Ctrl+C)").clicked() {
-                                run.stop();
-                            }
-                        });
-                    });
+            }
+        }
+        if let Some(err) = self.term_errors.get(&proj.id).cloned() {
+            card(ui, &p, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(RichText::new("Não foi possível abrir o terminal").font(theme::medium(theme::FS_UI)).color(p.danger));
+                ui.add(egui::Label::new(RichText::new(err).size(theme::FS_SMALL).color(p.text2)).wrap());
+                if Btn::new("Tentar de novo", Kind::Secondary).small().show(ui, &p).clicked() {
+                    self.term_errors.remove(&proj.id);
                 }
             });
-        scroll_fades(ui, &out, p.sidebar);
-        if copied {
-            self.toast_with("Saída copiada.", ToastIcon::Ok, None);
+            return;
         }
-        if let Some(cmd) = run_cmd {
-            self.term_start(proj, cmd);
+        let focus = std::mem::take(&mut self.ws.focus_term);
+        self.term_shown = Some(proj.id);
+        let action = if let Some(session) = self.terminals.get_mut(&proj.id) {
+            crate::terminal::show_terminal(ui, session, &p, focus)
+        } else {
+            crate::terminal::TermUiAction::None
+        };
+        match action {
+            crate::terminal::TermUiAction::None => {}
+            crate::terminal::TermUiAction::Copied => {
+                self.toast_with("Copiado.", ToastIcon::Ok, None);
+            }
+            crate::terminal::TermUiAction::Restart => {
+                self.terminals.remove(&proj.id);
+                self.term_errors.remove(&proj.id);
+                self.ws.focus_term = true;
+                ui.ctx().request_repaint();
+            }
         }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let cwd_short = agent::short_path(&proj.path);
-            let font = FontId::monospace(theme::MONO_SMALL);
-            let branch_label = branch.as_deref().map(|b| format!("· {b}"));
-            let branch_w = branch_label.as_deref().map_or(0.0, |b| ui.painter().layout_no_wrap(b.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x.min(180.0) + 6.0);
-            let room = (ui.available_width() - branch_w - 4.0).max(80.0);
-            let shown = elide_path(&cwd_short, |t| ui.painter().layout_no_wrap(t.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x <= room);
-            ui.label(RichText::new(shown).font(font.clone()).color(p.text3)).on_hover_text(proj.path.display().to_string());
-            if let Some(b) = &branch_label {
-                ui.add(egui::Label::new(RichText::new(b).font(font).color(p.text3)).truncate()).on_hover_text(branch.as_deref().unwrap_or(""));
-            }
-        });
-        ui.horizontal(|ui| {
-            let id = Id::unique("term-input");
-            // ↑ ↓ andam pelos comandos já rodados, como num terminal.
-            if ui.memory(|m| m.has_focus(id)) && !self.ws.term_log.is_empty() {
-                let (up, down) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)));
-                if up || down {
-                    let n = self.ws.term_log.len();
-                    self.ws.term_hist = hist_step(n, self.ws.term_hist, up);
-                    self.ws.term_input = self.ws.term_hist.map(|h| self.ws.term_log[n - 1 - h].cmd.clone()).unwrap_or_default();
-                    let end = self.ws.term_input.chars().count();
-                    let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
-                    st.store(ui.ctx(), id);
-                }
-            }
-            let running = self.ws.term_run.is_some();
-            let clear_w = if !self.ws.term_log.is_empty() && !running { theme::ICON_BUTTON + ui.spacing().item_spacing.x } else { 0.0 };
-            let run = Btn::new("Rodar", Kind::Secondary).small().enabled(!running);
-            let r = ui.add(
-                TextEdit::singleline(&mut self.ws.term_input)
-                    .id(id)
-                    .font(egui::TextStyle::Monospace)
-                    .hint_text("comando… (ou clear)")
-                    .desired_width((ui.available_width() - run.width(ui, &p) - ui.spacing().item_spacing.x - clear_w).max(60.0)),
-            );
-            if std::mem::take(&mut self.ws.focus_term) {
-                r.request_focus();
-            }
-            if r.changed() {
-                self.ws.term_hist = None;
-            }
-            let go = (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) || run.show(ui, &p).clicked();
-            if !self.ws.term_log.is_empty() && !running && icon_button(ui, "🗑", "Limpar histórico do terminal", &p).clicked() {
-                self.ws.term_log.clear();
-                self.ws.term_hist = None;
-            }
-            if go && !running && !self.ws.term_input.trim().is_empty() {
-                let cmd = self.ws.term_input.trim().to_string();
-                self.ws.term_input.clear();
-                self.term_start(proj, cmd);
-                ui.memory_mut(|m| m.request_focus(id));
-            }
-        });
     }
 
     // ---------- diálogos ----------
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         // O fundo escurece ao abrir e clareia ao fechar (em vez de sumir de uma vez).
+        // Na seção Fundo das Configurações o véu suaviza para mostrar a prévia ao vivo atrás do diálogo.
         let dim = ctx.animate_bool_with_time(Id::unique("dialog-dim"), self.dialog.is_some(), MODAL_ANIM_S as f32);
+        let preview = ctx.animate_bool_with_time(Id::unique("dialog-backdrop-preview"), self.backdrop.preview_active, theme::MOTION_MOVE);
         if dim > 0.0 {
+            let base_alpha = if self.palette.dark { 160.0 - 68.0 * preview } else { 96.0 - 44.0 * preview };
             ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, Id::unique("dialog-backdrop")))
-                .rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha(((if self.palette.dark { 160.0 } else { 96.0 }) * dim) as u8));
+                .rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha((base_alpha * dim) as u8));
         }
         self.dialog_leaving(ctx);
         let Some(mut dialog) = self.dialog.take() else {
@@ -7194,6 +9208,7 @@ impl App {
                                         // trabalhando na pasta antiga sem ninguém ver.
                                         let (pid, old) = (pr.id, pr.path.clone());
                                         for s in self.store.sessions.iter_mut().filter(|s| s.project_id == pid) {
+                                            let s = std::sync::Arc::make_mut(s);
                                             if let Some(h) = self.runs.remove(&s.id) {
                                                 h.stop();
                                             }
@@ -7535,6 +9550,7 @@ impl App {
             TogglePin(u64),
             ToggleArchive(u64),
             CycleTheme,
+            OpenBackdrop,
             OpenSettings(SettingsTab),
             SelectSession(u64),
         }
@@ -7551,6 +9567,7 @@ impl App {
             ThemePref::Dark => "Alternar tema: Sistema",
         };
         items.push(("Ações", "◐", next_theme.into(), String::new(), PalAct::CycleTheme));
+        items.push(("Ações", "spark", "Escolher fundo…".into(), String::new(), PalAct::OpenBackdrop));
         if let Some(sid) = self.store.selected_session
             && let Some(s) = self.store.session(sid)
         {
@@ -7566,14 +9583,24 @@ impl App {
         for (tab, glyph, name) in SETTINGS_TABS {
             items.push(("Configurações", glyph, format!("Configurações: {name}"), String::new(), PalAct::OpenSettings(tab)));
         }
+        let q = query.trim().to_lowercase();
         let mut sessions: Vec<_> = self.store.sessions.iter().filter(|s| !s.archived).collect();
         sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
-        for s in sessions.into_iter().take(20) {
+        // Sem texto, as 20 mais recentes. Com texto, a busca passa por todas as sessões (antes só
+        // achava as que já estavam entre as 20) e mostra as mais recentes que batem.
+        let (group, limit) = if q.is_empty() { ("Sessões recentes", 20) } else { ("Sessões", 50) };
+        let mut listed = 0;
+        for s in sessions {
+            if listed == limit {
+                break;
+            }
             let pname = self.store.project(s.project_id).map(|pr| pr.name.as_str()).unwrap_or("");
-            items.push(("Sessões recentes", "💬", s.title.clone(), pname.to_string(), PalAct::SelectSession(s.id)));
+            if q.is_empty() || s.title.to_lowercase().contains(&q) || pname.to_lowercase().contains(&q) {
+                items.push((group, "💬", s.title.clone(), pname.to_string(), PalAct::SelectSession(s.id)));
+                listed += 1;
+            }
         }
 
-        let q = query.trim().to_lowercase();
         let filtered: Vec<_> = items.into_iter().filter(|(_, _, title, sub, _)| q.is_empty() || title.to_lowercase().contains(&q) || sub.to_lowercase().contains(&q)).collect();
 
         let mut picked: Option<PalAct> = None;
@@ -7650,9 +9677,14 @@ impl App {
                 };
                 self.mark_dirty();
             }
+            PalAct::OpenBackdrop => {
+                self.settings_tab = SettingsTab::General;
+                self.settings_jump = Some(1);
+                self.dialog = Some(Dialog::Settings);
+            }
             PalAct::OpenSettings(tab) => {
                 self.settings_tab = tab;
-                self.dialog = Some(Dialog::Settings);
+                self.open_settings();
             }
             PalAct::SelectSession(id) => self.select_session(id),
         }
@@ -7664,6 +9696,7 @@ impl App {
         match self.settings_tab {
                     SettingsTab::General => self.settings_general(ui),
                     SettingsTab::Providers => self.settings_providers(ui),
+                    SettingsTab::Mcp => self.settings_mcp(ui),
                     SettingsTab::Projects => self.settings_projects(ui),
                     SettingsTab::About => {
                         // O nome do app é o título da página, com a marca e a versão ao lado.
@@ -7750,13 +9783,17 @@ impl App {
         let p = self.palette;
         let jump_id = Id::unique("geral-pular");
         let tops_id = jump_id.with("onde");
-        let mut jump_to: Option<usize> = None;
-        page_header(ui, &p, "Geral", "Aparência, avisos e atalhos do teclado.", |_| {});
+        let mut jump_to: Option<usize> = self.settings_jump.take();
+        if let Some(k) = jump_to {
+            ui.data_mut(|d| d.insert_temp(jump_id, k));
+        }
+        page_header(ui, &p, "Geral", "Aparência, fundo, avisos e atalhos do teclado.", |_| {});
         // As seções em links de texto; a que está à vista fica sublinhada (lida no quadro anterior).
         let area = ui.data(|d| d.get_temp::<egui::Rect>(settings_area_id())).unwrap_or_else(|| ui.clip_rect());
         let clip = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), area.y_range());
-        let tops: [f32; 5] = ui.data(|d| d.get_temp(tops_id)).unwrap_or([f32::MAX; 5]);
+        let tops: [f32; 6] = ui.data(|d| d.get_temp(tops_id)).unwrap_or([f32::MAX; 6]);
         let current = section_in_view(&tops, clip.top(), clip.bottom());
+        self.backdrop.preview_active = current == 1;
         let nav = ui
             .horizontal(|ui| {
                 if let Some(k) = section_links(ui, &p, &GENERAL_SECTIONS, current) {
@@ -7768,7 +9805,7 @@ impl App {
             .rect;
         ui.add_space(10.0);
         let want_jump = jump_to.or_else(|| ui.data_mut(|d| d.remove_temp::<usize>(jump_id)));
-        let mut seen = [0.0f32; 5];
+        let mut seen = [0.0f32; 6];
         // Ao pular, a seção para logo abaixo da barra de links presa no alto.
         let mut anchor = |ui: &mut Ui, idx: usize| {
             let r = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover()).0;
@@ -7852,6 +9889,10 @@ impl App {
         });
         ui.add_space(GROUP_GAP);
         anchor(ui, 1);
+        settings_group(ui, &p, "Fundo");
+        self.settings_backdrop_card(ui);
+        ui.add_space(GROUP_GAP);
+        anchor(ui, 2);
         settings_group(ui, &p, "Projetos novos");
         card(ui, &p, |ui| {
             // A mesma linha das outras opções: título e descrição à esquerda, seletor à direita.
@@ -7870,7 +9911,7 @@ impl App {
             });
         });
         ui.add_space(GROUP_GAP);
-        anchor(ui, 2);
+        anchor(ui, 3);
         settings_group(ui, &p, "Avisos");
         card(ui, &p, |ui| {
             let on = self.store.settings.notify_done;
@@ -7882,7 +9923,7 @@ impl App {
             });
         });
         ui.add_space(GROUP_GAP);
-        anchor(ui, 3);
+        anchor(ui, 4);
         settings_group(ui, &p, "Atalhos");
         card(ui, &p, |ui| {
             // Duas colunas temáticas: Janela/Navegação à esquerda, Conversa/Edição à direita.
@@ -7934,7 +9975,7 @@ impl App {
             });
             ui.add_space(2.0);
         });
-        seen[4] = ui.min_rect().bottom();
+        seen[5] = ui.min_rect().bottom();
         ui.data_mut(|d| d.insert_temp(tops_id, seen));
         // Rolou para além dos links: uma cópia deles fica presa no alto da área, sobre a página.
         if nav.top() < clip.top() {
@@ -7948,6 +9989,270 @@ impl App {
                 ui.data_mut(|d| d.insert_temp(jump_id, k));
             }
         }
+    }
+
+    /// Cartão da seção Fundo em Configurações → Geral: galeria visual escalável de presets
+    /// (animados, estáticos e importados) + controles de escopo, intensidade, animação e desfoque.
+    fn settings_backdrop_card(&mut self, ui: &mut Ui) {
+        use crate::backdrop::catalog::{self, BackdropCategory};
+        let p = self.palette;
+        self.backdrop.ensure_shader_thumbs(ui, &p);
+
+        card(ui, &p, |ui| {
+            let total_count = catalog::BUILTINS.len() + self.backdrop.user_wallpapers().len();
+            // Filtros aparecem automaticamente quando o catálogo crescer acima de 6 itens.
+            if total_count > 6 {
+                let mut cats: Vec<Option<BackdropCategory>> = vec![None, Some(BackdropCategory::Animated), Some(BackdropCategory::Minimal)];
+                if catalog::BUILTINS.iter().any(|s| s.category == BackdropCategory::Static) {
+                    cats.push(Some(BackdropCategory::Static));
+                }
+                if !self.backdrop.user_wallpapers().is_empty() {
+                    cats.push(Some(BackdropCategory::Custom));
+                }
+                let labels: Vec<(&str, Option<(&str, Color32)>)> = cats.iter().map(|c| (c.map_or("Todos", BackdropCategory::label), None)).collect();
+                let at = cats.iter().position(|c| *c == self.backdrop.filter).unwrap_or(0);
+                let w = seg_fit_width(ui, &labels).min(ui.available_width());
+                if let Some(i) = segmented(ui, &p, Id::unique("fundo-filtro"), w, &labels, at) {
+                    self.backdrop.filter = cats[i];
+                }
+                ui.add_space(12.0);
+            } else {
+                self.backdrop.filter = None;
+            }
+
+            #[derive(Clone)]
+            enum Tile {
+                Builtin(&'static catalog::BackdropSpec),
+                User(crate::backdrop::user_store::UserWallpaper),
+                Add,
+            }
+
+            let mut tiles: Vec<Tile> = Vec::new();
+            for spec in catalog::BUILTINS {
+                if self.backdrop.filter.is_none_or(|f| f == spec.category) {
+                    tiles.push(Tile::Builtin(spec));
+                }
+            }
+            if self.backdrop.filter.is_none_or(|f| f == BackdropCategory::Custom) {
+                for u in self.backdrop.user_wallpapers().iter().cloned() {
+                    tiles.push(Tile::User(u));
+                }
+            }
+            tiles.push(Tile::Add);
+
+            // Grade responsiva de 3 colunas (2 em telas estreitas), proporção 16:10.
+            let avail = ui.available_width();
+            let gap = 12.0;
+            let cols = if avail >= 420.0 { 3 } else { 2 };
+            let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32).floor().max(110.0);
+            let thumb_h = (tile_w * 0.60).round().clamp(72.0, 118.0);
+            let label_h = 22.0;
+
+            let selected_id = self.store.settings.backdrop.id.clone();
+            let mut pick_id: Option<String> = None;
+            let mut remove_id: Option<String> = None;
+            let mut trigger_import = false;
+
+            ui.add_space(4.0);
+            for chunk in tiles.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for tile in chunk {
+                        let (full_r, resp) = ui.allocate_exact_size(Vec2::new(tile_w, thumb_h + label_h), Sense::click());
+                        let thumb_r = egui::Rect::from_min_size(full_r.min, Vec2::new(tile_w, thumb_h));
+                        let label_pos = egui::pos2(full_r.center().x, thumb_r.bottom() + label_h * 0.54);
+                        let hovered = resp.hovered();
+                        let h = anim(ui, resp.id.with("hover"), hovered);
+
+                        match tile {
+                            Tile::Builtin(spec) => {
+                                let active = selected_id == spec.id;
+                                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, spec.name));
+                                self.backdrop.paint_builtin_thumb(ui, thumb_r, theme::RADIUS_M, &p, spec);
+
+                                let stroke = if active {
+                                    Stroke::new(2.0, p.accent)
+                                } else {
+                                    Stroke::new(1.0, p.border.lerp_to_gamma(p.border_strong, h))
+                                };
+                                ui.painter().rect_stroke(thumb_r, CornerRadius::same(theme::RADIUS_M), stroke, egui::StrokeKind::Inside);
+
+                                // Selo discreto nos fundos animados.
+                                if spec.is_animated() {
+                                    let badge = egui::Rect::from_min_size(egui::pos2(thumb_r.right() - 24.0, thumb_r.top() + 6.0), Vec2::splat(18.0));
+                                    ui.painter().rect_filled(badge, CornerRadius::same(9), Color32::from_black_alpha(if p.dark { 130 } else { 85 }));
+                                    paint_glyph(ui.painter(), badge, "spark", Color32::from_rgb(0xf2, 0xf2, 0xf5));
+                                }
+                                if active {
+                                    let check = egui::Rect::from_min_size(egui::pos2(thumb_r.left() + 6.0, thumb_r.top() + 6.0), Vec2::splat(18.0));
+                                    ui.painter().rect_filled(check, CornerRadius::same(9), p.accent);
+                                    let check_ink = if p.dark { Color32::from_rgb(0x14, 0x14, 0x16) } else { Color32::WHITE };
+                                    paint_glyph(ui.painter(), check, "✓", check_ink);
+                                }
+
+                                let name_col = if active { p.ink } else { p.text2.lerp_to_gamma(p.ink, h) };
+                                ui.painter().text(label_pos, egui::Align2::CENTER_CENTER, spec.name, FontId::proportional(theme::FS_SMALL), name_col);
+                                focus_ring(ui, &resp, thumb_r, theme::RADIUS_M, &p);
+                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !active {
+                                    pick_id = Some(spec.id.to_string());
+                                }
+                            }
+                            Tile::User(item) => {
+                                let active = selected_id == item.id;
+                                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &item.name));
+                                self.backdrop.paint_user_thumb(ui, thumb_r, theme::RADIUS_M, &p, item);
+
+                                let stroke = if active {
+                                    Stroke::new(2.0, p.accent)
+                                } else {
+                                    Stroke::new(1.0, p.border.lerp_to_gamma(p.border_strong, h))
+                                };
+                                ui.painter().rect_stroke(thumb_r, CornerRadius::same(theme::RADIUS_M), stroke, egui::StrokeKind::Inside);
+
+                                if active {
+                                    let check = egui::Rect::from_min_size(egui::pos2(thumb_r.left() + 6.0, thumb_r.top() + 6.0), Vec2::splat(18.0));
+                                    ui.painter().rect_filled(check, CornerRadius::same(9), p.accent);
+                                    let check_ink = if p.dark { Color32::from_rgb(0x14, 0x14, 0x16) } else { Color32::WHITE };
+                                    paint_glyph(ui.painter(), check, "✓", check_ink);
+                                }
+
+                                // Botão "✕" para remover papel de parede importado ao passar o mouse.
+                                let x_rect = egui::Rect::from_min_size(egui::pos2(thumb_r.right() - 24.0, thumb_r.top() + 6.0), Vec2::splat(18.0));
+                                let pointer_over_tile = ui.input(|i| i.pointer.hover_pos()).is_some_and(|pt| full_r.contains(pt));
+                                let x_resp = ui.interact(x_rect, resp.id.with("remover"), Sense::click());
+                                let x_hovered = x_resp.hovered();
+                                if pointer_over_tile || x_hovered {
+                                    let xh = anim(ui, x_resp.id.with("hover"), x_hovered);
+                                    ui.painter().rect_filled(x_rect, CornerRadius::same(9), Color32::from_black_alpha((130.0 + 70.0 * xh) as u8));
+                                    paint_glyph(ui.painter(), x_rect, "✕", Color32::from_rgb(0xf2, 0xf2, 0xf5));
+                                }
+                                if x_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Remover fundo").clicked() {
+                                    remove_id = Some(item.id.clone());
+                                }
+
+                                let name_col = if active { p.ink } else { p.text2.lerp_to_gamma(p.ink, h) };
+                                ui.painter().text(label_pos, egui::Align2::CENTER_CENTER, elide_chars(&item.name, 16), FontId::proportional(theme::FS_SMALL), name_col);
+                                focus_ring(ui, &resp, thumb_r, theme::RADIUS_M, &p);
+                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !x_hovered && !active {
+                                    pick_id = Some(item.id.clone());
+                                }
+                            }
+                            Tile::Add => {
+                                let importing = self.backdrop.is_importing();
+                                let label = if importing { "Abrindo…" } else { "Adicionar imagem" };
+                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !importing, label));
+                                let fill = p.highlight.gamma_multiply(0.45 + 0.35 * h);
+                                ui.painter().rect_filled(thumb_r, CornerRadius::same(theme::RADIUS_M), fill);
+                                let stroke = Stroke::new(1.0, p.border.lerp_to_gamma(p.border_strong, h));
+                                ui.painter().extend(egui::Shape::dashed_line(&rounded_rect_points(thumb_r.shrink(0.75), theme::RADIUS_M as f32), stroke, 5.0, 4.0));
+                                paint_glyph(ui.painter(), egui::Rect::from_center_size(thumb_r.center(), Vec2::splat(20.0)), "＋", p.text2.lerp_to_gamma(p.ink, h));
+                                ui.painter().text(label_pos, egui::Align2::CENTER_CENTER, label, FontId::proportional(theme::FS_SMALL), p.text2.lerp_to_gamma(p.ink, h));
+                                focus_ring(ui, &resp, thumb_r, theme::RADIUS_M, &p);
+                                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Importar PNG, JPG ou WebP do computador").clicked() && !importing {
+                                    trigger_import = true;
+                                }
+                            }
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
+
+            if let Some(id) = pick_id {
+                self.store.settings.backdrop.id = id;
+                self.mark_dirty();
+            }
+            if let Some(id) = remove_id {
+                if self.backdrop.remove_user(&id, &mut self.store.settings.backdrop) {
+                    self.mark_dirty();
+                    self.toast("Fundo removido.");
+                }
+            }
+            if trigger_import {
+                self.backdrop.start_import(ui.ctx());
+            }
+
+            // Controles de customização: mostrados quando o fundo escolhido é animado ou imagem.
+            let resolved = self.backdrop.resolve(&self.store.settings.backdrop.id);
+            if resolved.is_rich() {
+                providers::hairline(ui, &p);
+                let scope = self.store.settings.backdrop.scope;
+                let items: Vec<(&str, Option<(&str, Color32)>)> = BackdropScope::ALL.iter().map(|s| (s.label(), None)).collect();
+                let w = seg_fit_width(ui, &items);
+                setting_row(ui, &p, "Onde mostrar", "Em conversas abertas um véu suave protege a leitura do texto e do código.", w + 12.0, |ui| {
+                    let at = BackdropScope::ALL.iter().position(|s| *s == scope).unwrap_or(1);
+                    if let Some(i) = segmented(ui, &p, Id::unique("fundo-escopo"), w, &items, at) {
+                        self.store.settings.backdrop.scope = BackdropScope::ALL[i];
+                        self.mark_dirty();
+                    }
+                });
+
+                providers::hairline(ui, &p);
+                const INTENSITY_STEPS: [f32; 3] = [0.40, 0.75, 1.0];
+                let cur_i = self.store.settings.backdrop.intensity;
+                let at_i = INTENSITY_STEPS
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| (cur_i - **a).abs().total_cmp(&(cur_i - **b).abs()))
+                    .map_or(1, |(i, _)| i);
+                let items = [("Sutil", None), ("Equilibrada", None), ("Forte", None)];
+                let w = seg_fit_width(ui, &items);
+                setting_row(ui, &p, "Intensidade", "Controla a presença visual do fundo em relação à cor da página.", w + 12.0, |ui| {
+                    if let Some(i) = segmented(ui, &p, Id::unique("fundo-intensidade"), w, &items, at_i) {
+                        self.store.settings.backdrop.intensity = INTENSITY_STEPS[i];
+                        self.mark_dirty();
+                    }
+                });
+
+                if resolved.is_animated() {
+                    providers::hairline(ui, &p);
+                    let reduce = self.store.settings.reduce_motion;
+                    let on = self.store.settings.backdrop.animate && !reduce;
+                    let desc = if reduce {
+                        "Pausado porque “Reduzir animações” está ligado em Aparência."
+                    } else {
+                        "Movimento contínuo em GPU; pausa automaticamente em segundo plano."
+                    };
+                    setting_row(ui, &p, "Animação do fundo", desc, SWITCH_W + 12.0, |ui| {
+                        ui.add_enabled_ui(!reduce, |ui| {
+                            if switch(ui, &p, on, "Animação do fundo").clicked() {
+                                self.store.settings.backdrop.animate = !self.store.settings.backdrop.animate;
+                                self.mark_dirty();
+                            }
+                        });
+                    });
+
+                    if on {
+                        providers::hairline(ui, &p);
+                        const SPEED_STEPS: [f32; 2] = [0.5, 1.0];
+                        let cur_s = self.store.settings.backdrop.speed;
+                        let at_s = usize::from((cur_s - 1.0).abs() < (cur_s - 0.5).abs());
+                        let items = [("Calmo", None), ("Normal", None)];
+                        let w = seg_fit_width(ui, &items);
+                        setting_row(ui, &p, "Ritmo", "Velocidade de respiração das ondas e da névoa.", w + 12.0, |ui| {
+                            if let Some(i) = segmented(ui, &p, Id::unique("fundo-ritmo"), w, &items, at_s) {
+                                self.store.settings.backdrop.speed = SPEED_STEPS[i];
+                                self.mark_dirty();
+                            }
+                        });
+                    }
+                }
+
+                if resolved.is_image() {
+                    providers::hairline(ui, &p);
+                    let blur = self.store.settings.backdrop.blur;
+                    let items: Vec<(&str, Option<(&str, Color32)>)> = BackdropBlur::ALL.iter().map(|b| (b.label(), None)).collect();
+                    let w = seg_fit_width(ui, &items);
+                    setting_row(ui, &p, "Desfoque", "Suaviza detalhes da imagem para destacar o conteúdo na frente.", w + 12.0, |ui| {
+                        let at = BackdropBlur::ALL.iter().position(|b| *b == blur).unwrap_or(0);
+                        if let Some(i) = segmented(ui, &p, Id::unique("fundo-desfoque"), w, &items, at) {
+                            self.store.settings.backdrop.blur = BackdropBlur::ALL[i];
+                            self.mark_dirty();
+                        }
+                    });
+                }
+            }
+        });
     }
 
     /// Modo do projeto (segmentos com o ponto de cada modo), nos níveis que o Slim distingue.
@@ -8001,7 +10306,7 @@ impl App {
                 }
                 let count = self.store.sessions.iter().filter(|s| s.project_id == proj.id).count();
                 let sessions = if count == 1 { "1 sessão".to_string() } else { format!("{count} sessões") };
-                let missing = !proj.path.is_dir();
+                let missing = self.fs_kind(&proj.path) != FsKind::Dir;
                 let shown_mode = proj.autonomy.shown_for(proj.agent).short();
                 let shown_model = if proj.model.trim().is_empty() { "padrão".to_string() } else { elide_chars(proj.model.trim(), 22) };
                 ui.add_space(4.0);
@@ -8217,11 +10522,14 @@ fn apply_event(s: &mut store::Session, ev: AgentEvent, kind: Option<AgentKind>, 
         AgentEvent::Beat | AgentEvent::Ask { .. } | AgentEvent::Steered(_) | AgentEvent::Requeue { .. } | AgentEvent::Paused(_) | AgentEvent::Activity(_) | AgentEvent::NeedsRecovery(_) => {}
         AgentEvent::ToolStart { id, name, input } => {
             // A lista de tarefas restaurada volta igual no começo da conversa retomada: não repete.
-            let last_todo = s.messages.iter().rev().find_map(|m| match m {
-                Msg::Tool { name: n, input: i, .. } if agent::is_todo_tool(n) => Some(i.as_str()),
-                _ => None,
-            });
-            if agent::is_todo_tool(&name) && last_todo == Some(input.as_str()) {
+            // (Só a lista de tarefas procura a anterior: os outros passos não varrem a conversa.)
+            let last_todo = || {
+                s.messages.iter().rev().find_map(|m| match m {
+                    Msg::Tool { name: n, input: i, .. } if agent::is_todo_tool(n) => Some(i.as_str()),
+                    _ => None,
+                })
+            };
+            if agent::is_todo_tool(&name) && last_todo() == Some(input.as_str()) {
                 return;
             }
             s.messages.push(Msg::Tool { id, name, input, output: None, is_error: false, started_ms: store::now_ms(), ended_ms: 0 })
@@ -8292,7 +10600,7 @@ fn apply_event(s: &mut store::Session, ev: AgentEvent, kind: Option<AgentKind>, 
 
 /// O que vai junto com o app e sob qual licença (os textos completos ficam em `assets/`).
 const CREDITS: [(&str, &str); 4] = [
-    ("Figtree", "Erik Kennedy. SIL Open Font License 1.1."),
+    ("Inter", "Rasmus Andersson. SIL Open Font License 1.1."),
     ("JetBrains Mono", "JetBrains. SIL Open Font License 1.1."),
     ("Ícones Lucide", "Lucide Contributors. Licença ISC."),
     ("Logos dos provedores", "LobeHub Icons, licença MIT. As marcas pertencem a cada empresa."),
@@ -8341,62 +10649,6 @@ fn paint_logo_arc(painter: &egui::Painter, c: egui::Pos2, r: f32, turn: f32, col
 
 fn logo_ring_width(r: f32) -> f32 {
     (r * LOGO_RING_W / LOGO_RING).max(1.3)
-}
-
-/// Fundo da tela de nova sessão: um degradê vertical bem leve e um brilho radial suave atrás
-/// do campo de mensagem (`glow_y` é a altura do centro do brilho, de 0 a 1).
-fn paint_backdrop(ui: &mut Ui, p: &Palette, glow_y: f32) {
-    let rect = ui.max_rect();
-    let (top, bottom, glow, strength) = if p.dark {
-        (Color32::from_rgb(0x15, 0x15, 0x1c), Color32::from_rgb(0x11, 0x11, 0x17), (0x8a, 0x90, 0xa8), 0.06)
-    } else {
-        (Color32::from_rgb(0xf3, 0xf4, 0xf7), Color32::from_rgb(0xfb, 0xfb, 0xfc), (0xff, 0xff, 0xff), 0.65)
-    };
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), top);
-    mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(rect.left_bottom(), bottom);
-    mesh.colored_vertex(rect.right_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    ui.painter().add(egui::Shape::mesh(mesh));
-    ui.painter().add(egui::Shape::mesh(radial_glow(
-        egui::pos2(rect.center().x, rect.top() + rect.height() * glow_y),
-        Vec2::new(rect.width() * 0.65, rect.height() * 0.55),
-        glow,
-        strength,
-    )));
-}
-
-/// Elipse que some do centro para a borda (queda suave, sem degraus): anéis concêntricos com a
-/// opacidade (1 − r²)², cada um ligado ao seguinte por triângulos.
-fn radial_glow(c: egui::Pos2, radius: Vec2, (r, g, b): (u8, u8, u8), strength: f32) -> egui::Mesh {
-    const RINGS: u32 = 14;
-    const SEG: u32 = 64;
-    let mut mesh = egui::Mesh::default();
-    let color = |t: f32| {
-        let a = (1.0 - t * t).max(0.0).powi(2) * strength;
-        Color32::from_rgba_unmultiplied(r, g, b, (a * 255.0).round() as u8)
-    };
-    mesh.colored_vertex(c, color(0.0));
-    for k in 1..=RINGS {
-        let t = k as f32 / RINGS as f32;
-        for j in 0..SEG {
-            let a = j as f32 / SEG as f32 * std::f32::consts::TAU;
-            mesh.colored_vertex(c + Vec2::new(a.cos() * radius.x * t, a.sin() * radius.y * t), color(t));
-        }
-    }
-    let at = |k: u32, j: u32| 1 + (k - 1) * SEG + j % SEG;
-    for j in 0..SEG {
-        mesh.add_triangle(0, at(1, j), at(1, j + 1));
-    }
-    for k in 1..RINGS {
-        for j in 0..SEG {
-            mesh.add_triangle(at(k, j), at(k + 1, j), at(k + 1, j + 1));
-            mesh.add_triangle(at(k, j), at(k + 1, j + 1), at(k, j + 1));
-        }
-    }
-    mesh
 }
 
 /// Cartão das Configurações. No claro ele é branco sobre o branco do diálogo, só com o
@@ -8453,7 +10705,7 @@ fn settings_area_id() -> Id {
 }
 
 /// As seções da aba Geral, na ordem da página.
-const GENERAL_SECTIONS: [&str; 4] = ["Aparência", "Projetos novos", "Avisos", "Atalhos"];
+const GENERAL_SECTIONS: [&str; 5] = ["Aparência", "Fundo", "Projetos novos", "Avisos", "Atalhos"];
 
 /// Altura da barra de links das seções quando ela fica presa no alto.
 const SECTION_BAR_H: f32 = 36.0;
@@ -8617,11 +10869,13 @@ impl MenuRow<'_> {
             return resp;
         }
         let lit = anim(ui, resp.id.with("hover"), self.hot.unwrap_or(resp.hovered()));
-        // A linha sob o mouse (ou o teclado) sobe um degrau; a escolhida não ganha fundo, só o ✓.
+        // A linha sob o mouse (ou o teclado) sobe um degrau; a escolhida recebe fundo sutil em repouso.
+        let hover_bg = if p.dark { theme::raised_fill(p) } else { p.highlight };
+        let rest_alpha: f32 = if self.selected { if p.dark { 0.45 } else { 0.55 } } else { 0.0 };
         let fill = if resp.is_pointer_button_down_on() {
             p.border
         } else {
-            (if p.dark { theme::raised_fill(p) } else { p.highlight }).gamma_multiply(lit)
+            hover_bg.gamma_multiply(rest_alpha.max(lit))
         };
         // Com recuo, o fundo começa no recuo: a linha fica visivelmente dentro do grupo.
         let shape = egui::Rect::from_min_max(egui::pos2(r.left() + self.indent, r.top()), r.max);
@@ -8644,7 +10898,7 @@ impl MenuRow<'_> {
             right -= t.size().x + 10.0;
         }
         let max_w = right - x;
-        // Hierarquia por tom: a escolhida e a do mouse em tinta, as outras um passo abaixo.
+        // Hierarquia por tom e peso: a escolhida ganha peso médio e tinta plena; as outras ficam um passo abaixo.
         let ink = if self.danger {
             p.danger
         } else if self.selected {
@@ -8652,7 +10906,8 @@ impl MenuRow<'_> {
         } else {
             p.ink.lerp_to_gamma(p.text2, 0.4 * (1.0 - lit))
         };
-        paint_elided(ui.painter(), egui::pos2(x, title_y), self.title, FontId::proportional(theme::FS_UI), ink, max_w);
+        let title_font = if self.selected { theme::medium(theme::FS_UI) } else { FontId::proportional(theme::FS_UI) };
+        paint_elided(ui.painter(), egui::pos2(x, title_y), self.title, title_font, ink, max_w);
         if !self.desc.is_empty() {
             paint_elided(ui.painter(), egui::pos2(x, r.top() + 33.0), self.desc, FontId::proportional(theme::FS_SMALL), p.text3, max_w);
         }
@@ -8743,17 +10998,31 @@ impl ListNav {
     }
 }
 
-/// Campo de busca de menu, sem moldura: a lupa na mesma vertical dos ícones das linhas e uma
-/// linha fina embaixo separando a busca da lista.
+/// Campo de busca de menu, sem moldura: a lupa na mesma vertical dos ícones das linhas, botão ✕
+/// discreto para limpar quando há texto e uma linha fina embaixo separando a busca da lista.
 fn menu_search(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) -> egui::Response {
+    let has_text = !text.is_empty();
     let resp = ui.add(
         TextEdit::singleline(text)
-            .frame(egui::Frame::NONE.inner_margin(Margin { left: (MENU_PAD + ICON + 9.0) as i8, right: 10, top: 10, bottom: 10 }))
+            .frame(egui::Frame::NONE.inner_margin(Margin { left: (MENU_PAD + ICON + 9.0) as i8, right: if has_text { 30 } else { 10 }, top: 10, bottom: 10 }))
             .desired_width(f32::INFINITY)
             .font(FontId::proportional(theme::FS_UI))
             .hint_text(RichText::new(hint).color(p.text3)),
     );
     paint_icon(ui.painter(), egui::pos2(resp.rect.left() + MENU_PAD + ICON / 2.0, resp.rect.center().y), "⌕", 15.0, p.text3.lerp_to_gamma(p.text2, if resp.has_focus() { 1.0 } else { 0.0 }));
+    if has_text {
+        let xr = egui::Rect::from_center_size(egui::pos2(resp.rect.right() - 16.0, resp.rect.center().y), Vec2::splat(20.0));
+        let xresp = ui.interact(xr, resp.id.with("clear"), Sense::click());
+        let xh = anim(ui, xresp.id.with("hover"), xresp.hovered());
+        if xh > 0.0 {
+            ui.painter().rect_filled(xr, CornerRadius::same(10), p.hover.gamma_multiply(xh));
+        }
+        paint_icon(ui.painter(), xr.center(), "✕", 11.0, p.text3.lerp_to_gamma(p.ink, xh));
+        if xresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Limpar busca").clicked() {
+            text.clear();
+            resp.request_focus();
+        }
+    }
     resp
 }
 
@@ -8977,16 +11246,17 @@ fn path_lang(path: &Path) -> &'static str {
     }
 }
 
-/// Abas das Configurações: ícone e nome, na ordem da coluna e dos atalhos ⌘1 a ⌘4.
-const SETTINGS_TABS: [(SettingsTab, &str, &str); 4] = [
+/// Abas das Configurações: ícone e nome, na ordem da coluna e dos atalhos ⌘1 a ⌘5.
+const SETTINGS_TABS: [(SettingsTab, &str, &str); 5] = [
     (SettingsTab::General, "⚌", "Geral"),
     (SettingsTab::Providers, "🌐", "Provedores"),
+    (SettingsTab::Mcp, "plug", "MCP"),
     (SettingsTab::Projects, "📁", "Projetos"),
     (SettingsTab::About, "ⓘ", "Sobre"),
 ];
 /// Abaixo desta largura (do conteúdo do diálogo) a coluna das abas fica só com os ícones.
 const SETTINGS_WIDE: f32 = 760.0;
-const SETTINGS_KEYS: [Key; 4] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4];
+const SETTINGS_KEYS: [Key; 5] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
 /// Folga entre os cartões e a barra de rolagem das Configurações.
 const SCROLL_GUTTER: f32 = 12.0;
 /// Coluna que o cabeçalho de cada página deixa livre para o × de fechar.
@@ -9080,6 +11350,7 @@ const COMPACT_COMMAND: &str = "/compact";
 
 /// Comandos do campo de mensagem que o app entende: (comando, o que faz).
 const SLASH_COMMANDS: &[(&str, &str)] = &[
+    (SUBAGENTS_COMMAND, "Paraleliza a tarefa usando até 6 subagentes avulsos nesta conversa"),
     (SWARM_COMMAND, "Monta uma equipe de agentes Slim para a tarefa; esta sessão vira o coordenador"),
     (COMPACT_COMMAND, "Resume a conversa para liberar contexto; o que vier depois orienta o resumo"),
     ("/mode", "Troca o modo do projeto: auto, read-only, plan ou code (o mesmo do ⇧ Tab)"),
@@ -9280,19 +11551,102 @@ fn focus_composer_at_end(ctx: &egui::Context, text: &str) {
 const NOTICE_ICON: f32 = 18.0;
 const NOTICE_GAP: f32 = 8.0;
 
+/// Estado do auto-scroll cooperativo: desengata imediatamente em qualquer rolagem para cima (roda,
+/// trackpad, arrasto da barra ou PageUp) e só reengata quando o usuário volta ao fundo ou pede.
+fn update_chat_pin(pinned: bool, prev: Option<(f32, f32)>, cur_off: f32, cur_h: f32, hidden: f32, wheel_y: f32, jump: bool) -> bool {
+    if jump {
+        return true;
+    }
+    if wheel_y > 0.0 {
+        return false;
+    }
+    if let Some((prev_off, prev_h)) = prev {
+        // O offset recuou sem o conteúdo ter encolhido: o usuário arrastou a barra ou usou PageUp.
+        if cur_off + 1.0 < prev_off && cur_h + 1.0 >= prev_h {
+            return false;
+        }
+        // Rolou para baixo até encostar no fim: reengata.
+        if hidden <= 8.0 && (wheel_y < 0.0 || cur_off > prev_off + 1.0) {
+            return true;
+        }
+    }
+    if !pinned && hidden <= 2.0 && prev.is_none_or(|(_, prev_h)| cur_h <= prev_h + 1.0) {
+        return true;
+    }
+    pinned
+}
+
 /// Moldura comum aos avisos da conversa (erro, pedido do agente, pausa, recuperação, agente
-/// parado, contexto): neutra, sem fundo colorido; só o ícone do erro leva cor.
+/// parado, contexto): neutra, sem fundo colorido; erros fatais e alertas críticos podem ganhar
+/// um filete lateral sutil para hierarquia imediata.
 fn notice_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::CARD_RADIUS)).inner_margin(Margin::symmetric(14, 12))
 }
 
 /// Um aviso na largura da conversa: `notice_head` e, se houver, `notice_body` vão dentro.
 fn notice_card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
-    notice_frame(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing = Vec2::new(NOTICE_GAP, 4.0);
-        add(ui)
-    })
+    notice_card_tinted(ui, p, None, add)
+}
+
+/// Aviso com filete lateral sutil (3 px) na cor semântica (`p.danger` para erro fatal, `p.warning` para espera).
+fn notice_card_tinted<R>(ui: &mut Ui, p: &Palette, accent: Option<Color32>, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    let fill = match accent {
+        Some(c) => p.surface.lerp_to_gamma(c, if p.dark { 0.04 } else { 0.03 }),
+        None => p.surface,
+    };
+    let stroke_c = match accent {
+        Some(c) => p.border.lerp_to_gamma(c, 0.25),
+        None => p.border,
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke_c))
+        .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
+        // Sem faixa lateral: o ícone, a borda e o fundo tingidos já dizem o tom.
+        .inner_margin(Margin { left: 14, right: 14, top: 12, bottom: 12 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::new(NOTICE_GAP, 4.0);
+            add(ui)
+        })
+}
+
+/// Detalhe técnico de erro fatal: quando longo (>3 linhas ou >280 chars), trunca numa caixa
+/// monoespaçada compacta com toggle de 1 clique ("Ver detalhe completo").
+fn notice_error_detail(ui: &mut Ui, p: &Palette, id: Id, text: &str) {
+    let lines: Vec<&str> = text.lines().collect();
+    let long = lines.len() > 3 || text.chars().count() > 280;
+    if !long {
+        notice_detail(ui, p, text);
+        return;
+    }
+    let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let preview: String = if open {
+        text.to_string()
+    } else {
+        let head = lines.iter().take(3).copied().collect::<Vec<_>>().join("\n");
+        elide_chars(&head, 260)
+    };
+    egui::Frame::new()
+        .fill(p.code_bg)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(theme::RADIUS_S))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if open && lines.len() > 10 {
+                let out = egui::ScrollArea::vertical().id_salt(id.with("scroll")).min_scrolled_height(180.0).max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&preview).font(FontId::monospace(theme::MONO_SMALL)).color(p.text2)).wrap().selectable(true));
+                });
+                scroll_fades(ui, &out, p.code_bg);
+            } else {
+                ui.add(egui::Label::new(RichText::new(&preview).font(FontId::monospace(theme::MONO_SMALL)).color(p.text2)).wrap().selectable(true));
+            }
+        });
+    let label = if open { "Ocultar detalhe completo".to_string() } else { format!("Ver detalhe completo ({})", plural(lines.len(), "linha", "linhas")) };
+    if text_link(ui, &label, theme::FS_CAPTION, p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        ui.data_mut(|d| d.insert_temp(id, !open));
+    }
 }
 
 /// Cabeçalho de um aviso: o ícone, o título (quebra se precisar) e, na ponta direita, um dado
@@ -9385,6 +11739,22 @@ fn mention_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
     let start = before.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(b, c)| b + c.len_utf8());
     let q = before[start..].strip_prefix('@')?;
     (!q.contains('@')).then_some((start, q))
+}
+
+/// Consome um pressionamento de tecla apenas quando os modificadores batem exatamente
+/// (diferente de `InputState::consume_key`, que usa `matches_logically` e ignora Shift/Alt extras).
+fn consume_exact_key(ui: &Ui, mods: egui::Modifiers, key: Key) -> bool {
+    ui.input_mut(|i| {
+        let mut hit = false;
+        i.events.retain(|e| {
+            if !hit && matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && modifiers.matches_exact(mods)) {
+                hit = true;
+                return false;
+            }
+            true
+        });
+        hit
+    })
 }
 
 pub(crate) fn composer_id() -> Id {
@@ -9559,7 +11929,7 @@ fn tool_icon(name: &str) -> (&'static str, String) {
         "shell_job" | "bashoutput" | "bash_output" | "job_output" => (">_", "Leu a saída"),
         "grep" | "glob" | "ls" | "list" | "find" | "search" => ("⌕", "Buscou"),
         "webfetch" | "websearch" | "fetch" | "web_search" => ("🌐", "Web"),
-        "task" | "agent" => ("◇", "Subagente"),
+        "task" | "agent" | "subagent" | "subagent_control" => ("◇", "Subagente"),
         // O programa do modo Code: as chamadas que ele faz vêm logo abaixo, cada uma com o verbo dela.
         "codemode" => ("code", "Executou programa"),
         "code_intel" => ("⌕", "Analisou"),
@@ -9648,12 +12018,29 @@ const HINTS_UNTIL: u32 = 5;
 
 /// Intervalo entre salvamentos com mudanças pendentes; maior com um agente escrevendo.
 const SAVE_EVERY: Duration = Duration::from_millis(1500);
-const SAVE_EVERY_RUNNING: Duration = Duration::from_secs(5);
+const SAVE_EVERY_RUNNING: Duration = Duration::from_secs(15);
 /// Depois de uma gravação que falhou, quanto esperar para tentar de novo.
 const SAVE_RETRY: Duration = Duration::from_secs(30);
 
 /// Quantos resultados ficam guardados no terminal do painel.
 const MAX_TERM_LOG: usize = 100;
+
+/// Tamanho do texto da aba Terminal (um pouco acima do código no chat: é tudo o que ela mostra).
+const TERM_FS: f32 = 13.0;
+/// Largura reservada à direita da linha do comando (resultado e tempo, ou o ramo no prompt).
+const TERM_META_W: f32 = 96.0;
+
+/// O que fica à direita de um comando que terminou: o código de saída quando falhou e quanto
+/// levou, só quando passa de 1 s ("4,2 s", "saiu 2 · 4,2 s", "saiu 2", "não rodou").
+fn term_meta(code: Option<i32>, ms: u64) -> Option<String> {
+    let time = (ms >= 1_000).then(|| fmt_ms(ms));
+    match (code, time) {
+        (None, _) => Some("não rodou".to_string()),
+        (Some(0), t) => t,
+        (Some(c), Some(t)) => Some(format!("saiu {c} · {t}")),
+        (Some(c), None) => Some(format!("saiu {c}")),
+    }
+}
 
 fn push_term_log(log: &mut Vec<TermEntry>, entry: TermEntry) {
     if log.len() >= MAX_TERM_LOG {
@@ -9663,7 +12050,42 @@ fn push_term_log(log: &mut Vec<TermEntry>, entry: TermEntry) {
 }
 
 fn text_sig(s: &str) -> u64 {
-    s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    // Oito bytes por vez (multiplica e dobra): os caches de texto chamam isto a cada quadro para
+    // tudo o que está na tela, e byte a byte era o custo que mais crescia com o tamanho do texto.
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let b = s.as_bytes();
+    let mut h = (b.len() as u64).wrapping_mul(K) ^ 0xcbf2_9ce4_8422_2325;
+    let mut words = b.chunks_exact(8);
+    for w in &mut words {
+        h = (h ^ u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]])).wrapping_mul(K);
+        h ^= h >> 32;
+    }
+    let tail = words.remainder().iter().enumerate().fold(0u64, |t, (i, &x)| t | u64::from(x) << (8 * i));
+    h = (h ^ tail).wrapping_mul(K);
+    h ^ (h >> 29)
+}
+
+/// Assinatura O(1) para caches de altura/culling: comprimento + pontas da mensagem.
+fn fast_msg_sig(s: &str) -> u64 {
+    let b = s.as_bytes();
+    let mut h = (b.len() as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ 0xcbf29ce484222325u64;
+    for &byte in &b[..b.len().min(64)] {
+        h = (h ^ byte as u64).wrapping_mul(0x100000001b3);
+    }
+    for &byte in &b[b.len().saturating_sub(64)..] {
+        h = (h ^ byte as u64).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn palette_key(p: &Palette) -> u64 {
+    let mut h = 0xcbf29ce484222325u64 ^ u64::from(p.dark);
+    for c in [p.ink, p.text2, p.text3, p.accent, p.highlight, p.page, p.code_bg, p.border] {
+        for byte in c.to_array() {
+            h = (h ^ byte as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    h
 }
 
 #[derive(Clone, Default)]
@@ -9739,15 +12161,23 @@ impl Saver {
         let thread = std::thread::Builder::new()
             .name("slim-desktop-salvar".into())
             .spawn(move || {
+                // O tamanho do último estado gravado: o próximo já nasce com esse espaço.
+                let mut last_len = 0usize;
                 while let Ok(mut task) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
                         task = newer;
                     }
                     let res = match task {
                         SaveTask::Bytes(bytes) => store::write_atomic(&path, &bytes),
-                        SaveTask::Store(snapshot) => serde_json::to_vec(&*snapshot)
-                            .map_err(std::io::Error::other)
-                            .and_then(|bytes| store::write_atomic(&path, &bytes)),
+                        SaveTask::Store(snapshot) => {
+                            let mut bytes = Vec::with_capacity(last_len + last_len / 8 + 1024);
+                            let done = serde_json::to_writer(&mut bytes, &*snapshot).map_err(std::io::Error::other);
+                            // Solta o retrato antes de ir ao disco: enquanto ele vive, a primeira
+                            // alteração de cada sessão na tela copia a sessão inteira.
+                            drop(snapshot);
+                            last_len = bytes.len();
+                            done.and_then(|()| store::write_atomic(&path, &bytes))
+                        }
                     };
                     if let Err(e) = res {
                         let _ = err_tx.send(e.to_string());
@@ -9916,6 +12346,11 @@ fn reveal_step(shown: f32, total: usize, dt: f32) -> f32 {
     (shown + rate * dt.max(0.0)).min(total)
 }
 
+/// Revelação imediata no primeiro quadro de uma resposta nova para evitar atraso perceptível.
+fn initial_reveal_step(total: usize) -> f32 {
+    reveal_step(0.0, total, 1.0 / 60.0).max(4.min(total) as f32)
+}
+
 /// Tira do fim um começo de cerca de código ainda incompleto ("`" ou "``" sozinhos na última
 /// linha), que apareceria como texto por um instante antes de virar bloco.
 fn trim_partial_fence(text: &str) -> &str {
@@ -9974,10 +12409,9 @@ fn todo_rows(ui: &mut Ui, p: &Palette, items: &[(String, TodoState)]) {
     }
 }
 
-/// Ritmo mínimo da resposta chegando (letras por segundo) e quanto do atraso some por segundo:
-/// com 8, um texto que chega inteiro (sem pedaços) aparece quase todo em ~0,3 s.
-const REVEAL_MIN_CPS: f32 = 90.0;
-const REVEAL_CATCH_UP: f32 = 8.0;
+/// Ritmo mínimo da resposta chegando (letras por segundo) e quanto do atraso some por segundo.
+const REVEAL_MIN_CPS: f32 = 180.0;
+const REVEAL_CATCH_UP: f32 = 14.0;
 
 fn wordmark(ui: &mut Ui, p: &Palette) {
     paint_logo_mark(ui, p, 20.0);
@@ -10155,6 +12589,15 @@ fn elide_path(full: &str, fits: impl Fn(&str) -> bool) -> String {
         let last = format!("…/{}", parts[parts.len() - 1]);
         if fits(&last) { last } else { elide_middle(&last, 24) }
     })
+}
+
+/// Caminho no topo da prévia e do diff. Sem espaço, corta as pastas do meio ("src/…/app.rs") em
+/// vez do fim: o nome do arquivo, que é o que diz qual é, fica sempre à vista.
+fn path_label(ui: &mut Ui, path: &str) -> egui::Response {
+    let font = theme::medium(theme::FS_SMALL);
+    let max_w = ui.available_width();
+    let shown = elide_path(path, |t| ui.painter().layout_no_wrap(t.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x <= max_w);
+    ui.add(egui::Label::new(RichText::new(shown).font(font)).truncate()).on_hover_text(path)
 }
 
 /// Opção de "Tamanho do texto" mais perto do zoom atual.
@@ -10415,8 +12858,8 @@ fn fit_segmented(ui: &mut Ui, p: &Palette, id: Id, labels: &[&str], selected: us
 /// centro de `r`. "■" (parar) é desenhado como quadrado cheio.
 fn paint_glyph(painter: &egui::Painter, r: egui::Rect, glyph: &str, c: Color32) {
     let size = (r.width().min(r.height()) * 0.66).clamp(14.0, 16.5);
-    // Os desenhos que a fonte de ícones não tem.
-    if matches!(glyph, "dot-ring" | "lock-open" | "code") {
+    // Os desenhos que a fonte de ícones não tem (ou que são vetoriais próprios, como o Swarm).
+    if matches!(glyph, "dot-ring" | "lock-open" | "code" | "◇") {
         paint_icon(painter, r.center(), glyph, size, c);
         return;
     }
@@ -10467,6 +12910,33 @@ pub(crate) fn paint_icon(painter: &egui::Painter, c: egui::Pos2, glyph: &str, si
             let stroke = Stroke::new((2.0 * u).max(1.1), color);
             painter.add(egui::Shape::line(vec![at(8.0, 6.0), at(2.0, 12.0), at(8.0, 18.0)], stroke));
             painter.add(egui::Shape::line(vec![at(16.0, 6.0), at(22.0, 12.0), at(16.0, 18.0)], stroke));
+            return;
+        }
+        // Ícone vetorial do Swarm (grade de 24, traço fino Lucide): constelação/grafo de 3 nós conectados
+        // (coordenador no topo + dois agentes na base) no lugar do robô antigo.
+        "◇" => {
+            let u = size / 24.0;
+            let at = |x: f32, y: f32| c + Vec2::new((x - 12.0) * u, (y - 12.0) * u);
+            let sw = (1.85 * u).max(1.1);
+            let stroke = Stroke::new(sw, color);
+            let n0 = at(12.0, 5.2);
+            let n1 = at(5.2, 18.2);
+            let n2 = at(18.8, 18.2);
+            let r0 = 2.8 * u;
+            let r1 = 2.5 * u;
+            let edge = |a: egui::Pos2, ra: f32, b: egui::Pos2, rb: f32| {
+                let d = b - a;
+                let len = d.length().max(1e-3);
+                let dir = d / len;
+                painter.line_segment([a + dir * (ra + sw * 0.15), b - dir * (rb + sw * 0.15)], stroke);
+            };
+            edge(n0, r0, n1, r1);
+            edge(n0, r0, n2, r1);
+            edge(n1, r1, n2, r1);
+            painter.circle_stroke(n0, r0, stroke);
+            painter.circle_filled(n0, (1.0 * u).max(0.8), color);
+            painter.circle_stroke(n1, r1, stroke);
+            painter.circle_stroke(n2, r1, stroke);
             return;
         }
         _ => {}
@@ -10601,6 +13071,19 @@ fn ease_to(ctx: &egui::Context, id: Id, target: f32, dur: f32) -> f32 {
 
 /// Recuo do conteúdo das linhas da sidebar: tudo começa na mesma vertical.
 const ROW_PAD: f32 = 10.0;
+
+/// Altura máxima do texto de um pedido do agente (preso acima do campo) antes de rolar.
+const ASK_TEXT_MAX_H: f32 = 180.0;
+/// Altura das linhas do cartão de comandos em segundo plano (título e cada comando).
+const JOB_ROW_H: f32 = 24.0;
+
+/// Largura da coluna da conversa numa área de largura `full`. Com as colunas laterais deslizando
+/// (`pending` px ainda a ceder), vale a largura de "tudo aberto": só a margem muda a cada quadro,
+/// e as linhas do texto são quebradas uma vez em vez de em todo quadro do deslize.
+fn chat_col(full: f32, pending: f32) -> f32 {
+    let col = |w: f32| (w - 48.0).min(theme::TRANSCRIPT_MAX);
+    col(full).min(col(full - pending.max(0.0)).max(theme::CHAT_MIN - 48.0))
+}
 
 /// Passo entre os ícones do resumo de um bloco de passos fechado.
 const SUMMARY_ICON_STEP: f32 = 20.0;
@@ -10786,6 +13269,9 @@ fn sidebar_item(ui: &mut Ui, glyph: &str, label: &str, p: &Palette, active: bool
 enum Kind {
     /// Ação principal: fundo cheio na cor do texto.
     Primary,
+    /// Ação principal contida (ex.: cartões de erro no escuro): elevada com contorno forte no escuro,
+    /// preenchimento escuro no claro, evitando clarão branco excessivo.
+    Soft,
     /// Ação secundária: contorno, fundo só ao passar o mouse.
     Secondary,
     /// Ação que apaga ou encerra algo.
@@ -10922,6 +13408,12 @@ impl<'a> Btn<'a> {
         let h = if down { 1.0 } else { h };
         match self.kind {
             Kind::Primary => (p.ink.lerp_to_gamma(p.page, if down { 0.26 } else { 0.14 * h }), Color32::TRANSPARENT, p.page),
+            Kind::Soft if p.dark => (
+                theme::raised_fill(p).lerp_to_gamma(p.ink, if down { 0.14 } else { 0.06 * h }),
+                p.border_strong.lerp_to_gamma(p.ink, 0.18 * h),
+                p.ink,
+            ),
+            Kind::Soft => (p.ink.lerp_to_gamma(p.page, if down { 0.26 } else { 0.14 * h }), Color32::TRANSPARENT, p.page),
             Kind::Danger => (p.danger.lerp_to_gamma(p.ink, if down { 0.24 } else { 0.12 * h }), Color32::TRANSPARENT, if p.dark { p.page } else { Color32::WHITE }),
             Kind::Quiet => (p.danger.gamma_multiply(if down { 0.18 } else { 0.10 * h }), Color32::TRANSPARENT, p.text3.lerp_to_gamma(p.danger, h)),
             Kind::Secondary | Kind::Ghost => {
@@ -11062,22 +13554,19 @@ fn focus_ring(ui: &Ui, resp: &egui::Response, r: egui::Rect, radius: u8, p: &Pal
 }
 
 /// Texto clicável discreto: clareia ao passar o mouse.
-/// Cursor no fim da resposta que está chegando, e o espaço que fica no lugar dele ao piscar.
-const CARET: &str = "\u{258D}";
 /// O cursor fica aceso enquanto o texto corre e por mais este tempo (s); depois pisca devagar.
 const CARET_HOLD_S: f64 = 0.6;
 /// Por quanto tempo (s) as ações da resposta ficam à vista depois que o agente termina.
 const ACTIONS_SHOWN_S: f32 = 2.0;
 /// Depois do "Concluído", quanto o motor do agente pode levar para desligar antes do pedido de fim.
 const CLOSING_GRACE: Duration = Duration::from_secs(10);
-/// Passos à vista enquanto o agente trabalha (os anteriores ficam em "Mostrar mais").
+/// Passos à vista enquanto o agente trabalha (os anteriores ficam dobrados no topo).
 const KEEP_STEPS: usize = 5;
 /// Linhas de raciocínio à vista antes do "Mostrar mais".
 const THINKING_ROWS: usize = 2;
 /// Quanto tempo (s) o ✓ verde fica no passo que acabou de terminar.
 const STEP_FLASH_S: f32 = 0.6;
 const CARET_BLINK_HZ: f64 = 0.9;
-const CARET_OFF: &str = "\u{2002}";
 
 /// Últimos `max_chars` caracteres do raciocínio em streaming, alinhados a uma quebra de palavra.
 fn thinking_tail(text: &str, max_chars: usize) -> (String, bool) {
@@ -11181,6 +13670,8 @@ struct StepRow<'a> {
     /// Alvo que é frase, não código ("2 de 5 feitas"): na fonte do texto.
     prose: bool,
     error: bool,
+    /// Erro de ferramenta já recuperado no mesmo turno: alerta âmbar discreto em vez de vermelho forte.
+    recovered: bool,
     running: bool,
     took: &'a str,
     /// Linhas acrescentadas e tiradas (edições).
@@ -11189,7 +13680,7 @@ struct StepRow<'a> {
     enter: f32,
     /// Logo depois de terminar (1→0): um ✓ verde que dá lugar ao ícone do passo.
     flash: f32,
-    /// Recuo (os passos dentro de um grupo aberto).
+    /// Recuo (os passos dentro de um grupo aberto ou filhos de Code Mode).
     indent: f32,
     /// Um dado curto depois do alvo ("12 resultados").
     note: Option<&'a str>,
@@ -11197,37 +13688,59 @@ struct StepRow<'a> {
     share: f32,
     /// É o passo mais demorado do bloco.
     slow: bool,
+    /// Altura da linha (segue `ChatDensity::tool_row_h`).
+    row_h: f32,
+    /// Seta discreta na margem esquerda para linhas recolhíveis (grupos e células Code Mode).
+    chevron: Option<f32>,
+    /// Arquivo para atalho rápido `↗` no hover (abre no painel sem expandir o passo).
+    open_file: Option<&'a str>,
+}
+
+/// Resposta de `tool_row`: distingue o clique na linha do clique no botão rápido de abrir arquivo.
+struct StepRowOut {
+    resp: egui::Response,
+    opened_file: bool,
 }
 
 /// Passo do agente: ícone, verbo, alvo, o que mudou (edições) e a duração logo depois do texto.
-fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
-    let StepRow { glyph, verb, target, prose, error, running, took, stats, enter, flash, indent, note, share, slow } = step;
-    let (slot, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> StepRowOut {
+    let StepRow { glyph, verb, target, prose, error, recovered, running, took, stats, enter, flash, indent, note, share, slow, row_h, chevron, open_file } = step;
+    let row_h = if row_h > 0.0 { row_h } else { 24.0 };
+    let (slot, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{verb} {target}")));
     // Navegando com o teclado (↑ ↓), o passo em foco fica à vista.
     if resp.gained_focus() {
         resp.scroll_to_me(None);
     }
     if !ui.is_rect_visible(slot) {
-        return resp;
+        return StepRowOut { resp, opened_file: false };
     }
-    let mut r = slot.translate(Vec2::new(0.0, (1.0 - enter) * 4.0));
+    let dy = if motion(ui.ctx(), 1.0) > 0.0 { (1.0 - enter) * 4.0 } else { 0.0 };
+    let mut r = slot.translate(Vec2::new(0.0, dy));
     r.min.x += indent;
     let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(slot.union(r)));
     ui.multiply_opacity(enter);
-    let h = anim(ui, resp.id.with("hover"), resp.hovered());
+    let mut hovered = resp.hovered();
+    let h = anim(ui, resp.id.with("hover"), hovered);
     if h > 0.0 {
         ui.painter().rect_filled(r, CornerRadius::same(theme::RADIUS_S), p.hover.gamma_multiply(h));
     }
-    let x = r.left() + 12.0;
-    // Passo que falhou: só o ícone em vermelho (o detalhe vem embaixo); o texto fica legível.
+    // Coluna fixa de chevron (+6) → ícone (+22) → verbo (+36): respiro limpo mesmo com `<>` (Code Mode).
+    if let Some(open) = chevron {
+        let chev_c = p.text3.lerp_to_gamma(p.ink, h);
+        paint_chevron(ui.painter(), egui::pos2(r.left() + 6.0, r.center().y), open, chev_c);
+    }
     let color = p.text2.lerp_to_gamma(p.ink, h);
-    let icon = egui::pos2(x + 8.0, r.center().y);
+    let icon = egui::pos2(r.left() + 22.0, r.center().y);
     if running {
         // Na cor do texto, como o resto dos passos.
         spinner(ui, icon, 5.0, p.text2);
     } else if error {
-        paint_icon(ui.painter(), icon, "fail", 14.0, p.danger);
+        if recovered {
+            paint_icon(ui.painter(), icon, "alert", 13.5, p.warning);
+        } else {
+            paint_icon(ui.painter(), icon, "fail", 14.0, p.danger);
+        }
     } else {
         let ir = egui::Rect::from_center_size(icon, Vec2::splat(16.0));
         paint_glyph(ui.painter(), ir, glyph, color.gamma_multiply(1.0 - flash));
@@ -11236,7 +13749,7 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
         }
     }
     let verb_c = p.text3.lerp_to_gamma(p.text2, h);
-    let mut at = x + 24.0;
+    let mut at = r.left() + 36.0;
     let room = r.right() - 10.0 - at;
     let vr = paint_elided(ui.painter(), egui::pos2(at, r.center().y), verb, FontId::proportional(theme::FS_SMALL), verb_c, room);
     at = vr.right() + 5.0;
@@ -11259,8 +13772,9 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
     let took_room = if took_w > 0.0 { took_w.max(if ruler { TIME_COL } else { 0.0 }) + 10.0 + if ruler { BAR_W + 8.0 } else { 0.0 } } else { 0.0 };
     let note_g = note.map(|n| ui.painter().layout_no_wrap(format!("· {n}"), font.clone(), p.text3));
     let note_w = note_g.as_ref().map_or(0.0, |g| g.size().x + 8.0);
+    let open_room = if open_file.is_some() && h > 0.05 { 24.0 } else { 0.0 };
     if !target.is_empty() {
-        let room = r.right() - 10.0 - took_room - stats_w - note_w - at;
+        let room = r.right() - 10.0 - took_room - stats_w - note_w - open_room - at;
         let font = if prose { FontId::proportional(theme::FS_SMALL) } else { FontId::monospace(theme::MONO_SMALL) };
         let tr = paint_elided(ui.painter(), egui::pos2(at, r.center().y), target, font, color, room);
         at = tr.right();
@@ -11275,6 +13789,29 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
         at = x + g.size().x;
         ui.painter().galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, p.text3);
     }
+    let mut opened_file = false;
+    if let Some(path) = open_file
+        && h > 0.05
+    {
+        let right_lim = r.right() - 10.0 - took_room;
+        if at + 22.0 <= right_lim {
+            let btn_r = egui::Rect::from_center_size(egui::pos2(at + 14.0, r.center().y), Vec2::splat(18.0));
+            let bresp = ui.interact(btn_r, resp.id.with("abrir-arq"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Abrir {path} no painel"));
+            hovered |= bresp.hovered();
+            let bh = anim(ui, bresp.id.with("h"), bresp.hovered());
+            if bh > 0.0 {
+                ui.painter().rect_filled(btn_r, CornerRadius::same(theme::RADIUS_S), p.border.lerp_to_gamma(p.border_strong, 0.5).gamma_multiply(bh));
+            }
+            let ic = p.text3.lerp_to_gamma(p.ink, bh).gamma_multiply(h.max(bh));
+            paint_glyph(ui.painter(), btn_r, "↗", ic);
+            if bresp.clicked() {
+                ui.data_mut(|d| d.insert_temp(file_request_id(), path.to_string()));
+                opened_file = true;
+            }
+            at = btn_r.right();
+        }
+    }
+    let _ = hovered;
     if took_w > 0.0 {
         // Numa coluna encostada à direita (a mesma do raciocínio): os tempos alinham de cima a baixo.
         let pos = egui::pos2((r.right() - 10.0 - took_w).max(at + 10.0), r.center().y);
@@ -11295,7 +13832,7 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> egui::Response {
         }
     }
     focus_ring(ui, &resp, r, theme::RADIUS_S, p);
-    resp
+    StepRowOut { resp, opened_file }
 }
 
 /// A resposta `i` é narração: depois dela, ainda no mesmo turno, o agente deu outro passo ou
@@ -11318,6 +13855,7 @@ fn push_tail(tail: &mut Vec<String>, line: &str) {
 
 /// Sequências de 3 ou mais passos terminados, sem erro, do mesmo tipo e seguidos (o raciocínio
 /// no meio quebra): (onde começa, quantos). Tarefas ficam de fora (cada uma diz outra coisa).
+#[cfg(test)]
 fn step_runs(steps: &[Msg]) -> Vec<(usize, usize)> {
     let kind = |m: &Msg| match m {
         Msg::Tool { name, output: Some(_), is_error: false, .. } => Some(tool_icon(name).1).filter(|v| v != "Tarefas"),
@@ -11350,6 +13888,267 @@ fn run_noun(verb: &str, n: usize) -> String {
         "Chamou" => plural(n, "ferramenta", "ferramentas"),
         _ => plural(n, "vez", "vezes"),
     }
+}
+
+/// Ferramenta de lista de tarefas (`TodoWrite`, `update_plan`, …).
+fn is_todo_tool(name: &str) -> bool {
+    tool_icon(name).1 == "Tarefas"
+}
+
+/// Erro de ferramenta recuperado no mesmo turno (se o turno chegou à resposta final ou outro passo
+/// subsequente completou sem erro).
+fn step_is_recovered(steps: &[Msg], k: usize, turn_recovered: bool) -> bool {
+    turn_recovered
+        || steps
+            .get(k + 1..)
+            .unwrap_or(&[])
+            .iter()
+            .any(|m| matches!(m, Msg::Tool { output: Some(_), is_error: false, .. }))
+}
+
+/// Quantos passos filhos imediatos (`parent_id:*`) pertencem a uma célula `codemode`.
+fn codemode_children(steps: &[Msg], parent_idx: usize) -> usize {
+    let Some(Msg::Tool { id, name, .. }) = steps.get(parent_idx) else { return 0 };
+    if !name.eq_ignore_ascii_case("codemode") || id.is_empty() {
+        return 0;
+    }
+    let prefix = format!("{id}:");
+    steps[parent_idx + 1..]
+        .iter()
+        .take_while(|m| matches!(m, Msg::Tool { id: cid, .. } if cid.starts_with(&prefix)))
+        .count()
+}
+
+fn short_path_leaf(path: &str) -> &str {
+    path.rsplit('/').find(|p| !p.is_empty()).unwrap_or(path)
+}
+
+/// Rótulo humano curto para uma célula `codemode` sem filhos (ex.: erro de sintaxe ao tentar editar).
+fn codemode_script_label(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let quote_after = |needle: &str| -> Option<String> {
+        let idx = trimmed.find(needle)?;
+        let rest = trimmed[idx + needle.len()..].trim_start();
+        let q = rest.chars().next()?;
+        if q != '"' && q != '\'' {
+            return None;
+        }
+        let inner = &rest[q.len_utf8()..];
+        let end = inner.find(q)?;
+        let val = inner[..end].trim();
+        (!val.is_empty()).then(|| val.to_string())
+    };
+    if (trimmed.contains("slim.patch") || trimmed.contains("slim.edit"))
+        && let Some(p) = quote_after("path:")
+    {
+        return Some(format!("patch em {}", short_path_leaf(&p)));
+    }
+    if trimmed.contains("slim.shell")
+        && let Some(c) = quote_after("command:")
+    {
+        return Some(elide_chars(&c, 48));
+    }
+    None
+}
+
+/// Resumo legível dos filhos de uma célula `codemode` (ex.: "3 chamadas (leu, buscou, MCP)" ou
+/// "editou app.rs, rodou cargo test theme").
+fn codemode_summary(children: &[Msg], summary_of: impl Fn(usize, &str, &str) -> String) -> String {
+    if children.len() <= 2 {
+        let mut parts = Vec::new();
+        for (j, m) in children.iter().enumerate() {
+            let Msg::Tool { name, input, .. } = m else { continue };
+            let verb = tool_icon(name).1;
+            let sum = summary_of(j, name, input);
+            let piece = match verb.as_str() {
+                "Leu" if !sum.is_empty() => format!("leu {}", short_path_leaf(&sum)),
+                "Leu" => "leu arquivo".to_string(),
+                "Editou" if !sum.is_empty() => format!("editou {}", short_path_leaf(&sum)),
+                "Editou" => "editou arquivo".to_string(),
+                "Rodou" if !sum.is_empty() => format!("rodou {}", elide_chars(&sum, 28)),
+                "Rodou" => "rodou comando".to_string(),
+                "Buscou" => "buscou".to_string(),
+                "Analisou" => "analisou".to_string(),
+                "Chamou" => "chamou MCP".to_string(),
+                "Web" => "consultou a web".to_string(),
+                _ => verb.to_lowercase(),
+            };
+            parts.push(piece);
+        }
+        if !parts.is_empty() {
+            return parts.join(", ");
+        }
+    }
+    let mut tags: Vec<&'static str> = Vec::new();
+    for m in children {
+        let Msg::Tool { name, .. } = m else { continue };
+        let tag = match tool_icon(name).1.as_str() {
+            "Leu" => "leu",
+            "Buscou" => "buscou",
+            "Analisou" => "analisou",
+            "Editou" => "editou",
+            "Rodou" => "rodou",
+            "Chamou" => "MCP",
+            "Web" => "web",
+            _ => "outro",
+        };
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    let head = plural(children.len(), "chamada", "chamadas");
+    if tags.is_empty() { head } else { format!("{head} ({})", tags.join(", ")) }
+}
+
+/// Grupos semânticos na timeline de passos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SmartGroup {
+    /// Célula `codemode` seguida de seus filhos (`parent_id:*`).
+    CodeMode { children: usize },
+    /// 2+ edições seguidas sem erro no mesmo arquivo.
+    SameFileEdit { len: usize, file: String },
+    /// 2+ passos de exploração seguidos (leitura, busca, análise) sem erro.
+    Explore { len: usize, reads: usize, searches: usize, analyses: usize },
+    /// 3+ passos homogêneos seguidos de outro tipo.
+    Homogeneous { len: usize },
+}
+
+/// Agrupa passos semânticos preservando a ordem cronológica e o aninhamento de `codemode`.
+fn smart_step_groups(steps: &[Msg], hidden_mask: &[bool], single_file_of: impl Fn(usize, &str, &str) -> Option<String>) -> Vec<(usize, SmartGroup)> {
+    let is_hidden = |idx: usize| hidden_mask.get(idx).copied().unwrap_or(false);
+    let is_explore = |v: &str| matches!(v, "Leu" | "Buscou" | "Analisou");
+    let finished_ok = |idx: usize| -> Option<(&str, &str, String)> {
+        if is_hidden(idx) {
+            return None;
+        }
+        match steps.get(idx)? {
+            Msg::Tool { name, input, output: Some(_), is_error: false, .. } if !is_todo_tool(name) => {
+                let verb = tool_icon(name).1;
+                Some((name.as_str(), input.as_str(), verb))
+            }
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < steps.len() {
+        if is_hidden(k) {
+            k += 1;
+            continue;
+        }
+        let cm = codemode_children(steps, k);
+        if cm > 0 {
+            out.push((k, SmartGroup::CodeMode { children: cm }));
+            k += 1 + cm;
+            continue;
+        }
+        let Some((name, input, verb)) = finished_ok(k) else {
+            k += 1;
+            continue;
+        };
+        if name.eq_ignore_ascii_case("codemode") {
+            k += 1;
+            continue;
+        }
+        // 1. Edições seguidas no mesmo arquivo (≥2).
+        if is_edit_tool(name)
+            && let Some(file) = single_file_of(k, name, input)
+        {
+            let mut len = 1;
+            while k + len < steps.len() {
+                if codemode_children(steps, k + len) > 0 {
+                    break;
+                }
+                let Some((n2, i2, _)) = finished_ok(k + len) else { break };
+                if !is_edit_tool(n2) || single_file_of(k + len, n2, i2).as_deref() != Some(file.as_str()) {
+                    break;
+                }
+                len += 1;
+            }
+            if len >= 2 {
+                out.push((k, SmartGroup::SameFileEdit { len, file }));
+                k += len;
+                continue;
+            }
+        }
+        // 2. Sequência mista ou homogênea de exploração (≥2 leituras/buscas/análises).
+        if is_explore(&verb) {
+            let mut len = 0;
+            let (mut reads, mut searches, mut analyses) = (0, 0, 0);
+            while k + len < steps.len() {
+                if codemode_children(steps, k + len) > 0 {
+                    break;
+                }
+                let Some((_, _, v2)) = finished_ok(k + len) else { break };
+                if !is_explore(&v2) {
+                    break;
+                }
+                match v2.as_str() {
+                    "Leu" => reads += 1,
+                    "Buscou" => searches += 1,
+                    "Analisou" => analyses += 1,
+                    _ => {}
+                }
+                len += 1;
+            }
+            if len >= 2 {
+                out.push((k, SmartGroup::Explore { len, reads, searches, analyses }));
+                k += len;
+                continue;
+            }
+        }
+        // 3. Sequência homogênea de outros passos (≥3).
+        let mut len = 1;
+        while k + len < steps.len() {
+            if codemode_children(steps, k + len) > 0 {
+                break;
+            }
+            let Some((n2, _, v2)) = finished_ok(k + len) else { break };
+            if n2.eq_ignore_ascii_case("codemode") || v2 != verb {
+                break;
+            }
+            len += 1;
+        }
+        if len >= 3 {
+            out.push((k, SmartGroup::Homogeneous { len }));
+            k += len;
+            continue;
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Resumo curto dos passos ocultos no topo de um trabalho longo (ex.: "3 leituras, 2 buscas").
+fn hidden_steps_summary(steps: &[Msg]) -> String {
+    let (mut reads, mut searches, mut edits, mut shells) = (0usize, 0usize, 0usize, 0usize);
+    for m in steps {
+        let Msg::Tool { name, .. } = m else { continue };
+        match tool_icon(name).1.as_str() {
+            "Leu" => reads += 1,
+            "Buscou" | "Analisou" => searches += 1,
+            "Editou" => edits += 1,
+            "Rodou" => shells += 1,
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    if reads > 0 {
+        parts.push(plural(reads, "leitura", "leituras"));
+    }
+    if searches > 0 {
+        parts.push(plural(searches, "busca", "buscas"));
+    }
+    if edits > 0 {
+        parts.push(plural(edits, "edição", "edições"));
+    }
+    if shells > 0 {
+        parts.push(plural(shells, "comando", "comandos"));
+    }
+    parts.join(", ")
 }
 
 /// Quantos resultados uma busca do Slim achou: as linhas de acerto ("12: texto", com ou sem
@@ -11493,6 +14292,12 @@ fn when_label(at: u64, now: u64, offset: i64) -> String {
 }
 
 /// O pedido `i` foi com outro modelo que o pedido anterior (os dois com modelo): o nome do novo.
+/// Rótulo de quem respondeu a um turno: "Slim" quando foi o modelo de agora (já visível no
+/// seletor do campo), "Slim · Modelo" quando foi outro.
+fn answer_label(model: &str, current: &str) -> String {
+    if model == current { "Slim".to_string() } else { format!("Slim · {model}") }
+}
+
 fn model_switch(msgs: &[Msg], i: usize) -> Option<&str> {
     let Msg::User { model, .. } = msgs.get(i)? else { return None };
     if model.is_empty() {
@@ -11555,8 +14360,51 @@ fn attachment_chip(ui: &mut Ui, p: &Palette, glyph: &str, name: &str) -> egui::R
 }
 
 /// Linha que não é o fim do turno: o que foi junto com a mensagem ou o aviso de um job.
+/// Prefixo interno de um divisor discreto de troca de modo registrado na timeline.
+const MODE_SWITCH_PREFIX: &str = "\u{0}modo:";
+
+fn mode_switch_label(text: &str) -> Option<&str> {
+    text.strip_prefix(MODE_SWITCH_PREFIX).map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn is_aside(text: &str) -> bool {
-    job_notice(text).is_some() || attachment_items(text).is_some()
+    job_notice(text).is_some() || attachment_items(text).is_some() || mode_switch_label(text).is_some()
+}
+
+/// Indica se a troca entre `from` e `to` merece sugerir uma conversa nova com contexto herdado:
+/// só ao cruzar a fronteira `Code Mode ↔ outro modo` numa conversa que já tem ferramentas ou jobs.
+fn should_suggest_mode_handoff(from: Autonomy, to: Autonomy, has_tools: bool, jobs: usize) -> bool {
+    (from == Autonomy::Code) != (to == Autonomy::Code) && (has_tools || jobs > 0)
+}
+
+/// Torna os rótulos vivos de fase do provedor mais humanos e remove o " · 0 B" inicial enquanto
+/// os primeiros bytes da ferramenta ainda estão chegando.
+fn friendly_live_activity(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_suffix(" · 0 B").unwrap_or(trimmed);
+    if let Some(rest) = stripped.strip_prefix("Preparando ferramenta · write") {
+        return format!("Escrevendo arquivo{rest}");
+    }
+    if let Some(rest) = stripped.strip_prefix("Preparando ferramenta · patch") {
+        return format!("Editando arquivo{rest}");
+    }
+    if let Some(rest) = stripped.strip_prefix("Preparando ferramenta · shell") {
+        return format!("Preparando comando{rest}");
+    }
+    stripped.to_string()
+}
+
+/// Fase viva que deve aparecer logo abaixo de uma narração `Msg::Assistant` enquanto o agente já
+/// partiu para escrever um arquivo, preparar um programa/ferramenta ou pensar.
+fn live_post_assistant_phase(activity: Option<&String>) -> Option<String> {
+    let a = activity?.trim();
+    if a.is_empty() || a == "O provedor está respondendo" {
+        return None;
+    }
+    if a.starts_with("Preparando") || a.starts_with("Pensando") || a.starts_with("Resumindo") || a.starts_with("Aguardando") {
+        return Some(friendly_live_activity(a));
+    }
+    None
 }
 
 /// Marca, no endereço de um link do texto, um arquivo do projeto (não sai de dentro do app).
@@ -11866,17 +14714,6 @@ fn ws_split_handle(ui: &mut Ui, p: &Palette, h: f32, left_w: f32, total: f32, fr
 }
 
 /// Bloco de saída de comando no terminal do painel (sem barra de copiar duplicada).
-fn terminal_output_block(ui: &mut Ui, text: &str, failed: bool, p: &Palette) {
-    let stroke = if failed { p.danger.gamma_multiply(0.55) } else { p.border };
-    egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, stroke)).corner_radius(CornerRadius::same(theme::ROW_RADIUS)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        let job = code_job(text, "", p);
-        egui::ScrollArea::horizontal().id_salt(ui.next_auto_id()).auto_shrink([false, true]).show(ui, |ui| {
-            egui::Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| ui.add(egui::Label::new(job).extend().selectable(true)));
-        });
-    });
-}
-
 /// Linha das listas do painel do projeto (arquivos, mudanças): reserva margem opcional à direita
 /// (`trail`) para marcadores git, opcionalmente destaca a busca (`query`) e corta caminhos no meio.
 /// `tint` pinta o nome (o arquivo mudado, na cor da letra do git).
@@ -12048,6 +14885,18 @@ fn spinner(ui: &mut Ui, center: egui::Pos2, radius: f32, color: Color32) {
     use std::f32::consts::TAU;
     const CYCLE_S: f64 = 1.4;
     const REACH: f32 = 0.75;
+    let width = 1.6;
+    let at = |a: f32| center + Vec2::new(a.cos(), a.sin()) * radius;
+    // Com "Reduzir animações": arco parado e discreto, sem pedir repaints contínuos.
+    if motion(ui.ctx(), 1.0) <= 0.0 {
+        let (tail, head) = (-0.25 * TAU, 0.35 * TAU);
+        let steps = 16;
+        let pts: Vec<egui::Pos2> = (0..=steps).map(|k| at(tail + (head - tail) * k as f32 / steps as f32)).collect();
+        ui.painter().add(egui::Shape::line(pts, Stroke::new(width, color.gamma_multiply(0.85))));
+        ui.painter().circle_filled(at(tail), width / 2.0, color.gamma_multiply(0.85));
+        ui.painter().circle_filled(at(head), width / 2.0, color.gamma_multiply(0.85));
+        return;
+    }
     // Arco que estica e encolhe enquanto gira: a ponta corre na primeira metade do ciclo, a cauda
     // alcança na segunda; cada ciclo começa onde o outro parou (o giro não salta).
     let t = ui.input(|i| i.time);
@@ -12055,15 +14904,14 @@ fn spinner(ui: &mut Ui, center: egui::Pos2, radius: f32, color: Color32) {
     let ease = egui::emath::easing::cubic_in_out;
     let base = t as f32 * 2.2 + laps * REACH * TAU;
     let (tail, head) = (base + ease((cycle * 2.0 - 1.0).max(0.0)) * REACH * TAU, base + (0.06 + ease((cycle * 2.0).min(1.0)) * REACH) * TAU);
-    let steps = 24;
-    let at = |a: f32| center + Vec2::new(a.cos(), a.sin()) * radius;
+    let steps = 20;
     let pts: Vec<egui::Pos2> = (0..=steps).map(|k| at(tail + (head - tail) * k as f32 / steps as f32)).collect();
-    let width = 1.6;
     ui.painter().add(egui::Shape::line(pts, Stroke::new(width, color)));
     // Pontas redondas.
     ui.painter().circle_filled(at(tail), width / 2.0, color);
     ui.painter().circle_filled(at(head), width / 2.0, color);
-    ui.ctx().request_repaint_after(Duration::from_millis(16));
+    // 30 Hz alinhado ao `shimmer`, `paint_logo_arc` e `paint_pulse` do painel Swarm.
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
 }
 
 fn spinner_inline(ui: &mut Ui, p: &Palette) {
@@ -12115,7 +14963,7 @@ fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p: &Palette) {
             // A quebra só aparece quando alguma linha não cabe (ou já está quebrando).
             let font = FontId::monospace(theme::FS_SMALL);
             let longest = shown_text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
-            let cell = slot.painter().layout_no_wrap("0".repeat(10), font, Color32::PLACEHOLDER).size().x / 10.0;
+            let cell = cached_mono_cell(slot.painter(), font, ui.ctx().pixels_per_point().to_bits(), ui.ctx().zoom_factor().to_bits());
             if (wrap || longest as f32 * cell + 20.0 > bar.width()) && icon_link(&mut slot, "☰", if wrap { "Rolar" } else { "Quebrar" }, p).on_hover_text(if wrap { "Rolar linhas longas de lado" } else { "Quebrar linhas longas" }).clicked() {
                 wrap = !wrap;
                 ui.data_mut(|d| d.insert_temp(wrap_id, wrap));
@@ -12223,8 +15071,17 @@ const CODE_NUMBERS_FROM: usize = 5;
 
 /// "1" a "n", um por linha, alinhados pela direita (" 9", "10").
 fn line_numbers(n: usize) -> String {
+    use std::fmt::Write;
     let w = n.to_string().len();
-    (1..=n).map(|k| format!("{k:>w$}")).collect::<Vec<_>>().join("\n")
+    // Um texto só, escrito direto (era uma `String` por linha, a cada quadro).
+    let mut out = String::with_capacity(n * (w + 1));
+    for k in 1..=n {
+        if k > 1 {
+            out.push('\n');
+        }
+        let _ = write!(out, "{k:>w$}");
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -12342,8 +15199,35 @@ fn tok_color(tok: Tok, p: &Palette) -> Color32 {
     }
 }
 
-/// O código em monoespaçada, com as cores do realce.
+fn cached_mono_cell(painter: &egui::Painter, font: FontId, ppp_bits: u32, zoom_bits: u32) -> f32 {
+    std::thread_local! {
+        static CELL: std::cell::RefCell<Option<((u32, u32), f32)>> = const { std::cell::RefCell::new(None) };
+    }
+    CELL.with(|c| {
+        let mut slot = c.borrow_mut();
+        if let Some((k, w)) = *slot
+            && k == (ppp_bits, zoom_bits)
+        {
+            return w;
+        }
+        let w = painter.layout_no_wrap("0".repeat(10), font, Color32::PLACEHOLDER).size().x / 10.0;
+        *slot = Some(((ppp_bits, zoom_bits), w));
+        w
+    })
+}
+
+/// O código em monoespaçada, com as cores do realce (com cache limitado para não re-tokenizar a cada quadro).
 fn code_job(text: &str, lang: &str, p: &Palette) -> egui::text::LayoutJob {
+    type Cache = HashMap<(u64, usize, u64, u64), (String, String, egui::text::LayoutJob)>;
+    std::thread_local! {
+        static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(HashMap::new());
+    }
+    let key = (text_sig(text), text.len(), text_sig(lang), palette_key(p));
+    if let Some(hit) = CACHE.with(|c| {
+        c.borrow().get(&key).and_then(|(s, l, job)| (s == text && l == lang).then(|| job.clone()))
+    }) {
+        return hit;
+    }
     let fmt = |color| egui::TextFormat::simple(FontId::monospace(theme::FS_SMALL), color);
     let mut job = egui::text::LayoutJob::default();
     let mut at = 0;
@@ -12353,6 +15237,13 @@ fn code_job(text: &str, lang: &str, p: &Palette) -> egui::text::LayoutJob {
         at = r.end;
     }
     job.append(&text[at..], 0.0, fmt(p.ink));
+    CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 128 {
+            map.clear();
+        }
+        map.insert(key, (text.to_string(), lang.to_string(), job.clone()));
+    });
     job
 }
 
@@ -12502,9 +15393,47 @@ const HANDOFF_MAX: usize = 12_000;
 
 /// Texto para começar a sessão nova: o título da anterior e a conversa em Markdown, com o
 /// começo cortado se passar de `HANDOFF_MAX`.
+#[cfg(test)]
 fn handoff_text(s: &store::Session) -> String {
+    let b = handoff_bundle(s);
+    compose_handoff_prompt(&b, "Siga de onde paramos.")
+}
+
+/// Coleta até 8 arquivos mais relevantes da sessão (editados primeiro, depois lidos) para o handoff.
+fn handoff_files(s: &store::Session) -> Vec<(String, bool)> {
+    let mut edited: Vec<String> = Vec::new();
+    let mut read: Vec<String> = Vec::new();
+    for m in &s.messages {
+        let Msg::Tool { name, input, is_error: false, .. } = m else { continue };
+        let facts = ToolFacts::read(name, input);
+        if is_edit_tool(name) {
+            for f in facts.files {
+                if !edited.contains(&f) {
+                    edited.push(f);
+                }
+            }
+        } else if tool_icon(name).1 == "Leu" {
+            for f in facts.files.into_iter().chain(read_input_parts(input).map(|(p, _)| p)) {
+                if !read.contains(&f) {
+                    read.push(f);
+                }
+            }
+        }
+    }
+    let mut out: Vec<(String, bool)> = edited.into_iter().map(|f| (f, true)).collect();
+    for f in read {
+        if !out.iter().any(|(p, _)| p == &f) {
+            out.push((f, false));
+        }
+    }
+    out.truncate(8);
+    out
+}
+
+/// Monta o pacote estruturado de contexto herdado para abrir uma conversa limpa em outro modo.
+fn handoff_bundle(s: &store::Session) -> PendingHandoff {
     let md = conversation_markdown(s);
-    let body = if md.len() > HANDOFF_MAX {
+    let summary = if md.len() > HANDOFF_MAX {
         let mut start = md.len() - HANDOFF_MAX;
         while !md.is_char_boundary(start) {
             start += 1;
@@ -12513,7 +15442,32 @@ fn handoff_text(s: &store::Session) -> String {
     } else {
         md
     };
-    format!("Continuação da sessão \"{}\". A conversa até aqui:\n\n{}\n\nSiga de onde paramos.", s.title.trim(), body.trim())
+    PendingHandoff {
+        from_sid: s.id,
+        from_title: s.title.trim().to_string(),
+        summary,
+        files: handoff_files(s),
+        expanded: false,
+    }
+}
+
+/// Prompt enviado ao motor na primeira mensagem de uma sessão criada via handoff.
+fn compose_handoff_prompt(h: &PendingHandoff, user_text: &str) -> String {
+    let mut out = format!("Continuação da sessão \"{}\".", h.from_title);
+    if !h.files.is_empty() {
+        let list: Vec<String> = h.files.iter().map(|(f, edited)| if *edited { format!("{f} (editado)") } else { f.clone() }).collect();
+        out.push_str(&format!("\n\nArquivos relevantes desta tarefa: {}", list.join(", ")));
+    }
+    if !h.summary.trim().is_empty() {
+        out.push_str(&format!("\n\nA conversa até aqui:\n\n{}", h.summary.trim()));
+    }
+    let ask = user_text.trim();
+    if ask.is_empty() {
+        out.push_str("\n\nSiga de onde paramos.");
+    } else {
+        out.push_str(&format!("\n\n{ask}"));
+    }
+    out
 }
 
 /// O arquivo que mais aparece (no empate, o que apareceu primeiro).
@@ -12778,20 +15732,20 @@ fn session_tokens(msgs: &[Msg]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// Texto do cabeçalho à direita do título: o modelo que responde e o que a sessão já gastou
-/// (tokens e, nas conversas dos CLIs antigos, o custo em US$).
+/// Texto do cabeçalho à direita do título: o que a sessão já gastou (tokens e, nas conversas
+/// dos CLIs antigos, o custo em US$); vazio antes do primeiro gasto.
 /// Com o anel de contexto à vista (`with_tokens` falso), os tokens vão para a dica dele.
-fn header_info(model: &str, msgs: &[Msg], with_tokens: bool) -> String {
-    let mut out = if model.trim().is_empty() { "modelo padrão".to_string() } else { model.trim().to_string() };
-    let tokens = session_tokens(msgs);
-    if with_tokens && tokens > 0 {
-        out.push_str(&format!("  ·  {}", fmt_tokens(tokens)));
-    }
-    let cost = session_cost(msgs);
-    if cost > 0.0 {
-        out.push_str(&format!("  ·  US$ {}", agent::decimal_br(cost, 2)));
-    }
-    out
+#[cfg(test)]
+fn header_info(msgs: &[Msg], with_tokens: bool) -> String {
+    spend_label(session_tokens(msgs), session_cost(msgs), with_tokens)
+}
+
+fn spend_label(tokens: u64, cost: f64, with_tokens: bool) -> String {
+    let parts = [
+        (with_tokens && tokens > 0).then(|| fmt_tokens(tokens)),
+        (cost > 0.0).then(|| format!("US$ {}", agent::decimal_br(cost, 2))),
+    ];
+    parts.into_iter().flatten().collect::<Vec<_>>().join("  ·  ")
 }
 
 /// "850 tokens", "13,3 mil tokens", "1,2 mi tokens".
@@ -12878,35 +15832,228 @@ fn patch_lines(t: &str) -> Vec<workspace::DiffLine> {
         .collect()
 }
 
-/// Diff curto dentro da conversa: fundo de código, linhas tingidas e "+"/"−" na margem. Rola
-/// dentro de uma caixa quando é grande.
-fn inline_diff(ui: &mut Ui, p: &Palette, id: Id, lines: &[workspace::DiffLine]) {
+/// Diff curto dentro da conversa: borda limpa, cabeçalho discreto com arquivo e ação de abrir no
+/// painel, realce de sintaxe por extensão e altura natural sem colapsar dentro do `ScrollArea` pai.
+fn inline_diff(ui: &mut Ui, p: &Palette, id: Id, lines: &[workspace::DiffLine], file: Option<&str>, stats: Option<(usize, usize)>) -> bool {
     use workspace::DiffKind;
+    const ROW_H: f32 = 19.0;
+    const MAX_H: f32 = 260.0;
     let font = FontId::monospace(theme::MONO_SMALL);
-    egui::Frame::new().fill(p.code_bg).corner_radius(CornerRadius::same(theme::ROW_RADIUS)).inner_margin(Margin::symmetric(0, 6)).show(ui, |ui| {
-        let out = egui::ScrollArea::both().id_salt(id).max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            let width = ui.available_width();
-            for l in lines {
-                let (bg, mark, ink) = match l.kind {
-                    DiffKind::Add => (p.success.gamma_multiply(0.12), "+", p.ink),
-                    DiffKind::Del => (p.danger.gamma_multiply(0.12), "−", p.ink),
-                    DiffKind::Hunk => (Color32::TRANSPARENT, "", p.text3),
-                    DiffKind::Same => (Color32::TRANSPARENT, "", p.text2),
-                };
-                let text = if l.kind == DiffKind::Hunk { if l.text.is_empty() { "⋯".to_string() } else { format!("⋯  {}", l.text) } } else { l.text.replace('\t', "    ") };
-                let galley = ui.painter().layout_no_wrap(text, font.clone(), ink);
-                let (r, _) = ui.allocate_exact_size(Vec2::new(width.max(28.0 + galley.size().x + 12.0), 18.0), Sense::hover());
-                if bg.a() > 0 {
-                    ui.painter().rect_filled(r, CornerRadius::ZERO, bg);
+    let lang = file.map(|f| path_lang(Path::new(f))).unwrap_or("");
+    let mut open_panel = false;
+    egui::Frame::new()
+        .fill(p.code_bg)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(theme::ROW_RADIUS))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if let Some(f) = file {
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+                ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
+                let cap = FontId::proportional(theme::FS_CAPTION);
+                let mono = FontId::monospace(theme::MONO_SMALL);
+                let right_w = 104.0;
+                let max_name = (bar.width() - right_w - 84.0).max(60.0);
+                let shown = fit_middle(ui.painter(), f, &mono, max_name);
+                let fr = paint_elided(ui.painter(), bar.left_center() + Vec2::new(10.0, 0.0), &shown, mono, p.text2, max_name);
+                if let Some((a, d)) = stats.filter(|(a, d)| *a > 0 || *d > 0) {
+                    paint_line_stats(ui.painter(), egui::pos2(fr.right() + 8.0, bar.center().y), a, d, &cap, p);
                 }
-                let mark_c = if l.kind == DiffKind::Add { p.success } else { p.danger };
-                ui.painter().text(egui::pos2(r.left() + 14.0, r.center().y), egui::Align2::CENTER_CENTER, mark, font.clone(), mark_c);
-                ui.painter().galley(egui::pos2(r.left() + 28.0, r.center().y - galley.size().y / 2.0), galley, ink);
+                let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(6.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
+                if icon_link(&mut slot, "↗", "Ver no painel", p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    open_panel = true;
+                }
+            }
+            let paint_lines = |ui: &mut Ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.add_space(4.0);
+                let width = ui.available_width();
+                for l in lines {
+                    let (bg, mark, ink) = match l.kind {
+                        DiffKind::Add => (p.success.gamma_multiply(0.12), "+", p.ink),
+                        DiffKind::Del => (p.danger.gamma_multiply(0.12), "−", p.ink),
+                        DiffKind::Hunk => (Color32::TRANSPARENT, "", p.text3),
+                        DiffKind::Same => (Color32::TRANSPARENT, "", p.text2),
+                    };
+                    let text = if l.kind == DiffKind::Hunk {
+                        if l.text.is_empty() { "⋯".to_string() } else { format!("⋯  {}", l.text) }
+                    } else {
+                        l.text.replace('\t', "    ")
+                    };
+                    let galley = if l.kind != DiffKind::Hunk && !lang.is_empty() {
+                        let mut job = egui::text::LayoutJob::default();
+                        let mut pos = 0;
+                        let base = if l.kind == DiffKind::Same { p.text2 } else { ink };
+                        for (range, tok) in code_tokens(lang, &text) {
+                            if range.start > pos {
+                                job.append(&text[pos..range.start], 0.0, egui::TextFormat::simple(font.clone(), base));
+                            }
+                            let c = if l.kind == DiffKind::Same { tok_color(tok, p).lerp_to_gamma(p.text2, 0.35) } else { tok_color(tok, p) };
+                            job.append(&text[range.clone()], 0.0, egui::TextFormat::simple(font.clone(), c));
+                            pos = range.end;
+                        }
+                        if pos < text.len() {
+                            job.append(&text[pos..], 0.0, egui::TextFormat::simple(font.clone(), base));
+                        }
+                        ui.painter().layout_job(job)
+                    } else {
+                        ui.painter().layout_no_wrap(text, font.clone(), ink)
+                    };
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(width.max(28.0 + galley.size().x + 12.0), ROW_H), Sense::hover());
+                    if bg.a() > 0 {
+                        ui.painter().rect_filled(r, CornerRadius::ZERO, bg);
+                    }
+                    let mark_c = if l.kind == DiffKind::Add { p.success } else { p.danger };
+                    ui.painter().text(egui::pos2(r.left() + 14.0, r.center().y), egui::Align2::CENTER_CENTER, mark, font.clone(), mark_c);
+                    ui.painter().galley(egui::pos2(r.left() + 28.0, r.center().y - galley.size().y / 2.0), galley, ink);
+                }
+                ui.add_space(4.0);
+            };
+            let natural_h = lines.len() as f32 * ROW_H + 8.0;
+            if natural_h <= MAX_H {
+                // Sem `ScrollArea` vertical quando o diff cabe inteiro: evita o colapso para 64 px no egui.
+                egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, paint_lines);
+            } else {
+                let out = egui::ScrollArea::both()
+                    .id_salt(id)
+                    .min_scrolled_height(MAX_H)
+                    .max_height(MAX_H)
+                    .auto_shrink([false, false])
+                    .show(ui, paint_lines);
+                scroll_fades(ui, &out, p.code_bg);
             }
         });
-        scroll_fades(ui, &out, p.code_bg);
+    open_panel
+}
+
+/// Bloco de saída de ferramenta com barra superior fina (zero sobreposição do botão Copiar).
+fn tool_output_box(ui: &mut Ui, p: &Palette, id: Id, label: &str, text: &str, lang: Option<&str>, copy_text: &str, action: Option<(&str, &str)>) -> (bool, bool) {
+    let mut copied = false;
+    let mut acted = false;
+    let wrap_id = id.with("wrap");
+    let mut wrap = ui.data(|d| d.get_temp::<bool>(wrap_id)).unwrap_or(false);
+    let total_lines = text.lines().count().max(1);
+    let title = if total_lines > 1 { format!("{label} · {total_lines} linhas") } else { label.to_string() };
+    egui::Frame::new()
+        .fill(p.code_bg)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(theme::ROW_RADIUS))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+            ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
+            ui.painter().text(bar.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, &title, FontId::proportional(theme::FS_CAPTION), p.text3);
+            let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(4.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
+            slot.spacing_mut().item_spacing.x = 2.0;
+            if icon_link(&mut slot, "⧉", "Copiar", p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                ui.ctx().copy_text(copy_text.to_owned());
+                copied = true;
+            }
+            let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+            let cell = cached_mono_cell(slot.painter(), FontId::monospace(theme::MONO_SMALL), ui.ctx().pixels_per_point().to_bits(), ui.ctx().zoom_factor().to_bits());
+            if (wrap || longest as f32 * cell + 24.0 > bar.width())
+                && icon_link(&mut slot, "☰", if wrap { "Rolar" } else { "Quebrar" }, p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+            {
+                wrap = !wrap;
+                ui.data_mut(|d| d.insert_temp(wrap_id, wrap));
+            }
+            if let Some((glyph, act_label)) = action
+                && icon_link(&mut slot, glyph, act_label, p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+            {
+                acted = true;
+            }
+            let job = match lang.filter(|l| !l.is_empty()) {
+                Some(l) => code_job(text, l, p),
+                None => egui::text::LayoutJob::simple(text.to_owned(), FontId::monospace(theme::MONO_SMALL), p.ink, f32::INFINITY),
+            };
+            let paint_body = |ui: &mut Ui, mut job: egui::text::LayoutJob| {
+                egui::Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                    if wrap {
+                        job.wrap.max_width = ui.available_width();
+                        ui.add(egui::Label::new(job).wrap().selectable(true));
+                    } else {
+                        ui.add(egui::Label::new(job).extend().selectable(true));
+                    }
+                });
+            };
+            let est_h = total_lines as f32 * 18.0 + 18.0;
+            if est_h <= 220.0 {
+                if wrap {
+                    paint_body(ui, job);
+                } else {
+                    egui::ScrollArea::horizontal().id_salt(id.with("h")).auto_shrink([false, true]).show(ui, |ui| paint_body(ui, job));
+                }
+            } else {
+                let out = egui::ScrollArea::both()
+                    .id_salt(id.with("vh"))
+                    .min_scrolled_height(220.0)
+                    .max_height(220.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| paint_body(ui, job));
+                scroll_fades(ui, &out, p.code_bg);
+            }
+        });
+    (copied, acted)
+}
+
+/// Saída trivial de edição ("ok", "patched ...") que só gera ruído visual abaixo do diff.
+fn is_trivial_edit_output(output: &str) -> bool {
+    let t = output.trim();
+    if t.is_empty() || t.lines().count() > 2 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    matches!(low.as_str(), "ok" | "done" | "applied" | "updated" | "success" | "null")
+        || low.starts_with("patched ")
+        || low.starts_with("edited ")
+        || low.starts_with("wrote ")
+        || low.starts_with("successfully ")
+}
+
+/// Remove o recado interno ao modelo no topo de falhas do `codemode` para mostrar direto a causa real.
+fn codemode_clean_failure(output: &str) -> &str {
+    let trimmed = output.trim();
+    if let Some((first, rest)) = trimmed.split_once('\n')
+        && first.starts_with("codemode failed after ")
+        && !rest.trim().is_empty()
+    {
+        return rest.trim();
+    }
+    trimmed
+}
+
+/// Extrai comando (e `cwd` opcional) de uma chamada de shell/bash.
+fn shell_input_parts(input: &str) -> Option<(String, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(input).ok()?;
+    let cmd = v.get("command").or_else(|| v.get("cmd")).and_then(|x| x.as_str())?.trim().to_string();
+    if cmd.is_empty() {
+        return None;
+    }
+    let cwd = v.get("cwd").or_else(|| v.get("workdir")).and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Some((cmd, cwd))
+}
+
+/// Extrai caminho (e faixa de linhas opcional) de uma chamada de leitura de arquivo.
+fn read_input_parts(input: &str) -> Option<(String, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(input).ok()?;
+    let path = v.get("file_path").or_else(|| v.get("path")).and_then(|x| x.as_str())?.trim().to_string();
+    if path.is_empty() {
+        return None;
+    }
+    let start = v.get("offset").or_else(|| v.get("start_line")).or_else(|| v.get("line")).and_then(|x| x.as_u64());
+    let limit = v.get("limit").and_then(|x| x.as_u64());
+    let end = v.get("end_line").and_then(|x| x.as_u64()).or_else(|| match (start, limit) {
+        (Some(s), Some(l)) if l > 0 => Some(s.saturating_add(l).saturating_sub(1)),
+        _ => None,
     });
+    let range = match (start, end) {
+        (Some(s), Some(e)) if e >= s => Some(format!("L{s}–{e}")),
+        (Some(s), _) => Some(format!("L{s}+")),
+        _ => None,
+    };
+    Some((path, range))
 }
 
 /// Diff com calha de números (versão antiga e nova) e "+"/"−" na calha. Só as linhas à vista
@@ -13374,34 +16521,152 @@ fn md_blocks_cached(cache: &mut HashMap<u64, (String, std::sync::Arc<[MdBlock]>)
     blocks
 }
 
-/// Texto do agente com o básico de Markdown: títulos, listas (com recuo nas linhas que quebram),
-/// checkboxes, citações, tabelas, divisores, blocos de código, `código`, **negrito**, *itálico* e links.
-fn markdown_lite_cached(ui: &mut Ui, text: &str, p: &Palette, cache: &mut HashMap<u64, (String, std::sync::Arc<[MdBlock]>)>) {
-    let blocks = md_blocks_cached(cache, text);
-    markdown_lite_blocks(ui, &blocks, p);
+/// Encontra o maior prefixo de `body` encerrado em linha em branco fora de cerca de código,
+/// seguro para parse incremental durante o streaming sem alterar os blocos seguintes.
+fn find_stable_md_split(body: &str) -> usize {
+    let mut in_code = false;
+    let mut pos = 0usize;
+    let mut last_split = 0usize;
+    for chunk in body.split_inclusive('\n') {
+        pos += chunk.len();
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            in_code = !in_code;
+        } else if !in_code && t.is_empty() && chunk.ends_with('\n') {
+            last_split = pos;
+        }
+    }
+    last_split
 }
 
-fn markdown_lite_blocks(ui: &mut Ui, blocks: &[MdBlock], p: &Palette) {
-    const SIZE: f32 = theme::FS_READ;
-    // Ritmo do texto (somado aos 6 px entre itens do egui): 14 entre blocos, 6 entre itens de
-    // lista e 18 antes de um título. Depois do último bloco, nada (nem `add_space(0.0)`, que
-    // estica o retângulo até o espaço entre itens): quem desenha a mensagem decide o que vem embaixo.
-    const BLOCK: f32 = 8.0;
-    for (k, b) in blocks.iter().enumerate() {
-        let next_is_item = matches!(blocks.get(k + 1), Some(MdBlock::Item { .. } | MdBlock::Check { .. }));
-        let gap = if k + 1 == blocks.len() { 0.0 } else { BLOCK };
-        let space = |ui: &mut Ui, s: f32| {
-            if s > 0.0 {
-                ui.add_space(s);
+fn block_sig(b: &MdBlock) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h = (*h ^ v).wrapping_mul(0x100000001b3);
+    };
+    let mix_str = |h: &mut u64, s: &str| {
+        mix(h, s.len() as u64);
+        mix(h, text_sig(s));
+    };
+    match b {
+        MdBlock::Para(t) => {
+            mix(&mut h, 1);
+            mix_str(&mut h, t);
+        }
+        MdBlock::Heading(t) => {
+            mix(&mut h, 2);
+            mix_str(&mut h, t);
+        }
+        MdBlock::Item { level, marker, text } => {
+            mix(&mut h, 3);
+            mix(&mut h, *level as u64);
+            mix_str(&mut h, marker);
+            mix_str(&mut h, text);
+        }
+        MdBlock::Check { level, done, text } => {
+            mix(&mut h, 4);
+            mix(&mut h, *level as u64);
+            mix(&mut h, u64::from(*done));
+            mix_str(&mut h, text);
+        }
+        MdBlock::Quote(t) => {
+            mix(&mut h, 5);
+            mix_str(&mut h, t);
+        }
+        MdBlock::Code { lang, text } => {
+            mix(&mut h, 6);
+            mix_str(&mut h, lang);
+            mix_str(&mut h, text);
+        }
+        MdBlock::Rule => mix(&mut h, 7),
+        MdBlock::Table { rows, header } => {
+            mix(&mut h, 8);
+            mix(&mut h, u64::from(*header));
+            mix(&mut h, rows.len() as u64);
+            for r in rows {
+                mix(&mut h, r.len() as u64);
+                for c in r {
+                    mix_str(&mut h, c);
+                }
             }
+        }
+    }
+    h
+}
+
+/// Texto do agente com o básico de Markdown: títulos, listas (com recuo nas linhas que quebram),
+/// checkboxes, citações, tabelas, divisores, blocos de código, `código`, **negrito**, *itálico* e links.
+fn markdown_lite_cached_styled(ui: &mut Ui, text: &str, p: &Palette, cache: &mut HashMap<u64, (String, std::sync::Arc<[MdBlock]>)>, size: f32, line_h: f32) {
+    let blocks = md_blocks_cached(cache, text);
+    markdown_lite_blocks_styled(ui, &blocks, p, 0, None, size, line_h);
+}
+
+#[cfg(test)]
+fn markdown_lite_blocks(ui: &mut Ui, blocks: &[MdBlock], p: &Palette) {
+    markdown_lite_blocks_styled(ui, blocks, p, 0, None, theme::FS_READ, 1.5);
+}
+
+fn markdown_lite_blocks_styled(ui: &mut Ui, blocks: &[MdBlock], p: &Palette, k_offset: usize, next_block: Option<&MdBlock>, size: f32, line_h: f32) {
+    // Ritmo do texto (somado ao `item_spacing.y` do egui): 14 entre blocos distintos, 6 entre um
+    // parágrafo que introduz lista e seus itens, 3 entre itens de lista (eles leem como um bloco
+    // só, mais perto da entrelinha que do vão entre parágrafos) e 18 antes de um título.
+    // Depois do último bloco, nada: quem desenha a mensagem decide o que vem embaixo.
+    const BLOCK: f32 = 8.0;
+    const ITEM_GAP: f32 = 3.0;
+    std::thread_local! {
+        static BLOCK_HEIGHTS: std::cell::RefCell<HashMap<(u64, u32, u32, u32, u32, u32, u32), f32>> = std::cell::RefCell::new(HashMap::new());
+    }
+    let large = blocks.len() > 24;
+    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let zoom_bits = ui.ctx().zoom_factor().to_bits();
+    let spacing_y = ui.spacing().item_spacing.y;
+    let spacing_bits = spacing_y.to_bits();
+    let size_bits = size.to_bits();
+    let lh_bits = line_h.to_bits();
+    let clip = ui.clip_rect().expand(240.0);
+    for (k, b) in blocks.iter().enumerate() {
+        let k_global = k_offset + k;
+        let next = blocks.get(k + 1).or(if k + 1 == blocks.len() { next_block } else { None });
+        let next_is_item = matches!(next, Some(MdBlock::Item { .. } | MdBlock::Check { .. }));
+        let is_last = k + 1 == blocks.len() && next_block.is_none();
+        let gap = if is_last { 0.0 } else { BLOCK };
+        let trailing_space = match b {
+            MdBlock::Heading(_) => 0.0,
+            MdBlock::Check { .. } | MdBlock::Item { .. } => if next_is_item { ITEM_GAP - spacing_y } else { gap },
+            // Parágrafo logo antes de lista: aproxima a lista que ele introduz (evita vão invertido).
+            MdBlock::Para(_) if next_is_item => 0.0,
+            _ => gap,
         };
+        let avail_w = ui.available_width();
+        let avail_bits = avail_w.to_bits();
+        let block_key = large.then(|| {
+            if matches!(b, MdBlock::Heading(_)) {
+                return None;
+            }
+            Some((block_sig(b), avail_bits, ppp_bits, zoom_bits, spacing_bits, size_bits, lh_bits))
+        }).flatten();
+        if let Some(key) = block_key
+            && let Some(ch) = BLOCK_HEIGHTS.with(|c| c.borrow().get(&key).copied())
+        {
+            let top = ui.cursor().top();
+            if top > clip.bottom() || top + ch < clip.top() {
+                if ch > 0.0 {
+                    ui.allocate_exact_size(Vec2::new(avail_w, ch), Sense::hover());
+                }
+                if trailing_space != 0.0 {
+                    ui.add_space(trailing_space);
+                }
+                continue;
+            }
+        }
+        let y0 = ui.cursor().top();
         match b {
             MdBlock::Para(t) => {
-                md_text(ui, t.trim_end(), p, p.ink);
-                space(ui, gap);
+                md_text_sized(ui, t.trim_end(), p, p.ink, size, line_h);
             }
             MdBlock::Heading(h) => {
-                if k > 0 {
+                if k_global > 0 {
                     ui.add_space(4.0);
                 }
                 let r = ui.label(RichText::new(h).font(theme::semibold(theme::FS_TITLE))).rect;
@@ -13415,19 +16680,17 @@ fn markdown_lite_blocks(ui: &mut Ui, blocks: &[MdBlock], p: &Palette) {
             }
             MdBlock::Code { lang, text } => {
                 code_block(ui, text, Some(lang), p);
-                space(ui, gap);
             }
             MdBlock::Rule => {
                 ui.add_space(4.0);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, p.border));
-                space(ui, gap);
             }
             MdBlock::Check { level, done, text } => {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(*level as f32 * 20.0 + 4.0);
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, SIZE * 1.5), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, size * line_h), Sense::hover());
                     let box_r = egui::Rect::from_center_size(r.left_center() + Vec2::new(7.0, 0.0), Vec2::splat(13.0));
                     if *done {
                         ui.painter().rect_filled(box_r, CornerRadius::same(3), p.accent);
@@ -13437,26 +16700,24 @@ fn markdown_lite_blocks(ui: &mut Ui, blocks: &[MdBlock], p: &Palette) {
                     }
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width());
-                        md_text(ui, text, p, if *done { p.text2 } else { p.ink });
+                        md_text_sized(ui, text, p, if *done { p.text2 } else { p.ink }, size, line_h);
                     });
                 });
-                space(ui, if next_is_item { 0.0 } else { gap });
             }
             MdBlock::Item { level, marker, text } => {
                 // O marcador fica numa coluna própria: as linhas que quebram alinham com o texto.
-                let font = FontId::proportional(SIZE);
+                let font = FontId::proportional(size);
                 let mark_w = ui.painter().layout_no_wrap(marker.clone(), font.clone(), Color32::PLACEHOLDER).size().x.max(8.0) + 8.0;
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(*level as f32 * 20.0 + 4.0);
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(mark_w, SIZE * 1.5), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(mark_w, size * line_h), Sense::hover());
                     ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, marker, font, p.text2);
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width());
-                        md_text(ui, text, p, p.ink);
+                        md_text_sized(ui, text, p, p.ink, size, line_h);
                     });
                 });
-                space(ui, if next_is_item { 0.0 } else { gap });
             }
             MdBlock::Quote(t) => {
                 let r = ui
@@ -13464,20 +16725,19 @@ fn markdown_lite_blocks(ui: &mut Ui, blocks: &[MdBlock], p: &Palette) {
                         ui.add_space(16.0);
                         ui.vertical(|ui| {
                             ui.set_width(ui.available_width());
-                            md_text(ui, t, p, p.text2);
+                            md_text_sized(ui, t, p, p.text2, size, line_h);
                         });
                     })
                     .response
                     .rect;
                 ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left() + 2.0, r.top() + 3.0), egui::pos2(r.left() + 5.0, r.bottom() - 3.0)), CornerRadius::same(2), p.border_strong);
-                space(ui, gap);
             }
             MdBlock::Table { rows, header } => {
                 let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
                 if cols > 0 {
                     egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::ROW_RADIUS)).show(ui, |ui| {
-                        egui::ScrollArea::horizontal().id_salt(("md-table", k)).auto_shrink([false, true]).show(ui, |ui| {
-                            egui::Grid::new(("md-grid", k)).num_columns(cols).spacing(Vec2::new(16.0, 6.0)).show(ui, |ui| {
+                        egui::ScrollArea::horizontal().id_salt(("md-table", k_global)).auto_shrink([false, true]).show(ui, |ui| {
+                            egui::Grid::new(("md-grid", k_global)).num_columns(cols).spacing(Vec2::new(16.0, 6.0)).show(ui, |ui| {
                                 for (ri, row) in rows.iter().enumerate() {
                                     let is_head = *header && ri == 0;
                                     for ci in 0..cols {
@@ -13497,8 +16757,21 @@ fn markdown_lite_blocks(ui: &mut Ui, blocks: &[MdBlock], p: &Palette) {
                         });
                     });
                 }
-                space(ui, gap);
             }
+        }
+        if let Some(key) = block_key {
+            let advanced = ui.cursor().top() - y0;
+            let bh = if advanced > 0.0 { (advanced - spacing_y).max(0.0) } else { 0.0 };
+            BLOCK_HEIGHTS.with(|c| {
+                let mut map = c.borrow_mut();
+                if map.len() >= 1024 {
+                    map.clear();
+                }
+                map.insert(key, bh);
+            });
+        }
+        if trailing_space != 0.0 {
+            ui.add_space(trailing_space);
         }
     }
 }
@@ -13507,17 +16780,101 @@ fn find_highlight_id() -> Id {
     Id::unique("busca-conversa-ativa")
 }
 
+/// Posição do último glifo desenhado por `md_text_sized` durante o streaming, para pintar o cursor
+/// via `Painter` sem concatenar caracteres no Markdown (evita invalidar o cache de layout).
+fn caret_sink_id() -> Id {
+    Id::unique("caret-pos-stream")
+}
+
 /// Um parágrafo com marcação no meio do texto. Os links abrem no navegador (só http, https e mailto).
 fn md_text(ui: &mut Ui, text: &str, p: &Palette, color: Color32) {
-    let (mut job, links) = inline_job(text, p, 14.5, color);
-    job.wrap.max_width = ui.available_width();
-    let galley = ui.painter().layout_job(job);
+    md_text_sized(ui, text, p, color, theme::FS_READ, 1.5);
+}
+
+fn md_text_sized(ui: &mut Ui, text: &str, p: &Palette, color: Color32, size: f32, line_h: f32) {
+    // Nunca cachear Arc<Galley> entre quadros: o atlas de fontes pode realocar texturas e invalidar UVs.
+    // Cacheamos o LayoutJob (o egui memoiza a Galley) e revalidamos code_rects via Weak<Galley>.
+    type Entry = (
+        String,
+        egui::text::LayoutJob,
+        Vec<(std::ops::Range<usize>, String)>,
+        std::sync::Weak<egui::Galley>,
+        Vec<egui::Rect>,
+    );
+    type Cache = HashMap<(u64, usize, u32, [u8; 4], u64, u32, u32, u32, u32), Entry>;
+    std::thread_local! {
+        static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(HashMap::new());
+    }
+    let avail_w = ui.available_width();
+    let key = (
+        text_sig(text),
+        text.len(),
+        avail_w.to_bits(),
+        color.to_array(),
+        palette_key(p),
+        ui.ctx().pixels_per_point().to_bits(),
+        ui.ctx().zoom_factor().to_bits(),
+        size.to_bits(),
+        line_h.to_bits(),
+    );
+    let cached = CACHE.with(|c| {
+        c.borrow().get(&key).and_then(|(s, job, links, weak, rects)| {
+            (s == text).then(|| (job.clone(), links.clone(), weak.clone(), rects.clone()))
+        })
+    });
+    let (galley, links, code_rects) = match cached {
+        Some((job, links, weak, cached_rects)) => {
+            let galley = ui.painter().layout_job(job);
+            let code_rects = if weak.upgrade().is_some_and(|prev| std::sync::Arc::ptr_eq(&prev, &galley)) {
+                cached_rects
+            } else {
+                let fresh = inline_code_rects(&galley);
+                CACHE.with(|c| {
+                    if let Some(entry) = c.borrow_mut().get_mut(&key) {
+                        entry.3 = std::sync::Arc::downgrade(&galley);
+                        entry.4 = fresh.clone();
+                    }
+                });
+                fresh
+            };
+            (galley, links, code_rects)
+        }
+        None => {
+            let (mut job, links) = inline_job_styled(text, p, size, line_h, color);
+            job.wrap.max_width = avail_w;
+            let galley = ui.painter().layout_job(job.clone());
+            let code_rects = inline_code_rects(&galley);
+            CACHE.with(|c| {
+                let mut map = c.borrow_mut();
+                if map.len() >= 256 {
+                    map.clear();
+                }
+                map.insert(
+                    key,
+                    (
+                        text.to_string(),
+                        job,
+                        links.clone(),
+                        std::sync::Arc::downgrade(&galley),
+                        code_rects.clone(),
+                    ),
+                );
+            });
+            (galley, links, code_rects)
+        }
+    };
     // O fundo do `código` e dos trechos buscados vão por baixo do texto, com cantos arredondados.
     let slot = ui.painter().add(egui::Shape::Noop);
     let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
     let at = resp.rect.min.to_vec2();
+    // Se o streaming pediu a posição do cursor, anota a extremidade do último glifo desta galley.
+    if ui.data(|d| d.get_temp::<Option<egui::Rect>>(caret_sink_id()).is_some()) {
+        let end_cursor = galley.end();
+        let caret_local = galley.pos_from_cursor(end_cursor);
+        ui.data_mut(|d| d.insert_temp(caret_sink_id(), Some(caret_local.translate(at))));
+    }
     let fill = p.page.lerp_to_gamma(p.highlight, 0.75);
-    let mut shapes: Vec<egui::Shape> = inline_code_rects(&galley).into_iter().map(|r| egui::Shape::rect_filled(r.translate(at), CornerRadius::same(theme::RADIUS_XS), fill)).collect();
+    let mut shapes: Vec<egui::Shape> = code_rects.into_iter().map(|r| egui::Shape::rect_filled(r.translate(at), CornerRadius::same(theme::RADIUS_XS), fill)).collect();
     if let Some(q) = ui.data(|d| d.get_temp::<String>(find_highlight_id())) {
         let mark = search_mark(p);
         shapes.extend(find_match_rects(&galley, &q).into_iter().map(|r| egui::Shape::rect_filled(r.translate(at), CornerRadius::same(theme::RADIUS_XS), mark)));
@@ -13633,21 +16990,36 @@ fn inline_spans(seg: &str) -> Vec<Span> {
 
 /// Monta o texto com `código` em fonte fixa (o fundo vem de `inline_code_rects`), **negrito**,
 /// *itálico* e links. Devolve também onde está cada link, em índices de letra.
+#[cfg(test)]
 fn inline_job(text: &str, p: &Palette, size: f32, color: Color32) -> (egui::text::LayoutJob, Vec<(std::ops::Range<usize>, String)>) {
+    inline_job_styled(text, p, size, 1.5, color)
+}
+
+fn inline_job_styled(text: &str, p: &Palette, size: f32, line_h: f32, color: Color32) -> (egui::text::LayoutJob, Vec<(std::ops::Range<usize>, String)>) {
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
     let mut links = Vec::new();
     let mut chars = 0;
-    let normal = TextFormat { font_id: FontId::proportional(size), color, line_height: Some(size * 1.5), ..Default::default() };
+    let normal = TextFormat { font_id: FontId::proportional(size), color, line_height: Some(size * line_h), ..Default::default() };
     let strong = if p.dark { Color32::WHITE } else { Color32::BLACK };
-    // Mono no tamanho único de código (12,5), um pouco menor que o texto.
-    let code = TextFormat { font_id: FontId::monospace(theme::MONO), color: p.ink, line_height: Some(size * 1.5), ..Default::default() };
+    // Mono proporcional ao corpo (12,5 no corpo padrão, 12,0 na narração).
+    let mono_sz = if size < theme::FS_READ { theme::MONO - 0.5 } else { theme::MONO };
+    let code = TextFormat { font_id: FontId::monospace(mono_sz), color: p.ink, line_height: Some(size * line_h), ..Default::default() };
     let mut after_code = false;
+    let mut prev_hugging_open = false;
     for (seg, is_code) in split_inline_code(text) {
-        // Respiro dos dois lados do código, onde o fundo arredondado cabe.
-        let pad = if is_code || after_code { CODE_PAD_X * 2.0 } else { 0.0 };
+        // Respiro contido nos dois lados do código: limpa pontuação colada como `(` e `)`.
+        let pad = if is_code {
+            if prev_hugging_open { CODE_PAD_X + 1.0 } else { CODE_PAD_X + 1.5 }
+        } else if after_code {
+            let hugging_close = seg.starts_with(|c: char| matches!(c, ')' | ']' | '}' | ',' | '.' | ':' | ';' | '!' | '?'));
+            if hugging_close { CODE_PAD_X + 1.0 } else { CODE_PAD_X + 1.5 }
+        } else {
+            0.0
+        };
         after_code = is_code;
         if is_code {
+            prev_hugging_open = false;
             let n = seg.chars().count();
             match file_ref(&seg) {
                 // Caminho de arquivo: abre no painel. O sublinhado só vem com o mouse em cima
@@ -13661,6 +17033,7 @@ fn inline_job(text: &str, p: &Palette, size: f32, color: Color32) -> (egui::text
             chars += n;
             continue;
         }
+        prev_hugging_open = seg.ends_with(|c: char| matches!(c, '(' | '[' | '{' | '"' | '\''));
         for (k, sp) in inline_spans(&seg).into_iter().enumerate() {
             let mut f = normal.clone();
             if sp.bold {
@@ -13683,7 +17056,7 @@ fn inline_job(text: &str, p: &Palette, size: f32, color: Color32) -> (egui::text
 }
 
 /// Folga horizontal do fundo do código no meio do texto.
-const CODE_PAD_X: f32 = 3.0;
+const CODE_PAD_X: f32 = 2.5;
 
 /// Retângulos (relativos à galley) do fundo de cada trecho de código, linha a linha.
 fn inline_code_rects(galley: &egui::Galley) -> Vec<egui::Rect> {
@@ -13943,13 +17316,13 @@ mod tests {
         assert_eq!(last(&app), "Nenhum comando em segundo plano nesta conversa.");
         app.send(sid, "/mcp".into());
         assert!(last(&app).contains("use o /mcp depois"), "{}", last(&app));
-        // O modo Código também roda o "!" (ele tem acesso total).
+        // O Code Mode também roda o "!" (ele tem acesso total).
         app.store.project_mut(pid).unwrap().autonomy = Autonomy::Code;
         app.send(sid, "!ls".into());
         assert!(last(&app).contains("antes de usar o !"), "{}", last(&app));
         app.store.project_mut(pid).unwrap().autonomy = Autonomy::Plan;
         app.send(sid, "!ls".into());
-        assert!(last(&app).contains("Acesso total e Código"), "{}", last(&app));
+        assert!(last(&app).contains("Acesso total e Code Mode"), "{}", last(&app));
         assert!(!app.runs.contains_key(&sid), "nenhum deles começou o agente");
     }
 
@@ -13965,11 +17338,14 @@ mod tests {
         let mut st = Store::default();
         let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Full);
         let sid = st.add_session(pid);
+        let sid2 = st.add_session(pid);
         let mut app = App::new(st, None, None);
-        let mode = |app: &App| app.store.project(pid).unwrap().autonomy;
+        let mode = |app: &App| app.effective_autonomy(Some(sid), pid);
         app.send(sid, "/mode code".into());
         assert_eq!(mode(&app), Autonomy::Code);
         assert_eq!(app.session_mode(sid), slim_core::OperatingMode::Code);
+        assert_eq!(app.store.project(pid).unwrap().autonomy, Autonomy::Full, "trocar modo numa conversa não muda o padrão do projeto");
+        assert_eq!(app.effective_autonomy(Some(sid2), pid), Autonomy::Full, "nem afeta outras conversas do mesmo projeto");
         app.send(sid, "/mode auto".into());
         assert_eq!(mode(&app), Autonomy::Full);
         app.send(sid, "/mode turbo".into());
@@ -14184,7 +17560,9 @@ mod tests {
         let cancelled = |out: &egui::FullOutput| out.viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::CancelClose));
         let jobs = crate::slim::FakeJobs::new(2);
         // Sem pedido de fechar, nada muda.
-        let out = ctx.run_ui(input(0.0, vec![]), |ui| app.guard_close(ui.ctx()));
+        let mut out = ctx.run_ui(input(0.0, vec![]), |ui| app.guard_close(ui.ctx()));
+        // O primeiro quadro traz o atlas de fontes; sem janela para aplicá-lo, ele é descartado.
+        out.textures_delta.clear();
         assert!(!cancelled(&out) && app.dialog.is_none());
         // Fechar com comandos rodando: o app pergunta antes (eles param junto).
         let out = ctx.run_ui(close(), |ui| app.guard_close(ui.ctx()));
@@ -14435,6 +17813,8 @@ mod tests {
         assert_eq!(model_switch(&msgs, 10), None, "sem modelo");
         assert_eq!(model_switch(&msgs, 11), None, "compara com o último que tinha modelo");
         assert_eq!(model_switch(&msgs, 1), None, "não é pedido");
+        assert_eq!(answer_label("GPT-5.6 Sol", "GPT-5.6 Sol"), "Slim", "o modelo de agora já está no seletor");
+        assert_eq!(answer_label("Kimi K3", "GPT-5.6 Sol"), "Slim · Kimi K3", "outro modelo: nomeia");
     }
 
     #[test]
@@ -14737,8 +18117,12 @@ mod tests {
 
     #[test]
     fn reply_reveals_at_a_steady_pace_and_catches_up() {
-        assert_eq!(reveal_step(0.0, 100, 0.1), 80.0, "atraso grande: alcança em ~0,12 s");
-        // Resposta de 2.000 letras que chega inteira: à vista em menos de 0,8 s a 60 quadros/s.
+        assert_eq!(reveal_step(0.0, 1000, 0.05), 700.0, "atraso grande: alcança rápido");
+        assert_eq!(reveal_step(0.0, 100, 0.1), 100.0, "atraso moderado chega inteiro em 0,1 s");
+        assert_eq!(initial_reveal_step(0), 0.0);
+        assert_eq!(initial_reveal_step(2), 2.0);
+        assert!(initial_reveal_step(20) >= 4.0, "primeiro quadro já mostra letras sem esperar o próximo");
+        // Resposta de 2.000 letras que chega inteira: à vista em menos de 0,5 s a 60 quadros/s.
         let (mut shown, mut t) = (0.0, 0.0);
         while shown < 2000.0 {
             shown = reveal_step(shown, 2000, 1.0 / 60.0);
@@ -14754,6 +18138,21 @@ mod tests {
         assert_eq!(trim_partial_fence("Use `x`"), "Use `x`");
         assert_eq!(trim_partial_fence("`"), "");
         assert_eq!(md_blocks("Texto\n```rust"), vec![MdBlock::Para("Texto".into()), MdBlock::Code { lang: "rust".into(), text: String::new() }]);
+    }
+
+    #[test]
+    fn stable_md_split_respects_code_fences_and_matches_full_parse() {
+        let open_fence = "Intro\n\n```rust\nfn main() {\n\n    println!(\"hi\");\n";
+        let split = find_stable_md_split(open_fence);
+        assert_eq!(&open_fence[..split], "Intro\n\n", "nunca corta dentro de bloco de código aberto");
+        assert_eq!(&open_fence[split..], "```rust\nfn main() {\n\n    println!(\"hi\");\n");
+
+        let full = "# Título\n\nParágrafo 1\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n- item 1\n- item 2\n\nFim";
+        let split = find_stable_md_split(full);
+        assert!(split > 0 && split < full.len());
+        let mut combined = md_blocks(&full[..split]);
+        combined.extend(md_blocks(&full[split..]));
+        assert_eq!(combined, md_blocks(full), "parse incremental coincide com o parse inteiro");
     }
 
     #[test]
@@ -14822,7 +18221,9 @@ mod tests {
         };
         frame(&mut app, 0.0, vec![key(Key::Num2, egui::Modifiers::COMMAND)]);
         assert!(app.settings_tab == SettingsTab::Providers);
-        frame(&mut app, 0.1, vec![key(Key::Num4, egui::Modifiers::COMMAND)]);
+        frame(&mut app, 0.05, vec![key(Key::Num3, egui::Modifiers::COMMAND)]);
+        assert!(app.settings_tab == SettingsTab::Mcp);
+        frame(&mut app, 0.1, vec![key(Key::Num5, egui::Modifiers::COMMAND)]);
         assert!(app.settings_tab == SettingsTab::About);
         frame(&mut app, 0.2, vec![key(Key::Num1, egui::Modifiers::COMMAND)]);
         assert!(app.settings_tab == SettingsTab::General);
@@ -14906,7 +18307,7 @@ mod tests {
         let modes = |app: &mut App| {
             (0..3)
                 .map(|_| {
-                    app.cycle_autonomy(pid);
+                    app.cycle_autonomy(None, pid);
                     let pr = app.store.project(pid).unwrap();
                     pr.autonomy.shown_for(pr.agent)
                 })
@@ -14916,6 +18317,26 @@ mod tests {
         app.store.project_mut(pid).unwrap().agent = AgentKind::Slim;
         assert_eq!(modes(&mut app), vec![Autonomy::Plan, Autonomy::Code, Autonomy::Full], "o Slim não tem \"Editar\" e tem os modos Plan e Code, na ordem do ⇧Tab do terminal");
         assert_eq!(modes(&mut app), vec![Autonomy::ReadOnly, Autonomy::Plan, Autonomy::Code]);
+    }
+
+    #[test]
+    fn clicking_the_model_chip_opens_the_list_without_locking_the_context() {
+        // `ui.input` dentro de `ui.data_mut` (a hora em que o menu abriu) travava o app inteiro
+        // no clique; no debug o egui acusa a trava em 10 s e o teste falha.
+        let mut st = Store::default();
+        let pid = st.add_project("p", PathBuf::from("/tmp/proj"), AgentKind::Slim, Autonomy::Edit);
+        let mut app = App::new(st, None, None);
+        app.accounts = crate::accounts::Accounts::demo("");
+        app.model_more = true;
+        let ctx = headless();
+        let at = egui::pos2(20.0, 12.0);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let frames = [vec![], vec![egui::Event::PointerMoved(at)], vec![press(true)], vec![press(false)], vec![]];
+        for (k, events) in frames.into_iter().enumerate() {
+            let mut out = ctx.run_ui(input(k as f64 * 0.03, events), |ui| app.model_chip(ui, pid));
+            out.textures_delta.clear();
+        }
+        assert!(!app.model_more, "o clique abriu a lista (e zerou o \"mais modelos\")");
     }
 
     #[test]
@@ -15032,13 +18453,284 @@ mod tests {
         app.store.selected_session = None;
         sweep(&mut app);
         app.open_settings();
-        for tab in [SettingsTab::General, SettingsTab::Providers, SettingsTab::Projects, SettingsTab::About] {
+        for tab in [SettingsTab::General, SettingsTab::Providers, SettingsTab::Mcp, SettingsTab::Projects, SettingsTab::About] {
             app.settings_tab = tab;
             sweep(&mut app);
         }
         app.open_new_project();
         sweep(&mut app);
         assert!(app.dialog.is_some(), "passar o mouse não fecha o diálogo");
+    }
+
+    #[test]
+    fn chat_column_keeps_the_open_width_while_side_columns_slide() {
+        // Parado: a conta de sempre (margem de 48, teto de leitura).
+        assert_eq!(chat_col(600.0, 0.0), 552.0);
+        assert_eq!(chat_col(2000.0, 0.0), theme::TRANSCRIPT_MAX);
+        // Deslizando: vale a largura de "tudo aberto", nunca mais larga que a de agora.
+        assert_eq!(chat_col(1000.0, 400.0), 552.0);
+        assert_eq!(chat_col(600.0, 400.0), theme::CHAT_MIN - 48.0, "não encolhe abaixo do mínimo da conversa");
+        assert_eq!(chat_col(300.0, 400.0), 252.0, "nem passa da largura que existe");
+        // Com folga para o teto, o deslize não muda nada.
+        assert_eq!(chat_col(2000.0, 500.0), theme::TRANSCRIPT_MAX);
+        assert_eq!(chat_col(600.0, -50.0), 552.0, "valor negativo é ignorado");
+    }
+
+    #[test]
+    fn theme_disables_subpixel_binning_and_warms_core_glyphs_gradually() {
+        let ctx = headless();
+        assert!(!ctx.global_style().visuals.text_options.subpixel_binning, "subpixel binning deve ficar desligado");
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        st.selected_session = Some(sid);
+        let mut app = App::new(st, None, None);
+        let mut t = 0.0f64;
+        for _ in 0..(theme::WARM_GLYPH_STEPS + 3) {
+            t += 1.0 / 60.0;
+            let mut out = ctx.run_ui(input(t, Vec::new()), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+        assert!(app.glyph_warm_step.is_none(), "aquecimento deve concluir nos primeiros quadros");
+        // Trocar o tamanho do texto reinicia o aquecimento assim que o egui aplica a nova escala no quadro seguinte.
+        app.store.settings.text_scale = 1.25;
+        for _ in 0..2 {
+            t += 1.0 / 60.0;
+            let mut out = ctx.run_ui(input(t, Vec::new()), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+        assert_eq!(app.glyph_warm_step, Some(0), "mudança de escala deve agendar novo aquecimento");
+        for _ in 0..(theme::WARM_GLYPH_STEPS + 2) {
+            t += 1.0 / 60.0;
+            let mut out = ctx.run_ui(input(t, Vec::new()), |ui| app.frame(ui));
+            out.textures_delta.clear();
+        }
+        assert!(app.glyph_warm_step.is_none(), "novo aquecimento deve concluir");
+    }
+
+    #[test]
+    fn height_entry_keeps_two_widths_for_panel_toggles() {
+        let mut map = HashMap::new();
+        let flags = HeightEntry::flags(false, false, false);
+        HeightEntry::record(&mut map, (1, 0), 120, 42, flags, 760.0, 84.0);
+        HeightEntry::record(&mut map, (1, 0), 120, 42, flags, 496.0, 118.0);
+        assert_eq!(map.get(&(1, 0)).and_then(|e| e.get(120, 42, flags, 760.3)), Some(84.0));
+        assert_eq!(map.get(&(1, 0)).and_then(|e| e.get(120, 42, flags, 495.8)), Some(118.0));
+        assert_eq!(map.get(&(1, 0)).and_then(|e| e.get(120, 42, flags, 600.0)), None);
+        assert_eq!(map.get(&(1, 0)).and_then(|e| e.get(121, 42, flags, 760.0)), None);
+        let other_flags = HeightEntry::flags(false, true, false);
+        assert_eq!(map.get(&(1, 0)).and_then(|e| e.get(120, 42, other_flags, 760.0)), None);
+    }
+
+    #[test]
+    fn finished_jobs_pill_close_button_dismisses_all_done_jobs() {
+        let cwd = std::env::temp_dir().join("slim-test-jobs-pill-close");
+        let agent_sid = "sess-jobs-pill-close";
+        crate::slim::demo_jobs(
+            &cwd,
+            agent_sid,
+            &[
+                ("echo 1", "completed", 1000, Some(0)),
+                ("echo 2", "completed", 1000, Some(0)),
+                ("echo 3", "completed", 1000, Some(0)),
+                ("echo 4", "completed", 1000, Some(0)),
+                ("echo 5", "completed", 1000, Some(0)),
+                ("echo 6", "completed", 1000, Some(0)),
+            ],
+        );
+        let mut st = Store::default();
+        let pid = st.add_project("p", cwd, AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        st.session_mut(sid).unwrap().agent_session = Some(agent_sid.into());
+        st.selected_session = Some(sid);
+        let mut app = App::new(st, None, None);
+        let ctx = headless();
+        let mut pill = egui::Rect::NOTHING;
+        ctx.run_ui(input(0.0, Vec::new()), |ui| {
+            let before = ui.cursor().top();
+            app.jobs_line(ui, sid);
+            pill = egui::Rect::from_min_max(egui::pos2(0.0, before), egui::pos2(ui.min_rect().right(), before + 24.0));
+        }).textures_delta.clear();
+        assert!(pill.width() > 60.0, "pílula de comandos terminados deve aparecer");
+        let close_pos = egui::pos2(pill.right() - 14.0, pill.center().y);
+        let press = |pressed| egui::Event::PointerButton { pos: close_pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for (k, evs) in [vec![egui::Event::PointerMoved(close_pos)], vec![press(true)], vec![press(false)], vec![]].into_iter().enumerate() {
+            ctx.run_ui(input((k + 1) as f64 * 0.03, evs), |ui| app.jobs_line(ui, sid)).textures_delta.clear();
+        }
+        assert_eq!(app.jobs_dismissed.get(&sid).map_or(0, |s| s.len()), 6, "um clique no X deve dispensar todos os comandos terminados, não só os 3 visíveis");
+        let mut drawn_h = 0.0;
+        ctx.run_ui(input(0.2, Vec::new()), |ui| {
+            let before = ui.cursor().top();
+            app.jobs_line(ui, sid);
+            drawn_h = ui.cursor().top() - before;
+        }).textures_delta.clear();
+        assert_eq!(drawn_h, 0.0, "pílula deve sumir completamente após clicar no X");
+    }
+
+    /// Medição (não roda por padrão): tempo de CPU de cada quadro (layout + tesselação, sem GPU)
+    /// nas transições que animam (modais, abas de Configurações, paleta, troca de conversa,
+    /// sidebar e painel lateral), em duas passadas (1ª vez vs 2ª vez).
+    /// `cargo test --release --bin slim-desktop -- --ignored transition_frame_costs --nocapture`
+    #[test]
+    #[ignore]
+    fn transition_frame_costs() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut st = Store::default();
+        let pid = st.add_project("p", root.clone(), AgentKind::Slim, Autonomy::Edit);
+        let a = st.add_session(pid);
+        let b = st.add_session(pid);
+        st.selected_session = Some(a);
+        let mut app = App::new(st, None, None);
+        app.use_demo_accounts();
+        for sid in [a, b] {
+            if let Some(s) = app.store.session_mut(sid) {
+                for k in 0..40 {
+                    s.messages.push(Msg::User { text: format!("Pergunta {k}: como o tema é aplicado em src/theme.rs e por que a sidebar engasga?"), at_ms: 0, model: String::new() });
+                    s.messages.push(Msg::Assistant { text: format!("Resposta {k}. Vou ler `src/theme.rs`.\n\n- primeiro ponto com **negrito** e `código`\n- segundo ponto bem mais longo para quebrar linha em larguras menores do que a coluna\n\n```rust\nfn main() {{\n    println!(\"{k}\");\n}}\n```\n\nPronto, mudou o que precisava e os testes passaram.") });
+                }
+            }
+        }
+        let ppp = std::env::var("PPP").ok().and_then(|v| v.parse::<f32>().ok());
+        let ctx = headless();
+        let mut t = 0.0f64;
+        let frame = |app: &mut App, t: f64, events: Vec<egui::Event>| -> f64 {
+            let mut raw = input(t, events);
+            if let Some(scale) = ppp {
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+            }
+            let t0 = std::time::Instant::now();
+            let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            std::hint::black_box(prims);
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+            egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+        }
+        fn esc() -> egui::Event {
+            key(Key::Escape, egui::Modifiers::NONE)
+        }
+        let stats = |v: &mut Vec<f64>| {
+            let first = v[0];
+            v.sort_by(|a, b| a.total_cmp(b));
+            let avg = v.iter().sum::<f64>() / v.len() as f64;
+            format!("1º {first:6.2} ms · médio {avg:6.2} · p90 {:6.2} · máx {:6.2}", v[v.len() * 9 / 10], v[v.len() - 1])
+        };
+        let mut init = Vec::new();
+        for _ in 0..30 {
+            t += 1.0 / 60.0;
+            init.push(frame(&mut app, t, Vec::new()));
+        }
+        let init_after_first = init[1..].iter().copied().fold(0.0f64, f64::max);
+        let init_sum: f64 = init[1..10].iter().sum();
+        eprintln!("início (quadros 1..10)         soma {init_sum:6.2} ms · pico {init_after_first:6.2} ms");
+        type Step = Box<dyn Fn(&mut App) -> Vec<egui::Event>>;
+        let steps: Vec<(&str, Step)> = vec![
+            ("configurações abrir", Box::new(|app: &mut App| { app.open_settings(); Vec::new() })),
+            ("configurações aba provedores", Box::new(|app: &mut App| { app.settings_tab = SettingsTab::Providers; Vec::new() })),
+            ("configurações aba MCP", Box::new(|app: &mut App| { app.settings_tab = SettingsTab::Mcp; Vec::new() })),
+            ("configurações fechar", Box::new(move |_: &mut App| vec![esc()])),
+            ("paleta abrir", Box::new(move |_: &mut App| vec![key(Key::P, egui::Modifiers::COMMAND)])),
+            ("paleta fechar", Box::new(move |_: &mut App| vec![esc()])),
+            ("novo projeto abrir", Box::new(|app: &mut App| { app.open_new_project(); Vec::new() })),
+            ("novo projeto fechar", Box::new(move |_: &mut App| vec![esc()])),
+            ("busca abrir", Box::new(|app: &mut App| { app.search_open = true; Vec::new() })),
+            ("busca fechar", Box::new(move |_: &mut App| vec![esc()])),
+            ("achar na conversa", Box::new(move |_: &mut App| vec![key(Key::F, egui::Modifiers::COMMAND)])),
+            ("achar fechar", Box::new(move |_: &mut App| vec![esc()])),
+            ("trocar de conversa", Box::new(move |app: &mut App| { app.store.selected_session = Some(b); Vec::new() })),
+            ("voltar de conversa", Box::new(move |app: &mut App| { app.store.selected_session = Some(a); Vec::new() })),
+            ("sidebar recolher", Box::new(|app: &mut App| { app.store.settings.sidebar_collapsed = true; Vec::new() })),
+            ("sidebar expandir", Box::new(|app: &mut App| { app.store.settings.sidebar_collapsed = false; Vec::new() })),
+            ("painel abrir", Box::new(|app: &mut App| { app.ws.tab = Some(WsTab::Files); app.store.settings.show_workspace = true; Vec::new() })),
+            ("painel fechar", Box::new(|app: &mut App| { app.store.settings.show_workspace = false; Vec::new() })),
+        ];
+        // Duas passadas: a primeira paga o que é de uma vez só (glifos novos, caches); a segunda
+        // mostra o que se repete a cada abertura.
+        for (pass, (label, step)) in steps.iter().map(|s| (1, s)).chain(steps.iter().map(|s| (2, s))) {
+            let label = format!("{pass}ª {label}");
+            let mut v = Vec::new();
+            for k in 0..24 {
+                t += 1.0 / 60.0;
+                let events = if k == 0 { step(&mut app) } else { Vec::new() };
+                v.push(frame(&mut app, t, events));
+            }
+            eprintln!("{label:<30} {}", stats(&mut v));
+            for _ in 0..20 {
+                t += 1.0 / 60.0;
+                frame(&mut app, t, Vec::new());
+            }
+        }
+    }
+
+    /// Medição (não roda por padrão): tempo de CPU de cada quadro (layout + tesselação) enquanto o
+    /// painel direito abre e fecha em cada aba, com uma conversa longa ao lado e o projeto real.
+    /// `cargo test --release --bin slim-desktop -- --ignored panel_slide_frame_cost --nocapture`
+    #[test]
+    #[ignore]
+    fn panel_slide_frame_cost() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut st = Store::default();
+        let pid = st.add_project("p", root.clone(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        st.selected_session = Some(sid);
+        st.settings.show_workspace = false;
+        let mut app = App::new(st, None, None);
+        if let Some(s) = app.store.session_mut(sid) {
+            for k in 0..40 {
+                s.messages.push(Msg::User { text: format!("Pergunta {k}: como o tema é aplicado em src/theme.rs e por que a sidebar engasga?"), at_ms: 0, model: String::new() });
+                s.messages.push(Msg::Assistant { text: format!("Resposta {k}. Vou ler `src/theme.rs`.\n\n- primeiro ponto com **negrito** e `código`\n- segundo ponto bem mais longo para quebrar linha em larguras menores do que a coluna\n\n```rust\nfn main() {{\n    println!(\"{k}\");\n}}\n```\n\nPronto, mudou o que precisava e os testes passaram.") });
+            }
+        }
+        let ctx = headless();
+        let mut t = 0.0f64;
+        let mut frame = |app: &mut App, t: f64| -> f64 {
+            app.drawn = Drawn::default();
+            let t0 = std::time::Instant::now();
+            let out = ctx.run_ui(input(t, Vec::new()), |ui| app.frame(ui));
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            std::hint::black_box(prims);
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        // Aquece (fontes, galleys da conversa).
+        for _ in 0..30 {
+            t += 1.0 / 60.0;
+            frame(&mut app, t);
+        }
+        let stats = |v: &mut Vec<f64>| {
+            let first = v[0];
+            v.sort_by(|a, b| a.total_cmp(b));
+            let avg = v.iter().sum::<f64>() / v.len() as f64;
+            format!("1º {first:6.2} ms · médio {avg:6.2} · p90 {:6.2} · máx {:6.2}", v[v.len() * 9 / 10], v[v.len() - 1])
+        };
+        for tab in [WsTab::Files, WsTab::Changes, WsTab::Terminal, WsTab::Subagents] {
+            for (label, open) in [("abrir ", true), ("fechar", false)] {
+                app.ws.tab = Some(tab);
+                app.store.settings.show_workspace = open;
+                let mut v = Vec::new();
+                for _ in 0..24 {
+                    t += 1.0 / 60.0;
+                    v.push(frame(&mut app, t));
+                }
+                eprintln!("{:<10} {label}: {} · painel {} · msgs {}", format!("{tab:?}"), stats(&mut v), app.drawn.workspace, app.drawn.messages);
+                // Assenta antes da próxima medição.
+                for _ in 0..20 {
+                    t += 1.0 / 60.0;
+                    frame(&mut app, t);
+                }
+            }
+        }
+        // A sidebar esquerda também desliza.
+        for (label, collapsed) in [("recolher", true), ("expandir", false)] {
+            app.store.settings.sidebar_collapsed = collapsed;
+            let mut v = Vec::new();
+            for _ in 0..24 {
+                t += 1.0 / 60.0;
+                v.push(frame(&mut app, t));
+            }
+            eprintln!("sidebar    {label}: {}", stats(&mut v));
+        }
     }
 
     #[test]
@@ -15649,7 +19341,7 @@ mod tests {
 
     #[test]
     fn radial_glow_fades_to_nothing_at_the_edge() {
-        let m = radial_glow(egui::pos2(100.0, 100.0), Vec2::new(50.0, 30.0), (255, 255, 255), 0.5);
+        let m = crate::backdrop::radial_glow(egui::pos2(100.0, 100.0), Vec2::new(50.0, 30.0), (255, 255, 255), 0.5);
         assert_eq!(m.vertices[0].color.a(), 128, "centro com a força pedida");
         let edge = m.vertices.last().unwrap();
         assert_eq!(edge.color.a(), 0, "a borda some");
@@ -15948,8 +19640,9 @@ mod tests {
         };
         let keep = app.poll;
         app.poll = app.next_poll();
-        for k in 0..4 {
-            paint(&mut app, k as f64);
+        // (O aquecimento de glifos também pede um quadro por tamanho: sai antes de medir.)
+        for k in 0..4 + theme::WARM_GLYPH_STEPS {
+            paint(&mut app, k as f64 * 0.1);
         }
         assert!(repaint_delays(&ctx, || paint(&mut app, 5.0)).is_empty(), "nada mudou: o desenho não pede volta");
         app.poll = keep;
@@ -15988,8 +19681,9 @@ mod tests {
         hidden_tick(&ctx, &mut app, false);
         assert!(!app.dirty && !app.save_failed, "a nova tentativa deu certo");
         // O que o desenho suja (um ajuste clicado) também é salvo sem esperar outro evento.
-        for k in 0..4 {
-            let mut out = ctx.run_ui(input(k as f64, vec![]), |ui| {
+        // (O aquecimento de glifos pede um quadro por tamanho: sai antes de medir.)
+        for k in 0..4 + theme::WARM_GLYPH_STEPS {
+            let mut out = ctx.run_ui(input(k as f64 * 0.1, vec![]), |ui| {
                 app.background(ui.ctx());
                 app.frame(ui);
             });
@@ -16085,6 +19779,17 @@ mod tests {
     }
 
     #[test]
+    fn term_meta_says_how_a_command_ended() {
+        assert_eq!(term_meta(Some(0), 0), None, "sucesso instantâneo: nada");
+        assert_eq!(term_meta(Some(0), 38), None, "rápido: o tempo é ruído");
+        assert_eq!(term_meta(Some(0), 1_500).as_deref(), Some(fmt_ms(1_500).as_str()));
+        assert_eq!(term_meta(Some(1), 38).as_deref(), Some("saiu 1"));
+        assert_eq!(term_meta(Some(101), 4_200), Some(format!("saiu 101 · {}", fmt_ms(4_200))));
+        assert_eq!(term_meta(Some(2), 0).as_deref(), Some("saiu 2"));
+        assert_eq!(term_meta(None, 10).as_deref(), Some("não rodou"));
+    }
+
+    #[test]
     fn term_log_caps_entries_and_wrap_rows_tracks_fixes() {
         let mut log = Vec::new();
         for i in 0..(MAX_TERM_LOG + 15) {
@@ -16114,6 +19819,10 @@ mod tests {
 
     /// Sessão grande de exemplo: 240 mensagens com texto em markdown, código, edições e comandos.
     fn big_store(sessions: usize) -> Store {
+        big_store_turns(sessions, 40)
+    }
+
+    fn big_store_turns(sessions: usize, turns: usize) -> Store {
         let mut st = Store::default();
         let here = std::env::temp_dir();
         let pid = st.add_project("bench", here, AgentKind::Slim, crate::agent::Autonomy::Edit);
@@ -16124,7 +19833,7 @@ mod tests {
             main = id;
         }
         let s = st.session_mut(main).unwrap();
-        for i in 0..40 {
+        for i in 0..turns {
             s.messages.push(Msg::User { text: format!("Pedido {i}: ajuste o parser e rode os testes."), at_ms: 1, model: String::new() });
             s.messages.push(Msg::Thinking { text: "Vou olhar o parser primeiro. ".repeat(20), at_ms: 1 });
             s.messages.push(Msg::Tool { id: format!("e{i}"), name: "Edit".into(), input: format!("{{\"file_path\":\"src/parser{i}.rs\",\"old_string\":\"{}\",\"new_string\":\"{}\"}}", "a\\n".repeat(30), "b\\n".repeat(45)), output: Some("ok".into()), is_error: false, started_ms: 1, ended_ms: 2 });
@@ -16134,6 +19843,188 @@ mod tests {
         }
         st.selected_session = Some(main);
         st
+    }
+
+    /// A assinatura de texto distingue o que os caches precisam distinguir: tamanho, qualquer
+    /// byte (no meio de uma palavra de 8 e na sobra) e a ordem.
+    #[test]
+    fn text_sig_tells_texts_apart() {
+        let base = "fn main() { println!(\"olá, mundo\"); } // comentário".repeat(3);
+        let mut seen = std::collections::HashSet::new();
+        assert!(seen.insert(text_sig("")));
+        for n in 1..=base.len() {
+            if base.is_char_boundary(n) {
+                assert!(seen.insert(text_sig(&base[..n])), "prefixo de {n} bytes repetiu");
+            }
+        }
+        // Um byte trocado em cada posição (inclusive nos últimos 1 a 7, fora das palavras de 8).
+        for i in 0..40 {
+            let mut b = base.clone().into_bytes();
+            b[i] = if b[i] == b'x' { b'y' } else { b'x' };
+            if let Ok(t) = String::from_utf8(b) {
+                assert!(seen.insert(text_sig(&t)), "troca na posição {i} repetiu");
+            }
+        }
+        assert_ne!(text_sig("abcdefgh12345678"), text_sig("12345678abcdefgh"), "a ordem conta");
+        assert_ne!(text_sig("a\0"), text_sig("a"), "zeros no fim contam (o tamanho entra na conta)");
+        assert_eq!(text_sig(&base), text_sig(&base.clone()));
+    }
+
+    /// Pular os turnos fora da tela não pode mudar nada do que se vê: a mesma conversa, com e sem
+    /// pular (sem as alturas guardadas nenhum turno é pulado), tem de dar a mesma rolagem, a mesma
+    /// altura e os mesmos textos na tela, quadro a quadro.
+    #[test]
+    fn skipping_offscreen_turns_draws_the_same_screen() {
+        fn texts(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(i32, i32, String)>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, clip, out)),
+                egui::Shape::Text(t) if t.visual_bounding_rect().intersects(clip) => out.push((t.pos.x.round() as i32, t.pos.y.round() as i32, t.galley.text().to_string())),
+                _ => {}
+            }
+        }
+        let store = || {
+            let mut st = big_store_turns(3, 60);
+            let sid = st.selected_session.unwrap();
+            let s = st.session_mut(sid).unwrap();
+            // Turnos de alturas bem diferentes, e um erro no meio (as ações dele mudam com o agente rodando).
+            for (k, m) in s.messages.iter_mut().enumerate() {
+                match m {
+                    Msg::Assistant { text } if k % 5 == 0 => text.push_str(&"\n\nMais um parágrafo comprido para variar a altura. ".repeat(k % 7)),
+                    Msg::User { text, at_ms, .. } => {
+                        *at_ms = 1_700_000_000_000 + k as u64 * 3_600_000;
+                        if k % 4 == 0 {
+                            text.push_str(&" e mais um pedido".repeat(12));
+                        }
+                    }
+                    Msg::Tool { is_error, .. } if k == 200 => *is_error = true,
+                    _ => {}
+                }
+            }
+            st
+        };
+        let (ctx_a, ctx_b) = (headless(), headless());
+        let (mut a, mut b) = (App::new(store(), None, None), App::new(store(), None, None));
+        let sid = a.store.selected_session.unwrap();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1360.0, 860.0));
+        let mut t = 0.0;
+        let mut skipped_any = false;
+        let mut step = |a: &mut App, b: &mut App, events: Vec<egui::Event>, what: &str| {
+            t += 1.0 / 60.0;
+            let mut seen = Vec::new();
+            for (ctx, app, full) in [(&ctx_a, &mut *a, false), (&ctx_b, &mut *b, true)] {
+                if full {
+                    app.turn_layout.clear();
+                }
+                let out = ctx.run_ui(input(t, events.clone()), |ui| app.frame(ui));
+                let mut shown = Vec::new();
+                for s in &out.shapes {
+                    texts(&s.shape, s.clip_rect.intersect(screen), &mut shown);
+                }
+                shown.sort();
+                seen.push((app.chat_scroll_prev.get(&sid).copied(), shown));
+            }
+            skipped_any |= a.turn_layout.get(&sid).is_some_and(|l| l.segs.iter().filter(|s| s.height(a.turn_layout[&sid].segs[0].last.0).is_some()).count() > 10);
+            let (sa, sb) = (seen[0].0.unwrap(), seen[1].0.unwrap());
+            assert!((sa.0 - sb.0).abs() < 0.5 && (sa.1 - sb.1).abs() < 0.5, "{what} (t={t:.2}): rolagem e altura {sa:?} != {sb:?}");
+            assert_eq!(seen[0].1, seen[1].1, "{what} (t={t:.2}): textos na tela");
+        };
+        let wheel = |dy: f32| vec![egui::Event::PointerMoved(egui::pos2(700.0, 400.0)), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown }];
+        let key = |k: egui::Key| vec![egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::ALT }];
+        for _ in 0..30 {
+            step(&mut a, &mut b, Vec::new(), "parado no fim");
+        }
+        for _ in 0..40 {
+            step(&mut a, &mut b, wheel(350.0), "rolando para cima");
+        }
+        for _ in 0..20 {
+            step(&mut a, &mut b, Vec::new(), "parado no meio");
+        }
+        for k in [egui::Key::ArrowUp, egui::Key::ArrowUp, egui::Key::ArrowDown] {
+            step(&mut a, &mut b, key(k), "pedido anterior / próximo");
+            for _ in 0..25 {
+                step(&mut a, &mut b, Vec::new(), "depois de ir a um pedido");
+            }
+        }
+        // Chega resposta no fim com a pessoa lendo o meio.
+        for app in [&mut a, &mut b] {
+            app.store.session_mut(sid).unwrap().messages.push(Msg::Assistant { text: String::new() });
+        }
+        for k in 0..20 {
+            for app in [&mut a, &mut b] {
+                if let Some(Msg::Assistant { text }) = app.store.session_mut(sid).unwrap().messages.last_mut() {
+                    text.push_str(if k % 8 == 7 { "\n\n```rust\nlet x = 1;\n```\n\n" } else { "palavra `código` e **forte** " });
+                }
+            }
+            step(&mut a, &mut b, Vec::new(), "resposta chegando");
+        }
+        for _ in 0..60 {
+            step(&mut a, &mut b, wheel(-500.0), "rolando para baixo");
+        }
+        for _ in 0..10 {
+            step(&mut a, &mut b, Vec::new(), "parado no fim de novo");
+        }
+        assert!(skipped_any, "o teste não exercitou o pulo de turnos");
+    }
+
+    /// Mede como o quadro parado escala com o tamanho da conversa (no fim e no meio dela).
+    /// `cargo test --release --bin slim-desktop -- --ignored perf_scaling --nocapture`
+    #[test]
+    #[ignore]
+    fn perf_scaling_with_session_size() {
+        let ctx = headless();
+        // PERF_LOOP=1: só a conversa grande, com quadros parados de sobra para um perfil por amostragem.
+        let looping = std::env::var("PERF_LOOP").is_ok();
+        for turns in if looping { vec![2000usize] } else { vec![40usize, 400, 2000] } {
+            let mut app = App::new(big_store_turns(20, turns), None, None);
+            let sid = app.store.selected_session.unwrap();
+            let mut t = 0.0f64;
+            let mut frame = |app: &mut App, events: Vec<egui::Event>| -> f64 {
+                t += 1.0 / 60.0;
+                let t0 = std::time::Instant::now();
+                let mut out = ctx.run_ui(input(t, events), |ui| app.frame(ui));
+                out.textures_delta.clear();
+                let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+                std::hint::black_box(prims);
+                t0.elapsed().as_secs_f64() * 1000.0
+            };
+            let first = frame(&mut app, Vec::new());
+            for _ in 0..40 {
+                frame(&mut app, Vec::new());
+            }
+            let n = if looping { 40_000 } else { 200 };
+            // Mediana: com a máquina ocupada, a média vira a medida das outras coisas rodando.
+            let med = |mut v: Vec<f64>| -> f64 {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            let end = med((0..n).map(|_| frame(&mut app, Vec::new())).collect());
+            // Rola até o meio da conversa (a roda desengata o "seguir o fim").
+            let wheel = |dy: f32| vec![egui::Event::PointerMoved(egui::pos2(700.0, 400.0)), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown }];
+            let mut scroll = Vec::new();
+            for _ in 0..120 {
+                scroll.push(frame(&mut app, wheel(400.0)));
+            }
+            let scroll_max = scroll.iter().copied().fold(0.0f64, f64::max);
+            let scroll_avg = med(scroll);
+            for _ in 0..40 {
+                frame(&mut app, Vec::new());
+            }
+            let mid = med((0..n).map(|_| frame(&mut app, Vec::new())).collect());
+            // Resposta chegando no fim de uma conversa deste tamanho.
+            app.runs.insert(sid, crate::agent::spawn_silent(60).unwrap());
+            app.store.session_mut(sid).unwrap().messages.push(Msg::Assistant { text: String::new() });
+            let mut live = Vec::new();
+            for k in 0..n {
+                if let Some(Msg::Assistant { text }) = app.store.session_mut(sid).unwrap().messages.last_mut() {
+                    text.push_str(if k % 40 == 39 { "\n\n```rust\nlet x = 1;\n```\n\n" } else { "palavra `código` e **forte** " });
+                }
+                live.push(frame(&mut app, Vec::new()));
+            }
+            if let Some(h) = app.runs.remove(&sid) {
+                h.stop();
+            }
+            println!("{turns:>5} turnos ({:>6} msgs): 1º {first:7.2} ms · parado no fim {end:6.3} · rolando {scroll_avg:6.3} (máx {scroll_max:6.2}) · parado no meio {mid:6.3} · resposta chegando {:6.3}", turns * 6, med(live));
+        }
     }
 
     /// Mede o custo de um quadro com uma sessão grande aberta. Rode com
@@ -16260,7 +20151,7 @@ mod tests {
     }
 
     #[test]
-    fn header_shows_model_and_summed_cost() {
+    fn header_shows_only_what_the_session_spent() {
         let status = |t: &str| Msg::Status { text: t.into(), is_error: false, at_ms: 0 };
         let msgs = vec![status("Concluído: 4 s, 2 passos, US$ 0,0615"), Msg::Assistant { text: "custa US$ 9".into() }, status("Concluído: US$ 1,50 (cache)"), status("Concluído: 3 s")];
         assert!((session_cost(&msgs) - 1.5615).abs() < 1e-9, "{}", session_cost(&msgs));
@@ -16271,10 +20162,12 @@ mod tests {
         assert_eq!(session_tokens(&[status("Concluído: x.1 tokens de entrada, .. de saída")]), 0, "lixo não conta");
         assert_eq!(session_tokens(&[status("Concluído: 4 s, 2 passos, US$ 0,06")]), 0);
         assert_eq!(session_tokens(&[status("Erro: 5 tokens de entrada")]), 0, "só as linhas de fim de turno");
-        assert_eq!(header_info("", &msgs, true), "modelo padrão  ·  US$ 1,56");
-        assert_eq!(header_info(" GPT-5.6 Sol ", &[], true), "GPT-5.6 Sol", "sem gasto, só o modelo");
-        assert_eq!(header_info("GPT-5.6 Sol", &codex, true), "GPT-5.6 Sol  ·  1,2 mi tokens");
-        assert_eq!(header_info("GPT-5.6 Sol", &codex, false), "GPT-5.6 Sol", "com o anel de contexto, os tokens vão para a dica dele");
+        assert_eq!(header_info(&msgs, true), "US$ 1,56", "o modelo fica no seletor do campo");
+        assert_eq!(header_info(&[], true), "", "sem gasto, nada");
+        assert_eq!(header_info(&codex, true), "1,2 mi tokens");
+        assert_eq!(header_info(&codex, false), "", "com o anel de contexto, os tokens vão para a dica dele");
+        let both: Vec<Msg> = codex.iter().cloned().chain(msgs.iter().cloned()).collect();
+        assert_eq!(header_info(&both, true), "1,2 mi tokens  ·  US$ 1,56");
         assert_eq!(fmt_tokens(0), "0 tokens");
         assert_eq!(fmt_tokens(999), "999 tokens");
         assert_eq!(fmt_tokens(1_000), "1 mil tokens");
@@ -16440,7 +20333,9 @@ mod tests {
         let sid = app.store.add_session(pid);
         app.store.session_mut(sid).unwrap().swarm = Some(store::SwarmLink { role: Default::default(), id: "s1".into(), member: "coordenador".into() });
         app.composer = "/".into();
-        assert!(matches!(app.composer_menu(&ctx, Some(sid), pid), Some(ComposerMenu::Slash(c)) if c.iter().map(|(n, _)| n.as_str()).eq([COMPACT_COMMAND])), "numa sessão de swarm o /swarm não faz nada");
+        // Os outros comandos continuam todos lá, na ordem da lista.
+        let rest = SLASH_COMMANDS.iter().map(|(n, _)| *n).filter(|n| *n != SWARM_COMMAND);
+        assert!(matches!(app.composer_menu(&ctx, Some(sid), pid), Some(ComposerMenu::Slash(c)) if c.iter().map(|(n, _)| n.as_str()).eq(rest)), "numa sessão de swarm o /swarm não faz nada");
         // Esc fecha até o texto mudar.
         app.cmd_hidden = Some("/".into());
         assert!(app.composer_menu(&ctx, None, pid).is_none());
@@ -16600,5 +20495,203 @@ mod tests {
             hits = find_match_rects(&galley, "tema").len();
         }).textures_delta.clear();
         assert_eq!(hits, 2);
+    }
+
+    #[test]
+    fn cooperative_chat_pin_disengages_on_upward_scroll_and_reengages_at_bottom() {
+        // Roda para cima solta imediatamente, mesmo com pouco conteúdo oculto (< 40 px).
+        assert!(!update_chat_pin(true, Some((200.0, 400.0)), 195.0, 400.0, 18.0, 10.0, false));
+        // Arrastar a barra de rolagem ou PageUp (offset diminui sem o conteúdo encolher) também solta.
+        assert!(!update_chat_pin(true, Some((250.0, 500.0)), 200.0, 500.0, 50.0, 0.0, false));
+        // Crescimento de conteúdo mantendo offset fixo sem rolar para cima mantém fixado.
+        assert!(update_chat_pin(true, Some((200.0, 500.0)), 200.0, 530.0, 30.0, 0.0, false));
+        // Solto, rolar de volta até o fim (hidden <= 8) reengata.
+        assert!(update_chat_pin(false, Some((180.0, 500.0)), 200.0, 500.0, 4.0, -20.0, false));
+        // Botão "ir para o fim" (jump) sempre reengata.
+        assert!(update_chat_pin(false, Some((100.0, 800.0)), 100.0, 800.0, 300.0, 0.0, true));
+    }
+
+    #[test]
+    fn codemode_and_smart_step_grouping_preserve_hierarchy_and_recovery() {
+        let tool = |id: &str, name: &str, input: &str, output: Option<&str>, is_error: bool| Msg::Tool {
+            id: id.into(),
+            name: name.into(),
+            input: input.into(),
+            output: output.map(str::to_string),
+            is_error,
+            started_ms: 1000,
+            ended_ms: 2000,
+        };
+        let steps = vec![
+            tool("c1", "codemode", "const a = 1;", Some("{}"), false),
+            tool("c1:1", "read", r#"{"path":"src/theme.rs"}"#, Some("fn apply()"), false),
+            tool("c1:2", "search", r#"{"query":"set_visuals"}"#, Some("1: set_visuals"), false),
+            tool("c1:3", "mcp", "github.issues", Some("[]"), false),
+            tool("c2", "codemode", "await slim.patch({ path: \"src/app.rs\" })", Some("codemode failed after 1 tool call(s); ...\nError: boom\n    at eval:1:1"), true),
+            tool("r1", "Read", r#"{"file_path":"src/a.rs"}"#, Some("a"), false),
+            tool("g1", "Grep", r#"{"pattern":"foo"}"#, Some("1: foo"), false),
+            tool("e1", "Edit", r#"{"file_path":"src/app.rs"}"#, Some("ok"), false),
+            tool("e2", "Edit", r#"{"file_path":"src/app.rs"}"#, Some("patched src/app.rs"), false),
+        ];
+        assert_eq!(codemode_children(&steps, 0), 3);
+        assert_eq!(codemode_children(&steps, 4), 0);
+        assert_eq!(
+            codemode_summary(&steps[1..4], |_, _, _| String::new()),
+            "3 chamadas (leu, buscou, MCP)"
+        );
+        assert_eq!(
+            codemode_script_label("await slim.patch({ path: \"src/app.rs\", edits: [] })").as_deref(),
+            Some("patch em app.rs")
+        );
+        assert_eq!(
+            codemode_clean_failure("codemode failed after 1 tool call(s); ...\nError: boom\n    at eval:1:1"),
+            "Error: boom\n    at eval:1:1"
+        );
+        assert!(is_trivial_edit_output("ok"));
+        assert!(is_trivial_edit_output("patched src/app.rs; 2 edits applied"));
+        assert!(!is_trivial_edit_output("warning: line offset changed\nfoo\nbar"));
+
+        // c2 falhou, mas há passos posteriores bem-sucedidos -> erro recuperado.
+        assert!(step_is_recovered(&steps, 4, false));
+        // Sem passos posteriores e turno não recuperado -> erro não recuperado.
+        assert!(!step_is_recovered(&steps[..5], 4, false));
+        assert!(step_is_recovered(&steps[..5], 4, true));
+
+        let mask = vec![false; steps.len()];
+        let groups = smart_step_groups(&steps, &mask, |k, _, _| match k {
+            7 | 8 => Some("src/app.rs".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            groups,
+            vec![
+                (0, SmartGroup::CodeMode { children: 3 }),
+                (5, SmartGroup::Explore { len: 2, reads: 1, searches: 1, analyses: 0 }),
+                (7, SmartGroup::SameFileEdit { len: 2, file: "src/app.rs".to_string() }),
+            ]
+        );
+    }
+
+    #[test]
+    fn reduce_motion_syncs_egui_animation_time_and_quiets_spinner() {
+        let ctx = headless();
+        // Aquece os primeiros passes internos do egui (fontes/layout) antes de medir repaint_delay.
+        for step in 0..3 {
+            let mut out = ctx.run_ui(input(step as f64 * 0.05, vec![]), |_ui| {});
+            out.textures_delta.clear();
+        }
+        theme::sync_animation_time(&ctx, true);
+        assert_eq!(ctx.global_style().animation_time, 0.0);
+        ctx.data_mut(|d| d.insert_temp(reduce_motion_id(), true));
+        let mut out = ctx.run_ui(input(0.20, vec![]), |ui| {
+            spinner(ui, egui::pos2(20.0, 20.0), 5.0, theme::DARK.text2);
+        });
+        out.textures_delta.clear();
+        let delay = out.viewport_output.values().next().map(|v| v.repaint_delay);
+        assert_eq!(delay, Some(Duration::MAX), "com reduce_motion o spinner não pede repaint contínuo");
+
+        theme::sync_animation_time(&ctx, false);
+        assert_eq!(ctx.global_style().animation_time, theme::MOTION_MOVE);
+        ctx.data_mut(|d| d.insert_temp(reduce_motion_id(), false));
+        let mut out = ctx.run_ui(input(0.25, vec![]), |ui| {
+            spinner(ui, egui::pos2(20.0, 20.0), 5.0, theme::DARK.text2);
+        });
+        out.textures_delta.clear();
+        let delay = out.viewport_output.values().next().map(|v| v.repaint_delay).unwrap_or(Duration::MAX);
+        assert!(delay <= Duration::from_millis(40), "sem reduce_motion o spinner anima a ~30 Hz (delay={delay:?})");
+    }
+
+    #[test]
+    fn mode_per_session_transition_hint_and_handoff_bundle() {
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Full);
+        let s1 = st.add_session(pid);
+        let s2 = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+
+        // Conversa sem passos de ferramenta alterna silenciosamente (sem faixa de sugestão).
+        app.set_autonomy(Some(s1), pid, Autonomy::Code);
+        assert_eq!(app.effective_autonomy(Some(s1), pid), Autonomy::Code);
+        assert_eq!(app.effective_autonomy(Some(s2), pid), Autonomy::Full);
+        assert!(!app.mode_hints.contains_key(&s1));
+
+        // Conversa com histórico de ferramentas aciona a faixa ao cruzar Code ↔ Full e dispensa se voltar.
+        {
+            let s = app.store.session_mut(s1).unwrap();
+            s.title = "Refatorar tema".into();
+            s.messages.push(Msg::User { text: "Ajuste o tema".into(), at_ms: 1, model: "Sol".into() });
+            s.messages.push(Msg::Tool { id: "1".into(), name: "Read".into(), input: r#"{"file_path":"src/theme.rs"}"#.into(), output: Some("fn apply()".into()), is_error: false, started_ms: 1, ended_ms: 2 });
+            s.messages.push(Msg::Tool { id: "2".into(), name: "Edit".into(), input: r#"{"file_path":"src/app.rs","old_string":"a","new_string":"b"}"#.into(), output: Some("ok".into()), is_error: false, started_ms: 2, ended_ms: 3 });
+            s.messages.push(Msg::Assistant { text: "Ajustei o tema em src/app.rs.".into() });
+        }
+        app.set_autonomy(Some(s1), pid, Autonomy::Full);
+        assert_eq!(app.mode_hints.get(&s1), Some(&ModeTransitionHint { from: Autonomy::Code, to: Autonomy::Full }));
+        app.set_autonomy(Some(s1), pid, Autonomy::Code);
+        assert!(!app.mode_hints.contains_key(&s1), "voltar ao modo de origem dispensa a sugestão");
+
+        // Handoff coleta arquivos editados antes dos lidos e omite os passos de ferramenta do texto.
+        let b = handoff_bundle(app.store.session(s1).unwrap());
+        assert_eq!(b.files, vec![("src/app.rs".to_string(), true), ("src/theme.rs".to_string(), false)]);
+        let prompt = compose_handoff_prompt(&b, "Agora rode os testes.");
+        assert!(prompt.contains("src/app.rs (editado)"));
+        assert!(prompt.contains("src/theme.rs"));
+        assert!(prompt.contains("Agora rode os testes."));
+        assert!(!prompt.contains("fn apply()"), "saídas de ferramentas antigas ficam de fora do handoff");
+
+        // Abrir nova conversa em Code Mode via handoff cria sessão limpa no modo alvo com chip e origem.
+        app.continue_in_new_session_in_mode(s1, Some(Autonomy::Code));
+        let new_sid = app.store.selected_session.unwrap();
+        assert_ne!(new_sid, s1);
+        assert_eq!(app.effective_autonomy(Some(new_sid), pid), Autonomy::Code);
+        assert!(app.handoffs.contains_key(&new_sid));
+        assert_eq!(app.store.session(new_sid).unwrap().continued_from.as_ref().map(|c| c.session_id), Some(s1));
+    }
+
+    #[test]
+    fn friendly_live_activity_and_post_assistant_phase_handle_file_writing() {
+        assert_eq!(friendly_live_activity("Preparando ferramenta · write · 0 B"), "Escrevendo arquivo");
+        assert_eq!(friendly_live_activity("Preparando ferramenta · write · 14,2 KB"), "Escrevendo arquivo · 14,2 KB");
+        assert_eq!(friendly_live_activity("Preparando ferramenta · patch · 3,1 KB"), "Editando arquivo · 3,1 KB");
+        assert_eq!(friendly_live_activity("Preparando ferramenta · shell · 0 B"), "Preparando comando");
+        assert_eq!(friendly_live_activity("Preparando programa · 0 B"), "Preparando programa");
+        assert_eq!(friendly_live_activity("Preparando programa · 2,4 KB"), "Preparando programa · 2,4 KB");
+
+        assert_eq!(live_post_assistant_phase(Some(&"Preparando ferramenta · write · 4,2 KB".into())).as_deref(), Some("Escrevendo arquivo · 4,2 KB"));
+        assert_eq!(live_post_assistant_phase(Some(&"Pensando".into())).as_deref(), Some("Pensando"));
+        assert_eq!(live_post_assistant_phase(Some(&"O provedor está respondendo".into())), None);
+        assert_eq!(live_post_assistant_phase(None), None);
+    }
+
+    #[test]
+    fn shift_enter_inserts_newline_instead_of_sending() {
+        let ctx = headless();
+        let mut app = App::new(Store::default(), None, None);
+        let pid = app.store.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let sid = app.store.add_session(pid);
+        app.store.selected_session = Some(sid);
+        app.skills_index = Some((std::env::temp_dir(), Instant::now(), std::sync::Arc::new(Vec::new())));
+        app.composer = "linha 1".into();
+
+        // Primeiro quadro foca o campo; o segundo envia Shift+Enter.
+        let mut out = ctx.run_ui(input(0.0, vec![]), |ui| {
+            ui.memory_mut(|m| m.request_focus(composer_id()));
+            app.composer_box(ui, Some(sid));
+        });
+        out.textures_delta.clear();
+
+        let shift_enter = egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        let mut out = ctx.run_ui(input(0.05, vec![shift_enter]), |ui| {
+            app.composer_box(ui, Some(sid));
+        });
+        out.textures_delta.clear();
+
+        assert!(app.composer.contains('\n'), "Shift+Enter deve inserir quebra de linha, não enviar (composer={:?})", app.composer);
+        assert!(app.store.session(sid).unwrap().messages.is_empty(), "Shift+Enter não pode enviar a mensagem");
     }
 }

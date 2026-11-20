@@ -1,0 +1,258 @@
+//! Motor de imagens raster (PNG, JPEG e WebP) para papéis de parede estáticos embutidos ou
+//! importados pelo usuário. Decodifica e aplica desfoque em thread separada para nunca travar a UI,
+//! e desenha com `object-fit: cover` respeitando o ponto focal da arte.
+
+use crate::store::BackdropBlur;
+use eframe::egui::{self, Color32, CornerRadius, Rect, TextureHandle, TextureOptions, pos2};
+use image::imageops::FilterType;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+
+/// Lado máximo ao carregar um papel de parede para exibição em tela cheia.
+const FULL_MAX_SIDE: u32 = 2560;
+/// Tamanho máximo das miniaturas na grade de Configurações (16:10 Retina).
+const THUMB_MAX_W: u32 = 320;
+const THUMB_MAX_H: u32 = 200;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ImageSource {
+    StaticBytes { key: &'static str, bytes: &'static [u8] },
+    File(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    source_id: String,
+    blur: u8,
+    thumb: bool,
+}
+
+struct LoadedImage {
+    key: CacheKey,
+    image: Option<egui::ColorImage>,
+}
+
+pub struct ImageEngine {
+    textures: HashMap<CacheKey, Option<(TextureHandle, [usize; 2])>>,
+    inflight: HashSet<CacheKey>,
+    tx: Sender<LoadedImage>,
+    rx: Receiver<LoadedImage>,
+}
+
+impl ImageEngine {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            textures: HashMap::new(),
+            inflight: HashSet::new(),
+            tx,
+            rx,
+        }
+    }
+
+    /// Recebe imagens recém-decodificadas pela thread de fundo e envia para a GPU (`TextureHandle`).
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok(done) = self.rx.try_recv() {
+            self.inflight.remove(&done.key);
+            let entry = done.image.map(|img| {
+                let size = img.size;
+                let name = format!("backdrop:{}:{}:{}", done.key.source_id, done.key.blur, done.key.thumb as u8);
+                let tex = ctx.load_texture(name, img, TextureOptions::LINEAR);
+                (tex, size)
+            });
+            self.textures.insert(done.key, entry);
+        }
+    }
+
+    pub fn invalidate_prefix(&mut self, prefix: &str) {
+        self.textures.retain(|k, _| !k.source_id.starts_with(prefix));
+        self.inflight.retain(|k| !k.source_id.starts_with(prefix));
+    }
+
+    pub fn get_full(&mut self, ctx: &egui::Context, source_id: &str, source: ImageSource, blur: BackdropBlur) -> Option<(TextureHandle, [usize; 2])> {
+        self.get_or_load(ctx, source_id, source, blur, false)
+    }
+
+    pub fn get_thumb(&mut self, ctx: &egui::Context, source_id: &str, source: ImageSource) -> Option<(TextureHandle, [usize; 2])> {
+        self.get_or_load(ctx, source_id, source, BackdropBlur::None, true)
+    }
+
+    fn get_or_load(
+        &mut self,
+        ctx: &egui::Context,
+        source_id: &str,
+        source: ImageSource,
+        blur: BackdropBlur,
+        thumb: bool,
+    ) -> Option<(TextureHandle, [usize; 2])> {
+        let key = CacheKey {
+            source_id: source_id.to_string(),
+            blur: blur as u8,
+            thumb,
+        };
+        if let Some(cached) = self.textures.get(&key) {
+            return cached.clone();
+        }
+        if self.inflight.insert(key.clone()) {
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let image = decode_and_prepare(&source, blur, thumb);
+                let _ = tx.send(LoadedImage { key, image });
+                ctx.request_repaint();
+            });
+        }
+        None
+    }
+}
+
+fn decode_and_prepare(source: &ImageSource, blur: BackdropBlur, thumb: bool) -> Option<egui::ColorImage> {
+    let dyn_img = match source {
+        ImageSource::StaticBytes { bytes, .. } => image::load_from_memory(bytes).ok()?,
+        ImageSource::File(path) => image::open(path).ok()?,
+    };
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let resized = if thumb {
+        dyn_img.resize_to_fill(THUMB_MAX_W, THUMB_MAX_H, FilterType::Triangle)
+    } else {
+        let max_side = match blur {
+            BackdropBlur::None => FULL_MAX_SIDE,
+            BackdropBlur::Soft => 960,
+            BackdropBlur::Strong => 480,
+        };
+        if w.max(h) > max_side {
+            dyn_img.resize(max_side, max_side, FilterType::Triangle)
+        } else {
+            dyn_img
+        }
+    };
+    let mut rgba = resized.to_rgba8();
+    if !thumb {
+        match blur {
+            BackdropBlur::None => {}
+            BackdropBlur::Soft => box_blur_rgba(&mut rgba, 10, 3),
+            BackdropBlur::Strong => box_blur_rgba(&mut rgba, 18, 3),
+        }
+    }
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+/// Desfoque separável (horizontal + vertical, `passes` vezes): 3 passadas aproximam bem um blur
+/// gaussiano com custo O(pixels) independente do raio.
+fn box_blur_rgba(img: &mut image::RgbaImage, radius: usize, passes: usize) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 || radius == 0 {
+        return;
+    }
+    let raw: &mut [u8] = img.as_mut();
+    let mut tmp = vec![0u8; raw.len()];
+    let span = (radius * 2 + 1) as u32;
+    for _ in 0..passes {
+        // Horizontal
+        for y in 0..h {
+            let row = y * w * 4;
+            let mut acc = [0u32; 4];
+            for dx in -(radius as isize)..=(radius as isize) {
+                let sx = dx.clamp(0, (w - 1) as isize) as usize;
+                let idx = row + sx * 4;
+                for c in 0..4 {
+                    acc[c] += u32::from(raw[idx + c]);
+                }
+            }
+            for x in 0..w {
+                let dst = row + x * 4;
+                for c in 0..4 {
+                    tmp[dst + c] = (acc[c] / span) as u8;
+                }
+                let out_x = (x as isize - radius as isize).clamp(0, (w - 1) as isize) as usize;
+                let in_x = (x as isize + radius as isize + 1).clamp(0, (w - 1) as isize) as usize;
+                let oi = row + out_x * 4;
+                let ii = row + in_x * 4;
+                for c in 0..4 {
+                    acc[c] = acc[c] + u32::from(raw[ii + c]) - u32::from(raw[oi + c]);
+                }
+            }
+        }
+        // Vertical
+        for x in 0..w {
+            let mut acc = [0u32; 4];
+            for dy in -(radius as isize)..=(radius as isize) {
+                let sy = dy.clamp(0, (h - 1) as isize) as usize;
+                let idx = (sy * w + x) * 4;
+                for c in 0..4 {
+                    acc[c] += u32::from(tmp[idx + c]);
+                }
+            }
+            for y in 0..h {
+                let dst = (y * w + x) * 4;
+                for c in 0..4 {
+                    raw[dst + c] = (acc[c] / span) as u8;
+                }
+                let out_y = (y as isize - radius as isize).clamp(0, (h - 1) as isize) as usize;
+                let in_y = (y as isize + radius as isize + 1).clamp(0, (h - 1) as isize) as usize;
+                let oi = (out_y * w + x) * 4;
+                let ii = (in_y * w + x) * 4;
+                for c in 0..4 {
+                    acc[c] = acc[c] + u32::from(tmp[ii + c]) - u32::from(tmp[oi + c]);
+                }
+            }
+        }
+    }
+}
+
+/// UV para `object-fit: cover` respeitando o ponto focal `[fx, fy]` em 0..1.
+pub fn cover_uv(rect: Rect, tex_size: [usize; 2], focal: [f32; 2]) -> Rect {
+    let rw = rect.width().max(1.0);
+    let rh = rect.height().max(1.0);
+    let tw = tex_size[0].max(1) as f32;
+    let th = tex_size[1].max(1) as f32;
+    let rect_aspect = rw / rh;
+    let tex_aspect = tw / th;
+    let fx = focal[0].clamp(0.0, 1.0);
+    let fy = focal[1].clamp(0.0, 1.0);
+    if tex_aspect > rect_aspect {
+        // Imagem mais larga que a área: recorta nas laterais.
+        let keep = (rect_aspect / tex_aspect).clamp(0.0, 1.0);
+        let pad = 1.0 - keep;
+        let x0 = pad * fx;
+        Rect::from_min_max(pos2(x0, 0.0), pos2(x0 + keep, 1.0))
+    } else {
+        // Imagem mais alta que a área: recorta em cima/embaixo.
+        let keep = (tex_aspect / rect_aspect).clamp(0.0, 1.0);
+        let pad = 1.0 - keep;
+        let y0 = pad * fy;
+        Rect::from_min_max(pos2(0.0, y0), pos2(1.0, y0 + keep))
+    }
+}
+
+/// Desenha uma textura com recorte `cover` e cantos arredondados reais.
+pub fn paint_textured_rect(painter: &egui::Painter, rect: Rect, radius: u8, tex: &TextureHandle, tex_size: [usize; 2], focal: [f32; 2], tint: Color32) {
+    let uv = cover_uv(rect, tex_size, focal);
+    let shape = egui::epaint::RectShape::filled(rect, CornerRadius::same(radius), tint).with_texture(tex.id(), uv);
+    painter.add(shape);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_uv_preserves_aspect_and_honors_focal_point() {
+        let wide = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1600.0, 800.0));
+        // Imagem quadrada em viewport 2:1 -> mantém 100% da largura e 50% da altura.
+        let center = cover_uv(wide, [1000, 1000], [0.5, 0.5]);
+        assert!((center.width() - 1.0).abs() < 1e-4);
+        assert!((center.height() - 0.5).abs() < 1e-4);
+        assert!((center.top() - 0.25).abs() < 1e-4);
+
+        // Ponto focal na base (0.5, 1.0) -> mostra a metade inferior.
+        let bottom = cover_uv(wide, [1000, 1000], [0.5, 1.0]);
+        assert!((bottom.top() - 0.5).abs() < 1e-4);
+        assert!((bottom.bottom() - 1.0).abs() < 1e-4);
+    }
+}

@@ -117,7 +117,7 @@ impl Autonomy {
             Autonomy::Edit => "Editar",
             Autonomy::Full => "Acesso total",
             Autonomy::Plan => "Planejar",
-            Autonomy::Code => "Código",
+            Autonomy::Code => "Code Mode",
         }
     }
 
@@ -131,7 +131,7 @@ impl Autonomy {
         }
     }
 
-    /// O nível que vale de fato neste agente: os que não têm "Editar" nem "Código" tratam-nos como
+    /// O nível que vale de fato neste agente: os que não têm "Editar" nem "Code Mode" tratam-nos como
     /// acesso total; os que não têm "Planejar", como só leitura.
     pub fn shown_for(self, kind: AgentKind) -> Autonomy {
         match self {
@@ -273,22 +273,24 @@ pub fn spawn_silent(seconds: u32) -> std::io::Result<RunHandle> {
     crate::slim::spawn_silent(seconds)
 }
 
-/// Ao fechar o app: pede o fim de todos de uma vez e espera (no máximo `STOP_GRACE`, olhando
-/// a cada `STOP_POLL`). Bloqueia, porque depois o processo acaba.
+/// Ao fechar o app: pede o fim de todos de uma vez e espera (no máximo `STOP_GRACE`). Bloqueia,
+/// porque depois o processo acaba.
 pub fn stop_all_blocking<'a>(handles: impl IntoIterator<Item = &'a RunHandle>) {
     let handles: Vec<&RunHandle> = handles.into_iter().collect();
     for h in &handles {
         h.control.shutdown();
     }
     let deadline = std::time::Instant::now() + STOP_GRACE;
-    while handles.iter().any(|h| !h.control.is_done()) && std::time::Instant::now() < deadline {
-        std::thread::sleep(STOP_POLL);
+    for h in &handles {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || !h.control.wait_done(left) {
+            break;
+        }
     }
 }
 
-/// Tempo de espera pelo fim do agente, e o intervalo das conferências.
+/// Tempo de espera pelo fim do agente.
 pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-pub const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Pastas onde os instaladores costumam colocar programas. Apps abertos pelo Finder herdam um
 /// PATH mínimo, então elas são somadas ao PATH dos comandos que o app roda.
@@ -463,7 +465,7 @@ pub fn clip(s: &str, max: usize) -> String {
 
 /// Resumo de uma entrada de ferramenta em uma linha (o comando, o caminho…).
 pub fn tool_input_summary(input: &Value) -> String {
-    for key in ["command", "file_path", "path", "pattern", "url", "query", "description", "prompt"] {
+    for key in ["role", "command", "file_path", "path", "pattern", "url", "query", "description", "prompt"] {
         if let Some(v) = input.get(key).and_then(|x| x.as_str()) {
             return v.lines().next().unwrap_or("").to_string();
         }
@@ -576,6 +578,7 @@ mod tests {
         assert_eq!(Autonomy::Code.shown_for(AgentKind::Slim), Autonomy::Code);
         assert_eq!(Autonomy::Code.shown_for(AgentKind::Legacy), Autonomy::Full);
         assert_eq!(Autonomy::Code.shown_for(AgentKind::Mock), Autonomy::Full);
+        assert_eq!(Autonomy::Code.short(), "Code Mode");
         assert_eq!(serde_json::to_string(&Autonomy::Code).unwrap(), "\"Code\"");
         assert_eq!(serde_json::from_str::<Autonomy>("\"Code\"").unwrap(), Autonomy::Code);
     }

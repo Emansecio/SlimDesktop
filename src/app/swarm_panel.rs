@@ -171,8 +171,6 @@ pub(super) struct SwarmUi {
     data_roster: bool,
     data_roster_lines: Option<((String, usize, usize, bool, u64), Rc<[String]>)>,
     summary: Option<(String, u64, Result<Option<View>, String>)>,
-    /// Lista "N agentes rodando" aberta sob a conversa do coordenador.
-    footer_open: bool,
     /// Agente para onde a lista de agentes rola (ir ao próximo pedido pendente).
     scroll_to: Option<String>,
     /// Aba desenhada no último quadro (os testes conferem por aqui).
@@ -268,7 +266,6 @@ impl Default for SwarmUi {
             data_roster: false,
             data_roster_lines: None,
             summary: None,
-            footer_open: false,
             scroll_to: None,
             drawn: None,
             drawn_rows: 0,
@@ -447,17 +444,35 @@ fn find_on_line(b: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
     None
 }
 
+/// Texto exibido de uma linha do Quadro: posts estruturados do narrador (`goal:/front:...`)
+/// viram uma frase limpa em vez de despejar sintaxe crua no meio da conversa.
+fn board_display_text<'a>(e: &'a Line, is_narrator: bool, searching: bool) -> std::borrow::Cow<'a, str> {
+    if is_narrator && !searching && e.kind == LineKind::Post && let Some(v) = view::parse_view(&e.text, e.n) {
+        let mut parts = Vec::new();
+        if !v.phase.is_empty() {
+            parts.push(v.phase);
+        }
+        if !v.fronts.is_empty() {
+            parts.push(plural(v.fronts.len(), "frente", "frentes"));
+        }
+        let detail = if parts.is_empty() { String::new() } else { format!(" — {}", parts.join(", ")) };
+        return std::borrow::Cow::Owned(format!("Resumo atualizado{detail}."));
+    }
+    std::borrow::Cow::Borrowed(&e.text)
+}
+
 impl BoardRows {
     /// Põe as linhas em dia com o quadro: tudo de novo se a busca, o filtro ou a largura
     /// mudaram (ou o quadro recomeçou); senão só o que chegou. Medir um quadro enorme de uma vez
     /// travaria a tela: o trabalho para ao passar de `MEASURE_BUDGET` e continua no quadro
     /// seguinte. Devolve se acabou.
-    fn update(&mut self, painter: &egui::Painter, entries: &[Line], key: RowsKey, p: &Palette) -> bool {
+    fn update(&mut self, painter: &egui::Painter, entries: &[Line], narrators: &HashSet<String>, key: RowsKey, p: &Palette) -> bool {
         if self.key.as_ref() != Some(&key) || entries.len() < self.done {
             *self = BoardRows { key: Some(key.clone()), ..BoardRows::default() };
         }
         let wrap = key.width as f32 - GUTTER_L - GUTTER_R;
         let d = density(key.compact);
+        let searching = !key.query.is_empty();
         let started = Instant::now();
         for (i, e) in entries.iter().enumerate().skip(self.done) {
             // A conta inclui as linhas que o filtro esconde: procurar num quadro enorme também
@@ -478,7 +493,7 @@ impl BoardRows {
             self.news_done |= news;
             let note = e.kind == LineKind::Note;
             // Avisos do app seguidos viram uma linha só, até a pessoa abrir (na busca, não).
-            let run = self.run.filter(|_| note && !news && key.query.is_empty());
+            let run = self.run.filter(|_| note && !news && !searching);
             if let Some(first) = run
                 && !key.open_notes.contains(&first)
                 && let Some(last) = self.rows.last_mut()
@@ -493,7 +508,8 @@ impl BoardRows {
             }
             self.run = if note { run.or(Some(e.n)) } else { None };
             let head = news || view::starts_group(self.last.map(|k| &entries[k]), e);
-            let body = painter.layout_job(post_job(&e.text, p, p.ink, wrap, d.line).0).size().y;
+            let shown_text = board_display_text(e, narrators.contains(&e.from), searching);
+            let body = painter.layout_job(post_job(&shown_text, p, p.ink, wrap, d.line).0).size().y;
             let h = if news { NEWS_H } else { 0.0 } + if head { d.head } else { 0.0 } + body + d.gap;
             self.rows.push(Row { idx: i as u32, top: self.total, h, head, news, fold: 0, end: e.n });
             self.total += h;
@@ -545,6 +561,10 @@ const PULSE_S: f64 = 1.8;
 
 /// Anel que cresce e some em volta do ponto de quem trabalha agora: diz "ao vivo" sem piscar.
 /// Nada com "Reduzir animações".
+pub(super) fn paint_live_pulse(ui: &Ui, painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
+    paint_pulse(ui, painter, c, r, color);
+}
+
 fn paint_pulse(ui: &Ui, painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
     if motion(ui.ctx(), 1.0) <= 0.0 {
         return;
@@ -556,7 +576,7 @@ fn paint_pulse(ui: &Ui, painter: &egui::Painter, c: egui::Pos2, r: f32, color: C
 
 /// 0→1 (cubic-out) desde a primeira vez que `id` foi desenhado: a entrada de algo que acabou de
 /// aparecer. 1 na hora com "Reduzir animações".
-fn appear(ui: &Ui, id: Id, dur: f32) -> f32 {
+pub(super) fn appear(ui: &Ui, id: Id, dur: f32) -> f32 {
     let dur = motion(ui.ctx(), dur);
     if dur <= 0.0 {
         return 1.0;
@@ -706,6 +726,20 @@ fn group_label(ui: &mut Ui, p: &Palette, text: &str, n: usize, open: Option<bool
     open.is_some() && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// Fotografia ao vivo do turno em andamento de um agente de swarm.
+pub(super) struct AgentLiveInfo {
+    pub headline: Option<String>,
+    pub preview: Option<String>,
+    pub is_code: bool,
+    pub elapsed: Option<String>,
+    pub tokens: u64,
+}
+
+fn fmt_elapsed(secs: f64) -> String {
+    let s = secs.max(0.0).floor() as u64;
+    if s < 60 { format!("{s} s") } else { format!("{} min {:02} s", s / 60, s % 60) }
+}
+
 /// As sessões na ordem da sidebar, com os agentes de cada swarm logo abaixo do coordenador
 /// deles (na ordem em que foram criados). `link`: (swarm, é o coordenador) de uma sessão de swarm.
 /// Agente cujo coordenador não está na lista fica onde estava.
@@ -747,6 +781,41 @@ impl App {
         }
         let e = self.swarms.get(&l.id)?;
         Some(e.state(&l.member, self))
+    }
+
+    /// Resumo ao vivo do turno em andamento de uma sessão de swarm: verbo de atividade, trecho
+    /// mais recente em streaming (saída de comando, texto ou raciocínio) e tempo decorrido.
+    pub(super) fn swarm_live_info(&self, sid: u64) -> AgentLiveInfo {
+        let running = self.busy(sid);
+        let session = self.store.session(sid);
+        let tokens = self.session_spend(sid).0;
+        if !running {
+            return AgentLiveInfo { headline: None, preview: None, is_code: false, elapsed: None, tokens };
+        }
+        let elapsed = self.watch.get(&sid).map(|w| fmt_elapsed(w.elapsed(self.now_s())));
+        let msg_label = session.and_then(|s| activity_label(&s.messages));
+        let live_act = self.activity.get(&sid).filter(|a| !a.trim().is_empty()).cloned();
+        let headline = msg_label.or(live_act).or_else(|| Some("Aguardando resposta…".to_string()));
+        let (preview, is_code) = match session.and_then(|s| s.messages.last()) {
+            Some(Msg::Tool { input, output: None, .. }) => {
+                let tail = self.live_tail.get(&sid).and_then(|lines| lines.iter().rev().find(|l| !l.trim().is_empty())).cloned();
+                let line = tail.or_else(|| {
+                    let t = short_target(input);
+                    (!t.is_empty()).then_some(t)
+                });
+                (line.map(|l| agent::clip(l.trim(), 140)), true)
+            }
+            Some(Msg::Assistant { text }) => {
+                let line = text.lines().rev().find(|l| !l.trim().is_empty()).map(|l| agent::clip(l.trim(), 140));
+                (line, false)
+            }
+            Some(Msg::Thinking { text, .. }) => {
+                let line = text.lines().rev().find(|l| !l.trim().is_empty()).map(|l| agent::clip(l.trim(), 140));
+                (line, false)
+            }
+            _ => (self.live_tail.get(&sid).and_then(|lines| lines.iter().rev().find(|l| !l.trim().is_empty())).map(|l| agent::clip(l.trim(), 140)), true),
+        };
+        AgentLiveInfo { headline, preview, is_code, elapsed, tokens }
     }
 
     /// Pedidos que esperam a pessoa neste swarm: agentes pedindo permissão ou resposta e
@@ -869,7 +938,7 @@ impl App {
         let states: HashMap<String, State> = e.roster.members.iter().map(|m| (m.spec.name.clone(), e.state(&m.spec.name, self))).collect();
         let live = !e.meta.stopped && states.values().any(|s| matches!(s, State::Working | State::NeedsYou));
         let pending = self.swarm_pending(e);
-        let posts = e.entries.iter().filter(|x| view::shown(x)).count();
+        let posts = e.entries.iter().filter(|x| x.kind == LineKind::Post).count();
         let tab = self.swarm_ui.tab;
         self.swarm_ui.drawn = Some(tab);
         egui::Frame::new().inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 10 }).show(ui, |ui| {
@@ -1054,9 +1123,11 @@ impl App {
             ui.add_space(8.0);
         }
 
+        let narrators: HashSet<String> = e.roster.members.iter().filter(|m| m.spec.role == Role::Narrator).map(|m| m.spec.name.clone()).collect();
+        let searching = !st.query.trim().is_empty();
         let width = (ui.available_width() - SCROLL_GUTTER).max(160.0);
         let key = RowsKey { swarm: id.clone(), query: st.query.trim().to_lowercase(), agent: st.agent.clone(), pair: st.pair.clone(), channel: st.channel.clone(), width: width as u32, news, compact: st.compact, open_notes: sorted(&st.notes_open) };
-        let ready = st.rows.update(ui.painter(), &e.entries, key, &p);
+        let ready = st.rows.update(ui.painter(), &e.entries, &narrators, key, &p);
         if !ready {
             // Ainda medindo um quadro grande: o resto entra nos próximos quadros.
             ui.ctx().request_repaint();
@@ -1090,7 +1161,21 @@ impl App {
             // Seguir o mais novo prenderia a lista no fim: ir a um post desliga.
             st.follow = false;
         }
+        // Agentes trabalhando agora (para o rodapé ao vivo do Quadro).
+        let active_now: Vec<(String, u64, State, AgentLiveInfo)> = e
+            .roster
+            .active()
+            .filter_map(|m| {
+                let s = states.get(&m.spec.name).copied().unwrap_or(State::Waiting);
+                matches!(s, State::Working).then(|| (m.spec.name.clone(), m.spec.session_id, s, self.swarm_live_info(m.spec.session_id)))
+            })
+            .collect();
+        let live_bar_h = if active_now.is_empty() { 0.0 } else if active_now.len() == 1 && active_now[0].3.preview.is_some() { 54.0 } else { 38.0 };
+        let st = &mut self.swarm_ui;
         let mut area = egui::ScrollArea::vertical().id_salt(("swarm-board", &id)).auto_shrink([false, false]).stick_to_bottom(st.follow);
+        if live_bar_h > 0.0 {
+            area = area.max_height((ui.available_height() - live_bar_h - 6.0).max(120.0));
+        }
         if let Some(n) = jump {
             // O post pedido (ou o seguinte, se ele não é um post ou não existe).
             let k = st.rows.rows.partition_point(|r| r.end < n).min(st.rows.rows.len() - 1);
@@ -1108,6 +1193,7 @@ impl App {
         let d = density(st.compact);
         let notes_open = &st.notes_open;
         let mut fold_toggle: Option<u64> = None;
+        let mut open_summary = false;
         let rows = &st.rows;
         let mut drawn = 0usize;
         let mut drawn_first = 0u64;
@@ -1149,17 +1235,33 @@ impl App {
                 if row.head {
                     let mid = y + d.head / 2.0 + 2.0;
                     let plate = egui::Rect::from_center_size(egui::pos2(origin.x + 12.0, mid), Vec2::splat((d.head - 8.0).min(22.0)));
-                    let (who, role) = if note { ("Slim Desktop".to_string(), "aviso do app") } else { (format!("@{}", x.from), e.roster.get(&x.from).map_or("", |m| role_label(m.spec.role))) };
+                    let member = (!note).then(|| e.roster.get(&x.from)).flatten();
+                    let (who, role) = if note { ("Slim Desktop".to_string(), "aviso do app") } else { (format!("@{}", x.from), member.map_or("", |m| role_label(m.spec.role))) };
                     if note {
                         painter.rect_filled(plate, CornerRadius::same(7), p.hover);
                         paint_icon(painter, plate.center(), "ⓘ", 13.0, p.text3);
                     } else {
-                        paint_plate(painter, plate, &x.from, &p, states.get(&x.from).copied().filter(|s| *s == State::Removed), p.sidebar);
+                        let st_dot = states.get(&x.from).copied().filter(|s| matches!(s, State::Working | State::NeedsYou | State::Stuck | State::Removed));
+                        paint_plate(painter, plate, &x.from, &p, st_dot, p.sidebar);
+                        if st_dot == Some(State::Working) {
+                            paint_pulse(ui, painter, plate.right_bottom() - Vec2::splat(2.5), 3.6, state_color(State::Working, &p));
+                        }
                     }
                     let name = painter.layout_no_wrap(who, theme::medium(theme::FS_UI), Color32::PLACEHOLDER);
                     let nx = origin.x + GUTTER_L;
                     let nw = name.size().x;
-                    painter.galley(egui::pos2(nx, mid - name.size().y / 2.0), name, if note { p.text2 } else { p.ink });
+                    // Clique na placa ou no `@autor` abre a conversa do agente.
+                    if let Some(m) = member.filter(|m| m.spec.session_id > 0) {
+                        let hit = egui::Rect::from_min_max(plate.min, egui::pos2(nx + nw, plate.max.y));
+                        let nr = ui.interact(hit, Id::unique(("swarm-author", &id, x.n)), Sense::click());
+                        let hh = anim(ui, nr.id.with("hover"), nr.hovered());
+                        painter.galley(egui::pos2(nx, mid - name.size().y / 2.0), name, p.ink.lerp_to_gamma(p.accent, hh * 0.5));
+                        if nr.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Abrir a conversa de @{}", x.from)).clicked() {
+                            acts.push(Act::Open(m.spec.session_id));
+                        }
+                    } else {
+                        painter.galley(egui::pos2(nx, mid - name.size().y / 2.0), name, if note { p.text2 } else { p.ink });
+                    }
                     // O canal, quando o post não está no quadro aberto.
                     let place = x.channel.as_ref().map_or(String::new(), |c| format!("#{c} · "));
                     let meta = format!("{role} · {place}{}", store::relative_time(x.at_ms, now_ms));
@@ -1177,11 +1279,25 @@ impl App {
                             fold_toggle = Some(x.n);
                         }
                         room -= r.width() + 12.0;
+                    } else if member.is_some_and(|m| m.spec.role == Role::Narrator) && view::parse_view(&x.text, x.n).is_some() {
+                        // Post estruturado do narrador: link discreto para abrir a aba Resumo.
+                        let g = painter.layout_no_wrap("Ver resumo".into(), FontId::proportional(theme::FS_CAPTION), p.text2);
+                        let r = egui::Rect::from_min_size(egui::pos2(rect.right() - GUTTER_R - g.size().x, mid - 9.0), Vec2::new(g.size().x, 18.0));
+                        let resp = ui.interact(r, Id::unique(("swarm-summary-go", &id, x.n)), Sense::click());
+                        let h = anim(ui, resp.id.with("hover"), resp.hovered());
+                        painter.galley(egui::pos2(r.left(), mid - g.size().y / 2.0), g, p.text2.lerp_to_gamma(p.ink, h));
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            open_summary = true;
+                        }
+                        room -= r.width() + 12.0;
                     }
                     paint_elided(painter, egui::pos2(nx + nw + 8.0, mid + 0.5), &meta, FontId::proportional(theme::FS_CAPTION), p.text3, room);
                     y += d.head;
                 }
-                let (job, refs) = post_job(&x.text, &p, if note { p.text2 } else { p.ink }, width - GUTTER_L - GUTTER_R, d.line);
+                let is_narrator_summary = !searching && narrators.contains(&x.from) && x.kind == LineKind::Post && view::parse_view(&x.text, x.n).is_some();
+                let shown_text = board_display_text(x, narrators.contains(&x.from), searching);
+                let body_color = if note || is_narrator_summary { p.text2 } else { p.ink };
+                let (job, refs) = post_job(&shown_text, &p, body_color, width - GUTTER_L - GUTTER_R, d.line);
                 let g = painter.layout_job(job);
                 let at = egui::pos2(origin.x + GUTTER_L, y);
                 let body = egui::Rect::from_min_size(at, Vec2::new(width - GUTTER_L - GUTTER_R, g.size().y));
@@ -1243,6 +1359,65 @@ impl App {
             }
         });
         scroll_fades(ui, &out, p.sidebar);
+        if !active_now.is_empty() {
+            ui.add_space(4.0);
+            let r_top = ui.cursor().min;
+            ui.painter().hline(r_top.x..=r_top.x + ui.available_width(), r_top.y, Stroke::new(1.0, p.border));
+            ui.add_space(7.0);
+            if active_now.len() == 1 {
+                let (name, agent_sid, _, info) = &active_now[0];
+                let row_out = ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 3.0, p.ink);
+                        paint_pulse(ui, ui.painter(), dr.center(), 3.0, p.ink);
+                        ui.label(RichText::new(format!("@{name}")).font(theme::medium(theme::FS_SMALL)).color(p.ink));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(el) = &info.elapsed {
+                                ui.label(tabular(ui, el, theme::FS_CAPTION, p.text3));
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let what = info.headline.as_deref().unwrap_or("Trabalhando");
+                                ui.add(egui::Label::new(RichText::new(what).size(theme::FS_SMALL).color(p.text2)).truncate());
+                            });
+                        });
+                    });
+                    if let Some(prev) = &info.preview {
+                        ui.horizontal(|ui| {
+                            ui.add_space(18.0);
+                            let font = if info.is_code { FontId::monospace(theme::MONO_SMALL) } else { FontId::proportional(theme::FS_CAPTION) };
+                            ui.add(egui::Label::new(RichText::new(prev).font(font).color(p.text3)).truncate());
+                        });
+                    }
+                });
+                let click = ui.interact(row_out.response.rect, Id::unique(("swarm-board-live", &id, name)), Sense::click());
+                if click.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Acompanhar @{name}")).clicked() {
+                    acts.push(Act::Open(*agent_sid));
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 3.0, p.ink);
+                    paint_pulse(ui, ui.painter(), dr.center(), 3.0, p.ink);
+                    for (idx, (name, agent_sid, _, info)) in active_now.iter().take(3).enumerate() {
+                        if idx > 0 {
+                            ui.label(RichText::new("·").size(theme::FS_CAPTION).color(p.text3));
+                        }
+                        let tip = info.headline.as_deref().unwrap_or("Trabalhando");
+                        if text_link(ui, &format!("@{name}"), theme::FS_SMALL, &p).on_hover_text(format!("{tip} — clicar abre a conversa")).clicked() {
+                            acts.push(Act::Open(*agent_sid));
+                        }
+                    }
+                    if active_now.len() > 3 {
+                        ui.label(RichText::new(format!("+{}", active_now.len() - 3)).size(theme::FS_CAPTION).color(p.text3));
+                    }
+                });
+            }
+        }
+        if open_summary {
+            self.swarm_ui.tab = SwarmTab::Summary;
+        }
         if let Some(n) = fold_toggle
             && !self.swarm_ui.notes_open.remove(&n)
         {
@@ -1316,38 +1491,47 @@ impl App {
         let sid = m.spec.session_id;
         let session = self.store.session(sid);
         let gone = session.is_none();
+        let selected = self.store.selected_session == Some(sid);
         let model = session.and_then(|s| s.model_override.clone()).filter(|x| !x.is_empty()).unwrap_or_else(|| if m.spec.model.is_empty() { "modelo padrão".to_string() } else { m.spec.model.clone() });
-        let doing = match state {
-            State::Working => session.and_then(|s| activity_label(&s.messages)),
-            _ => None,
-        };
+        let live_info = self.swarm_live_info(sid);
         let ask = self.asks.get(&sid).map(|a| (a.kind, a.text.clone()));
         let land = m.land.as_ref().filter(|(s, _)| *s == LandState::Asked && !m.removed).map(|(_, d)| d.clone());
         let last = (m.last_post_n > 0).then(|| e.entries.binary_search_by_key(&m.last_post_n, |x| x.n).ok().map(|i| e.entries[i].at_ms)).flatten();
         let owns = m.spec.workspace != Workspace::Same;
         let removed = state == State::Removed;
         let warn = state == State::NeedsYou || land.is_some();
+        let border = if warn {
+            p.border_strong
+        } else if selected {
+            p.accent.gamma_multiply(0.55)
+        } else {
+            p.border
+        };
         let out = egui::Frame::new()
             .fill(p.raised)
-            // Quem pede algo ganha uma borda mais firme, não uma moldura colorida.
-            .stroke(Stroke::new(1.0, if warn { p.border_strong } else { p.border }))
+            // Quem pede algo ou está aberto na tela principal ganha borda mais firme.
+            .stroke(Stroke::new(1.0, border))
             .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
             .inner_margin(Margin::symmetric(10, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                    let (r, pr) = ui.allocate_exact_size(Vec2::splat(30.0), if gone { Sense::hover() } else { Sense::click() });
                     paint_plate(ui.painter(), r, name, &p, Some(state), p.raised);
                     if state == State::Working {
                         paint_pulse(ui, ui.painter(), r.right_bottom() - Vec2::splat(2.5), 3.6, state_color(state, &p));
                     }
+                    if !gone && pr.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Abrir a conversa de @{name}")).clicked() {
+                        acts.push(Act::Open(sid));
+                    }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("@{name}")).font(theme::medium(theme::FS_UI)).color(if removed { p.text3 } else { p.ink }));
-                            let role = role_label(m.spec.role);
-                            let (tr, _) = ui.allocate_exact_size(Vec2::new(tag_width(ui.painter(), role), TAG_H), Sense::hover());
-                            paint_tag(ui.painter(), tr.left_center(), role, p.text2, p.hover);
+                            let name_resp = ui.add(egui::Label::new(RichText::new(format!("@{name}")).font(theme::medium(theme::FS_UI)).color(if removed { p.text3 } else { p.ink })).sense(Sense::click()));
+                            if !gone && name_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Abrir a conversa de @{name}")).clicked() {
+                                acts.push(Act::Open(sid));
+                            }
+                            ui.label(RichText::new(role_label(m.spec.role)).size(theme::FS_CAPTION).color(p.text3));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let dots = icon_button(ui, "⋯", "Opções do agente", &p);
                                 egui::Popup::menu(&dots).show(|ui| {
@@ -1387,18 +1571,21 @@ impl App {
                         if !m.spec.role_line.is_empty() {
                             ui.add(egui::Label::new(RichText::new(&m.spec.role_line).size(theme::FS_SMALL).color(p.text2)).wrap());
                         }
-                        // Agora: o estado e, trabalhando, o que ele faz; depois o último post.
+                        // Linha única alinhada de estado e metadados.
                         let mut line = egui::text::LayoutJob::default();
                         let small = |c: Color32| egui::TextFormat::simple(FontId::proportional(theme::FS_SMALL), c);
                         let word = if gone && removed { "Removido, sessão apagada" } else { state_label(state) };
                         line.append(word, 0.0, small(state_color(state, &p)));
-                        if let Some(d) = &doing {
-                            line.append(&format!(" · {d}"), 0.0, small(p.text2));
+                        if let Some(el) = &live_info.elapsed {
+                            line.append(&format!(" · {el}"), 0.0, small(p.text3));
+                        }
+                        if live_info.tokens > 0 {
+                            line.append(&format!(" · {}", fmt_tokens(live_info.tokens)), 0.0, small(p.text3));
                         }
                         let posts = match (m.posts, last) {
                             (0, _) => " · sem posts".to_string(),
-                            (_, Some(at)) => format!(" · último post #{}, {}", m.last_post_n, store::relative_time(at, store::now_ms())),
-                            _ => format!(" · último post #{}", m.last_post_n),
+                            (_, Some(at)) => format!(" · #{}, {}", m.last_post_n, store::relative_time(at, store::now_ms())),
+                            _ => format!(" · #{}", m.last_post_n),
                         };
                         line.append(&posts, 0.0, small(p.text3));
                         if owns && !removed {
@@ -1406,11 +1593,32 @@ impl App {
                         }
                         if !m.spec.channels.is_empty() {
                             let list: Vec<String> = m.spec.channels.iter().map(|c| format!("#{c}")).collect();
-                            line.append(&format!(" · canais: {}", list.join(", ")), 0.0, small(p.text3));
+                            line.append(&format!(" · {}", list.join(", ")), 0.0, small(p.text3));
                         }
                         ui.add(egui::Label::new(line).wrap());
                     });
                 });
+                // Streaming ao vivo limpo (fio vertical sutil à esquerda, sem caixa aninhada).
+                if state == State::Working
+                    && (live_info.headline.is_some() || live_info.preview.is_some())
+                {
+                    ui.add_space(6.0);
+                    let stream_out = ui.horizontal(|ui| {
+                        ui.add_space(38.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if let Some(head) = &live_info.headline {
+                                ui.add(egui::Label::new(RichText::new(head).size(theme::FS_CAPTION).color(p.ink)).truncate());
+                            }
+                            if let Some(prev) = &live_info.preview {
+                                let font = if live_info.is_code { FontId::monospace(theme::MONO_SMALL) } else { FontId::proportional(theme::FS_CAPTION) };
+                                ui.add(egui::Label::new(RichText::new(prev).font(font).color(p.text3)).truncate());
+                            }
+                        });
+                    });
+                    let sr = stream_out.response.rect;
+                    ui.painter().vline(sr.left() + 30.0, sr.y_range(), Stroke::new(1.5, p.border_strong));
+                }
                 if let Some((kind, text)) = &ask {
                     ui.add_space(6.0);
                     let title = if *kind == AskKind::Approval { "Pede permissão" } else { "Pergunta a você" };
@@ -1861,7 +2069,24 @@ impl App {
             (None, n) => format!("{} em {}", plural(n, "post", "posts"), view::span_text(g.span_ms)),
         };
         ui.add_space(2.0);
-        ui.label(tabular(ui, &caption, theme::FS_SMALL, p.text3));
+        ui.horizontal(|ui| {
+            ui.label(tabular(ui, &caption, theme::FS_SMALL, p.text3));
+            // Ao vivo, mostra quem está trabalhando agora ao lado da legenda de posts.
+            if live
+                && let Some(m) = e.roster.active().find(|m| states.get(&m.spec.name) == Some(&State::Working))
+            {
+                let info = self.swarm_live_info(m.spec.session_id);
+                let act = info.headline.as_deref().unwrap_or("trabalhando");
+                let label = match &info.elapsed {
+                    Some(el) => format!("· @{} ({act}, {el})", m.spec.name),
+                    None => format!("· @{} ({act})", m.spec.name),
+                };
+                let resp = ui.add(egui::Label::new(RichText::new(label).size(theme::FS_SMALL).color(p.text2)).sense(Sense::click()).truncate());
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Abrir a conversa de @{}", m.spec.name)).clicked() {
+                    acts.push(Act::Open(m.spec.session_id));
+                }
+            }
+        });
         ui.add_space(4.0);
 
         const LEGEND_H: f32 = 26.0;
@@ -2005,7 +2230,16 @@ impl App {
             }
             painter.galley(egui::pos2(r.left() + 25.0, r.center().y - galley.size().y / 2.0), galley.clone(), if n.removed { p.text3 } else { p.ink });
             focus_ring(ui, &resp, *r, radius as u8, &p);
-            if resp.on_hover_text(format!("{tip}\nClique para ver os posts no Quadro")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            let member_sid = e.roster.get(&n.name).map(|m| m.spec.session_id).filter(|s| *s > 0 && self.store.session(*s).is_some());
+            let tip = if member_sid.is_some() {
+                format!("{tip}\nClique para filtrar o Quadro · Dois cliques para abrir a conversa")
+            } else {
+                format!("{tip}\nClique para ver os posts no Quadro")
+            };
+            let resp = resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.double_clicked() && let Some(msid) = member_sid {
+                acts.push(Act::Open(msid));
+            } else if resp.clicked() {
                 acts.push(Act::Filter(n.name.clone()));
             }
         }
@@ -2284,70 +2518,95 @@ impl App {
         }
     }
 
-    // ---------- fora do painel: conversa do coordenador ----------
+    // ---------- fora do painel: tela principal (discreto, estilo Antigravity) ----------
 
-    /// "3 agentes rodando" sob a conversa do coordenador: um clique abre a lista, com abrir e
-    /// parar para cada um.
+    /// Barra limpa e sem caixa no topo da conversa de um agente (fora do coordenador): volta em
+    /// 1 clique ao `@coordinator` e mostra o papel/estado sem poluir a tela.
+    pub(super) fn swarm_agent_banner(&mut self, ui: &mut Ui, sid: u64) {
+        let Some(l) = self.store.session(sid).and_then(|s| s.swarm.clone()).filter(|l| l.member != COORDINATOR) else { return };
+        let Some(e) = self.swarms.get(&l.id) else { return };
+        let p = self.palette;
+        let coord_sid = e.roster.get(COORDINATOR).map(|m| m.spec.session_id);
+        let state = e.state(&l.member, self);
+        let member = e.roster.get(&l.member);
+        let role = member.map_or(role_label(l.role), |m| role_label(m.spec.role));
+        let owns = member.is_some_and(|m| m.spec.workspace != Workspace::Same && !m.removed);
+        let live_info = self.swarm_live_info(sid);
+        let mut go_coord = false;
+        let row_out = ui.horizontal(|ui| {
+            if coord_sid.is_some()
+                && text_link(ui, "← Voltar ao coordenador", theme::FS_SMALL, &p).on_hover_text("Voltar para a conversa principal do @coordinator").clicked()
+            {
+                go_coord = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let status_text = match (state, &live_info.elapsed) {
+                    (State::Working, Some(el)) => format!("{} · {el}", state_label(state)),
+                    _ => state_label(state).to_string(),
+                };
+                ui.label(tabular(ui, &status_text, theme::FS_CAPTION, state_color(state, &p)));
+                let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                paint_state_dot(ui.painter(), dr.center(), 3.0, state, &p, Color32::TRANSPARENT);
+                if state == State::Working {
+                    paint_pulse(ui, ui.painter(), dr.center(), 3.0, state_color(state, &p));
+                }
+                let kind_text = if owns { format!("{role} · pasta própria") } else { role.to_string() };
+                ui.label(RichText::new(kind_text).size(theme::FS_CAPTION).color(p.text3));
+            });
+        });
+        let y = row_out.response.rect.bottom() + 6.0;
+        ui.painter().hline(row_out.response.rect.x_range(), y, Stroke::new(1.0, p.border));
+        ui.add_space(12.0);
+        if go_coord && let Some(csid) = coord_sid {
+            self.select_session(csid);
+        }
+    }
+
+    /// Indicador silencioso sob a conversa do coordenador quando o painel à direita está fechado:
+    /// mantém a conversa principal limpa (todo o acompanhamento rico fica no painel direito).
     pub(super) fn swarm_footer(&mut self, ui: &mut Ui, sid: u64) {
+        // Com o painel aberto à direita, nada se repete no meio da conversa principal.
+        if self.swarm_panel_shown() {
+            return;
+        }
         let Some(l) = self.store.session(sid).and_then(|s| s.swarm.clone()).filter(|l| l.member == COORDINATOR) else { return };
         let Some(e) = self.swarms.get(&l.id) else { return };
         let p = self.palette;
-        let running: Vec<(String, u64, State, String)> = e
+        let working: Vec<String> = e
             .roster
             .active()
-            .filter(|m| m.spec.name != COORDINATOR)
-            .filter_map(|m| {
-                let s = e.state(&m.spec.name, self);
-                let doing = self.store.session(m.spec.session_id).and_then(|x| activity_label(&x.messages)).unwrap_or_default();
-                matches!(s, State::Working | State::NeedsYou | State::Stuck).then(|| (m.spec.name.clone(), m.spec.session_id, s, doing))
-            })
+            .filter(|m| m.spec.name != COORDINATOR && e.state(&m.spec.name, self) == State::Working)
+            .map(|m| m.spec.name.clone())
             .collect();
-        if running.is_empty() {
-            self.swarm_ui.footer_open = false;
+        let pending = self.swarm_pending(e);
+        if working.is_empty() && pending.is_empty() {
             return;
         }
-        let open = self.swarm_ui.footer_open;
-        let label = format!("{}  {}", if running.len() == 1 { "1 agente rodando".to_string() } else { format!("{} agentes rodando", running.len()) }, ic(if open { "⌃" } else { "⌄" }));
-        let mut act: Option<(u64, bool)> = None;
-        ui.add_space(6.0);
+        let mut parts = Vec::new();
+        if working.len() == 1 {
+            parts.push(format!("@{} trabalhando", working[0]));
+        } else if !working.is_empty() {
+            parts.push(format!("{} agentes trabalhando", working.len()));
+        }
+        if !pending.is_empty() {
+            parts.push(format!("{} aguardando você", plural(pending.len(), "pedido", "pedidos")));
+        }
+        let summary = parts.join(" · ");
+        let mut open_panel = false;
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 3.5, p.ink);
-            if text_link(ui, &label, theme::FS_SMALL, &p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.swarm_ui.footer_open = !open;
+            let (dr, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+            let color = if !pending.is_empty() { p.warning } else { p.ink };
+            ui.painter().circle_filled(dr.center(), 3.0, color);
+            paint_pulse(ui, ui.painter(), dr.center(), 3.0, color);
+            ui.label(RichText::new(&summary).size(theme::FS_SMALL).color(if !pending.is_empty() { p.warning } else { p.text2 }));
+            ui.add_space(6.0);
+            if text_link(ui, "Abrir painel", theme::FS_SMALL, &p).clicked() {
+                open_panel = true;
             }
         });
-        if open {
-            ui.add_space(4.0);
-            egui::Frame::new().fill(p.raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::CARD_RADIUS)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                for (name, session, state, doing) in &running {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                        paint_plate(ui.painter(), r, name, &p, Some(*state), p.raised);
-                        ui.label(RichText::new(format!("@{name}")).font(theme::medium(theme::FS_SMALL)).color(p.ink));
-                        let what = if *state == State::Working && !doing.is_empty() { doing.as_str() } else { state_label(*state) };
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if text_link(ui, "Parar", theme::FS_SMALL, &p).clicked() {
-                                act = Some((*session, false));
-                            }
-                            ui.add_space(10.0);
-                            if text_link(ui, "Abrir", theme::FS_SMALL, &p).clicked() {
-                                act = Some((*session, true));
-                            }
-                            ui.add_space(10.0);
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(egui::Label::new(RichText::new(what).size(theme::FS_SMALL).color(state_color(*state, &p).lerp_to_gamma(p.text3, if *state == State::Working { 1.0 } else { 0.0 }))).truncate());
-                            });
-                        });
-                    });
-                }
-            });
-        }
-        match act {
-            Some((s, true)) => self.select_session(s),
-            Some((s, false)) => App::stop(self, s),
-            None => {}
+        if open_panel {
+            self.swarm_ui.open = true;
         }
     }
 
@@ -2427,11 +2686,20 @@ impl App {
         let engine = Engine::open(&dir).ok()?;
         self.swarms.insert(id.clone(), engine);
         self.asks.insert(sessions["check"], PendingAsk { id: "demo".into(), kind: AskKind::Approval, text: "cargo test --release --workspace".into(), options: Vec::new(), draft: String::new() });
+        // Estado de streaming realista no @writer para conferir a UI ao vivo nas capturas.
+        if let Some(ws) = self.store.session_mut(sessions["writer"]) {
+            ws.messages.push(Msg::User { text: "Corrija os três problemas encontrados em src/auth.rs na sua cópia.".into(), at_ms: t0 + 10 * 60_000, model: "sonnet".into() });
+            ws.messages.push(Msg::Assistant { text: "Ajustei a ordem de revogação do refresh token e removi o log de senha em `src/auth.rs`. Rodando a suíte de autenticação agora.".into() });
+            ws.messages.push(Msg::Tool { id: "t1".into(), name: "bash".into(), input: "{\"command\":\"cargo test auth\"}".into(), output: None, is_error: false, started_ms: t0 + 41 * 60_000, ended_ms: 0 });
+        }
+        self.live_tail.insert(sessions["writer"], vec!["running 6 tests · test auth::revoke_refresh_on_logout ... ok".into()]);
+        self.watch.insert(sessions["writer"], Watch::new(self.now_s() - 24.0));
         #[cfg(unix)]
         if let Ok(h) = agent::spawn_silent(120) {
             self.runs.insert(sessions["writer"], h);
         }
-        self.swarm_ui.open = true;
+        self.swarm_ui.enter(&id);
+        self.swarm_ui.open = tab != "closed";
         self.swarm_ui.seen.insert(id.clone(), seen);
         self.swarm_ui.tab = match tab {
             "agents" => SwarmTab::Agents,
@@ -2443,7 +2711,9 @@ impl App {
         if tab == "replay" {
             self.swarm_ui.replay = Some(Replay { i: 5, playing: false, due: 0.0 });
         }
-        self.swarm_ui.footer_open = tab == "footer";
+        if tab == "worker" {
+            self.store.selected_session = Some(sessions["writer"]);
+        }
         Some(id)
     }
 }
@@ -2817,7 +3087,6 @@ mod tests {
         ui.channel = Some("geral".into());
         ui.jump = Some(7);
         ui.follow = false;
-        ui.footer_open = true;
         ui.scroll_to = Some("docs".into());
         ui.replay = Some(Replay { i: 3, playing: true, due: 0.0 });
         ui.seen.insert("a".into(), 12);
@@ -2828,7 +3097,7 @@ mod tests {
         // Outro swarm: busca, filtros, replay e saltos não vêm junto; o que é da pessoa fica.
         ui.enter("b");
         assert!(ui.query.is_empty() && ui.agent.is_none() && ui.channel.is_none() && ui.jump.is_none() && ui.replay.is_none() && ui.scroll_to.is_none());
-        assert!(ui.follow && !ui.footer_open);
+        assert!(ui.follow);
         assert!(ui.open && ui.tab == SwarmTab::Graph && ui.seen.get("a") == Some(&12) && ui.speed == 2.0);
 
         // Permitir pelo painel só quando o pedido aparece inteiro.
@@ -2973,9 +3242,10 @@ mod tests {
             x.n = k as u64 + 1;
         }
         let key = |compact: bool, open: Vec<u64>, query: &str| RowsKey { swarm: "s".into(), query: query.into(), agent: None, pair: None, channel: None, width: 600, news: 0, compact, open_notes: open };
+        let empty_n: HashSet<String> = HashSet::new();
         let _ = ctx.run_ui(input(0.0, vec![]), |ui| {
             let mut rows = BoardRows::default();
-            assert!(rows.update(ui.painter(), &entries, key(false, Vec::new(), ""), &p));
+            assert!(rows.update(ui.painter(), &entries, &empty_n, key(false, Vec::new(), ""), &p));
             let folds: Vec<(u64, u32, u64)> = rows.rows.iter().map(|r| (entries[r.idx as usize].n, r.fold, r.end)).collect();
             assert_eq!(folds, [(1, 0, 1), (2, 3, 4), (5, 0, 5), (6, 0, 6)], "três avisos numa linha; o sozinho fica");
             assert_eq!(rows.rows[1].h, FOLD_H + COMFY.gap);
@@ -2985,18 +3255,18 @@ mod tests {
             // Chegando aos poucos, dá o mesmo.
             let mut slow = BoardRows::default();
             for k in 1..=entries.len() {
-                assert!(slow.update(ui.painter(), &entries[..k], key(false, Vec::new(), ""), &p));
+                assert!(slow.update(ui.painter(), &entries[..k], &empty_n, key(false, Vec::new(), ""), &p));
             }
             assert_eq!(slow.rows.iter().map(|r| (r.fold, r.end)).collect::<Vec<_>>(), rows.rows.iter().map(|r| (r.fold, r.end)).collect::<Vec<_>>());
             // Aberta, ou buscando, cada aviso tem a sua linha.
-            assert!(rows.update(ui.painter(), &entries, key(false, vec![2], ""), &p));
+            assert!(rows.update(ui.painter(), &entries, &empty_n, key(false, vec![2], ""), &p));
             assert_eq!(rows.rows.len(), 6);
-            assert!(rows.update(ui.painter(), &entries, key(false, Vec::new(), "aviso"), &p));
+            assert!(rows.update(ui.painter(), &entries, &empty_n, key(false, Vec::new(), "aviso"), &p));
             assert_eq!(rows.rows.len(), 3);
             // Compacto: as mesmas linhas, mais baixas.
             let mut comfy = BoardRows::default();
             let mut compact = BoardRows::default();
-            assert!(comfy.update(ui.painter(), &entries, key(false, vec![2], ""), &p) && compact.update(ui.painter(), &entries, key(true, vec![2], ""), &p));
+            assert!(comfy.update(ui.painter(), &entries, &empty_n, key(false, vec![2], ""), &p) && compact.update(ui.painter(), &entries, &empty_n, key(true, vec![2], ""), &p));
             assert_eq!(comfy.rows.len(), compact.rows.len());
             assert!(compact.total < comfy.total, "{} < {}", compact.total, comfy.total);
         });
@@ -3010,13 +3280,14 @@ mod tests {
         let entries = app.swarms[&id].entries.clone();
         let key = || RowsKey { swarm: id.clone(), query: String::new(), agent: None, pair: None, channel: None, width: 600, news: 0, compact: false, open_notes: Vec::new() };
         let mut rows = BoardRows::default();
+        let empty_n: HashSet<String> = HashSet::new();
         let _ = ctx.run_ui(input(0.0, vec![]), |ui| {
-            assert!(rows.update(ui.painter(), &entries, key(), &p));
+            assert!(rows.update(ui.painter(), &entries, &empty_n, key(), &p));
             let all = rows.rows.len();
             assert!(all > 4 && rows.done == entries.len());
             // O arquivo do quadro foi trocado por um menor: nada do que foi medido antes vale.
             let half = &entries[..entries.len() / 2];
-            assert!(rows.update(ui.painter(), half, key(), &p));
+            assert!(rows.update(ui.painter(), half, &empty_n, key(), &p));
             assert_eq!(rows.done, half.len());
             assert_eq!(rows.rows.len(), half.iter().filter(|x| view::shown(x)).count());
             assert!(rows.rows.len() < all && rows.rows.iter().all(|r| (r.idx as usize) < half.len()));

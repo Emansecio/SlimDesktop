@@ -13,8 +13,8 @@ Também lidos (código nativo, descompilado só para tirar números e regras): `
 `Contents/Resources/hang-recovery/reason-hang-recovery`.
 
 ## Fontes e ícones que vão junto (licenças livres, textos em `assets/fonts/`)
-- **Figtree** 400/500/600 (Erik Kennedy) — SIL Open Font License 1.1 (`OFL-Figtree.txt`). Arquivos do
-  Fontsource (recorte "latin", cobre o português).
+- **Inter** 4.1 400/500/600 (Rasmus Andersson) — SIL Open Font License 1.1 (`OFL-Inter.txt`). Arquivos
+  estáticos oficiais do repositório `rsms/inter` (cobre português e símbolos).
 - **JetBrains Mono** 400 (JetBrains) — SIL Open Font License 1.1 (`OFL-JetBrainsMono.txt`).
 - **Lucide** 1.72.0 (lucide-static) — licença ISC (`LICENSE-Lucide.txt`); recortado para os ~50 ícones usados
   (de 997 KB para 14 KB) com fontTools.

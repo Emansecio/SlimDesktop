@@ -7,23 +7,26 @@
 //! plano, o MCP, o LSP e o raciocínio do provedor seguem de uma mensagem para a outra, e um job
 //! que termina com a conversa parada acorda o agente como no terminal.
 
-use crate::agent::{AgentEvent, AgentKind, AskKind, Autonomy, MAX_TOOL_OUTPUT, Reply, RunHandle, RunRequest, STOP_GRACE, STOP_POLL, SwarmRun, int_br};
+use crate::agent::{AgentEvent, AgentKind, AskKind, Autonomy, MAX_TOOL_OUTPUT, Reply, RunHandle, RunRequest, STOP_GRACE, SwarmRun, int_br};
 use slim_core::OperatingMode;
 use slim_core::runtime::ShellJobInfo;
-use slim_tui::api::{ContentHandle, ContentRequestId, InteractionRequestId, McpServerView, McpStatusView, PageCursor, PromptAdmission, PromptGeneration, PromptId, PromptOrigin, UiChannels, UiCommand, UiEvent};
+pub use slim_core::runtime::{SubagentInfo, SubagentStatus, SubagentStep};
+use slim_tui::api::{ContentHandle, ContentRequestId, InteractionRequestId, McpServerView, McpStatusView, PageCursor, PromptAdmission, PromptGeneration, PromptId, PromptOrigin, ReasoningEffort, UiChannels, UiCommand, UiEvent, WakeSignal};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SendError, Sender, TryRecvError, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SendError, Sender, TryRecvError, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Espera por eventos do Slim; também é o atraso máximo para notar um pedido de parada.
-const POLL: Duration = Duration::from_millis(20);
 /// Depois de recusar a mensagem, o Slim explica o motivo logo em seguida; espera-se isto por ele.
 const REFUSAL_WAIT: Duration = Duration::from_millis(500);
-/// Espera de um motor parado: mais longa, para não gastar CPU à toa.
-const IDLE_POLL: Duration = Duration::from_millis(100);
+/// Teto da espera de um motor parado (acorda já pelo `WakeSignal`, e na hora certa dos prazos de
+/// ociosidade: ver `idle_wait`). Só uma rede de segurança: um motor parado não precisa acordar
+/// dez vezes por segundo para conferir prazos de segundos e de minutos.
+const IDLE_WAIT_MAX: Duration = Duration::from_secs(2);
 /// Motor parado e sem job rodando fecha depois disto (a próxima mensagem retoma a sessão).
 const IDLE_LIFE: Duration = Duration::from_secs(15 * 60);
 /// Depois que um job termina, o motor parado espera isto antes de poder fechar: o Slim avisa os
@@ -36,8 +39,14 @@ const MAX_IDLE: usize = 6;
 const HANDOFF_WAIT: Duration = Duration::from_secs(10);
 /// Quanto o fim da resposta espera a saída completa das ferramentas chegar.
 const PAGE_WAIT: Duration = Duration::from_secs(2);
-/// Teto do que se lê da saída completa de uma ferramenta (o Slim guarda até 2 MiB dela).
-const PAGE_CAP: usize = 2 * 1024 * 1024 + 64 * 1024;
+/// Teto do que se lê da saída completa de uma ferramenta: o mesmo que o Slim guarda dela (2 MiB,
+/// em páginas de 16 KiB). Lê-se até o fim de verdade porque a exibição guarda o começo e o fim
+/// (`Page`): parando antes, o "fim" mostrado era o meio da saída, e o erro costuma estar no fim.
+/// A memória não cresce com isso: de cada página só ficam as pontas.
+const PAGE_CAP: usize = 2 * 1024 * 1024;
+/// Teto da espera normal por evento no loop event-driven do host (acorda já pelo `WakeSignal`).
+const DRIVE_WAIT_MAX: Duration = Duration::from_millis(250);
+const DRIVE_DEADLINE_CAP: Duration = Duration::from_millis(50);
 /// Aviso do Slim quando a caixa de mensagens em trânsito está cheia.
 const STEER_LIMIT: &str = "Limite de mensagens em trânsito atingido";
 /// Resposta de uma pergunta que a pessoa não respondeu (o Slim não aceita pergunta recusada).
@@ -78,6 +87,50 @@ pub const NO_PROVIDER_PT: &str = "O Slim desta conversa abriu sem o login do pro
 /// os da sessão enquanto ela vive).
 const JOB_HISTORY: usize = 20;
 
+/// Confirmação de troca de modelo emitida pelo CLI no terminal (suprimida na conversa gráfica).
+const MODEL_APPLIED_PREFIX: &str = "Modelo aplicado nesta sessão";
+
+#[derive(Default)]
+struct DoneSignal {
+    mu: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl DoneSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn mark_done(&self) {
+        let mut done = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+        if !*done {
+            *done = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        *self.mu.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn wait_timeout(&self, max: Duration) -> bool {
+        let until = Instant::now() + max;
+        let mut done = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+        while !*done {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (guard, res) = self.cv.wait_timeout(done, left).unwrap_or_else(|p| p.into_inner());
+            done = guard;
+            if res.timed_out() && !*done && Instant::now() >= until {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 enum Ctl {
     Cancel,
     Shutdown,
@@ -91,38 +144,64 @@ enum Ctl {
 
 /// O que a interface pode pedir a uma execução nativa.
 pub struct Control {
-    tx: Sender<Ctl>,
-    done: Arc<AtomicBool>,
+    tx: Option<Sender<Ctl>>,
+    done: Arc<DoneSignal>,
+    wake: Arc<Mutex<Option<WakeSignal>>>,
 }
 
 impl Control {
+    fn notify_wake(&self) {
+        if let Some(wake) = lock(&self.wake).as_ref() {
+            wake.notify();
+        }
+    }
+
+    fn send_ctl(&self, msg: Ctl) -> bool {
+        let ok = self.tx.as_ref().is_some_and(|tx| tx.send(msg).is_ok());
+        if ok {
+            self.notify_wake();
+        }
+        ok
+    }
+
     /// Interrompe a execução em curso (o Slim fecha o turno e guarda a sessão).
     pub fn cancel(&self) {
-        let _ = self.tx.send(Ctl::Cancel);
+        let _ = self.send_ctl(Ctl::Cancel);
     }
 
     /// Ao fechar o app ou apagar a conversa: interrompe e desliga o motor.
     pub fn shutdown(&self) {
-        let _ = self.tx.send(Ctl::Shutdown);
+        let _ = self.send_ctl(Ctl::Shutdown);
     }
 
     /// Entrega a resposta da pessoa a um pedido em aberto.
     pub fn reply(&self, id: &str, reply: Reply) -> bool {
-        !self.is_done() && self.tx.send(Ctl::Reply(id.to_string(), reply)).is_ok()
+        !self.is_done() && self.send_ctl(Ctl::Reply(id.to_string(), reply))
     }
 
     /// Manda uma mensagem para a execução em curso sem esperar ela acabar.
     pub fn steer(&self, text: String) -> bool {
-        !self.is_done() && self.tx.send(Ctl::Steer(text)).is_ok()
+        !self.is_done() && self.send_ctl(Ctl::Steer(text))
     }
 
     /// Pede ao Slim para tentar de novo a conexão pausada.
     pub fn retry(&self) -> bool {
-        !self.is_done() && self.tx.send(Ctl::Retry).is_ok()
+        !self.is_done() && self.send_ctl(Ctl::Retry)
     }
 
     pub fn is_done(&self) -> bool {
-        self.done.load(Ordering::Acquire)
+        self.done.is_done()
+    }
+
+    pub(crate) fn wait_done(&self, max: Duration) -> bool {
+        self.done.wait_timeout(max)
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        self.notify_wake();
     }
 }
 
@@ -434,6 +513,8 @@ enum HostMsg {
     Command { base: Option<RunRequest>, command: UiCommand, mode: Option<OperatingMode> },
     /// O modo da conversa mudou: o motor parado troca já (um job que acordar o agente roda nele).
     Mode(OperatingMode),
+    /// Só aquece o motor retomando a sessão sem rodar nenhuma mensagem.
+    Prewarm,
     Shutdown,
 }
 
@@ -443,14 +524,14 @@ impl HostMsg {
             HostMsg::Prompt { req, .. } => Some(req),
             HostMsg::Compact { base, .. } | HostMsg::Shell { base, .. } => Some(base),
             HostMsg::Command { base, .. } => base.as_ref(),
-            HostMsg::Mode(_) | HostMsg::Shutdown => None,
+            HostMsg::Mode(_) | HostMsg::Prewarm | HostMsg::Shutdown => None,
         }
     }
 
     fn sub(&self) -> Option<&Sub> {
         match self {
             HostMsg::Prompt { sub, .. } | HostMsg::Compact { sub, .. } | HostMsg::Shell { sub, .. } => Some(sub),
-            HostMsg::Command { .. } | HostMsg::Mode(_) | HostMsg::Shutdown => None,
+            HostMsg::Command { .. } | HostMsg::Mode(_) | HostMsg::Prewarm | HostMsg::Shutdown => None,
         }
     }
 
@@ -468,7 +549,7 @@ impl HostMsg {
                     crate::agent::wake();
                 }
             }
-            HostMsg::Command { base: None, .. } | HostMsg::Mode(_) | HostMsg::Shutdown => {}
+            HostMsg::Command { base: None, .. } | HostMsg::Mode(_) | HostMsg::Prewarm | HostMsg::Shutdown => {}
         }
     }
 }
@@ -478,6 +559,8 @@ impl HostMsg {
 struct HostEntry {
     /// `None`: o motor está fechando e não aceita mais nada.
     tx: Option<Sender<HostMsg>>,
+    /// Sinal do motor para acordar o host imediatamente ao enviar `HostMsg`.
+    wake: Option<WakeSignal>,
     /// Os comandos que o Slim atende em qualquer fase (jobs, MCP), direto para o motor.
     commands: Option<Sender<UiCommand>>,
     key: EngineKey,
@@ -507,7 +590,7 @@ struct HostEntry {
     /// A configuração quando o motor abriu, e a última que só recarregou o MCP (com job rodando).
     config: ConfigStamp,
     refreshed: Option<ConfigStamp>,
-    done: Arc<AtomicBool>,
+    done: Arc<DoneSignal>,
 }
 
 /// O motor pode fechar sem perder nada: nenhum job rodando, nenhum que acabou de terminar (o
@@ -535,6 +618,26 @@ fn keeps_old_key(e: &HostEntry) -> bool {
 fn idle_expired(e: &HostEntry, since: Instant) -> bool {
     let from = e.job_ended.map_or(since, |t| t.max(since));
     e.tx.is_some() && closable(e) && (e.stale || from.elapsed() > IDLE_LIFE)
+}
+
+/// Quanto o motor parado desde `since` pode dormir sem perder a hora de `idle_expired`: até o
+/// próximo prazo dele (o fim do `WAKE_GRACE` ou do `IDLE_LIFE`), nunca além de `IDLE_WAIT_MAX`.
+fn idle_wait(e: &HostEntry, since: Instant, now: Instant) -> Duration {
+    // Os prazos comparam com `>`: acorda um pouco depois da hora, não em cima dela.
+    const AFTER: Duration = Duration::from_millis(5);
+    let grace = e.job_ended.map(|t| t + WAKE_GRACE);
+    let life = e.job_ended.map_or(since, |t| t.max(since)) + IDLE_LIFE;
+    // Sem o login mudado, o `IDLE_LIFE` conta do fim do último job: vence sempre depois do `WAKE_GRACE`.
+    let next = match (e.stale, grace) {
+        (true, Some(g)) => g,
+        (true, None) => return IDLE_WAIT_MAX,
+        (false, _) => life,
+    };
+    match next.saturating_duration_since(now) {
+        // O prazo já passou e o motor fica por outro motivo (job rodando, saída de `!` esperando).
+        d if d.is_zero() => IDLE_WAIT_MAX,
+        d => (d + AFTER).min(IDLE_WAIT_MAX),
+    }
 }
 
 /// A lista nova dos jobs do motor (a do Slim traz também os que terminaram, na ordem em que
@@ -604,15 +707,211 @@ fn job_outcome(j: &ShellJobInfo) -> String {
 static NEXT_HOST: AtomicU64 = AtomicU64::new(1);
 /// Motores criados desde que o app abriu (os testes conferem o reaproveitamento por ele).
 static ENGINES_STARTED: AtomicU64 = AtomicU64::new(0);
+/// Contagem total de jobs ativos/recentes no pool: permite zero-lock no fast path de cada quadro.
+static JOBS_PRESENT: AtomicUsize = AtomicUsize::new(0);
+/// Evita abrir múltiplos prewarms concorrentes para a mesma `(pasta, sessão)`.
+static PREWARMING: Mutex<Option<HashSet<(PathBuf, String)>>> = Mutex::new(None);
+/// Último estado ao vivo dos servidores MCP por pasta de projeto (atualizado em tempo real pelos motores).
+static LIVE_MCP: Mutex<Option<HashMap<PathBuf, Vec<McpServerView>>>> = Mutex::new(None);
+/// Revisão monotônica das atualizações ao vivo de MCP (para a aba Configurações → MCP notar na hora).
+static LIVE_MCP_REV: AtomicU64 = AtomicU64::new(0);
+/// Estado em tempo real dos subagentes avulsos por `(pasta, id_da_sessao)`.
+static LIVE_SUBAGENTS: Mutex<Option<HashMap<(PathBuf, String), Vec<SubagentInfo>>>> = Mutex::new(None);
+/// Contagem total de subagentes presentes (fast path zero-lock quando nenhum subagente existe).
+static SUBAGENTS_PRESENT: AtomicUsize = AtomicUsize::new(0);
+
+fn record_live_subagents(cwd: &Path, session: Option<&str>, list: Vec<SubagentInfo>) {
+    let key = (cwd.to_path_buf(), session.unwrap_or("").to_string());
+    let mut guard = lock(&LIVE_SUBAGENTS);
+    let map = guard.get_or_insert_with(HashMap::new);
+    if list.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(key, list);
+    }
+    let total: usize = map.values().map(Vec::len).sum();
+    SUBAGENTS_PRESENT.store(total, Ordering::Relaxed);
+    drop(guard);
+    crate::agent::wake();
+}
+
+/// Só para a foto de conferência: põe subagentes de exemplo na conversa `session` da pasta `cwd`.
+pub fn demo_live_subagents(cwd: &Path, session: &str, list: Vec<SubagentInfo>) {
+    record_live_subagents(cwd, Some(session), list);
+}
+
+/// Para as fotos de demonstração: um motor parado com estes comandos em segundo plano
+/// (`(comando, estado, ms, código)`; "running" ainda roda).
+pub fn demo_jobs(cwd: &Path, session: &str, list: &[(&str, &str, u64, Option<i32>)]) {
+    let info = |(k, (cmd, state, ms, code)): (usize, &(&str, &str, u64, Option<i32>))| ShellJobInfo {
+        id: format!("demo-{k}"),
+        command: cmd.to_string(),
+        origin: "agent".into(),
+        state: state.to_string(),
+        elapsed_ms: *ms,
+        exit_code: *code,
+        output_bytes: 0,
+    };
+    let (running, done): (Vec<_>, Vec<_>) = list.iter().enumerate().map(info).partition(running_job);
+    let mut pool = lock(&POOL);
+    let id = u64::MAX - 4000 - NEXT_HOST.fetch_add(1, Ordering::Relaxed);
+    pool.insert(id, HostEntry { tx: Some(channel().0), cwd: cwd.to_path_buf(), session: Some(session.to_string()), jobs: running.len(), job_list: running, job_done: done, ..HostEntry::default() });
+    recount_jobs(&pool);
+}
+
+/// Fotografia em tempo real dos subagentes avulsos da conversa (zero-lock quando não há nenhum).
+pub fn subagents_snapshot(cwd: &Path, session_id: &str) -> Vec<SubagentInfo> {
+    if SUBAGENTS_PRESENT.load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    let guard = lock(&LIVE_SUBAGENTS);
+    guard
+        .as_ref()
+        .and_then(|m| m.get(&(cwd.to_path_buf(), session_id.to_string())).or_else(|| m.get(&(cwd.to_path_buf(), String::new()))))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn send_subagent_cmd(cwd: &Path, session_id: &str, command: UiCommand) -> bool {
+    let target = {
+        let pool = lock(&POOL);
+        pool.values()
+            .find(|e| e.tx.is_some() && e.cwd == cwd && (e.session.as_deref() == Some(session_id) || session_id.is_empty()))
+            .or_else(|| pool.values().find(|e| e.tx.is_some() && e.cwd == cwd))
+            .and_then(|e| Some((e.commands.clone()?, e.wake.clone())))
+    };
+    let Some((cmd, wake)) = target else {
+        return false;
+    };
+    if cmd.send(command).is_ok() {
+        if let Some(w) = wake {
+            w.notify();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub fn subagent_pause(cwd: &Path, session_id: &str, id: &str) -> bool {
+    send_subagent_cmd(cwd, session_id, UiCommand::SubagentPause { id: id.to_string() })
+}
+
+pub fn subagent_resume(cwd: &Path, session_id: &str, id: &str) -> bool {
+    send_subagent_cmd(cwd, session_id, UiCommand::SubagentResume { id: id.to_string() })
+}
+
+pub fn subagent_message(cwd: &Path, session_id: &str, id: &str, message: String, steer: bool) -> bool {
+    send_subagent_cmd(cwd, session_id, UiCommand::SubagentMessage { id: id.to_string(), message, steer })
+}
+
+pub fn subagent_cancel(cwd: &Path, session_id: &str, id: &str) -> bool {
+    send_subagent_cmd(cwd, session_id, UiCommand::SubagentCancel { id: id.to_string() })
+}
+
+fn record_live_mcp(cwd: &Path, servers: &[McpServerView]) {
+    let filtered: Vec<McpServerView> = servers.iter().filter(|s| s.name != "slim_swarm").cloned().collect();
+    lock(&LIVE_MCP).get_or_insert_with(HashMap::new).insert(cwd.to_path_buf(), filtered);
+    LIVE_MCP_REV.fetch_add(1, Ordering::Relaxed);
+    // Acorda a tela já sem a trava: o `request_repaint` pega a do egui.
+    crate::agent::wake();
+}
+
+/// Revisão atual dos estados de MCP vindos de motores ao vivo.
+pub fn live_mcp_revision() -> u64 {
+    LIVE_MCP_REV.load(Ordering::Relaxed)
+}
+
+/// Servidores MCP em execução (status e contagem de ferramentas) reportados pelo motor vivo da pasta.
+pub fn live_mcp_servers(cwd: &Path) -> Vec<McpServerView> {
+    let guard = lock(&LIVE_MCP);
+    guard.as_ref().and_then(|m| m.get(cwd)).cloned().unwrap_or_default()
+}
+
+/// Se há ao menos um motor vivo aberto para a pasta `cwd`.
+pub fn has_live_engine(cwd: &Path) -> bool {
+    let pool = lock(&POOL);
+    pool.values().any(|e| e.tx.is_some() && e.cwd == cwd)
+}
+
+/// Pede recarga imediata do MCP em todos os motores vivos da pasta `cwd` (ou de todas as pastas,
+/// se `cwd` for `None`, como em mudanças globais). Motores que não estavam rodando jobs recebem
+/// o `McpRefresh` na hora para que os agentes passem a enxergar a alteração em tempo real.
+pub fn reload_live_mcp(cwd: Option<&Path>) -> usize {
+    let targets: Vec<(Sender<UiCommand>, Option<WakeSignal>)> = {
+        let mut pool = lock(&POOL);
+        let mut out = Vec::new();
+        for e in pool.values_mut() {
+            if e.tx.is_some() && cwd.is_none_or(|c| e.cwd == c) {
+                if let Some(cmd) = e.commands.clone() {
+                    out.push((cmd, e.wake.clone()));
+                }
+                e.config = config_stamp(&e.cwd);
+            }
+        }
+        out
+    };
+    let mut sent = 0;
+    for (cmd, wake) in targets {
+        if cmd.send(UiCommand::McpRefresh).is_ok() {
+            sent += 1;
+            if let Some(w) = wake {
+                w.notify();
+            }
+        }
+    }
+    sent
+}
+
+/// Envia uma ação direta de MCP (`McpReconnect`, `McpTest`, `McpLogin`, `McpLogout`…) ao motor vivo
+/// da pasta `cwd`, se houver algum aberto.
+pub fn live_mcp_action(cwd: &Path, command: UiCommand) -> bool {
+    let target = {
+        let pool = lock(&POOL);
+        pool.values()
+            .find(|e| e.tx.is_some() && e.cwd == cwd)
+            .and_then(|e| Some((e.commands.clone()?, e.wake.clone())))
+    };
+    let Some((cmd, wake)) = target else {
+        return false;
+    };
+    if cmd.send(command).is_ok() {
+        if let Some(w) = wake {
+            w.notify();
+        }
+        true
+    } else {
+        false
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn recount_jobs(pool: &BTreeMap<u64, HostEntry>) {
+    let total: usize = pool.values().filter(|e| e.tx.is_some()).map(|e| e.jobs.saturating_add(e.job_done.len())).sum();
+    JOBS_PRESENT.store(total, Ordering::Relaxed);
+}
+
+fn send_host(e: &HostEntry, msg: HostMsg) -> Result<(), SendError<HostMsg>> {
+    let Some(tx) = e.tx.as_ref() else {
+        return Err(SendError(msg));
+    };
+    tx.send(msg)?;
+    if let Some(wake) = &e.wake {
+        wake.notify();
+    }
+    Ok(())
 }
 
 /// Pede o fim de um motor (sem esperar). Quem manda depois não acha mais o motor.
 fn close_entry(e: &mut HostEntry) {
     if let Some(tx) = e.tx.take() {
         let _ = tx.send(HostMsg::Shutdown);
+        if let Some(wake) = &e.wake {
+            wake.notify();
+        }
     }
 }
 
@@ -630,42 +929,53 @@ fn mark_idle(id: u64, since: Instant) {
             None => break,
         }
     }
+    recount_jobs(&pool);
 }
 
-fn wait_done(done: &AtomicBool, max: Duration) {
-    let until = Instant::now() + max;
-    while !done.load(Ordering::Acquire) && Instant::now() < until {
-        std::thread::sleep(STOP_POLL);
-    }
+fn wait_done(done: &DoneSignal, max: Duration) {
+    let _ = done.wait_timeout(max);
 }
 
 /// Ao fechar o app, depois de parar as execuções: fecha todos os motores e espera por eles até
 /// `deadline` (os jobs em segundo plano e os servidores MCP fecham junto). `false`: algum motor
 /// não fechou a tempo.
 pub fn shutdown_engines(deadline: Instant) -> bool {
-    let waits: Vec<Arc<AtomicBool>> = lock(&POOL)
-        .values_mut()
-        .map(|e| {
-            close_entry(e);
-            e.done.clone()
-        })
-        .collect();
-    while waits.iter().any(|d| !d.load(Ordering::Acquire)) && Instant::now() < deadline {
-        std::thread::sleep(STOP_POLL);
+    let waits: Vec<Arc<DoneSignal>> = {
+        let mut pool = lock(&POOL);
+        let waits = pool
+            .values_mut()
+            .map(|e| {
+                close_entry(e);
+                e.done.clone()
+            })
+            .collect();
+        recount_jobs(&pool);
+        waits
+    };
+    for done in &waits {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || !done.wait_timeout(left) {
+            return false;
+        }
     }
-    waits.iter().all(|d| d.load(Ordering::Acquire))
+    waits.iter().all(|d| d.is_done())
 }
 
 /// Comandos em segundo plano rodando em todos os motores abertos (fechar o app encerra todos).
 pub fn running_jobs() -> usize {
+    if JOBS_PRESENT.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
     lock(&POOL).values().filter(|e| e.tx.is_some()).map(|e| e.jobs).sum()
 }
 
 /// Conversa apagada: fecha o motor dela, se houver (sem esperar).
 pub fn close_engine(cwd: &Path, session_id: &str) {
-    for e in lock(&POOL).values_mut().filter(|e| e.cwd == cwd && e.session.as_deref() == Some(session_id)) {
+    let mut pool = lock(&POOL);
+    for e in pool.values_mut().filter(|e| e.cwd == cwd && e.session.as_deref() == Some(session_id)) {
         close_entry(e);
     }
+    recount_jobs(&pool);
 }
 
 /// A pessoa conectou ou desconectou o provedor `store_key`: os motores parados dele (e os que
@@ -676,14 +986,20 @@ pub fn retire_idle_engines(store_key: &str) {
 }
 
 fn retire_idle_where(pick: impl Fn(u64, &HostEntry) -> bool) {
-    for (_, e) in lock(&POOL).iter_mut().filter(|(k, e)| pick(**k, e)) {
+    let mut pool = lock(&POOL);
+    for (_, e) in pool.iter_mut().filter(|(k, e)| pick(**k, e)) {
         if e.idle_since.is_some() && closable(e) {
             close_entry(e);
         } else {
             e.stale = true;
             e.relogin = true;
+            // O motor parado confere de novo já (ele dorme até o próximo prazo que conhecia).
+            if let Some(wake) = &e.wake {
+                wake.notify();
+            }
         }
     }
+    recount_jobs(&pool);
 }
 
 /// Execuções que um motor começou sozinho (um job terminou com a conversa parada), para o app
@@ -698,10 +1014,7 @@ pub fn take_notices() -> Vec<(PathBuf, String, Notice)> {
     std::mem::take(&mut *lock(&NOTICES))
 }
 
-/// Os comandos em segundo plano rodando no motor desta conversa (o tempo conta até agora).
-pub fn jobs(cwd: &Path, session_id: &str) -> Vec<JobView> {
-    let pool = lock(&POOL);
-    let Some(e) = pool.values().find(|e| e.tx.is_some() && e.cwd == cwd && e.session.as_deref() == Some(session_id)) else { return Vec::new() };
+fn entry_running_jobs(e: &HostEntry) -> Vec<JobView> {
     let since = e.job_seen.map_or(0, |t| t.elapsed().as_millis() as u64);
     e.job_list
         .iter()
@@ -710,15 +1023,42 @@ pub fn jobs(cwd: &Path, session_id: &str) -> Vec<JobView> {
         .collect()
 }
 
-/// Os comandos em segundo plano desta conversa que já terminaram, do mais recente ao mais antigo,
-/// enquanto o motor dela vive (a saída deles ainda pode ser pedida, como no `/jobs` do terminal).
-pub fn finished_jobs(cwd: &Path, session_id: &str) -> Vec<JobView> {
-    let pool = lock(&POOL);
-    let Some(e) = pool.values().find(|e| e.tx.is_some() && e.cwd == cwd && e.session.as_deref() == Some(session_id)) else { return Vec::new() };
+fn entry_finished_jobs(e: &HostEntry) -> Vec<JobView> {
     e.job_done
         .iter()
         .map(|j| JobView { id: j.id.clone(), command: j.command.clone(), state: j.state.clone(), elapsed_s: j.elapsed_ms / 1000, user: j.origin == "user", outcome: Some(job_outcome(j)) })
         .collect()
+}
+
+/// Fotografia única de jobs em andamento e recém-terminados (zero-lock quando nenhum motor tem job).
+pub fn jobs_snapshot(cwd: &Path, session_id: &str) -> (Vec<JobView>, Vec<JobView>) {
+    if JOBS_PRESENT.load(Ordering::Relaxed) == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let pool = lock(&POOL);
+    let Some(e) = pool.values().find(|e| e.tx.is_some() && e.cwd == cwd && e.session.as_deref() == Some(session_id)) else { return (Vec::new(), Vec::new()) };
+    (entry_running_jobs(e), entry_finished_jobs(e))
+}
+
+/// Os comandos em segundo plano rodando no motor desta conversa (o tempo conta até agora).
+pub fn jobs(cwd: &Path, session_id: &str) -> Vec<JobView> {
+    if JOBS_PRESENT.load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    let pool = lock(&POOL);
+    let Some(e) = pool.values().find(|e| e.tx.is_some() && e.cwd == cwd && e.session.as_deref() == Some(session_id)) else { return Vec::new() };
+    entry_running_jobs(e)
+}
+
+/// Os comandos em segundo plano desta conversa que já terminaram, do mais recente ao mais antigo,
+/// enquanto o motor dela vive (a saída deles ainda pode ser pedida, como no `/jobs` do terminal).
+pub fn finished_jobs(cwd: &Path, session_id: &str) -> Vec<JobView> {
+    if JOBS_PRESENT.load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    let pool = lock(&POOL);
+    let Some(e) = pool.values().find(|e| e.tx.is_some() && e.cwd == cwd && e.session.as_deref() == Some(session_id)) else { return Vec::new() };
+    entry_finished_jobs(e)
 }
 
 /// Manda ao motor vivo da conversa algo que não é uma mensagem (um comando, o modo). `false`:
@@ -726,7 +1066,7 @@ pub fn finished_jobs(cwd: &Path, session_id: &str) -> Vec<JobView> {
 fn to_live_engine(cwd: &Path, session_id: &str, msg: HostMsg) -> bool {
     let pool = lock(&POOL);
     let Some(e) = pool.values().find(|e| e.tx.is_some() && e.cwd == cwd && e.session.as_deref() == Some(session_id)) else { return false };
-    e.tx.as_ref().is_some_and(|tx| tx.send(msg).is_ok())
+    send_host(e, msg).is_ok()
 }
 
 /// "Ver saída" de um comando em segundo plano (o fim dele, como o `/jobs` do terminal).
@@ -920,13 +1260,19 @@ pub fn workspace_skills(root: &Path) -> Vec<(String, String)> {
 struct Sub {
     tx: Sender<AgentEvent>,
     ctl: Receiver<Ctl>,
-    done: Arc<AtomicBool>,
+    done: Arc<DoneSignal>,
+    wake: Arc<Mutex<Option<WakeSignal>>>,
     /// Execução que o motor começou sozinho: se o app não a quiser, só deixa de encaminhar.
     adopted: bool,
     finished: bool,
 }
 
 impl Sub {
+    fn attach_wake(&self, wake: &WakeSignal) {
+        *lock(&self.wake) = Some(wake.clone());
+        wake.notify();
+    }
+
     fn say(&self, ev: AgentEvent) -> bool {
         self.tx.send(ev).is_ok()
     }
@@ -945,15 +1291,16 @@ impl Drop for Sub {
             let _ = self.tx.send(AgentEvent::Exited { code: Some(0), stderr_tail: String::new() });
             crate::agent::wake();
         }
-        self.done.store(true, Ordering::Release);
+        self.done.mark_done();
     }
 }
 
 fn pair() -> (RunHandle, Sub) {
     let (tx, rx) = channel();
     let (ctl_tx, ctl_rx) = channel();
-    let done = Arc::new(AtomicBool::new(false));
-    (RunHandle::new(rx, Control { tx: ctl_tx, done: done.clone() }), Sub { tx, ctl: ctl_rx, done, adopted: false, finished: false })
+    let done = DoneSignal::new();
+    let wake = Arc::new(Mutex::new(None));
+    (RunHandle::new(rx, Control { tx: Some(ctl_tx), done: done.clone(), wake: wake.clone() }), Sub { tx, ctl: ctl_rx, done, wake, adopted: false, finished: false })
 }
 
 /// Para os testes da tela: um motor aberto (sem Slim) com `jobs` comandos em segundo plano
@@ -965,7 +1312,9 @@ pub(crate) struct FakeJobs(u64);
 impl FakeJobs {
     pub(crate) fn new(jobs: usize) -> Self {
         let id = u64::MAX - 2000 - NEXT_HOST.fetch_add(1, Ordering::Relaxed);
-        lock(&POOL).insert(id, HostEntry { tx: Some(channel().0), cwd: PathBuf::from("/teste-jobs-falsos"), jobs, ..HostEntry::default() });
+        let mut pool = lock(&POOL);
+        pool.insert(id, HostEntry { tx: Some(channel().0), cwd: PathBuf::from("/teste-jobs-falsos"), jobs, ..HostEntry::default() });
+        recount_jobs(&pool);
         FakeJobs(id)
     }
 }
@@ -973,7 +1322,9 @@ impl FakeJobs {
 #[cfg(test)]
 impl Drop for FakeJobs {
     fn drop(&mut self) {
-        lock(&POOL).remove(&self.0);
+        let mut pool = lock(&POOL);
+        pool.remove(&self.0);
+        recount_jobs(&pool);
     }
 }
 
@@ -982,7 +1333,7 @@ impl Drop for FakeJobs {
 pub(crate) fn scripted_run() -> (RunHandle, Sender<AgentEvent>) {
     let (tx, rx) = channel();
     let (ctl, _) = channel();
-    (RunHandle::new(rx, Control { tx: ctl, done: Arc::new(AtomicBool::new(false)) }), tx)
+    (RunHandle::new(rx, Control { tx: Some(ctl), done: DoneSignal::new(), wake: Arc::new(Mutex::new(None)) }), tx)
 }
 
 /// Para os testes da tela: como `scripted_run`, guardando as mensagens em trânsito que a tela
@@ -992,7 +1343,173 @@ pub(crate) fn scripted_run_with_steers() -> (RunHandle, Sender<AgentEvent>, impl
     let (tx, rx) = channel();
     let (ctl, ctl_rx) = channel();
     let steers = move || ctl_rx.try_iter().filter_map(|c| if let Ctl::Steer(t) = c { Some(t) } else { None }).collect();
-    (RunHandle::new(rx, Control { tx: ctl, done: Arc::new(AtomicBool::new(false)) }), tx, steers)
+    (RunHandle::new(rx, Control { tx: Some(ctl), done: DoneSignal::new(), wake: Arc::new(Mutex::new(None)) }), tx, steers)
+}
+
+fn prewarm_endpoint_for(provider: &str) -> Option<&'static str> {
+    use slim_core::provider::*;
+    match provider {
+        "anthropic" => Some("https://api.anthropic.com"),
+        "openai-codex" => Some(CODEX_BACKEND_ENDPOINT),
+        "opencode-go" => Some(OPENCODE_GO_BASE_URL),
+        "opencode-zen" => Some(OPENCODE_ZEN_BASE_URL),
+        "clinepass" => Some(CLINEPASS_BASE_URL),
+        "command-code" => Some(COMMANDCODE_BASE_URL),
+        "xai" => Some(XAI_BASE_URL),
+        "open-design" => Some(OPEN_DESIGN_BASE_URL),
+        "devin" => Some(DEVIN_DEFAULT_BASE_URL),
+        _ => None,
+    }
+}
+
+struct PrewarmGuard(PathBuf, String);
+impl Drop for PrewarmGuard {
+    fn drop(&mut self) {
+        if let Some(set) = lock(&PREWARMING).as_mut() {
+            set.remove(&(self.0.clone(), self.1.clone()));
+        }
+    }
+}
+
+/// Pré-aquece conexão HTTP com o provedor e, quando a conversa já tem sessão do Slim, retoma o
+/// motor em segundo plano para eliminar latência fria ao enviar a próxima mensagem.
+pub fn prewarm(req: RunRequest) {
+    if req.kind != AgentKind::Slim {
+        return;
+    }
+    let endpoint = prewarm_endpoint_for(req.provider.trim());
+    let resume_key = req.resume.as_ref().and_then(|id| {
+        session_path(&req.cwd, id).is_some_and(|p| p.is_file()).then(|| (req.cwd.clone(), id.clone()))
+    });
+    if let Some((cwd, id)) = resume_key {
+        let already_warm = lock(&POOL).values().any(|e| e.tx.is_some() && e.cwd == cwd && e.session.as_deref() == Some(id.as_str()));
+        if already_warm {
+            if let Some(ep) = endpoint {
+                route(move || slim_cli::prewarm_provider_endpoint(ep));
+            }
+            return;
+        }
+        let inserted = {
+            let mut guard = lock(&PREWARMING);
+            guard.get_or_insert_with(HashSet::new).insert((cwd.clone(), id.clone()))
+        };
+        if !inserted {
+            return;
+        }
+        route(move || {
+            let _guard = PrewarmGuard(cwd, id);
+            if let Some(ep) = endpoint {
+                slim_cli::prewarm_provider_endpoint(ep);
+            }
+            open(req, HostMsg::Prewarm);
+        });
+    } else if let Some(ep) = endpoint {
+        route(move || slim_cli::prewarm_provider_endpoint(ep));
+    }
+}
+
+fn live_effort_for(provider: &str, model: &str, effort: &str) -> Option<ReasoningEffort> {
+    use slim_core::provider as sp;
+    let trimmed = effort.trim();
+    if !trimmed.is_empty() {
+        let eff = ReasoningEffort::parse(trimmed)?;
+        let supported = match provider {
+            "openai-codex" => sp::codex_model(model).map_or(true, |m| m.reasoning_levels.contains(&eff.id())),
+            "opencode-go" => sp::resolve_open_code_model(model).is_some_and(|m| m.reasoning_levels.is_empty() || m.reasoning_levels.iter().any(|l| l == eff.id())),
+            "opencode-zen" => sp::zen_model(model).is_some_and(|m| m.reasoning_levels.is_empty() || m.reasoning_levels.contains(&eff.id())),
+            "clinepass" => {
+                let levels = sp::gateway_reasoning_levels(sp::ProviderKind::ClinePass, model);
+                levels.is_empty() || levels.contains(&eff.id())
+            }
+            "command-code" => {
+                let levels = sp::gateway_reasoning_levels(sp::ProviderKind::CommandCode, model);
+                levels.is_empty() || levels.contains(&eff.id())
+            }
+            "xai" => {
+                let levels = sp::gateway_reasoning_levels(sp::ProviderKind::Xai, model);
+                levels.is_empty() || levels.contains(&eff.id())
+            }
+            "open-design" => {
+                let levels = sp::gateway_reasoning_levels(sp::ProviderKind::OpenDesign, model);
+                levels.is_empty() || levels.contains(&eff.id())
+            }
+            "devin" => {
+                let levels = sp::gateway_reasoning_levels(sp::ProviderKind::Devin, model);
+                levels.is_empty() || levels.contains(&eff.id())
+            }
+            _ => false,
+        };
+        return supported.then_some(eff);
+    }
+    let pick = |levels: &[&str]| -> Option<ReasoningEffort> {
+        if levels.is_empty() || levels.contains(&"high") {
+            Some(ReasoningEffort::High)
+        } else {
+            levels.iter().find_map(|l| ReasoningEffort::parse(l))
+        }
+    };
+    match provider {
+        "openai-codex" => sp::codex_model(model).map_or(Some(ReasoningEffort::High), |m| pick(m.reasoning_levels)),
+        "opencode-go" => sp::resolve_open_code_model(model).and_then(|m| {
+            let levels: Vec<&str> = m.reasoning_levels.iter().map(String::as_str).collect();
+            pick(&levels)
+        }),
+        "opencode-zen" => sp::zen_model(model).and_then(|m| pick(m.reasoning_levels)),
+        "clinepass" => pick(sp::gateway_reasoning_levels(sp::ProviderKind::ClinePass, model)),
+        "command-code" => pick(sp::gateway_reasoning_levels(sp::ProviderKind::CommandCode, model)),
+        "xai" => pick(sp::gateway_reasoning_levels(sp::ProviderKind::Xai, model)),
+        "open-design" => pick(sp::gateway_reasoning_levels(sp::ProviderKind::OpenDesign, model)),
+        "devin" => pick(sp::gateway_reasoning_levels(sp::ProviderKind::Devin, model)),
+        _ => None,
+    }
+}
+
+/// Comando para trocar modelo/esforço no motor vivo sem reiniciar MCP, LSP ou jobs. `None` quando
+/// o provedor exige novo motor (ex.: Anthropic) ou usa modelo padrão sem id explícito.
+fn live_model_command(provider: &str, model: &str, effort: &str) -> Option<UiCommand> {
+    use slim_core::provider as sp;
+    let model = model.trim();
+    if provider.is_empty() || model.is_empty() {
+        return None;
+    }
+    let valid_model = match provider {
+        "openai-codex" => true,
+        "opencode-go" => sp::resolve_open_code_model(model).is_some(),
+        "opencode-zen" => sp::zen_model(model).is_some(),
+        "clinepass" => sp::is_clinepass_model_id(model),
+        "command-code" => sp::is_command_code_model_id(model),
+        "xai" => sp::is_xai_model_id(model),
+        "open-design" => sp::is_open_design_model_id(model),
+        "devin" => sp::is_devin_model_id(model),
+        _ => return None,
+    };
+    if !valid_model {
+        return None;
+    }
+    let eff = live_effort_for(provider, model, effort)?;
+    let model = model.to_string();
+    Some(match provider {
+        "openai-codex" => UiCommand::SetModel { model, effort: eff, fast: false },
+        "opencode-go" => UiCommand::SetOpenCodeModel { model, effort: eff },
+        "opencode-zen" => UiCommand::SetZenModel { model, effort: eff },
+        "clinepass" => UiCommand::SetClinePassModel { model, effort: eff },
+        "command-code" => UiCommand::SetCommandCodeModel { model, effort: eff },
+        "xai" => UiCommand::SetXaiModel { model, effort: eff },
+        "open-design" => UiCommand::SetOpenDesignModel { model, effort: eff },
+        "devin" => UiCommand::SetDevinModel { model, effort: eff },
+        _ => return None,
+    })
+}
+
+fn can_live_switch_model(e: &HostEntry, key: &EngineKey, config: ConfigStamp) -> bool {
+    e.key.provider == key.provider
+        && e.key.board == key.board
+        && e.key.thinking == key.thinking
+        && (e.key.model != key.model || e.key.effort != key.effort)
+        && !e.no_login
+        && !keeps_old_key(e)
+        && (e.config == config || e.jobs > 0 || e.shell_notes)
+        && live_model_command(&key.provider, &key.model, &key.effort).is_some()
 }
 
 pub fn spawn(req: RunRequest) -> RunHandle {
@@ -1012,29 +1529,41 @@ pub fn spawn(req: RunRequest) -> RunHandle {
     handle
 }
 
-/// O que vai para o motor da conversa: para o vivo dela, ou abre um. Uma mensagem com modelo,
-/// esforço, provedor ou quadro diferentes (ou com o `slim.toml` mudado e sem job rodando) fecha o
+/// O que vai para o motor da conversa: para o vivo dela, ou abre um. Uma mensagem com provedor ou
+/// quadro diferentes (ou modelo sem troca ao vivo, ou `slim.toml` mudado sem job rodando) fecha o
 /// motor antigo antes, e o novo abre o mesmo arquivo de sessão; `/compact`, `!` e os comandos vão
 /// para o motor vivo como ele estiver. Nunca ficam dois motores vivos na mesma sessão.
 fn open(mut base: RunRequest, mut msg: HostMsg) {
     let key = EngineKey::of(&base);
     let config = config_stamp(&base.cwd);
     let prompt = matches!(msg, HostMsg::Prompt { .. });
+    let prewarm = matches!(msg, HostMsg::Prewarm);
     // Um comando sem execução não tira o motor da conta dos parados.
-    let runs = !matches!(msg, HostMsg::Command { .. } | HostMsg::Mode(_));
+    let runs = !matches!(msg, HostMsg::Command { .. } | HostMsg::Mode(_) | HostMsg::Prewarm);
     let Some(id) = base.resume.clone() else {
+        if prewarm {
+            return;
+        }
         if prompt {
             return host(base, msg, key, config, None);
         }
         return msg.refuse("Esta conversa ainda não tem uma sessão do Slim: mande uma mensagem antes.");
     };
-    let waits: Vec<Arc<AtomicBool>> = {
+    let waits: Vec<Arc<DoneSignal>> = {
         let mut pool = lock(&POOL);
         let mine = |e: &HostEntry| e.cwd == base.cwd && e.session.as_deref() == Some(id.as_str());
         // O motor vivo da conversa vem antes de um que ainda está fechando.
         if let Some(e) = pool.values_mut().find(|e| e.tx.is_some() && mine(e)) {
+            if prewarm {
+                return;
+            }
             let changed = e.config != config;
-            if !prompt || serves_prompt(e, &key, config) {
+            let live_model = prompt && !serves_prompt(e, &key, config) && can_live_switch_model(e, &key, config);
+            if !prompt || serves_prompt(e, &key, config) || live_model {
+                if live_model {
+                    e.key.model = key.model.clone();
+                    e.key.effort = key.effort.clone();
+                }
                 if prompt && changed && e.refreshed != Some(config) {
                     // O motor fica: o MCP relê a configuração já; o resto, quando ele reabrir.
                     e.refreshed = Some(config);
@@ -1049,11 +1578,7 @@ fn open(mut base: RunRequest, mut msg: HostMsg) {
                         }));
                     }
                 }
-                let sent = match &e.tx {
-                    Some(tx) => tx.send(msg),
-                    None => Err(SendError(msg)),
-                };
-                match sent {
+                match send_host(e, msg) {
                     Ok(()) => {
                         if runs {
                             e.idle_since = None;
@@ -1086,6 +1611,7 @@ fn open(mut base: RunRequest, mut msg: HostMsg) {
                 }
             }
             close_entry(e);
+            recount_jobs(&pool);
         }
         pool.values().filter(|e| mine(e)).map(|e| e.done.clone()).collect()
     };
@@ -1093,15 +1619,15 @@ fn open(mut base: RunRequest, mut msg: HostMsg) {
     for done in &waits {
         wait_done(done, until.saturating_duration_since(Instant::now()));
     }
-    if waits.iter().any(|d| !d.load(Ordering::Acquire)) {
+    if waits.iter().any(|d| !d.is_done()) {
         return msg.refuse("O motor anterior desta conversa ainda está fechando; mande de novo daqui a pouco.");
     }
     // Uma mudança de modo sem motor vale na próxima mensagem, que abre um no modo dela.
     if matches!(msg, HostMsg::Mode(_)) {
         return;
     }
-    // `/compact`, `!` e os comandos sem motor: o novo abre sem mensagem e retoma a sessão pelo
-    // `ResumeSession` (assim o histórico já está carregado para resumir).
+    // `/compact`, `!`, prewarm e os comandos sem motor: o novo abre sem mensagem e retoma a sessão
+    // pelo `ResumeSession` (assim o histórico já está carregado).
     let cold = if prompt { None } else { base.resume.take() };
     host(base, msg, key, config, cold);
 }
@@ -1110,17 +1636,21 @@ fn open(mut base: RunRequest, mut msg: HostMsg) {
 /// sessão a retomar antes (o motor abriu sem mensagem).
 fn host(req: RunRequest, first: HostMsg, key: EngineKey, config: ConfigStamp, cold: Option<String>) {
     let id = NEXT_HOST.fetch_add(1, Ordering::Relaxed);
-    let done = Arc::new(AtomicBool::new(false));
+    let done = DoneSignal::new();
     let (tx, msgs) = channel();
     let session = cold.clone().or_else(|| req.resume.clone());
+    let model = key.model.clone();
+    let effort = key.effort.clone();
     lock(&POOL).insert(id, HostEntry { tx: Some(tx), key, cwd: req.cwd.clone(), session: session.clone(), config, done: done.clone(), ..HostEntry::default() });
     match start_engine(&req) {
         Ok(engine) => {
             let commands = engine.channels.commands.clone();
+            let wake = engine.channels.wake.clone();
             if let Some(e) = lock(&POOL).get_mut(&id) {
                 e.commands = Some(commands);
+                e.wake = Some(wake);
             }
-            let mut h = Host { id, engine, msgs, done, cwd: req.cwd.clone(), session, modes: Modes::new(mode_of(&req)), attached: Vec::new(), next_prompt: 0, next_shell: 0, pending: VecDeque::new(), jobs: 0, memory: Memory::default(), mcp_asked: false };
+            let mut h = Host { id, engine, msgs, done, cwd: req.cwd.clone(), session, model, effort, modes: Modes::new(mode_of(&req)), attached: Vec::new(), next_prompt: 0, next_shell: 0, pending: VecDeque::new(), jobs: 0, memory: Memory::default(), mcp_asked: false };
             h.serve(first, cold);
             h.close();
         }
@@ -1231,21 +1761,26 @@ fn start_engine(req: &RunRequest) -> Result<Engine, String> {
 
 /// Fim de um motor: ninguém mais acha ele, as filas e o runtime caem, e o que chegou enquanto ele
 /// fechava abre outro motor.
-fn retire(id: u64, msgs: &Receiver<HostMsg>, done: Arc<AtomicBool>, engine: Option<Engine>, mut left: VecDeque<HostMsg>) {
+fn retire(id: u64, msgs: &Receiver<HostMsg>, done: Arc<DoneSignal>, engine: Option<Engine>, mut left: VecDeque<HostMsg>) {
     {
         let mut pool = lock(&POOL);
         if let Some(e) = pool.get_mut(&id) {
             e.tx = None;
             e.idle_since = None;
         }
+        recount_jobs(&pool);
         // Sob a trava: quem manda também manda sob ela, então nada chega depois disto.
         while let Ok(m) = msgs.try_recv() {
             left.push_back(m);
         }
     }
     drop(engine);
-    lock(&POOL).remove(&id);
-    done.store(true, Ordering::Release);
+    {
+        let mut pool = lock(&POOL);
+        pool.remove(&id);
+        recount_jobs(&pool);
+    }
+    done.mark_done();
     for m in left {
         if let Some(base) = m.base().cloned() {
             route(move || open(base, m));
@@ -1266,9 +1801,11 @@ struct Host {
     id: u64,
     engine: Engine,
     msgs: Receiver<HostMsg>,
-    done: Arc<AtomicBool>,
+    done: Arc<DoneSignal>,
     cwd: PathBuf,
     session: Option<String>,
+    model: String,
+    effort: String,
     /// O modo do motor (o confirmado, o pedido e o que a conversa quer).
     modes: Modes,
     /// Imagens que o Slim tem anexadas para a próxima mensagem (de uma que não chegou a ir).
@@ -1363,6 +1900,54 @@ enum Next {
     Close,
 }
 
+enum Peek<T> {
+    Empty,
+    Item(T),
+    Closed,
+}
+
+impl<T> Peek<T> {
+    fn probe(&mut self, rx: &Receiver<T>) -> bool {
+        if !matches!(self, Peek::Empty) {
+            return true;
+        }
+        match rx.try_recv() {
+            Ok(v) => {
+                *self = Peek::Item(v);
+                true
+            }
+            Err(TryRecvError::Disconnected) => {
+                *self = Peek::Closed;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+        }
+    }
+
+    fn next(&mut self, rx: &Receiver<T>) -> Result<T, TryRecvError> {
+        match std::mem::replace(self, Peek::Empty) {
+            Peek::Item(v) => Ok(v),
+            Peek::Closed => Err(TryRecvError::Disconnected),
+            Peek::Empty => rx.try_recv(),
+        }
+    }
+}
+
+fn coalesce_deltas(out: &mut Vec<AgentEvent>) {
+    if out.len() < 2 {
+        return;
+    }
+    let mut merged: Vec<AgentEvent> = Vec::with_capacity(out.len());
+    for ev in out.drain(..) {
+        match (merged.last_mut(), ev) {
+            (Some(AgentEvent::TextDelta(prev)), AgentEvent::TextDelta(next)) => prev.push_str(&next),
+            (Some(AgentEvent::ThinkingDelta(prev)), AgentEvent::ThinkingDelta(next)) => prev.push_str(&next),
+            (_, ev) => merged.push(ev),
+        }
+    }
+    *out = merged;
+}
+
 impl Host {
     fn state(&self) -> State {
         let m = &self.memory;
@@ -1374,10 +1959,9 @@ impl Host {
     }
 
     fn serve(&mut self, first: HostMsg, cold: Option<String>) {
-        // Aberto sem mensagem para um `/compact`, um `!` ou um comando: retoma a sessão antes e só
-        // atende depois que o Slim confirmar. Retomada recusada não atende nada: sem a sessão, o
-        // Slim abriria uma nova, calado, e a conversa seguiria sem o histórico. O motor fecha, e
-        // a próxima mensagem abre outro com `--resume` (que mostra a recuperação, se precisar).
+        // Aberto sem mensagem para um `/compact`, um `!`, prewarm ou um comando: retoma a sessão
+        // antes e só atende depois que o Slim confirmar. Retomada recusada não atende nada: sem a
+        // sessão, o Slim abriria uma nova, calado, e a conversa seguiria sem o histórico.
         if let Some(id) = cold
             && let Err(why) = self.resume_cold(&id)
         {
@@ -1390,7 +1974,7 @@ impl Host {
             return;
         }
         let mut run = match self.answer(first) {
-            // Um comando: o motor fica parado esperando a próxima.
+            // Um comando ou prewarm: o motor fica parado esperando a próxima mensagem.
             None => None,
             Some(first) => match self.begin(first, true) {
                 Some(r) => Some(r),
@@ -1429,17 +2013,20 @@ impl Host {
         let until = Instant::now() + RESUME_WAIT;
         let mut restored: Option<Instant> = None;
         let mut held: Vec<String> = Vec::new();
+        let mut peek_ctrl = Peek::Empty;
+        let mut peek_data = Peek::Empty;
         loop {
             let ch = &self.engine.channels;
-            let mut events: Vec<UiEvent> = ch.events.try_iter().collect();
-            let dead = match ch.events_data.recv_timeout(POLL) {
-                Ok(ev) => {
-                    events.push(ev);
-                    events.extend(ch.events_data.try_iter());
-                    false
+            let mut events: Vec<UiEvent> = Vec::new();
+            while let Ok(ev) = peek_ctrl.next(&ch.events) {
+                events.push(ev);
+            }
+            let dead = loop {
+                match peek_data.next(&ch.events_data) {
+                    Ok(ev) => events.push(ev),
+                    Err(TryRecvError::Empty) => break false,
+                    Err(TryRecvError::Disconnected) => break true,
                 }
-                Err(RecvTimeoutError::Timeout) => false,
-                Err(RecvTimeoutError::Disconnected) => true,
             };
             ch.lane_space.notify();
             let mut closed = false;
@@ -1452,6 +2039,8 @@ impl Host {
                     Resume::Other(UiEvent::JobsChanged { jobs }) => self.set_jobs(&jobs),
                     Resume::Other(UiEvent::ModeChanged { mode }) => self.modes.confirmed(mode),
                     Resume::Other(UiEvent::AttachmentsChanged { labels }) => self.attached = labels,
+                    Resume::Other(UiEvent::McpServersChanged { servers }) => record_live_mcp(&self.cwd, &servers),
+                    Resume::Other(UiEvent::SubagentsChanged { subagents }) => record_live_subagents(&self.cwd, self.session.as_deref(), subagents),
                     Resume::Other(UiEvent::McpAuthorization { name, url, browser_opened }) => self.notice(Notice::McpLogin { name, url: url.expose().to_string(), opened: browser_opened }),
                     Resume::Other(_) => {}
                 }
@@ -1466,8 +2055,18 @@ impl Host {
             if dead {
                 return Err(held.pop().map_or_else(|| LOST.to_string(), refused));
             }
-            if Instant::now() > until {
+            let now = Instant::now();
+            if now > until {
                 return Err(held.pop().map_or_else(|| "O Slim não confirmou a tempo a retomada da sessão desta conversa.".to_string(), refused));
+            }
+            let wait_for = restored.map_or_else(
+                || until.saturating_duration_since(now).min(DRIVE_WAIT_MAX),
+                |at| (at + RESUMED_WAIT).saturating_duration_since(now).min(DRIVE_DEADLINE_CAP),
+            );
+            if !wait_for.is_zero() {
+                let _ = self.engine.channels.wake.wait_armed_timeout(wait_for, || {
+                    peek_ctrl.probe(&self.engine.channels.events) || peek_data.probe(&self.engine.channels.events_data)
+                });
             }
         }
     }
@@ -1489,11 +2088,17 @@ impl Host {
 
     fn set_jobs(&mut self, jobs: &[ShellJobInfo]) {
         self.jobs = jobs.iter().filter(|j| running_job(j)).count();
-        self.entry(|e| note_jobs(e, jobs));
+        {
+            let mut pool = lock(&POOL);
+            if let Some(e) = pool.get_mut(&self.id) {
+                note_jobs(e, jobs);
+            }
+            recount_jobs(&pool);
+        }
         crate::agent::wake();
     }
 
-    /// Um comando ou uma troca de modo, que não começam execução: atendidos já (com o motor
+    /// Um comando, prewarm ou troca de modo, que não começam execução: atendidos já (com o motor
     /// parado, depois de passar para o modo que o comando pede). `Some`: o resto, que começa.
     fn answer(&mut self, msg: HostMsg) -> Option<HostMsg> {
         match msg {
@@ -1512,6 +2117,7 @@ impl Host {
                 }
                 None
             }
+            HostMsg::Prewarm => None,
             m => Some(m),
         }
     }
@@ -1553,8 +2159,8 @@ impl Host {
     }
 
     /// Manda a mensagem como o terminal manda (`PreparePrompt`, com o `@arquivo` anexado pelo
-    /// Slim, as notas dos "!" e o fim dos jobs). Antes, o modo e as imagens: a mensagem só vai
-    /// quando o Slim confirmar os dois (ver `Gate`). `false`: o motor caiu.
+    /// Slim, as notas dos "!" e o fim dos jobs). Antes, modelo/esforço (se mudou ao vivo), modo e
+    /// imagens: a mensagem só vai quando o Slim confirmar modo/imagens (ver `Gate`). `false`: caiu.
     fn send_prompt(&mut self, req: &RunRequest, st: &mut State, out: &mut Vec<AgentEvent>) -> bool {
         let parts = split_attachments(&self.cwd, &prompt_text(req));
         out.extend(parts.notes.into_iter().map(AgentEvent::Raw));
@@ -1566,6 +2172,17 @@ impl Host {
         let prompt = UiCommand::PreparePrompt { prompt: parts.text, admission };
         let mut gate = Gate { mode: None, images: 0, refused: false, prompt: None, since: Instant::now() };
         let commands = &self.engine.channels.commands;
+        let want_model = req.model.trim();
+        let want_effort = AgentKind::Slim.effort_for(&req.effort);
+        if self.model != want_model || self.effort != want_effort {
+            if let Some(cmd) = live_model_command(&req.provider, want_model, want_effort) {
+                if commands.send(cmd).is_err() {
+                    return false;
+                }
+                self.model = want_model.to_string();
+                self.effort = want_effort.to_string();
+            }
+        }
         let want = mode_of(req);
         if let Some(set) = self.modes.switch_for(want) {
             if commands.send(set).is_err() {
@@ -1599,11 +2216,12 @@ impl Host {
         match msg {
             HostMsg::Shutdown => None,
             // Atendidos antes de chegar aqui (ver `answer`); se chegarem, o motor segue parado.
-            m @ (HostMsg::Command { .. } | HostMsg::Mode(_)) => {
+            m @ (HostMsg::Command { .. } | HostMsg::Mode(_) | HostMsg::Prewarm) => {
                 let _ = self.answer(m);
                 self.idle()
             }
             HostMsg::Prompt { req, sub } => {
+                sub.attach_wake(&self.engine.channels.wake);
                 self.mark_busy();
                 let mut run = Run::new(sub, self.state());
                 let mut out = Vec::new();
@@ -1623,6 +2241,7 @@ impl Host {
                 Some(run)
             }
             HostMsg::Compact { base, instructions, sub } => {
+                sub.attach_wake(&self.engine.channels.wake);
                 self.mark_busy();
                 if self.engine.channels.commands.send(UiCommand::Compact { instructions: instructions.clone() }).is_err() && !first {
                     self.pending.push_front(HostMsg::Compact { base, instructions, sub });
@@ -1634,6 +2253,7 @@ impl Host {
                 Some(Run::new(sub, st))
             }
             HostMsg::Shell { base, command, sub } => {
+                sub.attach_wake(&self.engine.channels.wake);
                 self.mark_busy();
                 let want = mode_of(&base);
                 let commands = &self.engine.channels.commands;
@@ -1661,19 +2281,22 @@ impl Host {
         mark_idle(self.id, since);
         // Um `SetMode` de antes da execução já foi confirmado nela ou recusado.
         self.modes.settled();
+        let mut peek_msg = Peek::Empty;
+        let mut peek_ctrl = Peek::Empty;
+        let mut peek_data = Peek::Empty;
         loop {
             if let Some(m) = self.pending.pop_front() {
                 return self.begin(m, false);
             }
-            let msg = match self.msgs.recv_timeout(IDLE_POLL) {
+            let msg = match peek_msg.next(&self.msgs) {
                 Ok(m) => Some(m),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => return None,
             };
-            // Comandos e trocas de modo não começam execução: atendidos já.
+            // Comandos, prewarm e trocas de modo não começam execução: atendidos já.
             let msg = msg.and_then(|m| self.answer(m));
             // Antes de começar a mensagem: o motor pode ter acabado de começar uma execução sozinho.
-            let (start, dead) = self.idle_events();
+            let (start, dead) = self.idle_events(&mut peek_ctrl, &mut peek_data);
             if let Some((st, out)) = start {
                 let mut run = self.adopt(st, out);
                 match msg {
@@ -1703,17 +2326,22 @@ impl Host {
             }
             // Fecha por ociosidade ou login trocado, conferindo a caixa sob a trava: quem acabou
             // de mandar uma mensagem também mandou sob ela.
+            let mut wait = IDLE_WAIT_MAX;
             let leave = {
                 let mut pool = lock(&POOL);
                 match pool.get_mut(&self.id) {
-                    Some(e) if idle_expired(e, since) => match self.msgs.try_recv() {
+                    Some(e) if idle_expired(e, since) => match peek_msg.next(&self.msgs) {
                         Ok(m) => Err(m),
                         Err(_) => {
                             e.tx = None;
+                            recount_jobs(&pool);
                             Ok(true)
                         }
                     },
-                    Some(_) => Ok(false),
+                    Some(e) => {
+                        wait = idle_wait(e, since, Instant::now());
+                        Ok(false)
+                    }
                     None => Ok(true),
                 }
             };
@@ -1727,16 +2355,24 @@ impl Host {
                     }
                 }
             }
+            let _ = self.engine.channels.wake.wait_armed_timeout(wait, || {
+                peek_msg.probe(&self.msgs)
+                    || peek_ctrl.probe(&self.engine.channels.events)
+                    || peek_data.probe(&self.engine.channels.events_data)
+            });
         }
     }
 
     /// Os eventos do motor parado. Devolve a execução que ele começou sozinho, se começou, e se
     /// ele caiu.
-    fn idle_events(&mut self) -> (Option<(State, Vec<AgentEvent>)>, bool) {
+    fn idle_events(&mut self, peek_ctrl: &mut Peek<UiEvent>, peek_data: &mut Peek<UiEvent>) -> (Option<(State, Vec<AgentEvent>)>, bool) {
         let ch = &self.engine.channels;
-        let mut events: Vec<UiEvent> = ch.events.try_iter().collect();
+        let mut events: Vec<UiEvent> = Vec::new();
+        while let Ok(ev) = peek_ctrl.next(&ch.events) {
+            events.push(ev);
+        }
         let dead = loop {
-            match ch.events_data.try_recv() {
+            match peek_data.next(&ch.events_data) {
                 Ok(ev) => {
                     let started = matches!(ev, UiEvent::RunStarted { .. } | UiEvent::PromptRunStarted { .. });
                     events.push(ev);
@@ -1764,7 +2400,7 @@ impl Host {
                 UiEvent::ModeChanged { mode } => self.modes.confirmed(mode),
                 UiEvent::AttachmentsChanged { labels } => self.attached = labels,
                 // O app já diz isso ao mostrar a execução que o job acordou; a retomada, a conversa já mostra.
-                UiEvent::Notification { message } if message.starts_with(JOB_WAKE) || message == RESUMED => {}
+                UiEvent::Notification { message } if message.starts_with(JOB_WAKE) || message == RESUMED || message.starts_with(MODEL_APPLIED_PREFIX) => {}
                 // A troca de modo pedida com o motor parado chegou junto de uma execução que ele
                 // começou sozinho: fica para quando ela acabar.
                 UiEvent::Notification { message } if message == BUSY_MODE && self.modes.sent.is_some() => self.modes.settled(),
@@ -1778,7 +2414,13 @@ impl Host {
                 }
                 UiEvent::RunFailed { run_id: None, message } => self.notice(Notice::Text { text: message, is_error: true }),
                 UiEvent::JobOutput { id, output, .. } => self.job_notice(id, output.text),
-                UiEvent::McpServersChanged { servers } => self.mcp_notice(mcp_lines(&servers)),
+                UiEvent::McpServersChanged { servers } => {
+                    record_live_mcp(&self.cwd, &servers);
+                    self.mcp_notice(mcp_lines(&servers));
+                }
+                UiEvent::SubagentsChanged { subagents } => {
+                    record_live_subagents(&self.cwd, self.session.as_deref(), subagents);
+                }
                 UiEvent::McpAuthorization { name, url, browser_opened } => self.notice(Notice::McpLogin { name, url: url.expose().to_string(), opened: browser_opened }),
                 ev @ (UiEvent::RunStarted { .. } | UiEvent::PromptRunStarted { .. }) => start = Some(ev),
                 _ => {}
@@ -1806,6 +2448,7 @@ impl Host {
         self.mark_busy();
         let (handle, mut sub) = pair();
         sub.adopted = true;
+        sub.attach_wake(&self.engine.channels.wake);
         match &self.session {
             Some(s) => {
                 sub.say(AgentEvent::SessionId(s.clone()));
@@ -1823,6 +2466,7 @@ impl Host {
     /// A pessoa mandou uma mensagem enquanto o motor trabalhava sozinho: ela recebe o resto
     /// desta execução e a mensagem vai logo depois, sem um "Concluído" no meio.
     fn join(&self, run: &mut Run, req: RunRequest, sub: Sub) {
+        sub.attach_wake(&self.engine.channels.wake);
         if let Some(old) = run.sub.replace(sub) {
             old.finish(Some(0));
         }
@@ -1857,25 +2501,32 @@ impl Host {
 
     fn drive(&mut self, run: &mut Run) -> Next {
         let mut out = Vec::new();
+        let mut peek_msg = Peek::Empty;
+        let mut peek_ctl = Peek::Empty;
+        let mut peek_ctrl = Peek::Empty;
+        let mut peek_data = Peek::Empty;
         loop {
-            match self.msgs.try_recv() {
-                Ok(HostMsg::Prompt { req, sub }) if run.after.is_none() && run.sub.as_ref().is_none_or(|s| s.adopted) => self.join(run, req, sub),
-                Ok(msg @ (HostMsg::Prompt { .. } | HostMsg::Compact { .. } | HostMsg::Shell { .. })) => self.pending.push_back(msg),
-                // Com execução, o comando vai no modo dela (o Slim recusa trocar no meio, como no
-                // terminal); a troca de modo fica para quando o motor parar.
-                Ok(HostMsg::Command { command, .. }) => self.command(command),
-                Ok(HostMsg::Mode(mode)) => self.modes.want = Some(mode),
-                Ok(HostMsg::Shutdown) | Err(TryRecvError::Disconnected) => {
-                    self.abort(run);
-                    return Next::Close;
+            loop {
+                match peek_msg.next(&self.msgs) {
+                    Ok(HostMsg::Prompt { req, sub }) if run.after.is_none() && run.sub.as_ref().is_none_or(|s| s.adopted) => self.join(run, req, sub),
+                    Ok(msg @ (HostMsg::Prompt { .. } | HostMsg::Compact { .. } | HostMsg::Shell { .. })) => self.pending.push_back(msg),
+                    // Com execução, o comando vai no modo dela (o Slim recusa trocar no meio, como no
+                    // terminal); a troca de modo fica para quando o motor parar.
+                    Ok(HostMsg::Command { command, .. }) => self.command(command),
+                    Ok(HostMsg::Mode(mode)) => self.modes.want = Some(mode),
+                    Ok(HostMsg::Prewarm) => {}
+                    Ok(HostMsg::Shutdown) | Err(TryRecvError::Disconnected) => {
+                        self.abort(run);
+                        return Next::Close;
+                    }
+                    Err(TryRecvError::Empty) => break,
                 }
-                Err(TryRecvError::Empty) => {}
             }
             // Some(true): fechar o motor; Some(false): só parar de encaminhar.
             let mut stop = None;
             if let Some(sub) = &run.sub {
                 loop {
-                    match sub.ctl.try_recv() {
+                    match peek_ctl.next(&sub.ctl) {
                         Ok(Ctl::Cancel) => {
                             run.cancel_at.get_or_insert_with(Instant::now);
                         }
@@ -1909,29 +2560,25 @@ impl Host {
             }
             let ch = &self.engine.channels;
             let mut dead = false;
-            while let Ok(ev) = ch.events.try_recv() {
+            while let Ok(ev) = peek_ctrl.next(&ch.events) {
                 project(ev, &mut run.st, &mut out);
             }
-            match ch.events_data.recv_timeout(POLL) {
-                Ok(ev) => {
-                    project(ev, &mut run.st, &mut out);
-                    while run.st.end.is_none()
-                        && let Ok(ev) = ch.events_data.try_recv()
-                    {
-                        project(ev, &mut run.st, &mut out);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    dead = true;
-                    if run.st.end.is_none() {
-                        fail(&mut run.st, &mut out, "O Slim encerrou sem concluir a resposta.".into());
+            while run.st.end.is_none() {
+                match peek_data.next(&ch.events_data) {
+                    Ok(ev) => project(ev, &mut run.st, &mut out),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        dead = true;
+                        if run.st.end.is_none() {
+                            fail(&mut run.st, &mut out, "O Slim encerrou sem concluir a resposta.".into());
+                        }
+                        break;
                     }
                 }
             }
             if run.st.end.is_some() {
                 // O que o Slim devolve à fila no fim vem pela fila de controle, antes do fim.
-                while let Ok(ev) = ch.events.try_recv() {
+                while let Ok(ev) = peek_ctrl.next(&ch.events) {
                     project(ev, &mut run.st, &mut out);
                 }
             }
@@ -1993,6 +2640,12 @@ impl Host {
                     n => self.notice(n),
                 }
             }
+            if let Some(views) = run.st.mcp_views.take() {
+                record_live_mcp(&self.cwd, &views);
+            }
+            if let Some(subagents) = run.st.subagents.take() {
+                record_live_subagents(&self.cwd, self.session.as_deref(), subagents);
+            }
             if let Some(text) = run.st.mcp.take() {
                 self.mcp_notice(text);
             }
@@ -2005,7 +2658,10 @@ impl Host {
             if ended.is_some() && run.after.is_some() {
                 out.retain(|e| !matches!(e, AgentEvent::Done { .. }));
             }
-            let any = !out.is_empty();
+            coalesce_deltas(&mut out);
+            // Só sinal de vida não muda nada na tela: o vigia de agente parado lê na volta de
+            // 1 s do app (`App::next_poll`), sem um quadro inteiro redesenhado por batida.
+            let any = out.iter().any(|e| *e != AgentEvent::Beat);
             let mut lost = false;
             if let Some(sub) = &run.sub {
                 for ev in out.drain(..) {
@@ -2084,6 +2740,32 @@ impl Host {
                     }
                     return Next::Close;
                 }
+            }
+            if run.st.end.is_some() || !run.st.cmds.is_empty() {
+                continue;
+            }
+            let now = Instant::now();
+            let deadline = [
+                run.st.refused.map(|t| (t + REFUSAL_WAIT).saturating_duration_since(now)),
+                run.st.gate.as_ref().filter(|g| !g.refused).map(|g| (g.since + GATE_WAIT).saturating_duration_since(now)),
+                run.st.deferred.as_ref().map(|(_, at)| (*at + PAGE_WAIT).saturating_duration_since(now)),
+                run.cancel_at.map(|at| (at + STOP_GRACE).saturating_duration_since(now)),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let wait_for = match deadline {
+                Some(d) => d.min(DRIVE_DEADLINE_CAP),
+                None => DRIVE_WAIT_MAX,
+            };
+            if !wait_for.is_zero() {
+                let _ = self.engine.channels.wake.wait_armed_timeout(wait_for, || {
+                    let ctl_ready = run.sub.as_ref().is_some_and(|s| peek_ctl.probe(&s.ctl));
+                    peek_msg.probe(&self.msgs)
+                        || ctl_ready
+                        || peek_ctrl.probe(&self.engine.channels.events)
+                        || peek_data.probe(&self.engine.channels.events_data)
+                });
             }
         }
     }
@@ -2197,11 +2879,11 @@ fn mock(req: &RunRequest, tx: &Sender<AgentEvent>) {
 pub fn spawn_silent(seconds: u32) -> std::io::Result<RunHandle> {
     let (_tx, rx) = channel();
     let (ctl_tx, ctl_rx) = channel::<Ctl>();
-    let done = Arc::new(AtomicBool::new(false));
-    let control = Control { tx: ctl_tx, done: done.clone() };
+    let done = DoneSignal::new();
+    let control = Control { tx: Some(ctl_tx), done: done.clone(), wake: Arc::new(Mutex::new(None)) };
     std::thread::Builder::new().name("slim-desktop-calado".into()).spawn(move || {
         let _ = ctl_rx.recv_timeout(Duration::from_secs(seconds.into()));
-        done.store(true, Ordering::Release);
+        done.mark_done();
     })?;
     Ok(RunHandle::new(rx, control))
 }
@@ -2278,7 +2960,7 @@ impl Page {
 }
 
 /// Corta um texto longo guardando o começo e o fim.
-fn clip_ends(s: &str, max: usize) -> String {
+pub(crate) fn clip_ends(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
@@ -2362,6 +3044,8 @@ struct State {
     /// Para fora da conversa: a saída de um job, o login de um servidor MCP, a lista do `/mcp`.
     notices: Vec<Notice>,
     mcp: Option<String>,
+    mcp_views: Option<Vec<McpServerView>>,
+    subagents: Option<Vec<SubagentInfo>>,
     /// O turno do agente acabou (`AssistantEnded`): o próximo texto é outra mensagem dele.
     text_ended: bool,
     /// O raciocínio do ciclo acabou (`ThinkingEnded`): o próximo é outro bloco.
@@ -2817,7 +3501,13 @@ fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             }
         }
         UiEvent::JobOutput { id, output, .. } => st.notices.push(Notice::JobOutput { id, command: String::new(), text: output.text }),
-        UiEvent::McpServersChanged { servers } => st.mcp = Some(mcp_lines(&servers)),
+        UiEvent::McpServersChanged { servers } => {
+            st.mcp = Some(mcp_lines(&servers));
+            st.mcp_views = Some(servers);
+        }
+        UiEvent::SubagentsChanged { subagents } => {
+            st.subagents = Some(subagents);
+        }
         UiEvent::McpAuthorization { name, url, browser_opened } => st.notices.push(Notice::McpLogin { name, url: url.expose().to_string(), opened: browser_opened }),
         UiEvent::RestoreDraft { .. } if !st.running => st.refused = Some(Instant::now()),
         // O Slim recusou uma mensagem em trânsito (caixa cheia): ela volta para a fila do app.
@@ -2845,7 +3535,7 @@ fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
         // Respostas a um pedido de parada que chegou antes ou depois da preparação: nada a dizer.
         UiEvent::Notification { message } if message == "No prompt preparation is active" || message == "No matching prompt preparation is active" => {}
         // O app já diz isso ao mostrar a execução que o job acordou, e os concluídos já aparecem na barra de jobs.
-        UiEvent::Notification { message } if message.starts_with(JOB_WAKE) || is_job_completed_toast(&message) => {}
+        UiEvent::Notification { message } if message.starts_with(JOB_WAKE) || is_job_completed_toast(&message) || message.starts_with(MODEL_APPLIED_PREFIX) => {}
         UiEvent::Notification { message } => out.push(AgentEvent::Raw(message)),
         // O Slim repete a mensagem que começou a execução, com o que foi junto dela (os arquivos
         // anexados, a saída dos "!"); as seguintes confirmam as em trânsito.
@@ -2903,17 +3593,27 @@ fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
                 out.push(AgentEvent::Context { used: context_tokens, window: context_window_tokens });
             }
         }
-        UiEvent::ProviderPhaseChanged { phase, label, .. } => match paused_reason(&label) {
+        UiEvent::ProviderPhaseChanged { phase, label, elapsed_ms } => match paused_reason(&label) {
             Some(reason) if !st.paused => {
                 st.paused = true;
                 out.push(AgentEvent::Paused(Some(reason)));
             }
             Some(_) => {}
-            None => activity(st, out, phase_label(phase, &label)),
+            None => {
+                let before = out.len();
+                activity(st, out, phase_label(phase, &label));
+                if out.len() == before && elapsed_ms > 0 && phase == slim_core::ProviderPhase::PreparingTool {
+                    out.push(AgentEvent::Beat);
+                }
+            }
         },
         UiEvent::ActivityChanged { label } => {
+            let before = out.len();
             let label = if label == "Checking authentication" { "Conferindo o login".to_string() } else { label };
             activity(st, out, label);
+            if out.len() == before {
+                out.push(AgentEvent::Beat);
+            }
         }
         UiEvent::JobsChanged { jobs } => st.jobs = Some(jobs),
         // A última linha do comando que roda (o shell, o MCP) aparece como o que o agente faz agora.
@@ -3317,6 +4017,48 @@ mod tests {
         assert_eq!(tail[0], AgentEvent::ToolEnd { id: "t1".into(), output: "exit 101\nstdout:\nerror[E0308]: mismatched types".into(), is_error: true });
         assert!(matches!(tail[1], AgentEvent::Done { .. }));
         assert_eq!(st.end, Some(End::Completed));
+    }
+
+    /// Saída bem maior que o que se mostra: as páginas são lidas até a última, e o que fica é o
+    /// começo e o fim de verdade (não o fim das primeiras páginas), com a conta certa do que saiu.
+    #[test]
+    fn a_long_tool_output_keeps_its_real_end() {
+        let (b, c) = tool("t1");
+        let (mut st, mut out) = (State::default(), Vec::new());
+        for ev in [
+            UiEvent::run_started(1),
+            UiEvent::ToolStarted { batch_id: b.clone(), call_id: c.clone(), name: "shell".into(), arguments_summary: "command=cargo test · limit 600s".into() },
+            UiEvent::ToolOutput { batch_id: b.clone(), call_id: c.clone(), name: "shell".into(), output: "exit 101".into(), content_handle: Some(ContentHandle("h".into())) },
+            UiEvent::ToolEnded { batch_id: b, call_id: c, name: "shell".into(), success: false, duration_ms: 3 },
+        ] {
+            project(ev, &mut st, &mut out);
+        }
+        // 40 páginas de 16 KiB (640 KiB): dez vezes o teto antigo de leitura.
+        let (pages, size) = (40u64, 16 * 1024);
+        for n in 1..=pages {
+            let last = n == pages;
+            let mut text = format!("página {n:02} ").repeat(size / 11);
+            if n == 1 {
+                text.insert_str(0, "COMEÇO ");
+            }
+            if last {
+                text.push_str("error[E0308]: o erro está no fim");
+            }
+            st.cmds.clear();
+            project(page(n, &text, (!last).then_some(n * size as u64)), &mut st, &mut out);
+            assert_eq!(st.cmds.len(), usize::from(!last), "página {n}: pede a seguinte até a última");
+        }
+        let out = no_beats(out);
+        match out.last() {
+            Some(AgentEvent::ToolEnd { id, output, is_error }) => {
+                assert!(id == "t1" && *is_error);
+                assert!(output.starts_with("COMEÇO página 01"), "{}", &output[..40]);
+                assert!(output.ends_with("error[E0308]: o erro está no fim"), "o fim é o da saída inteira");
+                assert!(output.contains("página 40") && !output.contains("página 04"), "o meio sai, não o fim");
+                assert!(output.contains("caracteres omitidos") && output.len() < MAX_TOOL_OUTPUT + 60);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -3969,6 +4711,36 @@ mod tests {
         }
     }
 
+    /// O motor parado dorme até o próximo prazo dele, não em voltas curtas: e nunca dorme zero
+    /// (seria um laço sem pausa) nem além do teto.
+    #[test]
+    fn idle_engine_sleeps_until_its_next_deadline() {
+        let now = Instant::now();
+        let mut e = HostEntry { tx: Some(channel::<HostMsg>().0), ..HostEntry::default() };
+        // Recém-parado, sem nada pendente: o prazo é o de ociosidade, bem além do teto.
+        assert_eq!(idle_wait(&e, now, now), IDLE_WAIT_MAX);
+        // Faltando pouco para o limite de ociosidade: acorda logo depois dele.
+        if let Some(since) = now.checked_sub(IDLE_LIFE - Duration::from_millis(300)) {
+            let w = idle_wait(&e, since, now);
+            assert!(w > Duration::from_millis(300) && w < Duration::from_millis(400), "{w:?}");
+            assert!(!idle_expired(&e, since));
+        }
+        // Login mudado e um job que acabou há pouco: acorda quando o `WAKE_GRACE` vence.
+        e.stale = true;
+        e.job_ended = now.checked_sub(WAKE_GRACE - Duration::from_millis(500));
+        if e.job_ended.is_some() {
+            let w = idle_wait(&e, now, now);
+            assert!(w > Duration::from_millis(500) && w < Duration::from_millis(600), "{w:?}");
+        }
+        // Prazo vencido, mas o motor fica por outro motivo (job rodando): espera o teto, nunca zero.
+        e.job_ended = now.checked_sub(WAKE_GRACE + Duration::from_secs(1));
+        e.jobs = 1;
+        assert_eq!(idle_wait(&e, now, now), IDLE_WAIT_MAX);
+        // Login mudado com job rodando e nenhum terminado: só o `WakeSignal` muda isso.
+        e.job_ended = None;
+        assert_eq!(idle_wait(&e, now, now), IDLE_WAIT_MAX);
+    }
+
     #[test]
     fn an_engine_waits_for_the_wake_of_a_job_that_just_ended() {
         let live = || HostEntry { tx: Some(channel::<HostMsg>().0), ..HostEntry::default() };
@@ -4243,14 +5015,22 @@ mod tests {
         // Pela conversa: os que rodam numa lista, os que terminaram em outra.
         note_jobs(&mut e, &[done("job_1", "completed", Some(0)), done("job_2", "failed", Some(2)), job("job_3", "running")]);
         let id = u64::MAX - 1500;
-        lock(&POOL).insert(id, e);
+        // Com a contagem em dia: sem ela, `jobs` desiste antes de olhar (e o teste só passava
+        // quando outro deixava o contador ligado).
+        {
+            let mut pool = lock(&POOL);
+            pool.insert(id, e);
+            recount_jobs(&pool);
+        }
         let cwd = Path::new("/teste-jobs-terminados");
         assert_eq!(jobs(cwd, "s-fim").iter().map(|j| (j.id.as_str(), j.outcome.clone())).collect::<Vec<_>>(), [("job_3", None)]);
         let finished = finished_jobs(cwd, "s-fim");
         assert_eq!(finished.iter().map(|j| (j.id.as_str(), j.outcome.as_deref())).collect::<Vec<_>>(), [("job_2", Some("falhou · exit 2")), ("job_1", Some("concluído"))]);
         assert_eq!(finished[0].elapsed_s, 2);
         assert!(finished_jobs(cwd, "outra").is_empty());
-        lock(&POOL).remove(&id);
+        let mut pool = lock(&POOL);
+        pool.remove(&id);
+        recount_jobs(&pool);
     }
 
     #[test]
@@ -4641,5 +5421,66 @@ mod tests {
         assert!(out.is_empty(), "aviso repetitivo de shell concluído não entra na conversa: {out:?}");
         project(UiEvent::ThinkingStarted, &mut st, &mut out);
         assert!(out.contains(&AgentEvent::Activity("Pensando".into())));
+    }
+
+    #[test]
+    fn done_signal_wakes_immediately_without_polling() {
+        let sig = DoneSignal::new();
+        let tx = sig.clone();
+        let t0 = Instant::now();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            tx.mark_done();
+        });
+        assert!(sig.wait_timeout(Duration::from_secs(2)));
+        assert!(t0.elapsed() < Duration::from_millis(100), "levou {:?}", t0.elapsed());
+        assert!(sig.is_done());
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn coalesce_deltas_merges_adjacent_deltas_and_preserves_event_order() {
+        let mut out = vec![
+            AgentEvent::TextDelta("Olá ".into()),
+            AgentEvent::TextDelta("mundo".into()),
+            AgentEvent::Beat,
+            AgentEvent::ThinkingDelta("a".into()),
+            AgentEvent::ThinkingDelta("b".into()),
+            AgentEvent::ToolStart { id: "1".into(), name: "read".into(), input: "x".into() },
+            AgentEvent::TextDelta("fim".into()),
+        ];
+        coalesce_deltas(&mut out);
+        assert_eq!(
+            out,
+            vec![
+                AgentEvent::TextDelta("Olá mundo".into()),
+                AgentEvent::Beat,
+                AgentEvent::ThinkingDelta("ab".into()),
+                AgentEvent::ToolStart { id: "1".into(), name: "read".into(), input: "x".into() },
+                AgentEvent::TextDelta("fim".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn live_model_command_covers_supported_providers_and_rejects_anthropic_or_empty() {
+        use slim_core::provider as sp;
+        assert!(matches!(live_model_command("openai-codex", "gpt-5.6-luna", "high"), Some(UiCommand::SetModel { .. })));
+        assert!(matches!(live_model_command("opencode-go", sp::OPENCODE_GO_DEFAULT_MODEL, ""), Some(UiCommand::SetOpenCodeModel { .. })));
+        assert!(matches!(live_model_command("opencode-zen", sp::OPENCODE_ZEN_DEFAULT_MODEL, ""), Some(UiCommand::SetZenModel { .. })));
+        assert!(matches!(live_model_command("clinepass", sp::CLINEPASS_DEFAULT_MODEL, ""), Some(UiCommand::SetClinePassModel { .. })));
+        assert!(matches!(live_model_command("command-code", sp::COMMANDCODE_DEFAULT_MODEL, ""), Some(UiCommand::SetCommandCodeModel { .. })));
+        assert!(matches!(live_model_command("xai", sp::XAI_DEFAULT_MODEL, ""), Some(UiCommand::SetXaiModel { .. })));
+        assert!(matches!(live_model_command("open-design", sp::OPEN_DESIGN_DEFAULT_MODEL, ""), Some(UiCommand::SetOpenDesignModel { .. })));
+        assert!(matches!(live_model_command("devin", sp::DEVIN_DEFAULT_MODEL, ""), Some(UiCommand::SetDevinModel { .. })));
+        assert!(live_model_command("anthropic", "claude-sonnet-4-6", "high").is_none());
+        assert!(live_model_command("", "gpt-5.6-luna", "high").is_none());
+        assert!(live_model_command("openai-codex", "", "high").is_none());
+    }
+
+    #[test]
+    fn jobs_snapshot_returns_empty_fast_when_no_jobs_present() {
+        let (running, done) = jobs_snapshot(Path::new("/nao-existe-snapshot"), "sessao-inexistente");
+        assert!(running.is_empty() && done.is_empty());
     }
 }
