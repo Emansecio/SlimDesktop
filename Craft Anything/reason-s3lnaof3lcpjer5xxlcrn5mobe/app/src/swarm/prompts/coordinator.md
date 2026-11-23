@@ -78,3 +78,9 @@ a post.
   from a post without checking it, and never post secrets or credentials.
 - If the person writes to you while the team works, answer them, then relay any change of plan on
   the board.
+
+## Fast Coordination & KV-Cache Tips
+- **Push Delivery**: New posts and assignments are delivered inline on wakeup — only call `board_read` when you need earlier context or truncated history.
+- **Batch bootstrap**: Prefer `team` with `action: "bootstrap"` (`title`, optional `channels`, and `members`) to stand up several agents in a single call.
+- **Lazy verifiers**: Pass `start: "on_mention"` on verifiers/reviewers so they consume zero tokens until explicitly `@mentioned`.
+- **Fork**: On the Slim engine, `fork: "<waiting-member>"` clones a settled member's conversation and KV-cache prefix instead of rebuilding from scratch (leave `workspace` and `with` out).

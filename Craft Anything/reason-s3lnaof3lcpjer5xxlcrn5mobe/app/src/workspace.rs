@@ -1,11 +1,12 @@
 //! Painel lateral do projeto: arquivos, mudanças (git) e um terminal simples.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 
 pub const SKIP_DIRS: [&str; 9] = [".git", "node_modules", "target", ".next", "dist", "build", ".venv", "__pycache__", ".DS_Store"];
-const MAX_ENTRIES_PER_DIR: usize = 500;
+pub const MAX_ENTRIES_PER_DIR: usize = 500;
 pub const MAX_PREVIEW: usize = 200_000;
 
 #[derive(Clone, Debug)]
@@ -67,6 +68,12 @@ pub fn preview_file(path: &Path) -> Result<String, String> {
 pub struct Change {
     pub code: String,
     pub path: String,
+    /// Linhas somadas e tiradas desde o último commit. None quando o git não conta: arquivo
+    /// ainda fora dele, binário.
+    pub lines: Option<(usize, usize)>,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub untracked: bool,
 }
 
 /// Mudanças do git dentro da pasta do projeto. None quando ela não está num repositório git.
@@ -82,15 +89,45 @@ pub fn git_status(dir: &Path) -> Option<Vec<Change>> {
     if !out.status.success() {
         return None;
     }
-    Some(parse_porcelain(&String::from_utf8_lossy(&out.stdout)))
+    let mut changes = parse_porcelain(&String::from_utf8_lossy(&out.stdout));
+    // `--relative` dá os caminhos a partir da pasta, como o status; `--no-renames`, um caminho
+    // por linha. Sem commit ainda (ou se falhar), as mudanças só ficam sem a contagem.
+    let counted = Command::new("git").args(["diff", "--numstat", "--no-renames", "--relative", "HEAD", "--", "."]).current_dir(dir).stdin(Stdio::null()).output();
+    if let Ok(out) = counted.as_ref().map(|o| String::from_utf8_lossy(&o.stdout)) {
+        apply_numstat(&mut changes, &out);
+    }
+    Some(changes)
+}
+
+/// Junta às mudanças a contagem do `git diff --numstat`: "somadas<TAB>tiradas<TAB>caminho" por
+/// linha (binário vem "-<TAB>-", sem contagem).
+pub fn apply_numstat(changes: &mut [Change], numstat: &str) {
+    let counts: HashMap<&str, (usize, usize)> = numstat
+        .lines()
+        .filter_map(|l| {
+            let mut cols = l.splitn(3, '\t');
+            let (added, removed) = (cols.next()?.parse().ok()?, cols.next()?.parse().ok()?);
+            Some((cols.next()?.trim_matches('"'), (added, removed)))
+        })
+        .collect();
+    for c in changes {
+        c.lines = counts.get(c.path.as_str()).copied();
+    }
 }
 
 pub fn parse_porcelain(s: &str) -> Vec<Change> {
     s.lines()
         .filter(|l| l.len() > 3)
         .map(|l| {
+            let xy = &l[..2];
+            let b = xy.as_bytes();
+            let x = b[0] as char;
+            let y = b[1] as char;
+            let untracked = xy == "??";
+            let staged = !untracked && x != ' ';
+            let unstaged = untracked || y != ' ';
             let path = l[3..].rsplit(" -> ").next().unwrap_or(&l[3..]).trim_matches('"').to_string();
-            Change { code: l[..2].trim().to_string(), path }
+            Change { code: xy.trim().to_string(), path, lines: None, staged, unstaged, untracked }
         })
         .collect()
 }
@@ -109,6 +146,35 @@ pub fn git_diff(dir: &Path, file: &str) -> String {
     if !d.trim().is_empty() {
         return crate::agent::clip(&d, MAX_PREVIEW);
     }
+    untracked_diff_preview(dir, file)
+}
+
+pub fn git_diff_mode(dir: &Path, file: &str, staged: bool) -> String {
+    let run = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default()
+    };
+    if staged {
+        let d = run(&["diff", "--no-color", "--cached", "--", file]);
+        return if !d.trim().is_empty() { crate::agent::clip(&d, MAX_PREVIEW) } else { "Sem diferenças.".into() };
+    }
+    let d = run(&["diff", "--no-color", "--", file]);
+    if !d.trim().is_empty() {
+        return crate::agent::clip(&d, MAX_PREVIEW);
+    }
+    let st = run(&["status", "--short", "--", file]);
+    if st.starts_with("??") {
+        return untracked_diff_preview(dir, file);
+    }
+    "Sem diferenças.".into()
+}
+
+fn untracked_diff_preview(dir: &Path, file: &str) -> String {
     // Arquivo novo, ainda fora do git: mostra o conteúdo como adição, num trecho só.
     let p = dir.join(file);
     if p.is_file() {
@@ -123,7 +189,58 @@ pub fn git_diff(dir: &Path, file: &str) -> String {
     "Sem diferenças.".into()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+fn run_git_checked(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Falha ao executar git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Err(if !err.is_empty() { err } else if !stdout.is_empty() { stdout } else { "Comando git falhou.".into() })
+    }
+}
+
+pub fn git_stage_file(dir: &Path, file: &str) -> Result<(), String> {
+    run_git_checked(dir, &["add", "--", file]).map(|_| ())
+}
+
+pub fn git_unstage_file(dir: &Path, file: &str) -> Result<(), String> {
+    if run_git_checked(dir, &["reset", "HEAD", "--", file]).is_ok() {
+        return Ok(());
+    }
+    run_git_checked(dir, &["rm", "--cached", "--", file]).map(|_| ())
+}
+
+pub fn git_discard_file(dir: &Path, file: &str, untracked: bool) -> Result<(), String> {
+    if untracked {
+        let root_canon = dir.canonicalize().map_err(|e| format!("Caminho inválido: {e}"))?;
+        let target = dir.join(file);
+        let parent = target.parent().unwrap_or(dir);
+        let parent_canon = parent.canonicalize().map_err(|e| format!("Caminho inválido: {e}"))?;
+        if !parent_canon.starts_with(&root_canon) {
+            return Err("Caminho fora da pasta do projeto.".into());
+        }
+        return std::fs::remove_file(&target).map_err(|e| format!("Não consegui remover {file}: {e}"));
+    }
+    run_git_checked(dir, &["checkout", "--", file]).map(|_| ())
+}
+
+pub fn git_commit(dir: &Path, message: &str) -> Result<String, String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err("Escreva uma mensagem de commit primeiro.".into());
+    }
+    let out = run_git_checked(dir, &["commit", "-m", trimmed])?;
+    let summary = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("Commit criado.").trim().to_string();
+    Ok(summary)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffKind {
     /// Começo de um trecho (`@@ … @@`); o texto é o contexto que o git põe depois.
     Hunk,
@@ -139,6 +256,9 @@ pub struct DiffLine {
     pub old: Option<u32>,
     pub new: Option<u32>,
     pub text: String,
+    pub raw_hunk: Option<String>,
+    /// Intervalos de bytes em `text` (sempre em fronteiras UTF-8 válidas) alterados dentro da linha.
+    pub highlights: Vec<std::ops::Range<usize>>,
 }
 
 /// Diff já lido: as linhas e quantas foram adicionadas e removidas.
@@ -165,7 +285,14 @@ pub fn parse_diff(text: &str) -> Option<Diff> {
             old = start('-').max(1);
             new = start('+').max(1);
             in_hunk = true;
-            d.lines.push(DiffLine { kind: DiffKind::Hunk, old: None, new: None, text: ctx.trim().to_string() });
+            d.lines.push(DiffLine {
+                kind: DiffKind::Hunk,
+                old: None,
+                new: None,
+                text: ctx.trim().to_string(),
+                raw_hunk: Some(line.to_string()),
+                highlights: Vec::new(),
+            });
             continue;
         }
         if !in_hunk || line.starts_with('\\') {
@@ -194,9 +321,213 @@ pub fn parse_diff(text: &str) -> Option<Diff> {
                 (Some(old - 1), Some(new - 1))
             }
         };
-        d.lines.push(DiffLine { kind, old: o, new: n, text: body.to_string() });
+        d.lines.push(DiffLine { kind, old: o, new: n, text: body.to_string(), raw_hunk: None, highlights: Vec::new() });
     }
-    in_hunk.then_some(d)
+    if !in_hunk {
+        return None;
+    }
+    apply_word_diffs(&mut d.lines);
+    Some(d)
+}
+
+/// Calcula destaques por palavra entre pares adjacentes de linhas removidas e adicionadas.
+pub fn apply_word_diffs(lines: &mut [DiffLine]) {
+    for l in lines.iter_mut() {
+        l.highlights.clear();
+    }
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind != DiffKind::Del {
+            i += 1;
+            continue;
+        }
+        let del_start = i;
+        while i < lines.len() && lines[i].kind == DiffKind::Del {
+            i += 1;
+        }
+        let del_end = i;
+        let add_start = i;
+        while i < lines.len() && lines[i].kind == DiffKind::Add {
+            i += 1;
+        }
+        let pairs = (del_end - del_start).min(i - add_start);
+        for k in 0..pairs {
+            let (ha, hb) = word_diff_pair(&lines[del_start + k].text, &lines[add_start + k].text);
+            lines[del_start + k].highlights = ha;
+            lines[add_start + k].highlights = hb;
+        }
+    }
+}
+
+fn tokenize_word_diff(s: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut iter = s.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        let mut end = start + ch.len_utf8();
+        if ch.is_whitespace() {
+            while let Some(&(idx, c)) = iter.peek() {
+                if !c.is_whitespace() {
+                    break;
+                }
+                end = idx + c.len_utf8();
+                iter.next();
+            }
+        } else if ch.is_alphanumeric() || ch == '_' {
+            while let Some(&(idx, c)) = iter.peek() {
+                if !(c.is_alphanumeric() || c == '_') {
+                    break;
+                }
+                end = idx + c.len_utf8();
+                iter.next();
+            }
+        }
+        out.push(start..end);
+    }
+    out
+}
+
+fn word_diff_pair(a: &str, b: &str) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
+    let ta = tokenize_word_diff(a);
+    let tb = tokenize_word_diff(b);
+    let mut pre = 0;
+    while pre < ta.len() && pre < tb.len() && a[ta[pre].clone()] == b[tb[pre].clone()] {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while pre + suf < ta.len()
+        && pre + suf < tb.len()
+        && a[ta[ta.len() - 1 - suf].clone()] == b[tb[tb.len() - 1 - suf].clone()]
+    {
+        suf += 1;
+    }
+    let mid_a = &ta[pre..ta.len() - suf];
+    let mid_b = &tb[pre..tb.len() - suf];
+    let (n, m) = (mid_a.len(), mid_b.len());
+    if (n == 0 && m == 0) || n.saturating_mul(m) > 64_000 {
+        return (Vec::new(), Vec::new());
+    }
+    let (mut ch_a, mut ch_b) = (Vec::new(), Vec::new());
+    if n == 0 {
+        ch_b.extend(mid_b.iter().cloned());
+    } else if m == 0 {
+        ch_a.extend(mid_a.iter().cloned());
+    } else {
+        let cols = m + 1;
+        let mut dp = vec![0u32; (n + 1) * cols];
+        for i in (0..n).rev() {
+            let sa = &a[mid_a[i].clone()];
+            for j in (0..m).rev() {
+                dp[i * cols + j] = if sa == &b[mid_b[j].clone()] {
+                    dp[(i + 1) * cols + j + 1] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if a[mid_a[i].clone()] == b[mid_b[j].clone()] {
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
+                ch_a.push(mid_a[i].clone());
+                i += 1;
+            } else {
+                ch_b.push(mid_b[j].clone());
+                j += 1;
+            }
+        }
+        ch_a.extend(mid_a[i..].iter().cloned());
+        ch_b.extend(mid_b[j..].iter().cloned());
+    }
+    let non_ws = |s: &str| -> usize { s.chars().filter(|c| !c.is_whitespace()).map(char::len_utf8).sum() };
+    let total = non_ws(a) + non_ws(b);
+    let changed = ch_a.iter().map(|r| non_ws(&a[r.clone()])).sum::<usize>() + ch_b.iter().map(|r| non_ws(&b[r.clone()])).sum::<usize>();
+    if total == 0 || changed * 100 > total * 62 {
+        return (Vec::new(), Vec::new());
+    }
+    (normalize_highlights(a, ch_a), normalize_highlights(b, ch_b))
+}
+
+fn normalize_highlights(s: &str, ranges: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize>> {
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    for r in ranges {
+        if let Some(prev) = merged.last_mut()
+            && s[prev.end..r.start].chars().all(char::is_whitespace)
+        {
+            prev.end = r.end;
+            continue;
+        }
+        merged.push(r);
+    }
+    merged
+        .into_iter()
+        .filter_map(|r| {
+            let slice = &s[r.clone()];
+            let lead = slice.len() - slice.trim_start().len();
+            let end = slice.trim_end().len();
+            (lead < end).then_some((r.start + lead)..(r.start + end))
+        })
+        .collect()
+}
+
+pub fn build_hunk_patch(file: &str, lines: &[DiffLine], hunk_start_idx: usize) -> Option<String> {
+    let hdr = match lines.get(hunk_start_idx) {
+        Some(DiffLine { kind: DiffKind::Hunk, raw_hunk: Some(h), .. }) => h,
+        _ => return None,
+    };
+    let mut patch = format!("--- a/{file}\n+++ b/{file}\n{hdr}\n");
+    for l in lines.iter().skip(hunk_start_idx + 1) {
+        match l.kind {
+            DiffKind::Hunk => break,
+            DiffKind::Add => {
+                patch.push('+');
+                patch.push_str(&l.text);
+                patch.push('\n');
+            }
+            DiffKind::Del => {
+                patch.push('-');
+                patch.push_str(&l.text);
+                patch.push('\n');
+            }
+            DiffKind::Same => {
+                patch.push(' ');
+                patch.push_str(&l.text);
+                patch.push('\n');
+            }
+        }
+    }
+    Some(patch)
+}
+
+pub fn git_apply_hunk(dir: &Path, patch: &str, cached: bool, reverse: bool) -> Result<(), String> {
+    use std::io::Write;
+    let mut args = vec!["apply", "--unidiff-zero"];
+    if cached {
+        args.push("--cached");
+    }
+    if reverse {
+        args.push("--reverse");
+    }
+    args.push("-");
+    let mut child = Command::new("git")
+        .args(&args)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Falha ao executar git apply: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(patch.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| format!("Falha no git apply: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() { "git apply falhou.".into() } else { err })
+    }
 }
 
 /// Um comando de terminal rodando em segundo plano na pasta do projeto. Chega a saída
@@ -422,9 +753,33 @@ mod tests {
     fn porcelain_parsing_handles_renames_and_untracked() {
         let c = parse_porcelain(" M src/a.rs\n?? novo.txt\nR  velho.rs -> novo.rs\n");
         assert_eq!(c.len(), 3);
-        assert_eq!(c[0], Change { code: "M".into(), path: "src/a.rs".into() });
+        assert_eq!(
+            c[0],
+            Change { code: "M".into(), path: "src/a.rs".into(), lines: None, staged: false, unstaged: true, untracked: false }
+        );
         assert_eq!(c[1].code, "??");
+        assert!(c[1].untracked && c[1].unstaged && !c[1].staged);
         assert_eq!(c[2].path, "novo.rs");
+        assert!(c[2].staged && !c[2].unstaged);
+    }
+
+    #[test]
+    fn porcelain_distinguishes_staged_unstaged_and_untracked() {
+        let c = parse_porcelain("M  a.rs\n M b.rs\nMM c.rs\n?? d.rs\n");
+        assert_eq!(c.len(), 4);
+        assert_eq!((c[0].staged, c[0].unstaged, c[0].untracked), (true, false, false));
+        assert_eq!((c[1].staged, c[1].unstaged, c[1].untracked), (false, true, false));
+        assert_eq!((c[2].staged, c[2].unstaged, c[2].untracked), (true, true, false));
+        assert_eq!((c[3].staged, c[3].unstaged, c[3].untracked), (false, true, true));
+    }
+
+    #[test]
+    fn numstat_counts_reach_only_the_files_git_counted() {
+        let mut c = parse_porcelain(" M src/a.rs\n M img.png\n?? novo.txt\n");
+        apply_numstat(&mut c, "12\t3\tsrc/a.rs\n-\t-\timg.png\nlinha quebrada\n");
+        assert_eq!(c[0].lines, Some((12, 3)));
+        assert_eq!(c[1].lines, None, "binário: o git não conta linhas");
+        assert_eq!(c[2].lines, None, "arquivo fora do git não aparece no numstat");
     }
 
     #[test]
@@ -464,7 +819,10 @@ mod tests {
         let text = "diff --git a/x b/x\nindex 1..2\n--- a/x\n+++ b/x\n@@ -10,3 +10,4 @@ fn main()\n a\n-b\n+c\n+d\n e\n\\ No newline at end of file\n";
         let d = parse_diff(text).unwrap();
         assert_eq!((d.added, d.removed), (2, 1));
-        assert_eq!(d.lines[0], DiffLine { kind: DiffKind::Hunk, old: None, new: None, text: "fn main()".into() });
+        assert_eq!(
+            d.lines[0],
+            DiffLine { kind: DiffKind::Hunk, old: None, new: None, text: "fn main()".into(), raw_hunk: Some("@@ -10,3 +10,4 @@ fn main()".into()), highlights: Vec::new() }
+        );
         let nums: Vec<(Option<u32>, Option<u32>)> = d.lines[1..].iter().map(|l| (l.old, l.new)).collect();
         assert_eq!(nums, vec![(Some(10), Some(10)), (Some(11), None), (None, Some(11)), (None, Some(12)), (Some(12), Some(13))]);
         assert_eq!(d.lines[2].text, "b");
@@ -473,6 +831,20 @@ mod tests {
         assert_eq!(d.lines[2].new, Some(2));
         assert_eq!(parse_diff("Sem diferenças."), None);
         assert_eq!(parse_diff("Binary files a/x and b/x differ"), None);
+    }
+
+    #[test]
+    fn build_hunk_patch_reconstructs_valid_unified_diff() {
+        let text = "@@ -10,3 +10,4 @@ fn main()\n a\n-b\n+c\n+d\n e\n@@ -30,1 +31,1 @@ fn tail()\n-x\n+y\n";
+        let d = parse_diff(text).unwrap();
+        let patch0 = build_hunk_patch("src/x.rs", &d.lines, 0).unwrap();
+        assert_eq!(
+            patch0,
+            "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -10,3 +10,4 @@ fn main()\n a\n-b\n+c\n+d\n e\n"
+        );
+        let patch1 = build_hunk_patch("src/x.rs", &d.lines, 6).unwrap();
+        assert_eq!(patch1, "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -30,1 +31,1 @@ fn tail()\n-x\n+y\n");
+        assert_eq!(build_hunk_patch("src/x.rs", &d.lines, 1), None);
     }
 
     #[test]
@@ -549,5 +921,73 @@ mod tests {
         assert!(got.len() <= 210);
         assert!(got.starts_with(&big[..100]));
         assert!(got.ends_with(&big[big.len() - 100..]));
+    }
+
+    fn hl_slices(l: &DiffLine) -> Vec<&str> {
+        l.highlights
+            .iter()
+            .map(|r| {
+                assert!(l.text.is_char_boundary(r.start) && l.text.is_char_boundary(r.end));
+                &l.text[r.clone()]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn word_diff_highlights_single_word_rename() {
+        let d = parse_diff("@@ -1,1 +1,1 @@\n-let count = items.len();\n+let total = items.len();\n").unwrap();
+        assert_eq!(hl_slices(&d.lines[1]), vec!["count"]);
+        assert_eq!(hl_slices(&d.lines[2]), vec!["total"]);
+    }
+
+    #[test]
+    fn word_diff_handles_multi_token_edits_and_merges_whitespace_gaps() {
+        let d = parse_diff("@@ -1,1 +1,1 @@\n-fn run(alpha: u32, beta: u32) -> bool {\n+fn run(gamma: u32, delta: i64) -> bool {\n").unwrap();
+        assert_eq!(hl_slices(&d.lines[1]), vec!["alpha", "beta", "u32"]);
+        assert_eq!(hl_slices(&d.lines[2]), vec!["gamma", "delta", "i64"]);
+
+        let merged = parse_diff("@@ -1,1 +1,1 @@\n-const MSG: &str = \"hello old world today\";\n+const MSG: &str = \"hello brand new world today\";\n").unwrap();
+        assert_eq!(hl_slices(&merged.lines[1]), vec!["old"]);
+        assert_eq!(hl_slices(&merged.lines[2]), vec!["brand new"]);
+    }
+
+    #[test]
+    fn word_diff_suppresses_rewritten_lines_over_threshold() {
+        let d = parse_diff("@@ -1,1 +1,1 @@\n-fn calcular_imposto(valor: f64) -> f64 { valor * 0.15 }\n+println!(\"arquivo salvo com sucesso\");\n").unwrap();
+        assert!(d.lines[1].highlights.is_empty());
+        assert!(d.lines[2].highlights.is_empty());
+    }
+
+    #[test]
+    fn word_diff_preserves_utf8_boundaries_for_accented_text() {
+        let d = parse_diff("@@ -1,1 +1,1 @@\n-let título = \"ação inicial na revisão\";\n+let título = \"edição final na revisão\";\n").unwrap();
+        assert_eq!(hl_slices(&d.lines[1]), vec!["ação inicial"]);
+        assert_eq!(hl_slices(&d.lines[2]), vec!["edição final"]);
+    }
+
+    #[test]
+    fn word_diff_handles_multi_hunk_and_unequal_del_add_runs() {
+        let diff = "\
+@@ -1,3 +1,4 @@ fn first()
+ ctx
+-let x = old_name(1);
+-let y = keep_me(2);
++let x = new_name(1);
++let y = keep_me(3);
++let extra = added_line();
+@@ -20,2 +21,2 @@ fn second()
+-return Err(\"falhou\");
++return Ok(\"passou\");
+";
+        let d = parse_diff(diff).unwrap();
+        // Hunk 1: 2 Del paired with first 2 Add; 3rd Add has no Del partner.
+        assert_eq!(hl_slices(&d.lines[2]), vec!["old_name"]);
+        assert_eq!(hl_slices(&d.lines[4]), vec!["new_name"]);
+        assert_eq!(hl_slices(&d.lines[3]), vec!["2"]);
+        assert_eq!(hl_slices(&d.lines[5]), vec!["3"]);
+        assert!(d.lines[6].highlights.is_empty());
+        // Hunk 2: Err/falhou -> Ok/passou.
+        assert_eq!(hl_slices(&d.lines[8]), vec!["Err", "falhou"]);
+        assert_eq!(hl_slices(&d.lines[9]), vec!["Ok", "passou"]);
     }
 }

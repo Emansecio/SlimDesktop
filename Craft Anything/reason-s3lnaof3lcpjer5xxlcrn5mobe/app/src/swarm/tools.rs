@@ -61,6 +61,15 @@ impl MemberTools {
         }
         self.entries.extend(batch.entries);
         self.offset = batch.offset;
+        let disk_cursor = cursors::load(&self.dir, &self.me);
+        if disk_cursor > self.cursor {
+            self.cursor = disk_cursor;
+        }
+        if let Some(synced) = super::inprocess::synced_member_cursor(&self.dir, &self.me) {
+            if synced > self.cursor {
+                self.cursor = synced;
+            }
+        }
         Ok(())
     }
 
@@ -79,6 +88,7 @@ impl MemberTools {
     fn set_cursor(&mut self, n: u64) {
         if n > self.cursor {
             self.cursor = n;
+            super::inprocess::sync_member_cursor(&self.dir, &self.me, n);
             // Se falhar, só a posição de leitura se perde (a próxima leitura repete posts).
             let _ = cursors::save(&self.dir, &self.me, n);
         }
@@ -198,10 +208,10 @@ impl MemberTools {
         Ok(format!("{}{tail}\n\n{}", text.join("\n\n"), self.footer()))
     }
 
-    fn team(&mut self, args: &Value) -> Result<String, String> {
+    pub(crate) fn validate_team_call(&mut self, args: &Value) -> Result<(), String> {
         self.refresh()?;
         self.check_me()?;
-        let action = args.get("action").and_then(Value::as_str).ok_or("team needs `action`: add, remove, land, model, models, status, title, done, channels, channel_create, channel_archive, subscribe or unsubscribe")?;
+        let action = args.get("action").and_then(Value::as_str).ok_or("team needs `action`: add, bootstrap, remove, land, model, models, status, title, done, channels, channel_create, channel_archive, subscribe or unsubscribe")?;
         match action {
             "status" | "models" | "channels" => {}
             "channel_create" | "channel_archive" => {
@@ -213,6 +223,7 @@ impl MemberTools {
                 self.roster.check(&self.me, Act::Subscribe, name).map_err(|e| e.to_string())?;
             }
             "add" => self.check_add(args)?,
+            "bootstrap" => self.check_bootstrap(args)?,
             "remove" => {
                 let name = str_arg(args, "name")?;
                 self.roster.check(&self.me, Act::Remove, name).map_err(|e| e.to_string())?;
@@ -237,15 +248,53 @@ impl MemberTools {
                 }
                 str_arg(args, "title")?;
             }
-            other => return Err(format!("unknown action {other:?}; use add, remove, land, model, models, status, title, done, channels, channel_create, channel_archive, subscribe or unsubscribe")),
+            other => return Err(format!("unknown action {other:?}; use add, bootstrap, remove, land, model, models, status, title, done, channels, channel_create, channel_archive, subscribe or unsubscribe")),
         }
         if !matches!(action, "status" | "models" | "channels") && !self.team_rate.allow(Instant::now()) {
             return Err("too many team changes in a row; slow down and retry in a few seconds".into());
         }
+        Ok(())
+    }
+
+    pub(crate) fn sync_after_rpc(&mut self) -> Result<(), String> {
+        self.refresh()
+    }
+
+    fn team(&mut self, args: &Value) -> Result<String, String> {
+        self.validate_team_call(args)?;
         self.request(args.clone())
     }
 
+    fn check_bootstrap(&self, args: &Value) -> Result<(), String> {
+        if self.me != COORDINATOR {
+            return Err("only @coordinator may bootstrap a team in batch".into());
+        }
+        let mut pending_channels: Vec<String> = Vec::new();
+        if let Some(chans) = args.get("channels").filter(|v| !v.is_null()) {
+            let arr = chans.as_array().filter(|a| a.iter().all(Value::is_string)).ok_or("`channels` is a list of channel names")?;
+            for c in arr.iter().filter_map(Value::as_str) {
+                pending_channels.push(c.trim_start_matches('#').to_string());
+            }
+        }
+        let members = args.get("members").and_then(Value::as_array).filter(|m| !m.is_empty()).ok_or("bootstrap needs a non-empty `members` list")?;
+        let mut seen_names: Vec<String> = Vec::new();
+        for spec in members {
+            let names = self.check_add_inner(spec, &pending_channels)?;
+            for n in names {
+                if seen_names.contains(&n) {
+                    return Err(format!("duplicate member name @{n} in bootstrap"));
+                }
+                seen_names.push(n);
+            }
+        }
+        Ok(())
+    }
+
     fn check_add(&self, args: &Value) -> Result<(), String> {
+        self.check_add_inner(args, &[]).map(|_| ())
+    }
+
+    fn check_add_inner(&self, args: &Value, pending_channels: &[String]) -> Result<Vec<String>, String> {
         let name = str_arg(args, "name")?;
         let brief = str_arg(args, "brief")?;
         if brief.trim().is_empty() {
@@ -265,12 +314,16 @@ impl MemberTools {
         if let Some(list) = args.get("channels").filter(|v| !v.is_null()) {
             let list = list.as_array().filter(|l| l.iter().all(Value::is_string)).ok_or("`channels` is a list of channel names")?;
             for c in list.iter().filter_map(Value::as_str) {
-                if !self.roster.open_channel(c.trim_start_matches('#')) {
-                    return Err(format!("there is no open channel #{}; create it first with team channel_create", c.trim_start_matches('#')));
+                let clean = c.trim_start_matches('#');
+                if !self.roster.open_channel(clean) && !pending_channels.iter().any(|p| p == clean) {
+                    return Err(format!("there is no open channel #{clean}; create it first with team channel_create"));
                 }
             }
         }
         let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+        if !matches!(text("start"), "" | "now" | "on_mention") {
+            return Err(format!("unknown start {:?}; use now or on_mention", text("start")));
+        }
         if !matches!(text("workspace"), "" | "same" | "copy" | "clone") {
             return Err(format!("unknown workspace {:?}; use same, copy or clone", text("workspace")));
         }
@@ -310,7 +363,8 @@ impl MemberTools {
             // Nome de quem saiu fica reservado: sugere o substituto.
             RosterError::NameTaken(n) => format!("{e}; @{} is free", self.roster.fresh_name(n)),
             _ => e.to_string(),
-        })
+        })?;
+        Ok(names)
     }
 
     /// Escreve o pedido e espera a resposta do app.
@@ -465,11 +519,11 @@ impl ToolHost for MemberTools {
             },
             {
                 "name": "team",
-                "description": "Manage swarm members. `add` creates a member (or a group: `n` identical copies, one copy per item of `tasks`, or `n` copies sharing the `tasks` list) and posts its `brief` on the board; a new member remembers nothing else, so the brief must say what it owns, what it must not touch and what done looks like. A member normally works in the person's own folder; `workspace: \"copy\"` gives it its own copy of the project on its own branch, so members that edit the same files do not collide, and `with` puts a member (a verifier, say) inside another member's copy. `land` asks the person to integrate the work of a member that has its own copy: Slim Desktop commits what is there and merges it only after the person confirms. `remove` ends a member for good (its name is not reused) and deletes its copy, so land its work first. `model` switches the model of a member that is waiting; `models` lists the models you can pick. `status` shows each member's state and folder. `title` names the swarm (coordinator only). Members may add helpers, remove the helpers they added, switch their own model and land their own work.",
+                "description": "Manage swarm members. `add` creates a member (or a group: `n` identical copies, one copy per item of `tasks`, or `n` copies sharing the `tasks` list) and posts its `brief` on the board; a new member remembers nothing else, so the brief must say what it owns, what it must not touch and what done looks like. Use `bootstrap` (coordinator only) to set title/channels and create several members in one call. A member normally works in the person's own folder; `workspace: \"copy\"` gives it its own copy of the project on its own branch, so members that edit the same files do not collide, `with` puts a member inside another member's copy, and `fork` clones a waiting member's settled conversation and prefix cache (`start: \"on_mention\"` registers a lazy verifier without burning turns until `@mentioned`). `land` asks the person to integrate the work of a member that has its own copy. `remove` ends a member for good and deletes its copy. `model` switches the model of a waiting member; `models` lists available models. `status` shows each member's state and folder.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["add", "remove", "land", "model", "models", "status", "title", "done", "channels", "channel_create", "channel_archive", "subscribe", "unsubscribe"]},
+                        "action": {"type": "string", "enum": ["add", "bootstrap", "remove", "land", "model", "models", "status", "title", "done", "channels", "channel_create", "channel_archive", "subscribe", "unsubscribe"]},
                         "name": {"type": "string", "description": "Member name: lowercase letters, digits and '-', starting with a letter (for a group, the base name)."},
                         "role": {"type": "string", "enum": ["worker", "verifier", "monitor", "narrator"], "description": "For add (default worker). A verifier reads, runs the usual test and check commands without asking, and cannot edit files. A monitor sleeps and is called only when everyone goes quiet before the work is done."},
                         "role_line": {"type": "string", "description": "For add: one line about the member's job, shown to the person."},
@@ -479,11 +533,15 @@ impl ToolHost for MemberTools {
                         "tasks": {"type": "array", "items": {"type": "string"}, "description": "For add: slices of the work, appended to each copy's brief. Without `n`, one copy per item."},
                         "workspace": {"type": "string", "enum": ["same", "copy", "clone"], "description": "For add: `same` (default) is the person's folder; `copy` is the member's own git worktree and branch; `clone` is a full separate clone."},
                         "with": {"type": "string", "description": "For add: work inside this member's copy instead of the person's folder (to verify its work before it is integrated)."},
+                        "fork": {"type": "string", "description": "For add: copy the settled conversation and KV prefix from this waiting member (Slim engine only; leave `workspace` and `with` out)."},
+                        "start": {"type": "string", "enum": ["now", "on_mention"], "description": "For add: `now` (default) wakes the member immediately; `on_mention` keeps a lazy member sleeping until someone mentions it on the board."},
+                        "lazy": {"type": "boolean", "description": "Alias for `start: \"on_mention\"`."},
                         "readonly": {"type": "boolean", "description": "For add: the member may read and run checks but not edit files."},
+                        "members": {"type": "array", "items": {"type": "object"}, "description": "For bootstrap: list of `add` specs created together (each with name, brief, and optional role/model/channels/start/fork/workspace)."},
                         "discard": {"type": "boolean", "description": "For remove: delete the member's copy even if its work was not integrated."},
-                        "title": {"type": "string", "description": "For title. `done` (coordinator only, no other field) marks the whole work as finished once it is verified: the app stops calling anyone for silence; a new result from a worker or verifier reopens it."},
+                        "title": {"type": "string", "description": "For title or bootstrap. `done` (coordinator only, no other field) marks the whole work as finished once it is verified: the app stops calling anyone for silence; a new result from a worker or verifier reopens it."},
                         "channel": {"type": "string", "description": "For channel_create, channel_archive, subscribe and unsubscribe: the channel name (lowercase letters, digits and '-'). A channel is a slice of the board that only its members read; `@#channel` in a post calls all of them. subscribe and unsubscribe act on `name` (default: yourself). `channels` lists them."},
-                        "channels": {"type": "array", "items": {"type": "string"}, "description": "For add: channels the new member joins. The first one is its home: its brief is posted there and its posts go there by default."}
+                        "channels": {"type": "array", "items": {"type": "string"}, "description": "For add or bootstrap: channels the new member joins (or created upfront in bootstrap). The first one is its home: its brief is posted there and its posts go there by default."}
                     },
                     "required": ["action"]
                 }
@@ -501,6 +559,6 @@ impl ToolHost for MemberTools {
     }
 
     fn instructions(&self) -> String {
-        format!("You are @{} on a swarm board shared with other agents. Use board_read to see your assignment and new posts, board_post to report results, and end your turn when you have nothing to do: you are called back when someone mentions you.", self.me)
+        format!("You are @{} on a swarm board shared with other agents. Your brief and new messages calling you are delivered inline; use board_read when you need older context or truncated history, board_post to report results, and end your turn when you have nothing to do: you are called back when someone mentions you.", self.me)
     }
 }

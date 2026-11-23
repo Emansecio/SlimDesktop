@@ -4,7 +4,7 @@
 //! teclas de controle (`⌃C`, `⌃D`, `Tab`, setas, `Esc`), seleção/cópia e redimensionamento ao vivo.
 
 use crate::theme::{self, Palette};
-use eframe::egui::{self, Align, Color32, CornerRadius, Event, EventFilter, FontId, Id, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Event, EventFilter, FontId, Id, Key, Margin, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,8 +15,10 @@ const SCROLLBACK_LINES: usize = 5_000;
 const TERM_FONT_SIZE: f32 = 12.5;
 const MIN_COLS: u16 = 20;
 const MIN_ROWS: u16 = 5;
+static NEXT_TERM_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct TerminalSession {
+    pub id: u64,
     pub cwd: PathBuf,
     pub shell_name: String,
     parser: Arc<Mutex<vt100::Parser>>,
@@ -38,6 +40,8 @@ pub struct TerminalSession {
     /// A aba do terminal está na tela: só assim a saída do shell acorda a tela.
     visible: Arc<AtomicBool>,
     grid: Option<Grid>,
+    /// URLs locais detectadas na tela visível, em cache por `generation`.
+    detected_urls: (u64, Vec<String>),
 }
 
 /// A grade já montada: um texto por linha e os fundos mesclados. Reaproveitada enquanto nada do
@@ -151,6 +155,7 @@ impl TerminalSession {
             .map_err(|e| format!("Não consegui iniciar a thread do terminal: {e}"))?;
 
         Ok(Self {
+            id: NEXT_TERM_ID.fetch_add(1, Ordering::Relaxed),
             cwd: cwd.to_path_buf(),
             shell_name,
             parser,
@@ -167,6 +172,7 @@ impl TerminalSession {
             generation,
             visible,
             grid: None,
+            detected_urls: (u64::MAX, Vec::new()),
         })
     }
 
@@ -235,12 +241,9 @@ impl TerminalSession {
         self.write_bytes(b"\x0c");
     }
 
-    /// Há texto selecionado (sem ler a tela do shell: basta a seleção cobrir mais de uma célula).
-    fn has_selection(&self) -> bool {
-        self.selection.is_some_and(|(a, b)| {
-            let (sr, sc, er, ec) = normalize_selection(a, b);
-            sr != er || sc != ec
-        })
+    /// O que "Copiar" leva: a seleção ou, sem ela, a tela visível.
+    pub fn copy_text(&self) -> String {
+        self.selected_text().unwrap_or_else(|| self.visible_text())
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -260,12 +263,39 @@ impl TerminalSession {
             .map(|p| p.screen().contents())
             .unwrap_or_default()
     }
+
+    /// URLs locais (`localhost`, `127.0.0.1`, `0.0.0.0`, `[::1]`) presentes na tela visível.
+    /// Só reanalisa quando `generation` muda — em quadros ociosos custa O(1).
+    pub fn local_urls(&mut self) -> &[String] {
+        let generation = self.generation.load(Ordering::Acquire);
+        if self.detected_urls.0 != generation {
+            let text = self.visible_text();
+            self.detected_urls = (generation, extract_local_urls(&text));
+        }
+        &self.detected_urls.1
+    }
+
+    pub fn recent_output(&self, max_lines: usize) -> String {
+        if let Some(sel) = self.selected_text()
+            && !sel.trim().is_empty()
+        {
+            return sel.trim_end().to_string();
+        }
+        let text = self.visible_text();
+        let mut lines: Vec<&str> = text.lines().collect();
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        let start = lines.len().saturating_sub(max_lines);
+        lines[start..].join("\n")
+    }
 }
 
 pub enum TermUiAction {
     None,
     Restart,
     Copied,
+    SendToAgent(String),
 }
 
 /// Desenha o terminal interativo real dentro da área disponível da aba Terminal.
@@ -278,57 +308,9 @@ pub fn show_terminal(
     let mut action = TermUiAction::None;
     session.flush_pending();
 
-    let bg = if p.dark { Color32::from_rgb(0x0d, 0x0e, 0x11) } else { p.code_bg };
+    let bg = p.code_bg;
     let fg_default = p.ink;
-    let term_id = Id::unique(("pty-terminal", &session.cwd));
-
-    // Cabeçalho compacto acima da tela do shell (nome do shell + ações rápidas).
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let dot_c = if session.is_exited() { p.text3 } else { p.success };
-        let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-        ui.painter().circle_filled(dot_r.center(), 3.0, dot_c);
-        ui.label(RichText::new(&session.shell_name).font(theme::medium(theme::FS_SMALL)).color(p.ink));
-        if session.is_exited() {
-            ui.label(RichText::new("encerrado").size(theme::FS_CAPTION).color(p.text3));
-        } else if session.scroll_offset > 0 {
-            ui.label(RichText::new(format!("↑ {} linhas", session.scroll_offset)).size(theme::FS_CAPTION).color(p.text3));
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let restart_btn = ui.add(
-                egui::Button::new(RichText::new("Reiniciar").size(theme::FS_CAPTION).color(p.text2))
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE),
-            );
-            if restart_btn.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Abre uma nova sessão do shell").clicked() {
-                action = TermUiAction::Restart;
-            }
-            if !session.is_exited() {
-                let clear_btn = ui.add(
-                    egui::Button::new(RichText::new("Limpar").size(theme::FS_CAPTION).color(p.text2))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE),
-                );
-                if clear_btn.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Limpa a tela (⌃L)").clicked() {
-                    session.clear_screen();
-                    ui.memory_mut(|m| m.request_focus(term_id));
-                }
-            }
-            let copy_lbl = if session.has_selection() { "Copiar seleção" } else { "Copiar" };
-            let copy_btn = ui.add(
-                egui::Button::new(RichText::new(copy_lbl).size(theme::FS_CAPTION).color(p.text2))
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE),
-            );
-            if copy_btn.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Copia o texto selecionado ou a tela visível").clicked() {
-                let text = session.selected_text().unwrap_or_else(|| session.visible_text());
-                ui.ctx().copy_text(text);
-                action = TermUiAction::Copied;
-            }
-        });
-    });
-    ui.add_space(4.0);
+    let term_id = Id::unique(("pty-terminal", session.id));
 
     let outer = ui.available_rect_before_wrap();
     let resp = ui.interact(outer, term_id, Sense::click_and_drag());
@@ -346,8 +328,9 @@ pub fn show_terminal(
         });
     }
 
-    let border_c = if focused { p.border_strong } else { p.border };
-    ui.painter().rect(outer, CornerRadius::same(theme::CARD_RADIUS), bg, Stroke::new(1.0, border_c), egui::StrokeKind::Inside);
+    // Um poço no painel: o fundo já o separa do resto, e o contorno só marca o foco do teclado.
+    let stroke = if focused { Stroke::new(1.0, p.border_strong) } else { Stroke::NONE };
+    ui.painter().rect(outer, CornerRadius::same(theme::RADIUS_M), bg, stroke, egui::StrokeKind::Inside);
 
     let pad = Margin::symmetric(10, 8);
     let canvas = Rect::from_min_max(
@@ -519,6 +502,22 @@ pub fn show_terminal(
             let y = canvas.top() + f32::from(cur_r) * cell_h;
             painter.rect_stroke(Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h)), 0.0, Stroke::new(1.0, p.text2), egui::StrokeKind::Inside);
         }
+    }
+
+    // O estado que a aba não mostra, no canto da tela do shell: encerrado, ou quanto a rolagem subiu.
+    let status = if exited {
+        Some("encerrado".to_owned())
+    } else if session.scroll_offset > 0 {
+        Some(format!("↑ {} linhas", session.scroll_offset))
+    } else {
+        None
+    };
+    if let Some(text) = status {
+        let galley = ui.painter().layout_no_wrap(text, FontId::proportional(theme::FS_CAPTION), p.text3);
+        let pad = Vec2::new(theme::SPACE_S, theme::SPACE_XXS);
+        let tag = Rect::from_min_size(Pos2::new(outer.right() - theme::SPACE_M - galley.size().x - 2.0 * pad.x, outer.top() + theme::SPACE_S), galley.size() + 2.0 * pad);
+        ui.painter().rect_filled(tag, CornerRadius::same(theme::RADIUS_XS), p.raised);
+        ui.painter().galley(tag.min + pad, galley, p.text3);
     }
 
     action
@@ -790,6 +789,114 @@ fn ansi_256_color(idx: u8, dark: bool) -> Color32 {
     Color32::from_rgb(v, v, v)
 }
 
+/// Extrai URLs locais (`http(s)://(localhost|127.0.0.1|0.0.0.0|[::1]):<porta>[/caminho]`) de um
+/// texto de terminal. Normaliza `0.0.0.0` para `localhost`, limpa pontuação à direita e remove
+/// duplicatas mantendo as até 3 mais recentes.
+pub fn extract_local_urls(text: &str) -> Vec<String> {
+    const MAX_URLS: usize = 3;
+    let mut found: Vec<String> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let Some(scheme_len) = match_scheme_prefix(rest) else {
+            // Avança para o próximo caractere UTF-8 válido.
+            i += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        let scheme = if scheme_len == 8 { "https://" } else { "http://" };
+        let after_scheme = &rest[scheme_len..];
+
+        let Some((host_len, norm_host)) = match_local_host(after_scheme) else {
+            i += scheme_len;
+            continue;
+        };
+        let after_host = &after_scheme[host_len..];
+        if !after_host.starts_with(':') {
+            i += scheme_len + host_len;
+            continue;
+        }
+        let port_src = &after_host[1..];
+        let port_digits = port_src.bytes().take_while(u8::is_ascii_digit).count();
+        if port_digits == 0 || port_digits > 5 {
+            i += scheme_len + host_len + 1;
+            continue;
+        }
+        let Ok(port) = port_src[..port_digits].parse::<u16>() else {
+            i += scheme_len + host_len + 1 + port_digits;
+            continue;
+        };
+        if port == 0 {
+            i += scheme_len + host_len + 1 + port_digits;
+            continue;
+        }
+        let after_port = &port_src[port_digits..];
+        let tail_len = if let Some(first) = after_port.chars().next() {
+            if matches!(first, '/' | '?' | '#') {
+                after_port
+                    .find(|c: char| !is_url_tail_char(c))
+                    .unwrap_or(after_port.len())
+            } else if first.is_ascii_alphanumeric() || first == '.' && after_port[1..].starts_with(|c: char| c.is_ascii_alphanumeric()) {
+                // Rejeita lixo colado à porta (ex.: `:3000abc`).
+                i += scheme_len + host_len + 1 + port_digits;
+                continue;
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let raw_tail = &after_port[..tail_len];
+        let clean_tail = raw_tail.trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '\'', '"']);
+        let url = format!("{scheme}{norm_host}:{port}{clean_tail}");
+        if let Some(pos) = found.iter().position(|u| u == &url) {
+            found.remove(pos);
+        }
+        found.push(url);
+        i += scheme_len + host_len + 1 + port_digits + tail_len;
+    }
+
+    if found.len() > MAX_URLS {
+        found.drain(..found.len() - MAX_URLS);
+    }
+    found
+}
+
+fn match_scheme_prefix(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://")) {
+        Some(8)
+    } else if b.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://")) {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+fn match_local_host(s: &str) -> Option<(usize, &'static str)> {
+    let b = s.as_bytes();
+    if b.get(..9).is_some_and(|p| p.eq_ignore_ascii_case(b"localhost")) {
+        Some((9, "localhost"))
+    } else if s.starts_with("127.0.0.1") {
+        Some((9, "127.0.0.1"))
+    } else if s.starts_with("0.0.0.0") {
+        Some((7, "localhost"))
+    } else if s.starts_with("[::1]") {
+        Some((5, "[::1]"))
+    } else {
+        None
+    }
+}
+
+fn is_url_tail_char(c: char) -> bool {
+    c.is_ascii()
+        && !c.is_ascii_whitespace()
+        && !c.is_ascii_control()
+        && !matches!(c, '<' | '>' | '"' | '`' | '\\' | '|' | '^')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,5 +937,25 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert!(saw, "PTY deve executar comandos reais e renderizar a saída: {}", session.visible_text());
+    }
+
+    #[test]
+    fn extract_local_urls_normalizes_trims_and_keeps_latest_three() {
+        let log = "\
+            ➜  Local:   http://0.0.0.0:3000/app.\n\
+            ➜  API:     http://127.0.0.1:4000/v1; (ok)\n\
+            ➜  Secure:  https://[::1]:8443/docs),\n\
+            ignore https://example.com:8080 and http://localhost:0 and http://localhost:3000abc\n\
+            reopened: \"http://localhost:3000/app\"\n\
+            extra: http://localhost:5173/\n";
+        let urls = extract_local_urls(log);
+        assert_eq!(
+            urls,
+            vec![
+                "https://[::1]:8443/docs",
+                "http://localhost:3000/app",
+                "http://localhost:5173/",
+            ]
+        );
     }
 }

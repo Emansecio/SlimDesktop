@@ -37,6 +37,8 @@ pub struct ShaderUniforms {
     pub intensity: f32,
     pub page_color: [f32; 3],
     pub in_session: f32,
+    pub agent_state: f32,
+    pub beat: [f32; 4],
 }
 
 struct CompiledProgram {
@@ -47,6 +49,39 @@ struct CompiledProgram {
     u_intensity: Option<glow::UniformLocation>,
     u_page_color: Option<glow::UniformLocation>,
     u_in_session: Option<glow::UniformLocation>,
+    u_agent_state: Option<glow::UniformLocation>,
+    u_beat: Option<glow::UniformLocation>,
+}
+
+impl CompiledProgram {
+    unsafe fn bind_uniforms(&self, gl: &glow::Context, width_px: f32, height_px: f32, u: ShaderUniforms) {
+        unsafe {
+            if let Some(loc) = &self.u_resolution {
+                gl.uniform_2_f32(Some(loc), width_px.max(1.0), height_px.max(1.0));
+            }
+            if let Some(loc) = &self.u_time {
+                gl.uniform_1_f32(Some(loc), u.time);
+            }
+            if let Some(loc) = &self.u_dark {
+                gl.uniform_1_f32(Some(loc), u.dark);
+            }
+            if let Some(loc) = &self.u_intensity {
+                gl.uniform_1_f32(Some(loc), u.intensity);
+            }
+            if let Some(loc) = &self.u_page_color {
+                gl.uniform_3_f32(Some(loc), u.page_color[0], u.page_color[1], u.page_color[2]);
+            }
+            if let Some(loc) = &self.u_in_session {
+                gl.uniform_1_f32(Some(loc), u.in_session);
+            }
+            if let Some(loc) = &self.u_agent_state {
+                gl.uniform_1_f32(Some(loc), u.agent_state);
+            }
+            if let Some(loc) = &self.u_beat {
+                gl.uniform_4_f32(Some(loc), u.beat[0], u.beat[1], u.beat[2], u.beat[3]);
+            }
+        }
+    }
 }
 
 pub struct ShaderEngine {
@@ -100,24 +135,7 @@ impl ShaderEngine {
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::BLEND);
             gl.use_program(Some(prog.program));
-            if let Some(loc) = &prog.u_resolution {
-                gl.uniform_2_f32(Some(loc), width_px.max(1.0), height_px.max(1.0));
-            }
-            if let Some(loc) = &prog.u_time {
-                gl.uniform_1_f32(Some(loc), u.time);
-            }
-            if let Some(loc) = &prog.u_dark {
-                gl.uniform_1_f32(Some(loc), u.dark);
-            }
-            if let Some(loc) = &prog.u_intensity {
-                gl.uniform_1_f32(Some(loc), u.intensity);
-            }
-            if let Some(loc) = &prog.u_page_color {
-                gl.uniform_3_f32(Some(loc), u.page_color[0], u.page_color[1], u.page_color[2]);
-            }
-            if let Some(loc) = &prog.u_in_session {
-                gl.uniform_1_f32(Some(loc), u.in_session);
-            }
+            prog.bind_uniforms(gl, width_px, height_px, u);
             gl.bind_vertex_array(vao);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_vertex_array(None);
@@ -178,24 +196,7 @@ impl ShaderEngine {
                     gl.disable(glow::CULL_FACE);
                     gl.disable(glow::BLEND);
                     gl.use_program(Some(prog.program));
-                    if let Some(loc) = &prog.u_resolution {
-                        gl.uniform_2_f32(Some(loc), w as f32, h as f32);
-                    }
-                    if let Some(loc) = &prog.u_time {
-                        gl.uniform_1_f32(Some(loc), u.time);
-                    }
-                    if let Some(loc) = &prog.u_dark {
-                        gl.uniform_1_f32(Some(loc), u.dark);
-                    }
-                    if let Some(loc) = &prog.u_intensity {
-                        gl.uniform_1_f32(Some(loc), u.intensity);
-                    }
-                    if let Some(loc) = &prog.u_page_color {
-                        gl.uniform_3_f32(Some(loc), u.page_color[0], u.page_color[1], u.page_color[2]);
-                    }
-                    if let Some(loc) = &prog.u_in_session {
-                        gl.uniform_1_f32(Some(loc), u.in_session);
-                    }
+                    prog.bind_uniforms(gl, w as f32, h as f32, u);
                     gl.bind_vertex_array(vao);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
                     gl.bind_vertex_array(None);
@@ -283,6 +284,8 @@ unsafe fn compile_program(gl: &glow::Context, frag_body: &str) -> Result<Compile
         let u_intensity = gl.get_uniform_location(program, "u_intensity");
         let u_page_color = gl.get_uniform_location(program, "u_page_color");
         let u_in_session = gl.get_uniform_location(program, "u_in_session");
+        let u_agent_state = gl.get_uniform_location(program, "u_agent_state");
+        let u_beat = gl.get_uniform_location(program, "u_beat");
 
         Ok(CompiledProgram {
             program,
@@ -292,6 +295,8 @@ unsafe fn compile_program(gl: &glow::Context, frag_body: &str) -> Result<Compile
             u_intensity,
             u_page_color,
             u_in_session,
+            u_agent_state,
+            u_beat,
         })
     }
 }

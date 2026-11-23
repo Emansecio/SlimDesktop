@@ -832,15 +832,17 @@ fn a_full_cycle_add_brief_mention_wake_and_remove() {
     let brief_n = m.brief_n.expect("o brief foi postado");
     let (to, first) = &host.sent[0];
     assert_eq!(*to, BACKEND);
-    assert!(first.contains("You are @backend") && first.contains(&format!("board post #{brief_n}")), "{first}");
+    assert!(first.contains("You are @backend") && first.contains(&format!("board post #{brief_n}")) && first.contains("Audit src/auth.rs"), "{first}");
 
     // O coordenador termina o turno: nada o chama, ele dorme.
     end_turn(&mut eng, &mut host, COORD_SESSION, None);
     let before = host.sent.len();
 
-    // @backend lê (começa no brief, não no que veio antes) e responde ao coordenador.
+    // Push Delivery já entregou o brief inline e avançou o cursor para `brief_n`;
+    // `since: brief_n - 1` ainda permite reler explicitamente se quiser.
     let mut b = tools(&eng, "backend");
-    let read = b.call("board_read", &json!({})).unwrap();
+    assert!(b.call("board_read", &json!({})).unwrap().contains("Nothing new"));
+    let read = b.call("board_read", &json!({"since": brief_n - 1})).unwrap();
     assert!(read.starts_with(&format!("#{brief_n} ")) && read.contains("Audit src/auth.rs") && !read.contains("joined"), "{read}");
     let posted = b.call("board_post", &json!({"text": "@coordinator 2 issues: src/auth.rs:120 token never expires; :88 no rate limit."})).unwrap();
     assert!(posted.contains("It calls @coordinator"), "{posted}");
@@ -923,6 +925,10 @@ fn rings_wait_for_a_busy_turn_and_a_session_that_cannot_start_stays_reachable() 
     assert_eq!(rings_to(&host, BACKEND), n + 1);
 
     // Ler com `since` à frente do cursor não pula o que ele não leu.
+    host.working.insert(BACKEND);
+    c.call("board_post", &json!({"text": "@backend later item 1"})).unwrap();
+    c.call("board_post", &json!({"text": "@backend later item 2"})).unwrap();
+    eng.poll(&mut host).unwrap();
     let mut b2 = tools(&eng, "backend");
     let head = eng.roster.head;
     b2.call("board_read", &json!({"since": head - 1})).unwrap();
@@ -1129,21 +1135,14 @@ fn models_switch_only_while_the_member_waits_and_a_stuck_member_is_reported() {
     assert_eq!(host.models, vec![(BACKEND, "haiku".to_string())]);
     assert_eq!(eng.roster.get("backend").unwrap().spec.model, "haiku");
 
-    // Chamado e terminando turnos sem ler: reacorda três vezes e depois o coordenador é avisado.
+    // Com Push Delivery, a menção chega inline no primeiro despertar e avança o cursor,
+    // sem gerar ciclos ociosos de reacorde.
     tools(&eng, COORDINATOR).call("board_post", &json!({"text": "@backend answer me"})).unwrap();
     eng.poll(&mut host).unwrap();
     let first = rings_to(&host, BACKEND);
-    for _ in 0..REARM_MAX {
-        end_turn(&mut eng, &mut host, BACKEND, None);
-    }
-    assert_eq!(rings_to(&host, BACKEND), first + REARM_MAX as usize);
     end_turn(&mut eng, &mut host, BACKEND, None);
-    assert_eq!(rings_to(&host, BACKEND), first + REARM_MAX as usize);
-    let note = eng.entries.iter().rev().find(|e| e.kind == Kind::Note).unwrap();
-    assert!(note.text.contains("backend looks stuck") && note.mentions_member(COORDINATOR) && !note.mentions_member("backend"), "{}", note.text);
-    // O aviso chama o coordenador, não o travado (senão viraria um laço de custo).
-    eng.poll(&mut host).unwrap();
-    assert_eq!(rings_to(&host, BACKEND), first + REARM_MAX as usize);
+    assert_eq!(rings_to(&host, BACKEND), first);
+    assert!(host.sent.iter().rfind(|(id, _)| *id == BACKEND).unwrap().1.contains("answer me"));
     host.asking.insert(BACKEND);
     let status = team_call(&mut eng, &mut host, COORDINATOR, json!({"action": "status"})).unwrap();
     assert!(status.contains("| @backend | worker | needs the person | haiku | person's | - | #"), "{status}");
@@ -2359,8 +2358,10 @@ fn a_new_member_gets_its_brief_in_its_home_channel_and_forged_channel_lines_chan
     assert_eq!(eng.roster.home("ui"), Some("web"));
     let brief = eng.entries.iter().find(|e| e.brief_for.as_deref() == Some("ui")).unwrap().clone();
     assert_eq!(brief.channel.as_deref(), Some("web"));
-    // O dono do brief o lê; quem está fora do canal não.
-    assert!(tools(&eng, "ui").call("board_read", &json!({})).unwrap().contains("Build the settings page."));
+    // O dono do brief o recebe inline no despertar e vê em `since: 0`; quem está fora do canal não vê.
+    let ui_pushed = host.sent.iter().rfind(|(id, _)| *id == ui.spec.session_id).unwrap().1.clone();
+    assert!(ui_pushed.contains("Build the settings page."), "{ui_pushed}");
+    assert!(tools(&eng, "ui").call("board_read", &json!({"since": 0})).unwrap().contains("Build the settings page."));
     assert!(!tools(&eng, "backend").call("board_read", &json!({"since": 0})).unwrap().contains("Build the settings page."));
     // Linhas de canal que não vieram do app, ou com nome ruim, ou além do limite: nada muda.
     let before = eng.roster.clone();
@@ -2397,4 +2398,63 @@ fn a_new_member_gets_its_brief_in_its_home_channel_and_forged_channel_lines_chan
     let a = Entry { channel: Some("web".into()), ..Entry::post("ui", "a", Vec::new()) };
     let b = Entry::post("ui", "b", Vec::new());
     assert!(view::starts_group(Some(&a), &b) && !view::starts_group(Some(&a), &a.clone()));
+}
+
+#[test]
+fn push_delivery_delivers_inline_truncates_over_limit_and_supports_lazy_bootstrap_and_weighted_budget() {
+    let tmp = Tmp::new();
+    let mut eng = Engine::create(tmp.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+    let mut host = FakeHost::default();
+
+    // Batch bootstrap: título + canal + worker imediato + verifier lazy (`on_mention`).
+    let batch = json!({
+        "action": "bootstrap",
+        "title": "Auth refactor",
+        "channels": ["security"],
+        "members": [
+            {"name": "worker", "role": "worker", "channels": ["security"], "brief": "Implement token expiry."},
+            {"name": "check", "role": "verifier", "start": "on_mention", "channels": ["security"], "brief": "Verify expiry tests."}
+        ]
+    });
+    let res = eng.handle_inprocess(COORDINATOR, &batch, &mut host).unwrap();
+    assert!(res.contains("Title: \"Auth refactor\"") && res.contains("@worker") && res.contains("@check (lazy"), "{res}");
+
+    let worker_sid = eng.roster.get("worker").unwrap().spec.session_id;
+    let check_sid = eng.roster.get("check").unwrap().spec.session_id;
+    // Worker recebeu brief inline imediato; verifier lazy não recebeu nenhum despertar (0 turnos).
+    assert_eq!(host.sent.iter().filter(|(sid, _)| *sid == worker_sid).count(), 1);
+    assert!(host.sent.iter().any(|(sid, txt)| *sid == worker_sid && txt.contains("Implement token expiry.")));
+    assert_eq!(host.sent.iter().filter(|(sid, _)| *sid == check_sid).count(), 0);
+
+    // Quando @worker menciona @check no canal #security, o verificador lazy acorda com brief + menção inline.
+    host.working.clear();
+    tools(&eng, "worker").call("board_post", &json!({"text": "@check please run tests"})).unwrap();
+    eng.poll(&mut host).unwrap();
+    assert_eq!(rings_to(&host, check_sid), 1);
+    let check_msg = host.sent.iter().rfind(|(sid, _)| *sid == check_sid).unwrap().1.clone();
+    assert!(check_msg.contains("Verify expiry tests.") && check_msg.contains("please run tests"), "{check_msg}");
+
+    // Teto ponderado por cache: cria host customizado onde tokens brutos > budget, mas weighted_tokens < budget.
+    struct WeightedMockHost(FakeHost);
+    impl Host for WeightedMockHost {
+        fn create_session(&mut self, swarm: &str, spec: &MemberSpec, fork: Option<u64>) -> Result<u64, String> {
+            self.0.create_session(swarm, spec, fork)
+        }
+        fn send(&mut self, session: u64, text: &str) { self.0.send(session, text); }
+        fn stop(&mut self, session: u64) { self.0.stop(session); }
+        fn set_model(&mut self, session: u64, model: &str) { self.0.set_model(session, model); }
+        fn run_state(&self, session: u64) -> RunState { self.0.run_state(session) }
+        fn models(&self, project: u64) -> Vec<String> { self.0.models(project) }
+        fn tokens(&self, _session: u64) -> u64 { 500_000 }
+        fn weighted_tokens(&self, _session: u64) -> u64 { 1_000 }
+        fn silent_secs(&self, session: u64) -> f64 { self.0.silent_secs(session) }
+        fn work_pending(&self, session: u64) -> Result<Pending, String> { self.0.work_pending(session) }
+        fn work_snapshot(&mut self, session: u64, m: &str) -> Result<Pending, String> { self.0.work_snapshot(session, m) }
+        fn work_land(&mut self, session: u64, e: &str) -> Result<String, String> { self.0.work_land(session, e) }
+        fn work_drop(&mut self, session: u64) -> Result<(), String> { self.0.work_drop(session) }
+    }
+    let mut whost = WeightedMockHost(host);
+    eng.person_limits(50_000, 8, &whost).unwrap();
+    eng.poll(&mut whost).unwrap();
+    assert!(!eng.meta.stopped, "cache_read barato não pode estourar orçamento ponderado");
 }

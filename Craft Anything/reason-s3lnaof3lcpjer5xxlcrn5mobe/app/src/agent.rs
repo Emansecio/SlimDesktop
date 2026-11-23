@@ -121,12 +121,13 @@ impl Autonomy {
         }
     }
 
+    /// Uma frase curta: tem de caber numa linha do menu de modo (`mode_hints_fit_the_menu` confere).
     pub fn hint(self) -> &'static str {
         match self {
             Autonomy::ReadOnly => "Responde e planeja. Não altera arquivos.",
             Autonomy::Edit => "Edita os arquivos do projeto.",
             Autonomy::Full => "Edita e roda comandos sem pedir.",
-            Autonomy::Plan => "Investiga e relata um plano. Não edita nem roda comandos.",
+            Autonomy::Plan => "Investiga e planeja. Não edita nem executa.",
             Autonomy::Code => "Acesso total por programas JavaScript.",
         }
     }
@@ -325,6 +326,11 @@ fn newest_nvm_node(dir: &Path) -> Option<PathBuf> {
 
 pub fn child_path_env() -> std::ffi::OsString {
     merged_path(None, std::env::var_os("PATH").as_deref(), &extra_path_dirs())
+}
+
+/// Há um programa com esse nome no `PATH` do app?
+pub fn in_path(bin: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
 }
 
 /// O PATH dos comandos: o do shell de login da pessoa na frente (a ordem dela: Homebrew, nvm e

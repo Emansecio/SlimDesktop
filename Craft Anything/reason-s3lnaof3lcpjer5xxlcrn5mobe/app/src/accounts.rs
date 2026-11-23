@@ -16,6 +16,8 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
 const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models?limit=1000";
 /// Maior resposta aceita da lista da Anthropic.
 const MAX_ANTHROPIC_CATALOG: u64 = 1024 * 1024;
+/// TTL de frescor do cache em disco do catálogo Anthropic (6 horas).
+const ANTHROPIC_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// Modelos da Anthropic mostrados antes (ou no lugar) da consulta ao vivo: (id, nome).
 const ANTHROPIC_BUNDLED: [(&str, &str); 5] = [
     ("claude-opus-5-5", "Claude Opus 5.5"),
@@ -109,13 +111,86 @@ fn parse_anthropic_models(bytes: &[u8]) -> Result<Vec<Model>, String> {
     if models.is_empty() { Err("a Anthropic devolveu a lista vazia".into()) } else { Ok(models) }
 }
 
+const ANTHROPIC_CATALOG_SCOPE: &str = "anthropic-default";
+
+fn anthropic_http_client() -> Result<reqwest::Client, String> {
+    slim_core::provider::shared_http_client(CATALOG_TIMEOUT).map_err(|e| format!("{e:?}"))
+}
+
+fn anthropic_cache_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".slim").join("cache").join("anthropic-models.json"))
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Lê o catálogo em disco (preferindo a tabela `http_catalogs` do SQLite WAL L4,
+/// com fallback para o JSON legado); retorna `(modelos, fresco)`.
+fn load_anthropic_disk_cache() -> Option<(Vec<Model>, bool)> {
+    if let Some(db) = slim_core::cache_db::CacheDb::default_shared()
+        && let Some(stored) = db.get_catalog(ANTHROPIC_MODELS_URL, ANTHROPIC_CATALOG_SCOPE)
+        && stored.body.len() as u64 <= MAX_ANTHROPIC_CATALOG
+        && let Ok(models) = parse_anthropic_models(&stored.body)
+    {
+        let fresh = now_unix_secs().saturating_sub(stored.fetched_at) < ANTHROPIC_CACHE_TTL.as_secs();
+        return Some((models, fresh));
+    }
+    let path = anthropic_cache_path()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() > MAX_ANTHROPIC_CATALOG {
+        return None;
+    }
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < ANTHROPIC_CACHE_TTL);
+    let bytes = std::fs::read(&path).ok()?;
+    let models = parse_anthropic_models(&bytes).ok()?;
+    Some((models, fresh))
+}
+
+fn save_anthropic_disk_cache(bytes: &[u8], etag: Option<&str>) {
+    if let Some(db) = slim_core::cache_db::CacheDb::default_shared() {
+        db.put_catalog(ANTHROPIC_MODELS_URL, ANTHROPIC_CATALOG_SCOPE, etag, bytes);
+    }
+    let Some(path) = anthropic_cache_path() else { return };
+    if let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_err()
+    {
+        return;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn clear_anthropic_disk_cache() {
+    if let Some(db) = slim_core::cache_db::CacheDb::default_shared() {
+        db.delete_catalog(ANTHROPIC_MODELS_URL, None);
+    }
+    if let Some(path) = anthropic_cache_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Consulta ao vivo os modelos da conta Anthropic com o login guardado pelo Slim. Roda fora
-/// da tela; a chave nunca aparece nas mensagens de erro.
+/// da tela no runtime Tokio compartilhado, reutiliza o pool HTTP/2 global e revalida via
+/// `If-None-Match` (`304 Not Modified`) quando há `ETag` no SQLite WAL.
 fn fetch_anthropic_models() -> Result<Vec<Model>, String> {
     let credential = slim_cli::resolve_provider_credential(ProviderKind::Anthropic)
         .map_err(|e| format!("não consegui ler o login: {e}"))?
         .ok_or_else(|| "não há login da Anthropic guardado".to_string())?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let client = anthropic_http_client()?;
+    let runtime = slim_cli::shared_runtime()?;
+    let cached = slim_core::cache_db::CacheDb::default_shared()
+        .and_then(|db| db.get_catalog(ANTHROPIC_MODELS_URL, ANTHROPIC_CATALOG_SCOPE));
     runtime.block_on(async move {
         // O token da assinatura vence em horas: renova como o Slim faz antes de cada uso (e
         // guarda o novo no mesmo arquivo de login).
@@ -128,14 +203,40 @@ fn fetch_anthropic_models() -> Result<Vec<Model>, String> {
         } else {
             credential.access
         };
-        let client = reqwest::Client::builder().timeout(CATALOG_TIMEOUT).build().map_err(|e| e.to_string())?;
-        let request = client.get(ANTHROPIC_MODELS_URL).header("anthropic-version", "2023-06-01");
+        let mut request = client.get(ANTHROPIC_MODELS_URL).header("anthropic-version", "2023-06-01");
+        if let Some(etag) = cached.as_ref().and_then(|c| c.etag.as_deref()) {
+            request = request.header("if-none-match", etag);
+        }
         // Login da assinatura (OAuth) vai como Bearer com o beta do OAuth; chave de API, no cabeçalho dela.
         let request = if credential.oauth { request.bearer_auth(&access).header("anthropic-beta", "oauth-2025-04-20") } else { request.header("x-api-key", &access) };
         let mut response = request.send().await.map_err(|e| format!("sem resposta da Anthropic: {}", e.without_url()))?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED
+            && let Some(prev) = cached
+            && let Ok(models) = parse_anthropic_models(&prev.body)
+        {
+            let new_etag = response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if let Some(db) = slim_core::cache_db::CacheDb::default_shared() {
+                db.touch_catalog(
+                    ANTHROPIC_MODELS_URL,
+                    ANTHROPIC_CATALOG_SCOPE,
+                    new_etag.as_deref().or(prev.etag.as_deref()),
+                );
+            }
+            slim_core::cache_db::record_catalog_304_hit();
+            return Ok(models);
+        }
         if !response.status().is_success() {
             return Err(format!("a Anthropic recusou a consulta ({})", response.status().as_u16()));
         }
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| format!("a resposta da Anthropic parou no meio: {}", e.without_url()))? {
             if (bytes.len() + chunk.len()) as u64 > MAX_ANTHROPIC_CATALOG {
@@ -143,7 +244,9 @@ fn fetch_anthropic_models() -> Result<Vec<Model>, String> {
             }
             bytes.extend_from_slice(&chunk);
         }
-        parse_anthropic_models(&bytes)
+        let models = parse_anthropic_models(&bytes)?;
+        save_anthropic_disk_cache(&bytes, etag.as_deref());
+        Ok(models)
     })
 }
 
@@ -234,13 +337,22 @@ pub struct Accounts {
 
 impl Accounts {
     pub fn new(offline: bool) -> Self {
+        let mut catalogs = std::array::from_fn(|i| bundled(PROVIDERS[i].login));
+        let mut catalog_tried = [false; 9];
+        if !offline
+            && let Some((models, fresh)) = load_anthropic_disk_cache()
+        {
+            let i = index(LoginProvider::Anthropic);
+            catalogs[i] = Some(Catalog { models, source: Source::Cache });
+            catalog_tried[i] = fresh;
+        }
         Accounts {
             connected: [false; 9],
             active: None,
             flow: None,
             key_form: None,
             error: None,
-            catalogs: std::array::from_fn(|i| bundled(PROVIDERS[i].login)),
+            catalogs,
             loading: None,
             default_model: None,
             pulse: None,
@@ -248,7 +360,7 @@ impl Accounts {
             trouble: None,
             call_back: false,
             status_loaded: false,
-            catalog_tried: [false; 9],
+            catalog_tried,
             offline,
             runtime: None,
             service: None,
@@ -450,6 +562,9 @@ impl Accounts {
             // reabrem com o novo.
             crate::slim::retire_idle_engines(m.store_key);
         }
+        if p == LoginProvider::Anthropic {
+            clear_anthropic_disk_cache();
+        }
         self.catalogs[index(p)] = bundled(p);
         if self.loading.is_some_and(|(l, _)| l == p) {
             self.loading = None;
@@ -525,9 +640,12 @@ impl Accounts {
         }
     }
 
-    /// Ainda sem a lista da conta (nenhuma, ou só a embutida no app).
+    /// Ainda sem a lista da conta (nenhuma, só a embutida no app, ou cache em disco expirado).
     fn lacks_account_list(&self, p: LoginProvider) -> bool {
-        self.catalogs[index(p)].as_ref().is_none_or(|c| c.source == Source::Bundled)
+        self.catalogs[index(p)].as_ref().is_none_or(|c| {
+            c.source == Source::Bundled
+                || (c.source == Source::Cache && !self.catalog_tried[index(p)])
+        })
     }
 
     /// Próximo provedor conectado sem a lista da conta, marcando-o como já pedido. O Codex só

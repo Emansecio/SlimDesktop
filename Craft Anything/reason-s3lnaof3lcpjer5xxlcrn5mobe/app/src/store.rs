@@ -77,6 +77,10 @@ pub struct Session {
     pub title: String,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// Quando a pessoa escreveu por último nesta conversa (0: ainda não, ou conversa de antes deste
+    /// campo). É o que ordena a lista: o que o agente devolve muda só o `updated_ms`.
+    #[serde(default)]
+    pub acted_ms: u64,
     /// Id da conversa no próprio agente, para continuar de onde parou.
     #[serde(default)]
     pub agent_session: Option<String>,
@@ -120,10 +124,40 @@ pub struct Session {
     /// Sessão de origem quando esta conversa foi aberta com contexto herdado (handoff).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continued_from: Option<ContinuedFrom>,
+    /// A pessoa renomeou esta sessão manualmente (o título automático não sobrescreve).
+    #[serde(default)]
+    pub title_custom: bool,
+    /// Já pedimos um título automático para esta sessão uma vez.
+    #[serde(default)]
+    pub title_asked: bool,
     /// Conta cada acesso para alterar a sessão (`Store::session_mut`). Não é salvo: a tela usa
     /// para saber, sem reler as mensagens, que o que ela guardou desta conversa ainda vale.
     #[serde(skip)]
     pub rev: u64,
+}
+
+impl Session {
+    /// O instante que ordena a conversa em "mais recentes": a última vez que a pessoa escreveu, não
+    /// a última coisa que o agente devolveu (senão duas conversas rodando ao mesmo tempo trocam de
+    /// lugar na lista a cada evento).
+    pub fn order_ms(&self) -> u64 {
+        if self.acted_ms != 0 { self.acted_ms } else { self.updated_ms }
+    }
+
+    /// A pessoa escreveu aqui: a conversa sobe na lista.
+    pub fn acted(&mut self, at: u64) {
+        self.acted_ms = at;
+        self.updated_ms = at;
+    }
+
+    /// Atividade que não veio da pessoa (agente, aviso, comando em segundo plano): muda o "há
+    /// quanto tempo" e deixa a conversa onde está na lista.
+    pub fn touch(&mut self, at: u64) {
+        if self.acted_ms == 0 {
+            self.acted_ms = self.updated_ms.max(1);
+        }
+        self.updated_ms = at;
+    }
 }
 
 /// Referência leve à sessão anterior de onde esta conversa herdou contexto.
@@ -270,6 +304,9 @@ pub struct Settings {
     pub sort: SortOrder,
     #[serde(default)]
     pub show_workspace: bool,
+    /// Largura salva do painel direito do projeto.
+    #[serde(default)]
+    pub workspace_panel_width: Option<f32>,
     #[serde(default)]
     pub sidebar_collapsed: bool,
     #[serde(default = "default_sidebar_width")]
@@ -301,6 +338,21 @@ pub struct Settings {
     /// Já garantiu o servidor MCP global `chrome-devtools` uma vez no `slim.toml` global.
     #[serde(default)]
     pub chrome_devtools_mcp_bootstrapped: bool,
+    /// Já gravou a skill global `agent-browser` uma vez (ver `skills.rs`).
+    #[serde(default)]
+    pub agent_browser_skill_bootstrapped: bool,
+    /// Impede o computador de hibernar enquanto há trabalho rodando (com folga após terminar).
+    #[serde(default = "default_true")]
+    pub keep_awake: bool,
+    /// Gera um título curto e descritivo automaticamente após o primeiro turno da conversa.
+    #[serde(default = "default_true")]
+    pub auto_titles: bool,
+    /// Agrupa frases curtas de transição antes de blocos de ferramentas.
+    #[serde(default = "default_true")]
+    pub collapse_lead_ins: bool,
+    /// Cria um worktree isolado automaticamente ao abrir uma conversa paralela no mesmo projeto.
+    #[serde(default)]
+    pub auto_lanes: bool,
 }
 
 fn default_scale() -> f32 {
@@ -322,6 +374,7 @@ impl Default for Settings {
             default_autonomy: Autonomy::Edit,
             sort: SortOrder::Recent,
             show_workspace: false,
+            workspace_panel_width: None,
             sidebar_collapsed: false,
             sidebar_width: default_sidebar_width(),
             two_line_rows: false,
@@ -333,6 +386,11 @@ impl Default for Settings {
             show_thinking: true,
             backdrop: BackdropSettings::default(),
             chrome_devtools_mcp_bootstrapped: false,
+            agent_browser_skill_bootstrapped: false,
+            keep_awake: true,
+            auto_titles: true,
+            collapse_lead_ins: true,
+            auto_lanes: false,
         }
     }
 }
@@ -425,6 +483,7 @@ impl Store {
             title: "Nova sessão".into(),
             created_ms: t,
             updated_ms: t,
+            acted_ms: 0,
             agent_session: None,
             agent_session_kind: None,
             messages: Vec::new(),
@@ -440,6 +499,8 @@ impl Store {
             queued: Vec::new(),
             seen: 0,
             continued_from: None,
+            title_custom: false,
+            title_asked: false,
             rev: 0,
         }));
         if let Some(p) = self.project_mut(project_id) {
@@ -476,9 +537,8 @@ impl Store {
             .filter(|s| q.is_empty() || session_matches(s, &q))
             .collect();
         match self.settings.sort {
-            SortOrder::Recent => v.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms)),
+            SortOrder::Recent | SortOrder::Manual => v.sort_by_key(|s| std::cmp::Reverse(s.order_ms())),
             SortOrder::Alphabetical => v.sort_by_key(|s| s.title.to_lowercase()),
-            SortOrder::Manual => v.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms)),
         }
         v
     }
@@ -489,7 +549,7 @@ impl Store {
         match self.settings.sort {
             SortOrder::Recent => {
                 let last = |p: &Project| {
-                    self.sessions.iter().filter(|s| s.project_id == p.id).map(|s| s.updated_ms).max().unwrap_or(p.created_ms)
+                    self.sessions.iter().filter(|s| s.project_id == p.id).map(|s| s.order_ms()).max().unwrap_or(p.created_ms)
                 };
                 // Uma conta por projeto (não uma por comparação).
                 v.sort_by_cached_key(|p| std::cmp::Reverse(last(p)));
@@ -595,7 +655,8 @@ pub fn relative_time(ms: u64, now: u64) -> String {
     }
 }
 
-/// Tempo relativo compacto para a coluna direita das linhas de 1 linha na sidebar (`2m`, `4h`, `1d`).
+/// Tempo relativo compacto para a coluna direita das linhas de 1 linha na sidebar (`2m`, `4h`, `1d`,
+/// `3sem`). A semana leva "sem": só "s" leria como segundos.
 pub fn compact_relative_time(ms: u64, now: u64) -> String {
     let d = now.saturating_sub(ms) / 1000;
     match d {
@@ -603,7 +664,7 @@ pub fn compact_relative_time(ms: u64, now: u64) -> String {
         60..=3599 => format!("{}m", d / 60),
         3600..=86_399 => format!("{}h", d / 3600),
         86_400..=604_799 => format!("{}d", d / 86_400),
-        _ => format!("{}s", d / 604_800),
+        _ => format!("{}sem", d / 604_800),
     }
 }
 
@@ -707,31 +768,150 @@ pub enum LoadOutcome {
     Recovered(PathBuf),
 }
 
+#[derive(Serialize, Deserialize)]
+struct StateFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    projects: Vec<Project>,
+    #[serde(default)]
+    sessions: Vec<Arc<Session>>,
+    #[serde(default)]
+    session_ids: Vec<u64>,
+    #[serde(default)]
+    settings: Settings,
+    #[serde(default)]
+    selected_session: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct StateFileWrite<'a> {
+    version: u32,
+    next_id: u64,
+    projects: &'a [Project],
+    sessions: &'a [Arc<Session>],
+    session_ids: Vec<u64>,
+    settings: &'a Settings,
+    selected_session: Option<u64>,
+}
+
+fn sessions_dir(state_path: &Path) -> PathBuf {
+    state_path.with_file_name("sessions")
+}
+
+fn session_file_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id}.json"))
+}
+
 pub fn load(path: &Path) -> (Store, LoadOutcome) {
     match std::fs::read(path) {
-        Err(_) => (Store { version: 1, ..Default::default() }, LoadOutcome::Fresh),
-        Ok(bytes) => match serde_json::from_slice::<Store>(&bytes) {
-            Ok(mut s) => {
+        Err(_) => (Store { version: 2, ..Default::default() }, LoadOutcome::Fresh),
+        Ok(bytes) => match serde_json::from_slice::<StateFile>(&bytes) {
+            Ok(mut f) => {
+                let mut sessions = if f.version >= 2 || (!f.session_ids.is_empty() && f.sessions.is_empty()) {
+                    let dir = sessions_dir(path);
+                    let mut loaded = Vec::with_capacity(f.session_ids.len());
+                    for id in f.session_ids {
+                        let Ok(s_bytes) = std::fs::read(session_file_path(&dir, id)) else { continue };
+                        if let Ok(sess) = serde_json::from_slice::<Session>(&s_bytes) {
+                            loaded.push(Arc::new(sess));
+                        }
+                    }
+                    // Fallback para o caso de existir sessão inline residual na transição v1->v2.
+                    if loaded.is_empty() && !f.sessions.is_empty() {
+                        std::mem::take(&mut f.sessions)
+                    } else {
+                        loaded
+                    }
+                } else {
+                    f.sessions
+                };
+                for s in &mut sessions {
+                    if let Some(inner) = Arc::get_mut(s) {
+                        inner.rev = 0;
+                    }
+                }
+                let mut s = Store {
+                    version: 2,
+                    next_id: f.next_id,
+                    projects: f.projects,
+                    sessions,
+                    settings: f.settings,
+                    selected_session: f.selected_session,
+                };
                 s.migrate_to_slim();
                 // Garante que ids novos nunca colidam com os antigos.
                 let max = s.projects.iter().map(|p| p.id).chain(s.sessions.iter().map(|x| x.id)).max().unwrap_or(0);
                 s.next_id = s.next_id.max(max);
-                s.version = 1;
+                s.version = 2;
                 (s, LoadOutcome::Loaded)
             }
             Err(_) => {
                 let backup = path.with_extension(format!("json.ilegivel-{}", now_ms()));
                 let _ = std::fs::rename(path, &backup);
-                (Store { version: 1, ..Default::default() }, LoadOutcome::Recovered(backup))
+                (Store { version: 2, ..Default::default() }, LoadOutcome::Recovered(backup))
             }
         },
     }
 }
 
+/// Grava de forma sharded e incremental: `state.json` (índice leve + projetos + configurações) e
+/// `sessions/<id>.json` apenas para as sessões cujo `rev` mudou desde `saved_revs`.
+pub fn save_sharded(
+    path: &Path,
+    store: &Store,
+    saved_revs: &mut std::collections::HashMap<u64, u64>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let dir = sessions_dir(path);
+    std::fs::create_dir_all(&dir)?;
+
+    let mut active_ids = HashSet::with_capacity(store.sessions.len());
+    let mut session_ids = Vec::with_capacity(store.sessions.len());
+    for s in &store.sessions {
+        active_ids.insert(s.id);
+        session_ids.push(s.id);
+        let s_path = session_file_path(&dir, s.id);
+        let dirty = saved_revs.get(&s.id) != Some(&s.rev) || !s_path.exists();
+        if dirty {
+            buf.clear();
+            serde_json::to_writer(&mut *buf, s.as_ref()).map_err(std::io::Error::other)?;
+            write_atomic(&s_path, buf)?;
+            saved_revs.insert(s.id, s.rev);
+        }
+    }
+
+    // Limpa arquivos de sessões removidas que já foram rastreadas.
+    saved_revs.retain(|id, _| {
+        if active_ids.contains(id) {
+            true
+        } else {
+            let _ = std::fs::remove_file(session_file_path(&dir, *id));
+            false
+        }
+    });
+
+    buf.clear();
+    let header = StateFileWrite {
+        version: 2,
+        next_id: store.next_id,
+        projects: &store.projects,
+        sessions: &[],
+        session_ids,
+        settings: &store.settings,
+        selected_session: store.selected_session,
+    };
+    serde_json::to_writer(&mut *buf, &header).map_err(std::io::Error::other)?;
+    write_atomic(path, buf)
+}
+
 /// Grava em arquivo temporário e troca de nome: uma queda no meio não corrompe o arquivo.
 pub fn save(path: &Path, store: &Store) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(store).map_err(std::io::Error::other)?;
-    write_atomic(path, &bytes)
+    let mut saved_revs = std::collections::HashMap::new();
+    let mut buf = Vec::with_capacity(4096);
+    save_sharded(path, store, &mut saved_revs, &mut buf)
 }
 
 /// A parte de `save` que mexe no disco (pode rodar fora da tela).
@@ -739,7 +919,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
 }
@@ -823,6 +1003,41 @@ mod tests {
     }
 
     #[test]
+    fn what_the_agent_returns_does_not_reorder_the_list() {
+        let mut s = Store::default();
+        let (p1, p2) = (s.add_project("um", "/tmp/um".into(), AgentKind::Slim, Autonomy::Edit), s.add_project("dois", "/tmp/dois".into(), AgentKind::Slim, Autonomy::Edit));
+        let (a, b) = (s.add_session(p1), s.add_session(p2));
+        s.session_mut(a).unwrap().acted(100);
+        s.session_mut(b).unwrap().acted(200);
+        let projects = |s: &Store| s.sorted_projects().iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(projects(&s), [p2, p1]);
+        // As duas rodando: cada evento muda o "há quanto tempo", e ninguém troca de lugar.
+        for t in [300, 310, 320, 330] {
+            s.session_mut(if t % 20 == 0 { a } else { b }).unwrap().touch(t);
+            assert_eq!(projects(&s), [p2, p1], "evento em {t}");
+        }
+        assert_eq!((s.session(a).unwrap().updated_ms, s.session(a).unwrap().order_ms()), (320, 100));
+        // A pessoa escreveu na de baixo: essa sobe.
+        s.session_mut(a).unwrap().acted(400);
+        assert_eq!(projects(&s), [p1, p2]);
+        // Conversa de antes do campo (ou que nunca recebeu mensagem da pessoa): fica onde a última
+        // atividade conhecida a deixou, em vez de pular a cada evento.
+        let c = s.add_session(p1);
+        let d = s.add_session(p1);
+        s.session_mut(c).unwrap().updated_ms = 50;
+        s.session_mut(d).unwrap().updated_ms = 60;
+        let order = |s: &Store| s.project_sessions(p1, "", false).iter().map(|x| x.id).collect::<Vec<_>>();
+        assert_eq!(order(&s), [a, d, c]);
+        s.session_mut(c).unwrap().touch(500);
+        s.session_mut(d).unwrap().touch(510);
+        s.session_mut(c).unwrap().touch(520);
+        assert_eq!(order(&s), [a, d, c]);
+        // O arquivo antigo abre sem o campo.
+        let old: Session = serde_json::from_str(r#"{"id":7,"project_id":1,"title":"t","created_ms":1,"updated_ms":2}"#).unwrap();
+        assert_eq!((old.acted_ms, old.order_ms()), (0, 2));
+    }
+
+    #[test]
     fn sessions_filter_sort_and_exclude_pinned_or_archived() {
         let mut s = Store::default();
         let p = s.add_project("A", "/a".into(), AgentKind::Slim, Autonomy::Edit);
@@ -879,6 +1094,9 @@ mod tests {
         assert!(title_from(&"a".repeat(80)).ends_with('…'));
         assert_eq!(relative_time(0, 30_000), "agora");
         assert_eq!(relative_time(0, 7_200_000), "2 h");
+        // Dias até uma semana; depois "sem", que não se confunde com segundos.
+        assert_eq!(compact_relative_time(0, 6 * 86_400_000), "6d");
+        assert_eq!(compact_relative_time(0, 21 * 86_400_000), "3sem");
     }
 
     #[test]
@@ -904,6 +1122,19 @@ mod tests {
         assert!(s.show_thinking, "arquivos antigos continuam mostrando o raciocínio");
         assert_eq!(s.backdrop, BackdropSettings::default());
         assert_eq!(s.backdrop.id, DEFAULT_BACKDROP_ID);
+    }
+
+    #[test]
+    fn old_json_without_new_settings_and_session_flags_loads_defaults() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.keep_awake);
+        assert!(settings.auto_titles);
+        assert!(settings.collapse_lead_ins);
+        assert!(!settings.auto_lanes);
+
+        let session: Session = serde_json::from_str(r#"{"id":9,"project_id":1,"title":"antiga","created_ms":1,"updated_ms":2}"#).unwrap();
+        assert!(!session.title_custom);
+        assert!(!session.title_asked);
     }
 
     #[test]
@@ -1022,6 +1253,40 @@ mod tests {
         assert!(matches!(out, LoadOutcome::Loaded));
         assert_eq!(loaded.sessions.len(), 50);
         assert_eq!(loaded.sessions[0].messages.len(), 20);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sharded_store_only_rewrites_dirty_sessions_and_cleans_removed() {
+        let d = tmpdir("sharded-inc");
+        let f = d.join("state.json");
+        let mut st = Store::default();
+        let pid = st.add_project("p", PathBuf::from("/p"), AgentKind::Slim, Autonomy::Edit);
+        let s1 = st.add_session(pid);
+        let s2 = st.add_session(pid);
+
+        let mut revs = std::collections::HashMap::new();
+        let mut buf = Vec::new();
+        save_sharded(&f, &st, &mut revs, &mut buf).unwrap();
+        let s1_path = d.join("sessions").join(format!("{s1}.json"));
+        let s2_path = d.join("sessions").join(format!("{s2}.json"));
+        assert!(s1_path.exists() && s2_path.exists());
+
+        // Marca apenas s2 como modificado e grava de novo: s1 não precisa reescrever.
+        std::fs::remove_file(&s1_path).unwrap();
+        std::fs::write(&s1_path, br#"{"sentinel":true}"#).unwrap();
+        st.session_mut(s2).unwrap().title = "Alterada".into();
+        save_sharded(&f, &st, &mut revs, &mut buf).unwrap();
+        assert_eq!(std::fs::read_to_string(&s1_path).unwrap(), r#"{"sentinel":true}"#);
+
+        // Remover s1 apaga o shard correspondente.
+        st.remove_session(s1);
+        save_sharded(&f, &st, &mut revs, &mut buf).unwrap();
+        assert!(!s1_path.exists());
+        assert!(s2_path.exists());
+        let (reloaded, _) = load(&f);
+        assert_eq!(reloaded.sessions.len(), 1);
+        assert_eq!(reloaded.sessions[0].title, "Alterada");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

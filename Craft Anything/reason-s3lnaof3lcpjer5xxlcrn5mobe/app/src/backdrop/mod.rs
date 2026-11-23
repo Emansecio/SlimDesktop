@@ -21,6 +21,72 @@ use user_store::{USER_PREFIX, UserWallpaper, UserWallpapers};
 
 /// Intervalo entre quadros dos fundos animados (~30 fps: fluido para névoas e ondas lentas, leve na bateria).
 const ANIM_FRAME: Duration = Duration::from_millis(33);
+/// Tempo ocioso antes de iniciar a desaceleração suave até 0% de GPU.
+const IDLE_REST_DELAY: Duration = Duration::from_secs(20);
+/// Duração da rampa de desaceleração do relógio dos shaders até o repouso total.
+const IDLE_REST_RAMP_S: f32 = 2.0;
+/// Aceleração discreta da deriva dos shaders enquanto o agente está trabalhando.
+const WORKING_SPEED_BOOST: f32 = 1.3;
+
+/// Pulso momentâneo transmitido aos shaders em marcos da conversa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackdropBeat {
+    Send,
+    Done,
+    Fail,
+}
+
+impl BackdropBeat {
+    fn uniform_kind(self) -> f32 {
+        match self {
+            BackdropBeat::Send => 1.0,
+            BackdropBeat::Done => 2.0,
+            BackdropBeat::Fail => 3.0,
+        }
+    }
+
+    fn duration_s(self) -> f32 {
+        match self {
+            BackdropBeat::Send => 1.35,
+            BackdropBeat::Done => 1.50,
+            BackdropBeat::Fail => 0.85,
+        }
+    }
+}
+
+/// Estado do agente refletido sutilmente no plano de fundo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AgentBackdropState {
+    #[default]
+    Idle,
+    Working,
+    Waiting,
+}
+
+impl AgentBackdropState {
+    fn as_uniform(self) -> f32 {
+        match self {
+            AgentBackdropState::Idle => 0.0,
+            AgentBackdropState::Working => 1.0,
+            AgentBackdropState::Waiting => 2.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveBeat {
+    kind: BackdropBeat,
+    started_at: Instant,
+    origin_uv: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShaderFrame {
+    time: f32,
+    agent_state: f32,
+    beat: [f32; 4],
+    should_repaint: bool,
+}
 
 #[derive(Clone, Debug)]
 pub enum ResolvedBackdrop {
@@ -65,6 +131,12 @@ pub struct BackdropState {
     /// Tempo acumulado dos shaders (pausa sem pular quando a janela perde foco ou pausa animação).
     clock_s: f32,
     last_tick: Option<Instant>,
+    /// Instante da última atividade (entrada da pessoa, pulso ou agente trabalhando) para o repouso automático.
+    last_activity: Instant,
+    /// Fator de movimento (`1.0` ativo até `0.0` em repouso total, sem novos quadros).
+    rest_factor: f32,
+    agent_state: AgentBackdropState,
+    active_beat: Option<ActiveBeat>,
     /// Quando definido (modos `--screenshot` e `--self-test`), congela o tempo para determinismo.
     fixed_time: Option<f32>,
     window_focused: bool,
@@ -92,6 +164,10 @@ impl BackdropState {
             user: UserWallpapers::load(wallpapers_dir),
             clock_s: 4.2,
             last_tick: None,
+            last_activity: Instant::now(),
+            rest_factor: 1.0,
+            agent_state: AgentBackdropState::Idle,
+            active_beat: None,
             fixed_time,
             window_focused: true,
             window_visible: true,
@@ -111,11 +187,107 @@ impl BackdropState {
     }
 
     pub fn set_window_state(&mut self, focused: bool, visible: bool) {
+        let became_focused = focused && !self.window_focused;
         self.window_focused = focused;
         self.window_visible = visible;
         if !focused || !visible {
             self.last_tick = None;
+        } else if became_focused {
+            self.note_activity();
         }
+    }
+
+    /// Registra interação ou atividade recente, acordando imediatamente um fundo em repouso.
+    pub fn note_activity(&mut self) {
+        self.note_activity_at(Instant::now());
+    }
+
+    fn note_activity_at(&mut self, now: Instant) {
+        self.last_activity = now;
+        self.rest_factor = 1.0;
+    }
+
+    /// Dispara um pulso visual sutil nos shaders a partir de `origin_uv` em `[0, 1]²`.
+    pub fn beat(&mut self, kind: BackdropBeat, origin_uv: [f32; 2]) {
+        self.beat_at(kind, origin_uv, Instant::now());
+    }
+
+    fn beat_at(&mut self, kind: BackdropBeat, origin_uv: [f32; 2], now: Instant) {
+        self.active_beat = Some(ActiveBeat { kind, started_at: now, origin_uv });
+        self.note_activity_at(now);
+    }
+
+    /// Atualiza o estado atual do agente refletido nos uniforms e no ritmo da animação.
+    pub fn set_agent_state(&mut self, state: AgentBackdropState) {
+        self.set_agent_state_at(state, Instant::now());
+    }
+
+    fn set_agent_state_at(&mut self, state: AgentBackdropState, now: Instant) {
+        let changed = self.agent_state != state;
+        self.agent_state = state;
+        if changed || state == AgentBackdropState::Working {
+            self.note_activity_at(now);
+        }
+    }
+
+    fn step_shader_frame(&mut self, now: Instant, settings: &BackdropSettings, preview_time: f32, reduce_motion: bool) -> ShaderFrame {
+        if let Some(ft) = self.fixed_time {
+            self.last_tick = None;
+            return ShaderFrame { time: ft, agent_state: 0.0, beat: [0.0; 4], should_repaint: false };
+        }
+        if reduce_motion {
+            self.last_tick = None;
+            self.active_beat = None;
+            return ShaderFrame { time: preview_time, agent_state: 0.0, beat: [0.0; 4], should_repaint: false };
+        }
+
+        let beat = if let Some(b) = self.active_beat {
+            let age_s = now.saturating_duration_since(b.started_at).as_secs_f32();
+            if age_s >= b.kind.duration_s() {
+                self.active_beat = None;
+                [0.0; 4]
+            } else {
+                [b.kind.uniform_kind(), age_s, b.origin_uv[0].clamp(0.0, 1.0), b.origin_uv[1].clamp(0.0, 1.0)]
+            }
+        } else {
+            [0.0; 4]
+        };
+        let beat_active = beat[0] > 0.0;
+        let agent_state = self.agent_state.as_uniform();
+
+        if !self.window_visible || !self.window_focused {
+            self.last_tick = None;
+            let time = if settings.animate { self.clock_s } else { preview_time };
+            return ShaderFrame { time, agent_state, beat, should_repaint: false };
+        }
+        if !settings.animate {
+            self.last_tick = None;
+            return ShaderFrame { time: preview_time, agent_state, beat, should_repaint: beat_active };
+        }
+
+        if self.agent_state == AgentBackdropState::Working {
+            self.note_activity_at(now);
+        }
+        let idle = now.saturating_duration_since(self.last_activity);
+        if idle >= IDLE_REST_DELAY {
+            let over_s = (idle - IDLE_REST_DELAY).as_secs_f32();
+            self.rest_factor = (1.0 - over_s / IDLE_REST_RAMP_S).clamp(0.0, 1.0);
+        } else {
+            self.rest_factor = 1.0;
+        }
+
+        if self.rest_factor <= 0.0 {
+            self.last_tick = None;
+            return ShaderFrame { time: self.clock_s, agent_state, beat, should_repaint: beat_active };
+        }
+
+        if let Some(prev) = self.last_tick {
+            let dt = now.saturating_duration_since(prev).as_secs_f32().min(0.1);
+            let boost = if self.agent_state == AgentBackdropState::Working { WORKING_SPEED_BOOST } else { 1.0 };
+            self.clock_s += dt * settings.speed.clamp(0.25, 2.0) * boost * self.rest_factor;
+        }
+        self.last_tick = Some(now);
+        ShaderFrame { time: self.clock_s, agent_state, beat, should_repaint: true }
     }
 
     pub fn user_wallpapers(&self) -> &[UserWallpaper] {
@@ -226,10 +398,33 @@ impl BackdropState {
         dark_t: f32,
     ) {
         let now = ui.ctx().input(|i| i.time);
+        let has_input = ui.input(|i| {
+            i.pointer.delta() != Vec2::ZERO
+                || i.pointer.any_pressed()
+                || i.pointer.any_released()
+                || i.smooth_scroll_delta != Vec2::ZERO
+                || i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::PointerMoved(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::MouseWheel { .. }
+                            | egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Touch { .. }
+                            | egui::Event::Zoom(_)
+                    )
+                })
+        });
+        if has_input {
+            self.note_activity();
+        }
         if self.last_id.as_deref() != Some(settings.id.as_str()) {
             let first = self.last_id.is_none();
             self.last_id = Some(settings.id.clone());
             self.fade_since = (!first && !reduce_motion).then_some(now);
+            self.note_activity();
         }
 
         let resolved = self.resolve(&settings.id);
@@ -256,25 +451,10 @@ impl BackdropState {
                 }
             }
             ResolvedBackdrop::Shader { id, frag, preview_time } => {
-                let animating = settings.animate && !reduce_motion && self.fixed_time.is_none() && self.window_visible && self.window_focused;
-                let time = if let Some(ft) = self.fixed_time {
-                    ft
-                } else if !settings.animate || reduce_motion {
-                    self.last_tick = None;
-                    preview_time
-                } else if animating {
-                    let instant = Instant::now();
-                    if let Some(prev) = self.last_tick {
-                        let dt = instant.duration_since(prev).as_secs_f32().min(0.1);
-                        self.clock_s += dt * settings.speed.clamp(0.25, 2.0);
-                    }
-                    self.last_tick = Some(instant);
+                let frame = self.step_shader_frame(Instant::now(), settings, preview_time, reduce_motion);
+                if frame.should_repaint {
                     ui.ctx().request_repaint_after(ANIM_FRAME);
-                    self.clock_s
-                } else {
-                    self.last_tick = None;
-                    self.clock_s
-                };
+                }
 
                 let failed = self.gl.lock().is_ok_and(|g| g.has_failed(id));
                 if failed {
@@ -283,11 +463,13 @@ impl BackdropState {
                     }
                 } else {
                     let uniforms = ShaderUniforms {
-                        time,
+                        time: frame.time,
                         dark: dark_t,
                         intensity,
                         page_color: [p.page.r() as f32 / 255.0, p.page.g() as f32 / 255.0, p.page.b() as f32 / 255.0],
                         in_session: if in_session { 1.0 } else { 0.0 },
+                        agent_state: frame.agent_state,
+                        beat: frame.beat,
                     };
                     let cb = paint_shader_callback(Arc::clone(&self.gl), rect, id, frag, uniforms);
                     ui.painter().add(egui::Shape::Callback(cb));
@@ -351,6 +533,8 @@ impl BackdropState {
                         intensity: 1.0,
                         page_color: [p.page.r() as f32 / 255.0, p.page.g() as f32 / 255.0, p.page.b() as f32 / 255.0],
                         in_session: 0.0,
+                        agent_state: 0.0,
+                        beat: [0.0; 4],
                     },
                 });
             }
@@ -538,8 +722,34 @@ mod tests {
         assert!(matches!(state.resolve("none"), ResolvedBackdrop::Solid));
         assert!(matches!(state.resolve("antigravity"), ResolvedBackdrop::Shader { id: "antigravity", .. }));
         assert!(matches!(state.resolve("prisma"), ResolvedBackdrop::Shader { id: "prisma", .. }));
-        for id in ["vortice", "espectro", "lavanda", "halftone", "ambar", "nebula"] {
+        for id in [
+            "vortice",
+            "espectro",
+            "lavanda",
+            "halftone",
+            "ambar",
+            "nebula",
+            "cobalto",
+            "brasa",
+            "orbita-rgb",
+            "glacial",
+            "citrico",
+            "refracao",
+            "ondas-rubras",
+            "terreno-menta",
+            "crepusculo",
+            "ciano-estriado",
+        ] {
             assert!(matches!(state.resolve(id), ResolvedBackdrop::Shader { id: got, .. } if got == id), "esperava shader '{id}'");
+        }
+        for id in ["ceu-halftone", "alvorada-orbital", "ceu-vermelhao", "nuvem-dourada"] {
+            match state.resolve(id) {
+                ResolvedBackdrop::Image { id: got, dark, .. } => {
+                    assert_eq!(got, id);
+                    assert!(::image::load_from_memory(dark).is_ok(), "imagem embutida inválida para '{id}'");
+                }
+                other => panic!("esperava imagem estática '{id}', veio {other:?}"),
+            }
         }
         assert!(matches!(state.resolve("id-que-nao-existe"), ResolvedBackdrop::MeshGlow));
     }
@@ -556,5 +766,119 @@ mod tests {
         s.id = "classic".into();
         assert!(!state.is_rich_on(&s, false));
         assert!(!state.is_rich_on(&s, true));
+    }
+
+    #[test]
+    fn idle_auto_rest_ramps_after_20s_and_stops_repainting() {
+        let dir = std::env::temp_dir().join(format!("slim-desktop-test-bd-rest-{}", crate::store::now_ms()));
+        let mut state = BackdropState::new(dir, None);
+        let settings = BackdropSettings { id: "antigravity".into(), animate: true, speed: 1.0, ..Default::default() };
+        let t0 = Instant::now();
+        state.note_activity_at(t0);
+
+        // Antes de 20s o fundo continua ativo em ritmo normal.
+        let f0 = state.step_shader_frame(t0, &settings, 4.0, false);
+        assert!(f0.should_repaint);
+        assert_eq!(state.rest_factor, 1.0);
+
+        let t19 = t0 + Duration::from_secs(19);
+        let f19 = state.step_shader_frame(t19, &settings, 4.0, false);
+        assert!(f19.should_repaint);
+        assert_eq!(state.rest_factor, 1.0);
+
+        // Aos 20s inicia a rampa; em 21s está na metade (`rest_factor == 0.5`).
+        let t20 = t0 + IDLE_REST_DELAY;
+        let _ = state.step_shader_frame(t20, &settings, 4.0, false);
+        let before_mid = state.clock_s;
+        let t21 = t20 + Duration::from_secs(1);
+        let f21 = state.step_shader_frame(t21, &settings, 4.0, false);
+        assert!(f21.should_repaint);
+        assert!((state.rest_factor - 0.5).abs() < 1e-4);
+        // `dt` foi limitado a 0.1s e multiplicado por `rest_factor` (0.5).
+        assert!(((state.clock_s - before_mid) - 0.05).abs() < 1e-4);
+
+        // Após 20s + 2s de rampa, entra em repouso total e para de pedir repintura.
+        let t22 = t20 + Duration::from_secs(2);
+        let frozen_before = state.clock_s;
+        let f22 = state.step_shader_frame(t22, &settings, 4.0, false);
+        assert_eq!(state.rest_factor, 0.0);
+        assert!(!f22.should_repaint);
+        assert_eq!(f22.time, frozen_before);
+    }
+
+    #[test]
+    fn activity_beat_and_working_wake_from_rest_and_boost_drift() {
+        let dir = std::env::temp_dir().join(format!("slim-desktop-test-bd-wake-{}", crate::store::now_ms()));
+        let mut state = BackdropState::new(dir, None);
+        let settings = BackdropSettings { id: "antigravity".into(), animate: true, speed: 1.0, ..Default::default() };
+        let t0 = Instant::now();
+        state.note_activity_at(t0);
+
+        // Dorme após 25s de ociosidade.
+        let t_sleep = t0 + Duration::from_secs(25);
+        assert!(!state.step_shader_frame(t_sleep, &settings, 4.0, false).should_repaint);
+        assert_eq!(state.rest_factor, 0.0);
+
+        // Interação acorda imediatamente.
+        state.note_activity_at(t_sleep + Duration::from_secs(1));
+        let f_wake = state.step_shader_frame(t_sleep + Duration::from_secs(1), &settings, 4.0, false);
+        assert!(f_wake.should_repaint);
+        assert_eq!(state.rest_factor, 1.0);
+
+        // Dorme de novo e acorda com um pulso (`BackdropBeat::Send`).
+        let t_sleep2 = t_sleep + Duration::from_secs(30);
+        assert!(!state.step_shader_frame(t_sleep2, &settings, 4.0, false).should_repaint);
+        let t_beat = t_sleep2 + Duration::from_secs(1);
+        state.beat_at(BackdropBeat::Send, [0.5, 0.85], t_beat);
+        let f_beat = state.step_shader_frame(t_beat + Duration::from_millis(200), &settings, 4.0, false);
+        assert!(f_beat.should_repaint);
+        assert_eq!(f_beat.beat[0], 1.0);
+        assert!((f_beat.beat[1] - 0.2).abs() < 1e-3);
+        assert_eq!([f_beat.beat[2], f_beat.beat[3]], [0.5, 0.85]);
+
+        // Após a duração do pulso, `u_beat` zera.
+        let f_after = state.step_shader_frame(t_beat + Duration::from_secs(2), &settings, 4.0, false);
+        assert_eq!(f_after.beat, [0.0; 4]);
+
+        // Estado `Working` mantém acordado mesmo depois de 30s e acelera a deriva (~1.3x).
+        let t_work = t_beat + Duration::from_secs(30);
+        state.set_agent_state_at(AgentBackdropState::Working, t_work);
+        let f_w0 = state.step_shader_frame(t_work, &settings, 4.0, false);
+        let f_w1 = state.step_shader_frame(t_work + Duration::from_millis(50), &settings, 4.0, false);
+        assert!(f_w1.should_repaint);
+        assert_eq!(f_w1.agent_state, 1.0);
+        assert!(((f_w1.time - f_w0.time) - 0.05 * WORKING_SPEED_BOOST).abs() < 1e-4);
+
+        // Estado `Waiting` envia `2.0` nos uniforms.
+        let t_wait = t_work + Duration::from_secs(1);
+        state.set_agent_state_at(AgentBackdropState::Waiting, t_wait);
+        let f_wait = state.step_shader_frame(t_wait, &settings, 4.0, false);
+        assert_eq!(f_wait.agent_state, 2.0);
+    }
+
+    #[test]
+    fn reduce_motion_and_fixed_time_suppress_beats_and_motion() {
+        let dir = std::env::temp_dir().join(format!("slim-desktop-test-bd-rm-{}", crate::store::now_ms()));
+        let mut state = BackdropState::new(dir, None);
+        let settings = BackdropSettings { id: "antigravity".into(), animate: true, speed: 1.0, ..Default::default() };
+        let t0 = Instant::now();
+
+        state.set_agent_state_at(AgentBackdropState::Waiting, t0);
+        state.beat_at(BackdropBeat::Done, [0.5, 0.5], t0);
+
+        let f_rm = state.step_shader_frame(t0 + Duration::from_millis(100), &settings, 6.2, true);
+        assert!(!f_rm.should_repaint);
+        assert_eq!(f_rm.time, 6.2);
+        assert_eq!(f_rm.agent_state, 0.0);
+        assert_eq!(f_rm.beat, [0.0; 4]);
+
+        // Modo determinístico (`fixed_time`) também zera estado e pulsos.
+        state.set_fixed_time(Some(9.5));
+        state.beat_at(BackdropBeat::Fail, [0.5, 0.5], t0);
+        let f_ft = state.step_shader_frame(t0 + Duration::from_millis(100), &settings, 6.2, false);
+        assert!(!f_ft.should_repaint);
+        assert_eq!(f_ft.time, 9.5);
+        assert_eq!(f_ft.agent_state, 0.0);
+        assert_eq!(f_ft.beat, [0.0; 4]);
     }
 }

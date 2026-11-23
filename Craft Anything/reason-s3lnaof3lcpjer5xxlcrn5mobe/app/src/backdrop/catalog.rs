@@ -166,6 +166,150 @@ pub const BUILTINS: &[BackdropSpec] = &[
             preview_time: 5.2,
         },
     },
+    BackdropSpec {
+        id: "cobalto",
+        name: "Matriz Azul",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/cobalto.frag"),
+            preview_time: 4.5,
+        },
+    },
+    BackdropSpec {
+        id: "brasa",
+        name: "Brasa",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/brasa.frag"),
+            preview_time: 3.6,
+        },
+    },
+    BackdropSpec {
+        id: "orbita-rgb",
+        name: "Órbita RGB",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/orbita_rgb.frag"),
+            preview_time: 4.0,
+        },
+    },
+    BackdropSpec {
+        id: "glacial",
+        name: "Glacial",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/glacial.frag"),
+            preview_time: 4.4,
+        },
+    },
+    BackdropSpec {
+        id: "citrico",
+        name: "Cítrico",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/citrico.frag"),
+            preview_time: 3.5,
+        },
+    },
+    BackdropSpec {
+        id: "refracao",
+        name: "Refração",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/refracao.frag"),
+            preview_time: 3.2,
+        },
+    },
+    BackdropSpec {
+        id: "ondas-rubras",
+        name: "Ondas Rubras",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/ondas_rubras.frag"),
+            preview_time: 4.1,
+        },
+    },
+    BackdropSpec {
+        id: "terreno-menta",
+        name: "Terreno Menta",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/terreno_menta.frag"),
+            preview_time: 3.9,
+        },
+    },
+    BackdropSpec {
+        id: "crepusculo",
+        name: "Crepúsculo",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/crepusculo.frag"),
+            preview_time: 4.8,
+        },
+    },
+    BackdropSpec {
+        id: "ciano-estriado",
+        name: "Ciano Estriado",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/ciano_estriado.frag"),
+            preview_time: 3.4,
+        },
+    },
+    BackdropSpec {
+        id: "ceu-halftone",
+        name: "Nuvens Reticuladas",
+        category: BackdropCategory::Static,
+        tone: BackdropTone::LightFirst,
+        kind: BackdropKind::Image {
+            dark: include_bytes!("../../assets/wallpapers/ceu-halftone.jpg"),
+            light: None,
+            focal_point: [0.5, 0.45],
+        },
+    },
+    BackdropSpec {
+        id: "alvorada-orbital",
+        name: "Alvorada Orbital",
+        category: BackdropCategory::Static,
+        tone: BackdropTone::DarkFirst,
+        kind: BackdropKind::Image {
+            dark: include_bytes!("../../assets/wallpapers/alvorada-orbital.jpg"),
+            light: None,
+            focal_point: [0.5, 0.58],
+        },
+    },
+    BackdropSpec {
+        id: "ceu-vermelhao",
+        name: "Céu Vermelhão",
+        category: BackdropCategory::Static,
+        tone: BackdropTone::LightFirst,
+        kind: BackdropKind::Image {
+            dark: include_bytes!("../../assets/wallpapers/ceu-vermelhao.jpg"),
+            light: None,
+            focal_point: [0.55, 0.52],
+        },
+    },
+    BackdropSpec {
+        id: "nuvem-dourada",
+        name: "Nuvem Dourada",
+        category: BackdropCategory::Static,
+        tone: BackdropTone::DarkFirst,
+        kind: BackdropKind::Image {
+            dark: include_bytes!("../../assets/wallpapers/nuvem-dourada.jpg"),
+            light: None,
+            focal_point: [0.5, 0.50],
+        },
+    },
 ];
 
 pub fn find_builtin(id: &str) -> Option<&'static BackdropSpec> {

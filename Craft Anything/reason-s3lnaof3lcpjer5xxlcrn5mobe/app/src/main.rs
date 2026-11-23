@@ -3,7 +3,10 @@
 mod accounts;
 mod agent;
 mod app;
+mod awake;
 mod backdrop;
+mod project_hub;
+mod skills;
 mod slim;
 mod store;
 mod swarm;
@@ -159,7 +162,8 @@ fn main() {
                 Mode::Normal => {
                     let path = store::data_dir().join("state.json");
                     let (mut st, outcome) = store::load(&path);
-                    let bootstrapped = app::mcp::ensure_chrome_devtools_mcp_global(&mut st.settings);
+                    // Os dois rodam sempre: `|` não pula o segundo quando o primeiro já mudou algo.
+                    let bootstrapped = app::mcp::ensure_chrome_devtools_mcp_global(&mut st.settings) | skills::ensure_agent_browser(&mut st.settings);
                     let notice = match outcome {
                         store::LoadOutcome::Recovered(b) => Some(format!("Os dados salvos estavam ilegíveis; guardei uma cópia em {}.", b.display())),
                         _ => None,
@@ -168,6 +172,7 @@ fn main() {
                     if bootstrapped {
                         app.mark_dirty();
                     }
+                    app.prewarm_selected();
                     Box::new(Shell { app, auto: None, pointer: None, scroll: 0.0, clicks: Vec::new(), tick: 0 })
                 }
                 Mode::Screenshot { out } => {
@@ -200,6 +205,23 @@ fn main() {
                             st.selected_session = None;
                         }
                         "panel" => st.settings.show_workspace = true,
+                        // A sidebar recolhida: só o trilho com os pontos dos projetos.
+                        "rail" => st.settings.sidebar_collapsed = true,
+                        // A conversa com seis turnos: os três mais antigos aparecem recolhidos.
+                        "turns" => {
+                            if let Some(s) = st.sessions.iter_mut().find(|s| Some(s.id) == st.selected_session) {
+                                let s = std::sync::Arc::make_mut(s);
+                                let turn = std::mem::take(&mut s.messages);
+                                for _ in 0..3 {
+                                    s.messages.extend(turn.iter().cloned());
+                                }
+                                for ask in ["Qual arquivo guarda a escolha?", "E no primeiro uso?"] {
+                                    s.messages.push(Msg::User { text: ask.into(), at_ms: store::now_ms(), model: "GPT-5.6 Sol".into() });
+                                    s.messages.push(Msg::Assistant { text: "Fica em `settings.json`; sem escolha salva, segue o sistema.".into() });
+                                }
+                                s.messages.extend(turn);
+                            }
+                        }
                         // O projeto no modo Código: um programa, as chamadas que ele fez e um que falhou.
                         "code" => code_mode_demo(&mut st),
                         // A sessão aberta termina num erro do provedor (o cartão de erro).
@@ -235,7 +257,7 @@ fn main() {
                         _ => {}
                     }
                     #[cfg(unix)]
-                    if view == "stall" {
+                    if view == "stall" || view == "subagents-waiting" {
                         app.demo_stall();
                     }
                     // SLIM_DESKTOP_SHOT_SCROLL=px rola a área sob o ponteiro para baixo antes da foto.
