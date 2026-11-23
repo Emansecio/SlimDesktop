@@ -75,9 +75,53 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(8)]
 }
 
+/// Resultado da previsão não-destrutiva de integração de uma pasta isolada no checkout da pessoa.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeForecast {
+    Clean { commits: usize, files: usize },
+    Conflict { files: Vec<String> },
+    NothingToLand,
+    Busy(String),
+}
+
 /// Nome do branch de um agente. `id` e `member` já são seguros (letras, algarismos e hífen).
 pub fn branch_name(swarm: &str, member: &str) -> String {
     format!("swarm/{swarm}/{member}")
+}
+
+/// Nome seguro do branch de uma sessão isolada (`slim/<slug>-<sid>`).
+pub fn lane_branch(slug: &str, sid: u64) -> String {
+    let mut clean = String::new();
+    let mut prev_dash = false;
+    for ch in slug.chars() {
+        let mapped = match ch.to_ascii_lowercase() {
+            c if c.is_ascii_lowercase() || c.is_ascii_digit() => Some(c),
+            'á' | 'à' | 'â' | 'ã' | 'ä' => Some('a'),
+            'é' | 'è' | 'ê' | 'ë' => Some('e'),
+            'í' | 'ì' | 'î' | 'ï' => Some('i'),
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => Some('o'),
+            'ú' | 'ù' | 'û' | 'ü' => Some('u'),
+            'ç' => Some('c'),
+            'ñ' => Some('n'),
+            _ => None,
+        };
+        if let Some(c) = mapped {
+            if clean.len() >= 28 {
+                break;
+            }
+            clean.push(c);
+            prev_dash = false;
+        } else if !clean.is_empty() && !prev_dash {
+            if clean.len() >= 28 {
+                break;
+            }
+            clean.push('-');
+            prev_dash = true;
+        }
+    }
+    let clean = clean.trim_matches('-');
+    let slug = if clean.is_empty() { "sessao" } else { clean };
+    format!("slim/{slug}-{sid}")
 }
 
 /// Cria a cópia de `project` em `dest` (que ainda não existe), no branch `branch`, a partir do
@@ -106,8 +150,38 @@ pub fn create(project: &Path, dest: &Path, branch: &str, kind: Workspace) -> Res
             }
         }
     }
+    clone_heavy_ignored_caches(Path::new(&top), dest);
     Ok(Work { kind, root: dest.to_path_buf(), cwd: dest.join(prefix), branch: branch.to_string(), base, landed: String::new() })
 }
+
+/// Em macOS APFS, clona via Copy-on-Write (`clonefile(2)`) diretórios pesados e ignorados pelo Git
+/// (`target`, `node_modules`) para evitar recompilação do zero em worktrees/clones sem gastar blocos físicos.
+#[cfg(target_os = "macos")]
+fn clone_heavy_ignored_caches(repo_top: &Path, dest: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    for dir_name in ["target", "node_modules"] {
+        let src = repo_top.join(dir_name);
+        let dst = dest.join(dir_name);
+        if !src.is_dir() || dst.exists() {
+            continue;
+        }
+        // Só clona se estiver explicitamente ignorado pelo Git para manter `git status` limpo.
+        if git(repo_top, &["check-ignore", "-q", dir_name]).is_err() {
+            continue;
+        }
+        let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else { continue };
+        let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) else { continue };
+        // SAFETY: ambos os ponteiros são CStrings NUL-terminados válidos durante toda a chamada.
+        unsafe {
+            let _ = libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_heavy_ignored_caches(_repo_top: &Path, _dest: &Path) {}
 
 /// O que a cópia tem a mais que o que já entrou no checkout da pessoa.
 pub fn pending(w: &Work) -> Result<Pending, String> {
@@ -220,13 +294,70 @@ pub fn land(project: &Path, w: &mut Work, expect: &str) -> Result<String, String
     git(&top, &["rev-parse", "--verify", "HEAD"]).map(|h| short(&h).to_string())
 }
 
-/// Apaga a pasta do agente. `swarm_dir` é a pasta do swarm: nada fora dela é apagado. O branch
-/// fica quando tem commits que não entraram (o `git branch -d` só apaga o que já foi juntado).
-pub fn remove(project: &Path, swarm_dir: &Path, w: &Work) -> Result<(), String> {
-    // Só `work/<agente>`, sem `..` nem nada que saia da pasta do swarm.
-    let inside = w.root.strip_prefix(swarm_dir).is_ok_and(|rest| rest.components().count() == 2 && rest.starts_with("work") && rest.components().all(|c| matches!(c, std::path::Component::Normal(_))));
+/// Previsão não-destrutiva de integração no checkout da pessoa via `git merge-tree`.
+/// Nunca altera o índice, o working tree nem o HEAD da pessoa.
+pub fn forecast_merge(project: &Path, w: &Work) -> Result<MergeForecast, String> {
+    let top = PathBuf::from(git(project, &["rev-parse", "--show-toplevel"])?);
+    if let Some(what) = busy(&top) {
+        return Ok(MergeForecast::Busy(what.to_string()));
+    }
+    let p = pending(w)?;
+    if p.is_empty() {
+        return Ok(MergeForecast::NothingToLand);
+    }
+    if p.commits == 0 {
+        return Ok(MergeForecast::Clean { commits: 0, files: p.dirty });
+    }
+    let out = Command::new("git")
+        .current_dir(&top)
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "merge-tree", "--write-tree", "--no-messages", "HEAD", &p.head])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if out.status.success() {
+        let files = if p.files.is_empty() { p.dirty } else { p.files.len() };
+        return Ok(MergeForecast::Clean { commits: p.commits, files });
+    }
+    if out.status.code() == Some(1) {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut files = Vec::new();
+        for line in stdout.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let path = trimmed
+                .split_once('\t')
+                .map(|(_, path)| path)
+                .unwrap_or(trimmed)
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            if !path.is_empty() && !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        return Ok(MergeForecast::Conflict { files });
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let said: Vec<&str> = err.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).collect();
+    Err(if said.is_empty() { "git merge-tree failed".into() } else { said.join(" ") })
+}
+
+/// Apaga a pasta de trabalho somente se estiver diretamente dentro de `allowed_root` (ou em
+/// `work/<membro>` para swarms), usando apenas segmentos normais (nunca `..`).
+pub fn remove_under(project: &Path, allowed_root: &Path, w: &Work) -> Result<(), String> {
+    let has_parent = w.root.components().any(|c| matches!(c, std::path::Component::ParentDir));
+    let inside = !has_parent
+        && w.root.strip_prefix(allowed_root).is_ok_and(|rest| {
+            let comps: Vec<_> = rest.components().collect();
+            let all_normal = !comps.is_empty() && comps.iter().all(|c| matches!(c, std::path::Component::Normal(_)));
+            all_normal && (comps.len() == 1 || (comps.len() == 2 && rest.starts_with("work")))
+        });
     if !inside {
-        return Err(format!("{} is not a swarm work folder; left alone", w.root.display()));
+        return Err(format!("{} is not inside {}; left alone", w.root.display(), allowed_root.display()));
     }
     match w.kind {
         Workspace::Same => return Ok(()),
@@ -248,6 +379,17 @@ pub fn remove(project: &Path, swarm_dir: &Path, w: &Work) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Apaga a pasta do agente. `swarm_dir` é a pasta do swarm: nada fora dela é apagado. O branch
+/// fica quando tem commits que não entraram (o `git branch -d` só apaga o que já foi juntado).
+pub fn remove(project: &Path, swarm_dir: &Path, w: &Work) -> Result<(), String> {
+    // Só `work/<agente>`, sem `..` nem nada que saia da pasta do swarm.
+    let inside = w.root.strip_prefix(swarm_dir).is_ok_and(|rest| rest.components().count() == 2 && rest.starts_with("work") && rest.components().all(|c| matches!(c, std::path::Component::Normal(_))));
+    if !inside {
+        return Err(format!("{} is not a swarm work folder; left alone", w.root.display()));
+    }
+    remove_under(project, swarm_dir, w)
 }
 
 /// Linha curta do que há para integrar ("2 commits, 3 files: a.py, b.py, c.py").
@@ -539,5 +681,106 @@ mod tests {
             assert!(remove(&proj, &r.swarm(), &odd).unwrap_err().contains("left alone"), "{bad}");
         }
         assert!(r.swarm().join("keep").exists() && w.root.join("src/deep").exists() && r.swarm().join("other/writer").exists());
+    }
+
+    #[test]
+    fn lane_branch_sanitizes_slug_and_respects_max_length() {
+        assert_eq!(lane_branch("Corrigir login OAuth!", 42), "slim/corrigir-login-oauth-42");
+        assert_eq!(lane_branch("   ---   ", 7), "slim/sessao-7");
+        assert_eq!(lane_branch("Ação rápida & revisão 123", 9), "slim/acao-rapida-revisao-123-9");
+        let long = lane_branch("este-e-um-slug-muito-grande-que-passa-facilmente-de-vinte-e-oito-caracteres", 15);
+        assert!(long.starts_with("slim/"));
+        assert!(long.ends_with("-15"));
+        let slug_part = long.strip_prefix("slim/").unwrap().strip_suffix("-15").unwrap();
+        assert!(slug_part.len() <= 28, "slug muito longo: {slug_part}");
+        assert!(slug_part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+        assert!(!slug_part.ends_with('-'));
+    }
+
+    #[test]
+    fn forecast_merge_reports_nothing_clean_conflict_and_busy_without_touching_checkout() {
+        let r = Repo::new("forecast");
+        let proj = r.proj();
+        let lanes_root = r.0.join("lanes");
+        let branch = lane_branch("minha tarefa", 12);
+        let w = create(&proj, &lanes_root.join("s-12"), &branch, Workspace::Copy).unwrap();
+
+        // Sem alterações ainda.
+        assert_eq!(forecast_merge(&proj, &w).unwrap(), MergeForecast::NothingToLand);
+
+        // Alteração sem commit na lane.
+        std::fs::write(w.root.join("novo.txt"), "oi\n").unwrap();
+        assert_eq!(forecast_merge(&proj, &w).unwrap(), MergeForecast::Clean { commits: 0, files: 1 });
+
+        // Commit limpo na lane.
+        snapshot(&w, "lane commit").unwrap();
+        assert_eq!(forecast_merge(&proj, &w).unwrap(), MergeForecast::Clean { commits: 1, files: 1 });
+        assert!(!proj.join("novo.txt").exists(), "forecast nunca toca no checkout da pessoa");
+
+        // Conflito no mesmo arquivo (commit na lane e no main).
+        std::fs::write(w.root.join("src/a.txt"), "um\ndois (lane)\ntres\n").unwrap();
+        snapshot(&w, "lane edita a").unwrap();
+        std::fs::write(proj.join("src/a.txt"), "um\ndois (main)\ntres\n").unwrap();
+        g(&proj, &["commit", "-q", "-am", "main edita a"]);
+
+        let head_before = g(&proj, &["rev-parse", "HEAD"]);
+        match forecast_merge(&proj, &w).unwrap() {
+            MergeForecast::Conflict { files } => assert_eq!(files, vec!["src/a.txt".to_string()]),
+            other => panic!("esperava conflito, veio {other:?}"),
+        }
+        assert_eq!(g(&proj, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(g(&proj, &["status", "--porcelain"]), "", "forecast não suja o checkout");
+
+        // Checkout ocupado (detached HEAD).
+        g(&proj, &["checkout", "-q", "--detach"]);
+        assert!(matches!(forecast_merge(&proj, &w).unwrap(), MergeForecast::Busy(_)));
+        g(&proj, &["checkout", "-q", "main"]);
+    }
+
+    #[test]
+    fn clone_heavy_ignored_caches_copies_ignored_target_without_dirtying_git_status() {
+        let r = Repo::new("cow-cache");
+        let proj = r.proj();
+        std::fs::write(proj.join(".gitignore"), "target/\n").unwrap();
+        g(&proj, &["add", ".gitignore"]);
+        g(&proj, &["commit", "-q", "-m", "ignore target"]);
+        std::fs::create_dir_all(proj.join("target/debug")).unwrap();
+        std::fs::write(proj.join("target/debug/bin"), "cached").unwrap();
+
+        let w = create(&proj, &r.swarm().join("worker-cow"), "swarm/s1/worker-cow", Workspace::Copy).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(std::fs::read_to_string(w.root.join("target/debug/bin")).unwrap(), "cached");
+            assert_eq!(g(&w.root, &["status", "--porcelain"]), "");
+        }
+    }
+
+    #[test]
+    fn remove_under_removes_direct_lane_child_and_rejects_escapes() {
+        let r = Repo::new("remove-under");
+        let proj = r.proj();
+        let lanes_root = r.0.join("lanes");
+        let branch = lane_branch("teste", 5);
+        let mut w = create(&proj, &lanes_root.join("s-5"), &branch, Workspace::Copy).unwrap();
+        std::fs::write(w.root.join("lane.txt"), "ok\n").unwrap();
+        snapshot(&w, "lane").unwrap();
+        land(&proj, &mut w, "").unwrap();
+
+        std::fs::create_dir_all(r.0.join("keep")).unwrap();
+        for bad in [
+            lanes_root.clone(),
+            lanes_root.join(".."),
+            lanes_root.join("../keep"),
+            lanes_root.join("s-5/src"),
+            lanes_root.join("other/s-5"),
+            proj.clone(),
+        ] {
+            let odd = Work { root: bad.clone(), ..w.clone() };
+            assert!(remove_under(&proj, &lanes_root, &odd).unwrap_err().contains("left alone"), "{}", bad.display());
+        }
+        assert!(r.0.join("keep").exists() && w.root.exists());
+
+        remove_under(&proj, &lanes_root, &w).unwrap();
+        assert!(!w.root.exists());
+        assert_eq!(g(&proj, &["branch", "--list", &branch]), "");
     }
 }

@@ -1,7 +1,7 @@
 //! A janela: sidebar com Projetos e sessões, conversa com o agente e painel do projeto.
 
 use crate::agent::{self, AgentEvent, AgentKind, AskKind, Autonomy, Reply, RunHandle, RunRequest, fmt_ms, fmt_secs};
-use crate::backdrop::BackdropState;
+use crate::backdrop::{AgentBackdropState, BackdropBeat, BackdropState};
 use crate::store::{self, BackdropBlur, BackdropScope, Msg, Project, SortOrder, Store, ThemePref};
 use crate::theme::{self, Palette};
 use crate::watchdog::Watch;
@@ -13,11 +13,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod assist;
+mod lanes;
 pub(crate) mod mcp;
+mod minimap;
 mod providers;
+mod review;
 mod subagents;
 mod swarm;
 mod swarm_panel;
+mod term_extras;
+mod timeline_polish;
 
 use subagents::SUBAGENTS_COMMAND;
 use swarm::{SWARM_COMMAND, SWARM_POLL};
@@ -27,12 +33,37 @@ pub enum WsTab {
     Files,
     Changes,
     Terminal,
+    Context,
     /// Os subagentes avulsos da conversa aberta (só aparece quando ela tem algum).
     Subagents,
 }
 
-/// Abas do painel do projeto, na ordem em que aparecem.
-const WS_TABS: [WsTab; 3] = [WsTab::Files, WsTab::Changes, WsTab::Terminal];
+impl WsTab {
+    fn label(self) -> &'static str {
+        match self {
+            WsTab::Files => "Arquivos",
+            WsTab::Changes => "Mudanças",
+            WsTab::Terminal => "Terminal",
+            WsTab::Context => "Contexto",
+            WsTab::Subagents => "Subagentes",
+        }
+    }
+
+    /// O ícone que fica no lugar do nome quando o painel não tem largura para os nomes.
+    fn icon(self) -> &'static str {
+        match self {
+            WsTab::Files => "📁",
+            WsTab::Changes => "⇄",
+            WsTab::Terminal => ">_",
+            WsTab::Context => "dot-ring",
+            WsTab::Subagents => "◇",
+        }
+    }
+}
+
+/// Abas do painel do projeto, na ordem em que aparecem, e a altura do seletor delas.
+const WS_TABS: [WsTab; 4] = [WsTab::Files, WsTab::Changes, WsTab::Terminal, WsTab::Context];
+const WS_TABS_H: f32 = theme::BUTTON_HEIGHT_SM;
 
 enum Dialog {
     NewProject { name: String, path: String, agent: AgentKind, autonomy: Autonomy, error: String },
@@ -47,6 +78,17 @@ enum Dialog {
     CommandPalette { query: String, focus: bool },
     /// Fechar o app com comandos em segundo plano rodando (eles param junto).
     CloseApp { jobs: usize },
+    /// Voltar a conversa e (opcionalmente) o disco para o início de um turno.
+    RewindTurn {
+        sid: u64,
+        msg_idx: usize,
+        first_seq: u64,
+        prompt: String,
+        has_checkpoint: bool,
+        restore_files: bool,
+        preview: Option<(usize, usize)>,
+        error: String,
+    },
 }
 
 /// Sessão do Slim que precisa de recuperação para continuar (ver `App::recover_card`).
@@ -75,6 +117,8 @@ pub struct Drawn {
 
 struct WsState {
     project: Option<u64>,
+    /// Pasta efetiva (projeto ou worktree da sessão) a que este cache pertence.
+    dir: Option<PathBuf>,
     tab: Option<WsTab>,
     open_dirs: HashSet<PathBuf>,
     /// Pastas já lidas; compartilhadas para o desenho de cada quadro não copiar a lista.
@@ -97,8 +141,8 @@ struct WsState {
     diff_file: Option<String>,
     /// O diff lido, ou o texto do git quando não há trecho para mostrar.
     diff: Result<workspace::Diff, String>,
-    /// Diff sendo lido (e interpretado) fora da tela: (arquivo, diff ou o texto do git).
-    diff_rx: Option<std::sync::mpsc::Receiver<(String, Result<workspace::Diff, String>)>>,
+    /// Diff sendo lido (e interpretado) fora da tela: `(arquivo, staged, diff ou texto)`.
+    diff_rx: Option<std::sync::mpsc::Receiver<(String, bool, Result<workspace::Diff, String>)>>,
     term_input: String,
     term_log: Vec<TermEntry>,
     term_run: Option<(String, TermRun, Instant)>,
@@ -124,12 +168,45 @@ struct WsState {
     code_wrap: bool,
     /// Pedir foco no campo do terminal ao abrir a aba.
     focus_term: bool,
+    /// Auto-reload do arquivo aberto: `(modified, len)` e linhas destacadas após mudança em disco.
+    file_stamp: Option<(std::time::SystemTime, u64)>,
+    file_reload_at: Option<Instant>,
+    file_changed_lines: HashSet<usize>,
+    file_highlight_until: Option<Instant>,
+    /// Seleção interativa de intervalo de linhas na prévia do arquivo (`0-based`).
+    sel_anchor: Option<usize>,
+    sel_range: Option<(usize, usize)>,
+    /// Pedir foco no campo de busca da aba Arquivos.
+    focus_files_filter: bool,
+    /// Filtro "M": mostra só arquivos com alteração no git na aba Arquivos.
+    files_modified_only: bool,
+    /// Diff aberto refere-se às alterações preparadas (`--cached`) ou não preparadas.
+    diff_staged: bool,
+    /// Filtro na aba Mudanças para mostrar só arquivos tocados na sessão atual.
+    changes_session_only: bool,
+    /// Mensagem de commit inline na aba Mudanças.
+    commit_msg: String,
+    /// Confirmação de descarte por arquivo em 2 cliques.
+    discard_confirm: Option<String>,
+    /// Navegação entre hunks no diff aberto.
+    diff_hunk_idx: usize,
+    diff_scroll_to_hunk: Option<usize>,
+    /// Rascunho e tipo da nova entrada de memória durável do projeto (aba Contexto).
+    memory_input: String,
+    memory_kind: slim_core::memory::MemoryKind,
+    memory_cache: Option<(PathBuf, Instant, slim_core::memory::ProjectMemory)>,
+    /// Daemon nativo de índice do projeto (FSEvents + slab UTF-8 + trigramas) para a pasta ativa.
+    index_daemon: Option<std::sync::Arc<slim_core::project_index::ProjectIndexDaemon>>,
+    index_wake: Option<slim_core::project_index::WakeHookGuard>,
+    index_fs_epoch: u64,
+    index_git_epoch: u64,
 }
 
 impl Default for WsState {
     fn default() -> Self {
         WsState {
             project: None,
+            dir: None,
             tab: None,
             open_dirs: HashSet::new(),
             dir_cache: HashMap::new(),
@@ -159,6 +236,27 @@ impl Default for WsState {
             split_frac: 0.36,
             code_wrap: false,
             focus_term: false,
+            file_stamp: None,
+            file_reload_at: None,
+            file_changed_lines: HashSet::new(),
+            file_highlight_until: None,
+            sel_anchor: None,
+            sel_range: None,
+            focus_files_filter: false,
+            files_modified_only: false,
+            diff_staged: false,
+            changes_session_only: false,
+            commit_msg: String::new(),
+            discard_confirm: None,
+            diff_hunk_idx: 0,
+            diff_scroll_to_hunk: None,
+            memory_input: String::new(),
+            memory_kind: slim_core::memory::MemoryKind::Command,
+            memory_cache: None,
+            index_daemon: None,
+            index_wake: None,
+            index_fs_epoch: 0,
+            index_git_epoch: 0,
         }
     }
 }
@@ -197,7 +295,8 @@ pub struct App {
     /// Busca dentro da conversa aberta (⌘F).
     find: Option<Find>,
     /// Plano fixo acima do campo aberto (a lista inteira) ou só a linha da tarefa atual.
-    plan_open: bool,
+    /// A peça aberta na linha de chips da bandeja de cada sessão (`None`: todas recolhidas).
+    tray_open: HashMap<u64, Option<TrayPart>>,
     /// "Testar" da aba Agentes: o resultado do `--version` de cada agente (roda numa thread).
     /// O que se tira da entrada de cada passo (lida uma vez, não a cada quadro), por (sessão, índice).
     tool_facts: HashMap<(u64, usize), std::sync::Arc<ToolFacts>>,
@@ -207,6 +306,8 @@ pub struct App {
     /// Filtro da busca da sidebar ("Rodando", "Não lidas", "Deste projeto").
     search_filter: Option<SearchFilter>,
     ws: WsState,
+    /// Estado preservado do painel lateral por id de projeto.
+    ws_saved: HashMap<u64, WsState>,
     toasts: Vec<Toast>,
     palette: Palette,
     pub drawn: Drawn,
@@ -362,8 +463,6 @@ pub struct App {
     fs_seen: std::cell::RefCell<HashMap<PathBuf, (Instant, FsKind)>>,
     /// Gasto somado por sessão (`session_spend`).
     spend: std::cell::RefCell<HashMap<u64, SpendCache>>,
-    /// Barra de comandos em segundo plano aberta ou recolhida por sessão (`None` = aberta só se há comandos rodando).
-    jobs_open: HashMap<u64, bool>,
     /// IDs de comandos em segundo plano já terminados e dispensados pela pessoa (ou no turno seguinte).
     jobs_dismissed: HashMap<u64, std::collections::HashSet<String>>,
     /// Enquanto há comandos rodando, mostra os terminados abaixo só quando a pessoa expandir.
@@ -373,7 +472,6 @@ pub struct App {
     /// Mistura suave entre tema claro (0.0) e escuro (1.0) durante `theme_fade`.
     dark_t: f32,
     /// Pedido único para pular direto a uma seção da aba Geral ao abrir Configurações.
-    settings_jump: Option<usize>,
     /// Sugestão contextual acima do composer ao cruzar a fronteira `Code Mode ↔ Acesso total`.
     mode_hints: HashMap<u64, ModeTransitionHint>,
     /// Contexto herdado anexado como chip no composer de uma sessão nova (handoff).
@@ -396,12 +494,24 @@ pub struct App {
     glyph_warm_step: Option<usize>,
     /// Escala (`pixels_per_point` em bits) para a qual o atlas de fontes já foi aquecido.
     glyph_warm_scale: u32,
-    /// Sessões reais de terminal (PTY + VT100) mantidas vivas por projeto.
-    terminals: HashMap<u64, crate::terminal::TerminalSession>,
-    /// O projeto cujo terminal foi desenhado neste quadro.
-    term_shown: Option<u64>,
+    /// Sessões reais de terminal (PTY + VT100) mantidas vivas por projeto (múltiplas abas).
+    terminals: HashMap<u64, Vec<crate::terminal::TerminalSession>>,
+    /// Índice da aba de terminal ativa por projeto.
+    active_terminal: HashMap<u64, usize>,
+    /// `(projeto, id_da_aba)` do terminal desenhado neste quadro.
+    term_shown: Option<(u64, u64)>,
     /// Último erro ao tentar abrir o terminal de um projeto.
     term_errors: HashMap<u64, String>,
+    /// Impede o computador de suspender enquanto há trabalho rodando (com folga após terminar).
+    awake: crate::awake::AwakeGuard,
+    /// Comentários inline de revisão de diff e faixa de revisão acima do composer.
+    review: review::ReviewState,
+    /// Cache de scripts detectados no projeto para o menu "Executar" do terminal.
+    scripts_cache: term_extras::ScriptsCache,
+    /// Estado de UI das sessões isoladas em git worktree (lanes).
+    lanes: lanes::LaneUiState,
+    /// Assistentes em segundo plano (títulos automáticos, sugestão de commit e revisão de turno).
+    assist: assist::AssistState,
 }
 
 /// Alturas medidas de uma mensagem da conversa, guardando até duas larguras recentes (ex.: com o
@@ -459,17 +569,34 @@ struct TurnSeg {
     /// precisa abrir a mensagem.
     from_user: bool,
     user_at: u64,
+    /// Houve edição de arquivo bem-sucedida neste turno (destaque no minimapa).
+    edited: bool,
+    /// Houve erro de ferramenta ou status neste turno (destaque no minimapa).
+    has_error: bool,
     /// Alturas estáveis em até duas larguras (ex.: com o painel lateral aberto e fechado).
     sizes: [(f32, f32); 2],
     /// A última medida (largura, altura); repetida no quadro seguinte, vira estável.
     last: (f32, f32),
     /// O balão da pessoa, relativo ao canto do turno (⌥↑ / ⌥↓ acham turnos que não foram desenhados).
     user: Option<egui::Rect>,
+    /// Desenhado recolhido (turno antigo, numa linha) no último quadro.
+    folded: bool,
+    /// Passos e arquivos editados, contados na primeira vez em que o turno aparece recolhido.
+    fold_meta: Option<(u16, u16)>,
 }
 
 impl TurnSeg {
     fn height(&self, w: f32) -> Option<f32> {
         self.sizes.iter().find_map(|&(cw, ch)| (cw > 0.0 && (cw - w).abs() < 0.5).then_some(ch))
+    }
+
+    /// Recolher ou abrir muda a altura: as medidas guardadas deixam de valer.
+    fn set_folded(&mut self, folded: bool) {
+        if self.folded != folded {
+            self.folded = folded;
+            self.sizes = [(0.0, 0.0); 2];
+            self.last = (0.0, 0.0);
+        }
     }
 
     /// Guarda a medida deste quadro. Só a que se repete em dois quadros seguidos vale como
@@ -493,6 +620,7 @@ struct TurnKey {
     ppp: u32,
     zoom: u32,
     compact: bool,
+    collapse_lead_ins: bool,
     /// O dia de hoje: os separadores de dia dependem dele.
     today: i64,
 }
@@ -526,6 +654,8 @@ impl TurnLayout {
                 let start = i;
                 let mut sig = 0xcbf29ce484222325u64 ^ (start as u64).wrapping_mul(0x9e3779b97f4a7c15);
                 let mut busy_dep = false;
+                let mut edited = false;
+                let mut has_error = false;
                 loop {
                     let (tag, a, b, c) = match &msgs[i] {
                         Msg::User { text, at_ms, model } => {
@@ -539,10 +669,13 @@ impl TurnLayout {
                         Msg::Thinking { text, at_ms } => (3, text.len() as u64, *at_ms, 0),
                         Msg::Tool { name, input, output, is_error, ended_ms, .. } => {
                             busy_dep |= *is_error;
+                            has_error |= *is_error;
+                            edited |= !*is_error && is_edit_tool(name);
                             (4 | (u64::from(*is_error) << 8) | (name.len() as u64) << 16, input.len() as u64, output.as_ref().map_or(u64::MAX, |o| o.len() as u64), *ended_ms)
                         }
                         Msg::Status { text, is_error, at_ms } => {
                             busy_dep |= *is_error;
+                            has_error |= *is_error;
                             (5 | (u64::from(*is_error) << 8), text.len() as u64, *at_ms, 0)
                         }
                     };
@@ -561,8 +694,8 @@ impl TurnLayout {
                 };
                 let kept = old.get(segs.len()).filter(|o| o.start as usize == start && o.len == len && o.sig == sig);
                 segs.push(match kept {
-                    Some(o) => TurnSeg { busy_dep, from_user, user_at, ..*o },
-                    None => TurnSeg { start: start as u32, len, sig, busy_dep, from_user, user_at, sizes: [(0.0, 0.0); 2], last: (0.0, 0.0), user: None },
+                    Some(o) => TurnSeg { busy_dep, from_user, user_at, edited, has_error, ..*o },
+                    None => TurnSeg { start: start as u32, len, sig, busy_dep, from_user, user_at, edited, has_error, sizes: [(0.0, 0.0); 2], last: (0.0, 0.0), user: None, folded: false, fold_meta: None },
                 });
             }
             self.segs = segs;
@@ -688,9 +821,11 @@ struct SearchStamp {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     General,
+    Backdrop,
     Providers,
     Mcp,
     Projects,
+    Shortcuts,
     About,
 }
 
@@ -720,7 +855,7 @@ impl App {
             asks: HashMap::new(),
             always: HashSet::new(),
             find: None,
-            plan_open: false,
+            tray_open: HashMap::new(),
             tool_facts: HashMap::new(),
             search_memo: (String::new(), HashMap::new()),
             search_filter: None,
@@ -811,12 +946,10 @@ impl App {
             find_hits: None,
             fs_seen: Default::default(),
             spend: Default::default(),
-            jobs_open: HashMap::new(),
             jobs_dismissed: HashMap::new(),
             jobs_show_done: HashMap::new(),
             backdrop: BackdropState::new(store::data_dir().join("wallpapers"), None),
             dark_t: 0.0,
-            settings_jump: None,
             mode_hints: HashMap::new(),
             handoffs: HashMap::new(),
             pending_mode_marker: HashMap::new(),
@@ -827,9 +960,16 @@ impl App {
             slide_pending: 0.0,
             glyph_warm_step: Some(0),
             glyph_warm_scale: 0,
+            ws_saved: HashMap::new(),
             terminals: HashMap::new(),
+            active_terminal: HashMap::new(),
             term_shown: None,
             term_errors: HashMap::new(),
+            awake: crate::awake::AwakeGuard::new(),
+            review: review::ReviewState::default(),
+            scripts_cache: term_extras::ScriptsCache::default(),
+            lanes: lanes::LaneUiState::default(),
+            assist: assist::AssistState::default(),
         };
         a.user_initials = initials(&a.user_name);
         if let Some(n) = notice {
@@ -914,19 +1054,27 @@ impl App {
         self.dirty = true;
     }
 
-    /// Salva já, nesta thread (ao fechar o app). Antes espera quem grava por fora terminar,
-    /// para os dois nunca escreverem o mesmo arquivo ao mesmo tempo.
+    /// Salva já, nesta thread (ao fechar o app). Se há `Saver` ativo com cache de revisões,
+    /// despacha o último retrato por ele e aguarda encerrar, gravando só as sessões alteradas.
     pub fn save_now(&mut self) {
         self.sync_saved_queues();
-        if let Some(saver) = self.saver.take()
-            && let Some(Err(e)) = saver.finish()
-        {
-            eprintln!("slim-desktop: não consegui salvar: {e}");
+        let mut flushed = false;
+        if let Some(saver) = self.saver.take() {
+            let push_ok = self.state_path.is_none() || saver.write_store(self.store.clone()).is_ok();
+            match saver.finish() {
+                Some(Err(e)) => eprintln!("slim-desktop: não consegui salvar: {e}"),
+                Some(Ok(())) if push_ok => flushed = true,
+                _ => {}
+            }
         }
         if let Some(p) = self.state_path.clone() {
-            match store::save(&p, &self.store) {
-                Ok(()) => self.dirty = false,
-                Err(e) => self.toast_with(format!("Não consegui salvar: {e}"), ToastIcon::Error, None),
+            if !flushed {
+                match store::save(&p, &self.store) {
+                    Ok(()) => self.dirty = false,
+                    Err(e) => self.toast_with(format!("Não consegui salvar: {e}"), ToastIcon::Error, None),
+                }
+            } else {
+                self.dirty = false;
             }
         } else {
             self.dirty = false;
@@ -971,6 +1119,33 @@ impl App {
             .map(|s| s.project_id)
             .or(self.draft_project)
             .or_else(|| self.store.projects.first().map(|p| p.id))
+    }
+
+    pub fn prewarm_selected(&self) {
+        if let Some(id) = self.store.selected_session
+            && let Some(req) = self.prewarm_request(id)
+        {
+            crate::slim::prewarm(req);
+        }
+    }
+
+    fn poll_cache_keep_alive(&self, focused: bool) {
+        let Some(sid) = self.store.selected_session else { return };
+        if self.busy(sid) {
+            return;
+        }
+        let has_draft = !self.composer.trim().is_empty();
+        if self.composer.trim().len() >= 24 {
+            self.prewarm_selected();
+        }
+        let Some(s) = self.store.session(sid) else { return };
+        if s.agent_session_kind != Some(AgentKind::Slim) {
+            return;
+        }
+        let Some(aid) = s.agent_session.as_deref() else { return };
+        if let Some(cwd) = self.run_cwd(s) {
+            crate::slim::maybe_keep_alive(&cwd, aid, focused, has_draft);
+        }
     }
 
     pub fn select_session(&mut self, id: u64) {
@@ -1302,10 +1477,10 @@ impl App {
                 for j in done_prev {
                     dismissed.insert(j.id);
                 }
-                self.jobs_open.remove(&sid);
                 self.jobs_show_done.remove(&sid);
             }
         }
+        self.maybe_auto_lane(sid, &text);
         let now_ms = store::now_ms();
         let Some(s) = self.store.session_mut(sid) else { return };
         if s.messages.is_empty() && s.swarm.is_none() {
@@ -1327,7 +1502,7 @@ impl App {
             s.messages.push(Msg::Status { text: format!("{MODE_SWITCH_PREFIX}{}", m.short()), is_error: false, at_ms: now_ms });
         }
         s.messages.push(Msg::User { text: text.clone(), at_ms: now_ms, model });
-        s.updated_ms = now_ms;
+        s.acted(now_ms);
         self.chat_pinned.insert(sid, true);
         self.store.settings.sent_count = self.store.settings.sent_count.saturating_add(1);
         self.mark_dirty();
@@ -1341,6 +1516,7 @@ impl App {
             Some(h) => compose_handoff_prompt(&h, &prompt),
             None => prompt,
         };
+        self.backdrop.beat(BackdropBeat::Send, [0.5, 0.88]);
         self.start_run(sid, prompt);
     }
 
@@ -1349,7 +1525,7 @@ impl App {
         let model = self.turn_model(sid);
         let Some(s) = self.store.session_mut(sid) else { return };
         s.messages.push(Msg::User { text, at_ms: store::now_ms(), model });
-        s.updated_ms = store::now_ms();
+        s.acted(store::now_ms());
         self.mark_dirty();
     }
 
@@ -1464,7 +1640,7 @@ impl App {
         let model = self.turn_model(sid);
         let Some(s) = self.store.session_mut(sid) else { return };
         s.messages.push(Msg::User { text: text.clone(), at_ms: store::now_ms(), model });
-        s.updated_ms = store::now_ms();
+        s.touch(store::now_ms());
         self.mark_dirty();
         self.start_run(sid, text);
     }
@@ -1560,7 +1736,7 @@ impl App {
         announce(ui, Id::unique(("aviso-pedido", sid)), &format!("{title}: {}", ask.text));
         let r = ui.scope(|ui| {
             ui.multiply_opacity(t);
-            notice_card(ui, &p, |ui| {
+            notice_in(egui::Frame::new().inner_margin(NOTICE_MARGIN), ui, |ui| {
                 notice_head(ui, &p, icon, p.text2, title, None);
                 notice_body(ui, |ui| {
                     // Permissão sem marcação costuma ser o próprio comando: vai toda em fonte fixa,
@@ -1573,7 +1749,7 @@ impl App {
                             md_text(ui, &ask.text, &p, p.ink);
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(theme::SPACE_M);
                     match ask.kind {
                         AskKind::Approval => {
                             ui.horizontal(|ui| {
@@ -1614,7 +1790,6 @@ impl App {
             })
         });
         r.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, title));
-        ui.add_space(8.0);
         if let Some((reply, verb)) = chosen
             && let Some(ask) = self.asks.remove(&sid)
         {
@@ -1638,11 +1813,11 @@ impl App {
         let (mut retry, mut stop) = (false, false);
         let r = ui.scope(|ui| {
             ui.multiply_opacity(t);
-            notice_card(ui, &p, |ui| {
+            notice_in(egui::Frame::new().inner_margin(NOTICE_MARGIN), ui, |ui| {
                 notice_head(ui, &p, "alert", p.warning, title, None);
                 notice_body(ui, |ui| {
                     notice_detail(ui, &p, &why);
-                    ui.add_space(8.0);
+                    ui.add_space(theme::SPACE_M);
                     ui.horizontal(|ui| {
                         retry = Btn::new("Tentar de novo", Kind::Primary).show(ui, &p).on_hover_text("O Slim tenta de novo, respeitando o intervalo que o provedor pediu").clicked();
                         stop = Btn::new("Parar", Kind::Secondary).show(ui, &p).clicked();
@@ -1651,7 +1826,6 @@ impl App {
             })
         });
         r.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, title));
-        ui.add_space(8.0);
         if retry {
             if self.runs.get(&sid).is_some_and(|h| h.retry()) {
                 self.paused.remove(&sid);
@@ -1686,7 +1860,7 @@ impl App {
                 notice_head(ui, &p, "alert", p.warning, title, None);
                 notice_body(ui, |ui| {
                     notice_detail(ui, &p, why);
-                    ui.add_space(8.0);
+                    ui.add_space(theme::SPACE_M);
                     ui.horizontal(|ui| {
                         if working {
                             ui.label(RichText::new("Recuperando…").size(theme::FS_SMALL).color(p.text3));
@@ -1703,7 +1877,7 @@ impl App {
             })
         });
         r.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, title));
-        ui.add_space(8.0);
+        ui.add_space(theme::SPACE_M);
         if later {
             self.recover.remove(&sid);
         }
@@ -1769,262 +1943,87 @@ impl App {
     }
 
     /// Comandos em segundo plano desta conversa (do agente ou `!&`): o motor dela fica vivo pelos
-    /// que rodam e, quando terminam, o Slim continua sozinho. Quando só restam comandos terminados,
-    /// recolhe numa pílula discreta e dispensável para não poluir acima do campo.
-    fn jobs_line(&mut self, ui: &mut Ui, sid: u64) {
-        let Some((id, cwd)) = self.store.session(sid).and_then(|s| Some((s.agent_session.clone()?, self.run_cwd(s)?))) else { return };
+    /// que rodam e, quando terminam, o Slim continua sozinho. Lidos uma vez por quadro, para o
+    /// chip e para a lista.
+    fn jobs_part(&self, sid: u64) -> Option<(TrayChip, JobsPart)> {
+        let (id, cwd) = self.store.session(sid).and_then(|s| Some((s.agent_session.clone()?, self.run_cwd(s)?)))?;
         let (running, done_all) = crate::slim::jobs_snapshot(&cwd, &id);
-        let dismissed = self.jobs_dismissed.get(&sid);
-        let done: Vec<_> = done_all
-            .iter()
-            .filter(|j| !dismissed.is_some_and(|set| set.contains(&j.id)))
-            .take(JOBS_DONE_SHOWN)
-            .collect();
-        if running.is_empty() && done.is_empty() {
-            return;
-        }
+        let part = JobsPart { id, cwd, running, done_all };
+        let done = part.done(self.jobs_dismissed.get(&sid));
+        let failed = done.iter().filter(|j| job_failed(j)).count();
+        let chip = TrayChip::new(TrayPart::Jobs, "Comandos em segundo plano", ">_", "Ver os comandos. Quando terminarem, o Slim continua a conversa sozinho.");
+        let chip = match (part.running.as_slice(), done.len()) {
+            ([], 0) => return None,
+            // Um comando só: o próprio comando, sem um título repetindo o que ele já diz.
+            ([j], 0) => TrayChip { text: j.command.lines().next().unwrap_or("").trim().to_owned(), meta: fmt_secs(j.elapsed_s), busy: true, ..chip },
+            (running, done_n) => TrayChip {
+                text: jobs_summary(running.len(), done_n, failed),
+                busy: !running.is_empty(),
+                failed: failed > 0,
+                clear: running.is_empty().then_some("Limpar comandos terminados"),
+                ..chip
+            },
+        };
+        Some((chip, part))
+    }
+
+    /// A lista do chip dos comandos: uma linha por comando e, com algum rodando, os terminados
+    /// recolhidos atrás de um rodapé.
+    fn jobs_body(&mut self, ui: &mut Ui, sid: u64, part: &JobsPart) {
         let p = self.palette;
-        let running_n = running.len();
-        let done_n = done.len();
-        let failed_done = done.iter().filter(|j| j.outcome.as_deref().is_some_and(|o| o.starts_with("falhou") || o.contains("erro"))).count();
-        let open = self.jobs_open.get(&sid).copied().unwrap_or(running_n > 0);
-        let show_done_while_running = self.jobs_show_done.get(&sid).copied().unwrap_or(false);
+        let done = part.done(self.jobs_dismissed.get(&sid));
+        let running = !part.running.is_empty();
+        let show_done = !running || self.jobs_show_done.get(&sid).copied().unwrap_or(false);
         // (job, None: ver a saída; Some(true): Ctrl-C; Some(false): parar)
         let mut act: Option<(String, Option<bool>)> = None;
-        let mut toggle = false;
-        let mut dismiss_all_done = false;
         let mut dismiss_one: Option<String> = None;
-        let mut toggle_done_sub = false;
-
-        // Uma linha por comando: o estado, o comando em mono e, à direita, o tempo; com o mouse
-        // em cima, as ações no lugar do tempo (links curtos, sem botões ocupando a linha toda).
-        let draw_job_row = |ui: &mut Ui, j: &crate::slim::JobView, act: &mut Option<(String, Option<bool>)>, dismiss_one: &mut Option<String>| {
-            let (r, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), JOB_ROW_H), Sense::hover());
-            let hovered = ui.rect_contains_pointer(r);
-            let h = anim(ui, row.id.with(("job-hover", &j.id)), hovered);
-            if h > 0.0 {
-                ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
-            }
-            let failed = j.outcome.as_deref().is_some_and(|o| o.starts_with("falhou") || o.contains("erro"));
-            let meta = match &j.outcome {
-                Some(outcome) => format!("{} · {outcome}", fmt_secs(j.elapsed_s)),
-                None if j.state != "running" => format!("{} · parando", fmt_secs(j.elapsed_s)),
-                None => fmt_secs(j.elapsed_s),
-            };
-            let right_edge = if hovered {
-                let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(8.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
-                bar.spacing_mut().item_spacing.x = 12.0;
-                if j.outcome.is_some() {
-                    if text_link(&mut bar, "Dispensar", theme::FS_CAPTION, &p).on_hover_text("Tira este comando da lista").clicked() {
-                        *dismiss_one = Some(j.id.clone());
-                    }
-                } else {
-                    if text_link(&mut bar, "Parar", theme::FS_CAPTION, &p).on_hover_text("Encerra o comando (só no Acesso total)").clicked() {
-                        *act = Some((j.id.clone(), Some(false)));
-                    }
-                    if text_link(&mut bar, "Ctrl-C", theme::FS_CAPTION, &p).on_hover_text("Interrompe o comando como um Ctrl-C (só no Acesso total)").clicked() {
-                        *act = Some((j.id.clone(), Some(true)));
-                    }
-                }
-                if text_link(&mut bar, "Ver saída", theme::FS_CAPTION, &p).on_hover_text("Mostra o fim da saída na conversa").clicked() {
-                    *act = Some((j.id.clone(), None));
-                }
-                bar.min_rect().left() - 12.0
-            } else {
-                let meta_r = ui.painter().text(egui::pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, meta, FontId::proportional(theme::FS_CAPTION), if failed { p.danger } else { p.text3 });
-                meta_r.left() - 12.0
-            };
-            let mark = egui::pos2(r.left() + 10.0, r.center().y);
-            if j.outcome.is_none() {
-                spinner(ui, mark, 3.5, p.accent);
-            } else {
-                ui.painter().circle_filled(mark, 2.5, if failed { p.danger } else { p.text3 });
-            }
-            let cmd_left = r.left() + 22.0;
-            let first = j.command.lines().next().unwrap_or("").trim();
-            let cmd_c = if j.outcome.is_some() { p.text2 } else { p.ink };
-            paint_elided(ui.painter(), egui::pos2(cmd_left, r.center().y), first, FontId::monospace(theme::MONO), cmd_c, (right_edge - cmd_left).max(0.0));
-            let who = if j.user { "Começado por você (!&)" } else { "Começado pelo agente" };
-            row.on_hover_text(format!("{}\n{who}", j.command));
-        };
-
-        if running_n == 0 && !open {
-            // Nenhum comando rodando: pílula discreta alinhada à esquerda com dispensa em 1 clique.
-            let label = if failed_done > 0 {
-                format!("{} · {}", plural(done_n, "comando terminado", "comandos terminados"), plural(failed_done, "falhou", "falharam"))
-            } else {
-                plural(done_n, "comando terminado", "comandos terminados")
-            };
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let pill_fill = if p.dark { p.surface.gamma_multiply(0.75) } else { p.surface };
-                let pill_stroke = if failed_done > 0 { p.danger.gamma_multiply(0.35) } else { p.border.gamma_multiply(0.85) };
-                egui::Frame::new()
-                    .fill(pill_fill)
-                    .stroke(Stroke::new(1.0, pill_stroke))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin { left: 9, right: 4, top: 2, bottom: 2 })
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let galley = ui.painter().layout_no_wrap(label.clone(), FontId::proportional(theme::FS_CAPTION), p.text3);
-                            let hit_w = 14.0 + 6.0 + galley.size().x + 6.0 + 10.0;
-                            let (hr, hresp) = ui.allocate_exact_size(Vec2::new(hit_w, 20.0), Sense::click());
-                            let hh = anim(ui, hresp.id.with("hover"), hresp.hovered());
-                            let icon_c = if failed_done > 0 { p.danger } else { p.text3.lerp_to_gamma(p.text2, hh) };
-                            paint_icon(ui.painter(), egui::pos2(hr.left() + 7.0, hr.center().y), ">_", 11.5, icon_c);
-                            let text_c = (if failed_done > 0 { p.text2 } else { p.text3 }).lerp_to_gamma(p.ink, hh);
-                            ui.painter().galley(egui::pos2(hr.left() + 20.0, hr.center().y - galley.size().y / 2.0), galley, text_c);
-                            paint_chevron(ui.painter(), egui::pos2(hr.right() - 5.0, hr.center().y), 0.0, p.text3.lerp_to_gamma(p.ink, hh));
-                            if hresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Expandir comandos em segundo plano terminados").clicked() {
-                                toggle = true;
-                            }
-                            let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                            xresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Limpar comandos terminados"));
-                            let xh = anim(ui, xresp.id.with("hover"), xresp.hovered());
-                            if xh > 0.0 {
-                                ui.painter().rect_filled(xr, CornerRadius::same(10), p.hover.gamma_multiply(xh));
-                            }
-                            paint_icon(ui.painter(), xr.center(), "✕", 10.5, p.text3.lerp_to_gamma(p.ink, xh));
-                            if xresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Limpar comandos terminados").clicked() {
-                                dismiss_all_done = true;
-                            }
-                        });
-                    });
+        let (mut toggle_done, mut dismiss_done) = (false, false);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for j in &part.running {
+            job_row(ui, &p, j, &mut act, &mut dismiss_one);
+        }
+        if running && !done.is_empty() {
+            let (fr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), JOB_ROW_H), Sense::hover());
+            let mut foot = ui.new_child(egui::UiBuilder::new().max_rect(fr).layout(Layout::left_to_right(Align::Center)));
+            foot.add_space(DOCK_TEXT_X);
+            let n = plural(done.len(), "concluído", "concluídos");
+            let label = if show_done { format!("Ocultar {n}") } else { format!("+ {n}") };
+            toggle_done = text_link(&mut foot, &label, theme::FS_CAPTION, &p).clicked();
+            foot.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(theme::SPACE_M);
+                dismiss_done = text_link(ui, "Limpar concluídos", theme::FS_CAPTION, &p).clicked();
             });
-        } else if running_n == 1 && done_n == 0 {
-            // Um comando só: a própria linha dele, sem título repetindo o que ela já diz.
-            egui::Frame::new()
-                .fill(p.raised)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-                .inner_margin(Margin::same(3))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    draw_job_row(ui, &running[0], &mut act, &mut dismiss_one);
-                });
-        } else {
-            let text = match running_n {
-                0 => format!("Comandos terminados ({done_n})"),
-                1 => "1 comando em segundo plano rodando".to_string(),
-                n => format!("{n} comandos em segundo plano rodando"),
-            };
-            egui::Frame::new()
-                .fill(p.raised)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-                .inner_margin(Margin { left: 6, right: 6, top: 4, bottom: 4 })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let (hr, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), JOB_ROW_H), Sense::hover());
-                    let ho = anim(ui, Id::unique(("jobs-open-anim", sid)), open);
-                    let clear_w = if running_n == 0 { 54.0 } else { 0.0 };
-                    let header_click_rect = egui::Rect::from_min_max(hr.min, egui::pos2(hr.right() - clear_w, hr.bottom()));
-                    let click_resp = ui.interact(header_click_rect, hresp.id.with("toggle"), Sense::click());
-                    click_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, &text));
-                    let hh = anim(ui, click_resp.id.with("hover"), click_resp.hovered());
-                    if hh > 0.0 {
-                        ui.painter().rect_filled(header_click_rect, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(hh));
-                    }
-                    // Na mesma coluna do estado de cada linha; o giro fica nas linhas que rodam
-                    // (e no título só quando elas estão recolhidas).
-                    let icon_c = egui::pos2(hr.left() + 10.0, hr.center().y);
-                    if running_n > 0 && ho < 0.5 {
-                        spinner(ui, icon_c, 3.5, p.accent);
-                    } else {
-                        paint_icon(ui.painter(), icon_c, ">_", 12.0, p.text3.lerp_to_gamma(p.text2, hh));
-                    }
-                    let chev_x = if running_n == 0 { hr.right() - clear_w - 10.0 } else { hr.right() - 12.0 };
-                    paint_chevron(ui.painter(), egui::pos2(chev_x, hr.center().y), ho, p.text3.lerp_to_gamma(p.ink, hh));
-                    let title_c = (if running_n > 0 { p.text2 } else { p.text3 }).lerp_to_gamma(p.ink, hh);
-                    paint_elided(ui.painter(), egui::pos2(hr.left() + 22.0, hr.center().y), &text, theme::medium(theme::FS_SMALL), title_c, (chev_x - hr.left() - 32.0).max(0.0));
-                    if running_n == 0 {
-                        let clear_rect = egui::Rect::from_min_max(egui::pos2(hr.right() - clear_w, hr.top()), hr.max);
-                        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(clear_rect).layout(Layout::right_to_left(Align::Center)));
-                        if text_link(&mut bar, "Limpar", theme::FS_CAPTION, &p).on_hover_text("Dispensar todos os comandos terminados").clicked() {
-                            dismiss_all_done = true;
-                        }
-                    }
-                    focus_ring(ui, &click_resp, header_click_rect, theme::ROW_RADIUS, &p);
-                    let tip = if open { "Recolher os comandos em segundo plano" } else { "Expandir os comandos em segundo plano" };
-                    toggle = click_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{tip}. Quando terminarem, o Slim continua a conversa sozinho.")).clicked();
-
-                    if ho > 0.01 {
-                        ui.scope(|ui| {
-                            ui.multiply_opacity(ho);
-                            if running_n > 0 {
-                                for j in &running {
-                                    draw_job_row(ui, j, &mut act, &mut dismiss_one);
-                                }
-                                if done_n > 0 {
-                                    let (fr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
-                                    let mut foot = ui.new_child(egui::UiBuilder::new().max_rect(fr).layout(Layout::left_to_right(Align::Center)));
-                                    foot.horizontal(|ui| {
-                                        ui.add_space(22.0);
-                                        let sub_lbl = if show_done_while_running {
-                                            format!("Ocultar {}", plural(done_n, "concluído", "concluídos"))
-                                        } else {
-                                            format!("+ {}", plural(done_n, "concluído", "concluídos"))
-                                        };
-                                        if text_link(ui, &sub_lbl, theme::FS_CAPTION, &p).clicked() {
-                                            toggle_done_sub = true;
-                                        }
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.add_space(8.0);
-                                            if text_link(ui, "Limpar concluídos", theme::FS_CAPTION, &p).clicked() {
-                                                dismiss_all_done = true;
-                                            }
-                                        });
-                                    });
-                                    if show_done_while_running {
-                                        for j in &done {
-                                            draw_job_row(ui, j, &mut act, &mut dismiss_one);
-                                        }
-                                    }
-                                }
-                            } else {
-                                for j in &done {
-                                    draw_job_row(ui, j, &mut act, &mut dismiss_one);
-                                }
-                            }
-                        });
-                    }
-                });
         }
-
-        if toggle {
-            self.jobs_open.insert(sid, !open);
-        }
-        if toggle_done_sub {
-            self.jobs_show_done.insert(sid, !show_done_while_running);
-        }
-        if dismiss_all_done {
-            let set = self.jobs_dismissed.entry(sid).or_default();
-            for j in &done_all {
-                set.insert(j.id.clone());
+        if show_done {
+            for j in &done {
+                job_row(ui, &p, j, &mut act, &mut dismiss_one);
             }
-            if running_n == 0 {
-                self.jobs_open.remove(&sid);
-            }
-            self.jobs_show_done.remove(&sid);
-            ui.ctx().request_repaint();
+        }
+        if toggle_done {
+            self.jobs_show_done.insert(sid, !show_done);
+        }
+        if dismiss_done {
+            self.dismiss_done_jobs(sid, part);
         } else if let Some(jid) = dismiss_one {
             self.jobs_dismissed.entry(sid).or_default().insert(jid);
-            ui.ctx().request_repaint();
         }
         if let Some((job, what)) = act {
             // A resposta (a saída ou a recusa do Slim) chega como aviso na conversa.
             let sent = match what {
-                None => crate::slim::job_output(&cwd, &id, &job),
+                None => crate::slim::job_output(&part.cwd, &part.id, &job),
                 // No modo da conversa: em Acesso total o motor parado passa para o automático antes.
-                Some(interrupt) => crate::slim::job_control(&cwd, &id, &job, interrupt, self.session_mode(sid)),
+                Some(interrupt) => crate::slim::job_control(&part.cwd, &part.id, &job, interrupt, self.session_mode(sid)),
             };
             if !sent {
                 self.toast("O Slim desta conversa já fechou.");
             }
         }
-        ui.add_space(6.0);
+    }
+
+    /// Tira da bandeja todos os comandos que já terminaram.
+    fn dismiss_done_jobs(&mut self, sid: u64, part: &JobsPart) {
+        self.jobs_dismissed.entry(sid).or_default().extend(part.done_all.iter().map(|j| j.id.clone()));
+        self.jobs_show_done.remove(&sid);
     }
 
     /// Entrega a resposta ao agente e deixa na conversa o que foi decidido.
@@ -2041,11 +2040,11 @@ impl App {
         }
     }
 
-    /// Pasta onde o Slim roda para a sessão: agente de swarm com pasta própria (ou na de outro
-    /// agente) roda nela; as demais, na do projeto.
+    /// Pasta onde o Slim roda para a sessão: agente de swarm ou sessão isolada (worktree) roda na
+    /// própria pasta; as demais, na do projeto.
     fn run_cwd(&self, s: &store::Session) -> Option<PathBuf> {
         let project = self.store.project(s.project_id)?;
-        Some(s.cwd.clone().filter(|_| s.swarm.is_some()).unwrap_or_else(|| project.path.clone()))
+        Some(s.cwd.clone().filter(|_| s.swarm.is_some() || s.work.is_some()).unwrap_or_else(|| project.path.clone()))
     }
 
     /// Larga tudo o que roda para a sessão (ela vai sumir do app), inclusive o motor vivo dela
@@ -2191,7 +2190,7 @@ impl App {
                 let output = if text.trim().is_empty() { "(sem saída até agora)".to_string() } else { crate::slim::clip_ends(&text, agent::MAX_TOOL_OUTPUT) };
                 if let Some(s) = self.store.session_mut(sid) {
                     s.messages.push(Msg::Tool { id: format!("saida-{job}-{t}"), name: "shell".into(), input, output: Some(output), is_error: false, started_ms: t, ended_ms: t });
-                    s.updated_ms = t;
+                    s.touch(t);
                 }
                 self.mark_dirty();
             }
@@ -2210,7 +2209,7 @@ impl App {
     fn push_status(&mut self, sid: u64, text: String, is_error: bool) {
         if let Some(s) = self.store.session_mut(sid) {
             s.messages.push(Msg::Status { text, is_error, at_ms: store::now_ms() });
-            s.updated_ms = store::now_ms();
+            s.touch(store::now_ms());
         }
         self.mark_dirty();
     }
@@ -2287,7 +2286,9 @@ impl App {
             "plan" | "plan-open" => {
                 let Ok(h) = agent::spawn_silent(120) else { return };
                 self.runs.insert(sid, h);
-                self.plan_open = view == "plan-open";
+                if view == "plan-open" {
+                    self.tray_open.insert(sid, Some(TrayPart::Plan));
+                }
                 let todos = r#"{"todos":[{"content":"Ler como o tema é aplicado","status":"completed"},{"content":"Guardar a escolha do tema nas preferências","status":"completed"},{"content":"Pôr o seletor de tema na tela de configurações, ao lado do tamanho da fonte","status":"in_progress"},{"content":"Seguir o sistema quando nada foi escolhido","status":"pending"},{"content":"Rodar os testes","status":"pending"}]}"#;
                 if let Some(s) = self.store.session_mut(sid) {
                     let now = store::now_ms();
@@ -2305,6 +2306,8 @@ impl App {
         self.runs.insert(sid, h);
         let now = self.now_s();
         let mut w = Watch::new(now - 42.0);
+        // Os subagentes da foto estão assim desde o começo: a marca deles não é avanço.
+        w.observe(now - 42.0, self.subagent_pulse(sid).mark);
         let mut t = now - 41.0;
         while t <= now {
             w.tick(t, true);
@@ -2326,24 +2329,14 @@ impl App {
         announce(ui, Id::unique(("aviso-parado", sid)), "O agente está sem mandar novidades. Dá para esperar ou parar.");
         let mut wait = false;
         let mut stop = false;
-        let active_phase = self.activity.get(&sid).map(|a| friendly_live_activity(a));
-        let (title, detail) = match active_phase.as_deref() {
-            Some(phase) if phase.starts_with("Escrevendo arquivo") || phase.starts_with("Editando arquivo") || phase.starts_with("Preparando") => (
-                format!("{phase} há {} (sem novos bytes)", fmt_secs(stall as u64)),
-                "O provedor pode estar montando um arquivo ou bloco grande antes de enviar. Esperar dá mais tempo; parar encerra a execução e salva a conversa.",
-            ),
-            _ => (
-                format!("O agente não manda nada há {}", fmt_secs(stall as u64)),
-                "Pode estar num comando demorado. Parar encerra o agente e o que ele abriu; a conversa fica salva.",
-            ),
-        };
+        let (title, detail) = self.doing_now(sid).stall_copy(&fmt_secs(stall as u64));
         ui.scope(|ui| {
             ui.multiply_opacity(t);
             notice_card_tinted(ui, &p, Some(p.warning), |ui| {
                 notice_head(ui, &p, "alert", p.warning, &title, None);
                 notice_body(ui, |ui| {
                     notice_detail(ui, &p, detail);
-                    ui.add_space(8.0);
+                    ui.add_space(theme::SPACE_M);
                     ui.horizontal(|ui| {
                         wait = Btn::new("Esperar", Kind::Secondary).show(ui, &p).clicked();
                         stop = Btn::new("Parar o agente", Kind::Secondary).show(ui, &p).clicked();
@@ -2351,7 +2344,7 @@ impl App {
                 });
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(theme::SPACE_M);
         if wait && let Some(w) = self.watch.get_mut(&sid) {
             w.defer(now);
         }
@@ -2373,17 +2366,44 @@ impl App {
         self.clock0.elapsed().as_secs_f64()
     }
 
+    /// O agente da sessão está só esperando subagentes: não tem o que terminar antes de ler uma
+    /// mensagem, então o Enter manda já em vez de pôr na fila (o Slim larga a espera para
+    /// responder e os subagentes seguem em segundo plano).
+    fn awaits_subagents(&self, sid: u64) -> bool {
+        self.busy(sid) && matches!(self.doing_now(sid), Doing::Delegating { .. })
+    }
+
+    /// O que o agente da sessão está fazendo agora, pelo fim da conversa e pelos subagentes dela.
+    fn doing_now(&self, sid: u64) -> Doing {
+        let msgs = self.store.session(sid).map_or(&[][..], |s| s.messages.as_slice());
+        Doing::of(msgs, self.activity.get(&sid).map(String::as_str), self.subagent_pulse(sid))
+    }
+
     /// Confere os vigias (no máximo uma vez por segundo cada). `focused`: a janela está na frente.
     fn tick_watch(&mut self, focused: bool) -> bool {
         let now = self.now_s();
         let selected = self.store.selected_session;
         self.watch.retain(|sid, _| self.runs.contains_key(sid));
+        // Quem espera subagentes está calado de propósito: o sinal de vida é o avanço deles.
+        // Só olha quando a conferência de 1 s vence (lista vazia na maioria dos quadros).
+        let delegating: Vec<(u64, bool, u64)> = self
+            .watch
+            .iter()
+            .filter(|(_, w)| w.due(now))
+            .filter_map(|(sid, _)| {
+                let doing = self.doing_now(*sid);
+                matches!(doing, Doing::Delegating { .. }).then(|| (*sid, doing.waits_on_person(), self.subagent_pulse(*sid).mark))
+            })
+            .collect();
         let mut changed = false;
         for (sid, w) in self.watch.iter_mut() {
-            // Esperando a pessoa responder (um pedido, ou "Tentar de novo" com a conexão pausada):
-            // o agente não está parado.
-            if self.asks.contains_key(sid) || self.paused.contains_key(sid) {
+            let delegated = delegating.iter().find(|d| d.0 == *sid);
+            // Esperando a pessoa (um pedido, "Tentar de novo" com a conexão pausada, ou retomar
+            // os subagentes pausados): o agente não está parado.
+            if self.asks.contains_key(sid) || self.paused.contains_key(sid) || delegated.is_some_and(|d| d.1) {
                 w.beat(now);
+            } else if let Some(&(_, _, mark)) = delegated {
+                w.observe(now, mark);
             }
             changed |= w.tick(now, focused && selected == Some(*sid));
         }
@@ -2404,6 +2424,7 @@ impl App {
         // Turnos que acabaram agora (o swarm decide se o agente dorme ou é acordado de novo) e
         // ferramentas de swarm concluídas (lê o quadro na hora sem esperar o próximo tick).
         let mut ended = Vec::new();
+        let mut title_candidates = Vec::new();
         let mut swarm_immediate = false;
         for sid in ids {
             events.clear();
@@ -2494,7 +2515,15 @@ impl App {
             let mut requeued: Vec<String> = Vec::new();
             let mut recovery = None;
             let mut no_login = false;
+            let mut ws_mutated = false;
             for ev in events.drain(..) {
+                ws_mutated |= match &ev {
+                    AgentEvent::ToolInput { .. } => true,
+                    AgentEvent::ToolEnd { id, is_error: false, .. } => {
+                        tool_may_mutate_workspace(&s.messages, id)
+                    }
+                    _ => false,
+                };
                 // O Slim abriu sem o login do provedor da conversa: o app confere de novo os logins
                 // (o terminal pode ter trocado), para a próxima mensagem montar o pedido certo.
                 no_login |= matches!(&ev, AgentEvent::Error(t) if t == crate::slim::NO_PROVIDER_PT);
@@ -2536,8 +2565,16 @@ impl App {
                 }
                 apply_event(s, ev, kind, &mut exited);
             }
-            s.updated_ms = store::now_ms();
+            // Só o "há quanto tempo": o que o agente devolve não muda a ordem da lista.
+            s.touch(store::now_ms());
             let title = s.title.clone();
+            let sess_pid = s.project_id;
+            if ws_mutated && self.ws.project == Some(sess_pid) {
+                self.ws.dir_cache.clear();
+                self.ws.all_files_stale = true;
+                self.ws.changes_at = None;
+                self.ws.file_reload_at = None;
+            }
             if !requeued.is_empty() {
                 // Escritas antes do que já estiver na fila: vão na frente.
                 self.queue_front(sid, requeued);
@@ -2571,9 +2608,15 @@ impl App {
                 if !selected {
                     s.unread = true;
                 }
+                let failed = (exited && !done) || matches!(s.messages.last(), Some(Msg::Status { is_error: true, .. }));
+                if !failed && done {
+                    title_candidates.push(sid);
+                }
+                if selected {
+                    self.backdrop.beat(if failed { BackdropBeat::Fail } else { BackdropBeat::Done }, [0.5, 0.5]);
+                }
                 if notify {
                     self.attention = true;
-                    let failed = (exited && !done) || matches!(s.messages.last(), Some(Msg::Status { is_error: true, .. }));
                     self.notices.push((s.title.clone(), if failed { "O agente parou com erro" } else { "O agente terminou" }.to_string()));
                 }
                 self.watch.remove(&sid);
@@ -2589,6 +2632,9 @@ impl App {
             self.dirty = true;
         }
         self.swarm_pump(&ended, swarm_immediate);
+        for sid in title_candidates {
+            self.maybe_request_title(sid);
+        }
     }
 
     /// Mantém o zoom e o ajuste "Tamanho do texto" juntos: quem mudou por último manda.
@@ -2706,6 +2752,18 @@ impl App {
             st.outer_rect.set_width(rest);
             ctx.data_mut(|d| d.insert_persisted(sb_id, st));
         }
+        // Recolhida, a sidebar deixa um trilho com os pontos dos projetos; ele some conforme ela abre.
+        if sb_open < 1.0 {
+            egui::Panel::left("trilho")
+                .exact_size(RAIL_W * (1.0 - sb_open))
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin { left: 0, right: 0, top: SIDEBAR_PAD_TOP, bottom: 10 }))
+                .show(ui, |ui| {
+                    ui.multiply_opacity(1.0 - sb_open);
+                    self.sidebar_rail(ui);
+                });
+        }
         if sb_open > 0.0 {
             let max_sb = (ui.available_width() - theme::CHAT_MIN).clamp(theme::SIDEBAR_MIN, theme::SIDEBAR_MAX);
             let stored_sb = egui::PanelState::load(&ctx, sb_id).map(|s| s.size().x);
@@ -2717,7 +2775,8 @@ impl App {
             let rest_w = if sb_open < 1.0 {
                 let rest = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(sb_rest_id, || stored_sb.unwrap_or(self.store.settings.sidebar_width).clamp(theme::SIDEBAR_MIN, max_sb)));
                 sb = sb.exact_size(rest * sb_open);
-                self.slide_pending += rest * (1.0 - sb_open);
+                // O que ainda falta a sidebar tomar da coluna: a largura dela menos o trilho que sai.
+                self.slide_pending += (rest - RAIL_W) * (1.0 - sb_open);
                 Some(rest)
             } else {
                 None
@@ -2740,7 +2799,7 @@ impl App {
                 }
             }
             let sb_resp = sb
-                .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin { left: 10, right: 10, top: if theme::TITLEBAR_PX > 0.0 { 6 } else { 10 }, bottom: 10 }))
+                .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin { left: 10, right: 10, top: SIDEBAR_PAD_TOP, bottom: 10 }))
                 .show(ui, |ui| {
                     let rect = ui.available_rect_before_wrap();
                     // Durante a animação de recolher/abrir, mantém a largura cheia deslizando para a esquerda sem esmagar textos.
@@ -2797,12 +2856,13 @@ impl App {
             let stored = egui::PanelState::load(&ctx, panel_id).map(|s| s.size().x);
             // A conversa nunca fica mais estreita que CHAT_MIN.
             let max = (ui.available_width() - theme::CHAT_MIN).max(theme::PANEL_MIN);
-            let mut panel = egui::Panel::right("painel").default_size(theme::PANEL_WIDTH.min(max)).size_range(theme::PANEL_MIN..=max).resizable(true);
+            let default_w = self.store.settings.workspace_panel_width.unwrap_or(theme::PANEL_WIDTH).clamp(theme::PANEL_MIN, max);
+            let mut panel = egui::Panel::right("painel").default_size(default_w).size_range(theme::PANEL_MIN..=max).resizable(true);
             // Largura de descanso enquanto desliza: o conteúdo é montado nela (só o corte muda), e não
             // na largura do momento, que faria abas, caminhos e nomes se recortarem a cada quadro.
             let mut slide_w = None;
             if open < 1.0 {
-                let rest = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(rest_id, || stored.unwrap_or(theme::PANEL_WIDTH).min(max)));
+                let rest = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(rest_id, || stored.unwrap_or(default_w).min(max)));
                 panel = panel.exact_size(rest * open);
                 self.slide_pending += rest * (1.0 - open);
                 slide_w = Some(rest);
@@ -2824,12 +2884,14 @@ impl App {
                 panel = panel.exact_size(if done { target } else { w });
                 if done {
                     ctx.data_mut(|d| d.remove::<(f32, f32, f64)>(reset_id));
+                    self.store.settings.workspace_panel_width = Some(target);
+                    self.mark_dirty();
                 }
             }
             // Um degrau abaixo da conversa, no tom da sidebar: as duas colunas de apoio leem
             // como uma camada só, e a linha divisória do painel separa.
             let fade = open * anim_progress(&ctx, self.panel_since, PAGE_ANIM_S);
-            panel.frame(egui::Frame::new().fill(p.sidebar)).show(ui, |ui| {
+            let panel_resp = panel.frame(egui::Frame::new().fill(p.sidebar)).show(ui, |ui| {
                 // O conteúdo desenha numa área do tamanho exato do painel, sem ocupar espaço no
                 // painel: uma aba mais larga (terminal, agentes do swarm) não o alarga sozinha.
                 let rect = ui.available_rect_before_wrap();
@@ -2842,6 +2904,13 @@ impl App {
                 if self.panel_swarm { self.swarm_panel(&mut inner) } else { self.workspace_panel(&mut inner) }
                 ui.advance_cursor_after_rect(rect);
             });
+            if open == 1.0 && slide_w.is_none() && !ctx.input(|i| i.pointer.any_down()) && ctx.data(|d| d.get_temp::<(f32, f32, f64)>(reset_id)).is_none() {
+                let w = panel_resp.response.rect.width();
+                if self.store.settings.workspace_panel_width.is_none_or(|prev| (prev - w).abs() > 0.5) {
+                    self.store.settings.workspace_panel_width = Some(w);
+                    self.mark_dirty();
+                }
+            }
             if open == 1.0 {
                 paint_splitter_pill(ui, &ctx, panel_id.with("__resize"), &p);
             }
@@ -2874,8 +2943,10 @@ impl App {
 
         // Só o terminal que está na tela acorda a tela quando o shell escreve.
         let term_shown = self.term_shown.take();
-        for (pid, t) in &self.terminals {
-            t.set_visible(term_shown == Some(*pid));
+        for (pid, tabs) in &self.terminals {
+            for t in tabs {
+                t.set_visible(term_shown == Some((*pid, t.id)));
+            }
         }
 
         // A tela mudou o que o `background` precisa acompanhar (um agente começou, um comando
@@ -2899,7 +2970,10 @@ impl App {
         let focused = ctx.input(|i| i.raw.focused && i.viewport().minimized != Some(true) && i.viewport().occluded != Some(true));
         self.finish_archiving(self.now_s());
         self.poll_recovery();
+        self.poll_lanes();
+        self.poll_assist();
         self.pump();
+        self.poll_cache_keep_alive(focused);
         self.pump_term();
         if std::mem::take(&mut self.attention) && !focused {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
@@ -2913,8 +2987,19 @@ impl App {
         }
         self.send_queued();
         self.sync_saved_queues();
+        let awake_busy = !self.runs.is_empty()
+            || !self.closing.is_empty()
+            || !self.waiting.is_empty()
+            || self.ws.term_run.is_some()
+            || self.swarm_busy()
+            || self.assist_busy()
+            || crate::slim::running_jobs() > 0;
+        let awake_grace = self.awake.update(self.store.settings.keep_awake, awake_busy, Instant::now());
         self.poll = self.next_poll();
         if let Some(wait) = self.poll {
+            ctx.request_repaint_after(wait);
+        }
+        if let Some(wait) = awake_grace {
             ctx.request_repaint_after(wait);
         }
         self.check_saved();
@@ -2945,7 +3030,7 @@ impl App {
             // Um agente de swarm pode estar esperando a resposta do app a um pedido (criar
             // agente, estado): o quadro é conferido com mais frequência.
             Some(SWARM_POLL)
-        } else if !self.runs.is_empty() || !self.closing.is_empty() || self.ws.term_run.is_some() {
+        } else if !self.runs.is_empty() || !self.closing.is_empty() || self.ws.term_run.is_some() || self.assist_busy() || self.lanes_busy() {
             // Agentes e comandos acordam a tela quando mandam algo (`agent::wake`); esta volta só
             // confere o vigia de agente parado, o relógio do comando e o fim de quem demora a sair.
             Some(Duration::from_secs(1))
@@ -2994,9 +3079,23 @@ impl App {
             return;
         }
         let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let cmd_alt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
         // ⌘↓ vai para o fim da conversa, mas só fora dos campos (neles, leva o cursor ao fim do texto).
         let typing = ctx.memory(|m| m.focused().is_some());
         let (to_end, find) = ctx.input_mut(|i| (!typing && i.consume_key(egui::Modifiers::COMMAND, Key::ArrowDown), i.consume_key(egui::Modifiers::COMMAND, Key::F)));
+        // Consome ⌘⌥B antes de ⌘B para a sidebar esquerda não capturar o atalho do painel direito.
+        let (ws_toggle, ws_find_files, ws_term, ws_tab_1, ws_tab_2, ws_tab_3, ws_tab_4, ws_tab_5) = ctx.input_mut(|i| {
+            (
+                i.consume_key(cmd_alt, Key::B),
+                i.consume_key(cmd_shift, Key::O),
+                i.consume_key(egui::Modifiers::COMMAND, Key::J),
+                i.consume_key(cmd_shift, Key::Num1),
+                i.consume_key(cmd_shift, Key::Num2),
+                i.consume_key(cmd_shift, Key::Num3),
+                i.consume_key(cmd_shift, Key::Num4),
+                i.consume_key(cmd_shift, Key::Num5),
+            )
+        });
         let (b, n, k, p_cmd, comma, rename, pin, archive) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, Key::B),
@@ -3034,6 +3133,57 @@ impl App {
             }
             if archive {
                 self.toggle_archive(sid);
+            }
+            if ws_toggle {
+                if self.swarm_panel_shown() {
+                    self.swarm_ui.open = false;
+                    self.store.settings.show_workspace = false;
+                } else {
+                    self.store.settings.show_workspace = !self.store.settings.show_workspace;
+                }
+                self.mark_dirty();
+            }
+            if ws_find_files {
+                self.swarm_ui.open = false;
+                self.store.settings.show_workspace = true;
+                self.ws.tab = Some(WsTab::Files);
+                self.ws.focus_files_filter = true;
+                self.mark_dirty();
+            }
+            if ws_term {
+                if self.store.settings.show_workspace && !self.swarm_panel_shown() && self.ws.tab == Some(WsTab::Terminal) {
+                    self.store.settings.show_workspace = false;
+                } else {
+                    self.swarm_ui.open = false;
+                    self.store.settings.show_workspace = true;
+                    self.ws.tab = Some(WsTab::Terminal);
+                    self.ws.focus_term = true;
+                }
+                self.mark_dirty();
+            }
+            let picked_tab = if ws_tab_1 {
+                Some(WsTab::Files)
+            } else if ws_tab_2 {
+                Some(WsTab::Changes)
+            } else if ws_tab_3 {
+                Some(WsTab::Terminal)
+            } else if ws_tab_4 {
+                Some(WsTab::Subagents)
+            } else if ws_tab_5 {
+                Some(WsTab::Context)
+            } else {
+                None
+            };
+            if let Some(tab) = picked_tab {
+                self.swarm_ui.open = false;
+                self.store.settings.show_workspace = true;
+                self.ws.tab = Some(tab);
+                match tab {
+                    WsTab::Changes => self.ws.changes_at = None,
+                    WsTab::Terminal => self.ws.focus_term = true,
+                    WsTab::Files | WsTab::Context | WsTab::Subagents => {}
+                }
+                self.mark_dirty();
             }
         }
         if b {
@@ -3088,118 +3238,187 @@ impl App {
     fn sidebar(&mut self, ui: &mut Ui) {
         let p = self.palette;
         self.drawn.sidebar = true;
-        let (bar, lights) = titlebar(ui.ctx());
-        ui.horizontal(|ui| {
-            ui.set_min_height(bar);
-            if lights > 0.0 {
-                ui.add_space(lights);
-            } else {
-                ui.add_space(ROW_PAD);
-                wordmark(ui, &p);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, "▯", "Esconder a sidebar (⌘ B)", &p).clicked() {
-                    self.store.settings.sidebar_collapsed = true;
-                    self.mark_dirty();
-                }
-            });
-        });
-        if lights > 0.0 {
-            ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                ui.add_space(ROW_PAD);
-                wordmark(ui, &p);
-            });
-            ui.add_space(6.0);
-        } else {
-            ui.add_space(8.0);
-        }
-
+        let (bar, _) = titlebar(ui.ctx());
         let pid = self.selected_project_id();
         // Sem projeto não há onde abrir sessão nem o que buscar: as duas ações ficam apagadas.
         let has_projects = !self.store.projects.is_empty();
         let on_new = self.store.selected_session.is_none() && pid.is_some();
         const NEEDS_PROJECT: &str = "Crie um projeto primeiro: o agente trabalha na pasta dele";
-        ui.spacing_mut().item_spacing.y = 2.0;
-        let new_clicked = ui.add_enabled_ui(has_projects, |ui| sidebar_action_key(ui, "＋", "Nova sessão", "⌘ N", &p, on_new).on_hover_text("⌘ N").on_disabled_hover_text(NEEDS_PROJECT).clicked()).inner;
-        if new_clicked && let Some(pid) = pid {
-            self.new_session_in(pid);
-        }
+        // As ações da sidebar dividem a faixa com os botões da janela, encostadas à direita:
+        // nova sessão, buscar e esconder. A marca fica só na tela de sessão nova.
+        ui.horizontal(|ui| {
+            ui.set_min_height(bar);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_XXS;
+                if icon_button(ui, "▯", "Esconder a sidebar (⌘ B)", &p).clicked() {
+                    self.store.settings.sidebar_collapsed = true;
+                    self.mark_dirty();
+                }
+                ui.add_enabled_ui(has_projects, |ui| {
+                    if icon_toggle(ui, "⌕", "Buscar (⌘ K)", &p, self.search_open).on_disabled_hover_text(NEEDS_PROJECT).clicked() {
+                        if self.search_open {
+                            self.close_search();
+                        } else {
+                            self.search_open = true;
+                            self.search_focus = true;
+                        }
+                    }
+                    if icon_toggle(ui, "＋", "Nova sessão (⌘ N)", &p, on_new).on_disabled_hover_text(NEEDS_PROJECT).clicked()
+                        && let Some(pid) = pid
+                    {
+                        self.new_session_in(pid);
+                    }
+                });
+            });
+        });
+        ui.add_space(theme::SPACE_M);
+
+        ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
         if self.search_open && has_projects {
             self.search_field(ui);
-        } else if ui.add_enabled_ui(has_projects, |ui| sidebar_action_key(ui, "⌕", "Buscar", "⌘ K", &p, false).on_hover_text("⌘ K").on_disabled_hover_text(NEEDS_PROJECT).clicked()).inner {
-            self.search_open = true;
-            self.search_focus = true;
+            ui.add_space(theme::SPACE_M);
         }
-        if sidebar_action_key(ui, "▣", "Novo projeto", "", &p, false).clicked() {
-            self.open_new_project();
+        // Com projetos, criar outro é o "+" do rótulo "Projetos"; sem nenhum, é a única ação viva.
+        if !has_projects {
+            if sidebar_action(ui, "▣", "Novo projeto", &p, false).clicked() {
+                self.open_new_project();
+            }
+            ui.add_space(theme::SPACE_M);
         }
-        ui.add_space(8.0);
 
-        let bottom_h = 52.0;
-        let avail = ui.available_height() - bottom_h;
+        let avail = ui.available_height() - SIDEBAR_FOOT_H;
         let out = egui::ScrollArea::vertical().max_height(avail.max(80.0)).auto_shrink([false, false]).show(ui, |ui| {
             self.sidebar_lists(ui);
         });
         scroll_fades(ui, &out, p.sidebar);
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.add_space(8.0);
             let foot = ui.horizontal(|ui| {
-                ui.add_space(2.0);
-                // A linha da conta abre um menu (Configurações, tema, sobre); a engrenagem fica como atalho.
-                let w = (ui.available_width() - 38.0).max(80.0);
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
+                // A linha da conta abre um menu (Configurações, tema, sobre) e ocupa a largura toda.
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), theme::ROW_H), Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Conta: {}", self.user_name)));
                 let h = anim(ui, resp.id.with("hover"), resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)));
                 if h > 0.0 {
                     ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
                 }
-                let c = r.left_center() + Vec2::new(19.0, 0.0);
-                // Duas iniciais num disco no tom do nome (sempre o mesmo), um degrau acima da barra.
-                let tone = theme::hue(theme::tag_hue(&self.user_name), &p);
-                ui.painter().circle(c, 15.0, theme::raised_fill(&p), Stroke::NONE);
-                ui.painter().circle(c, 15.0, tone.gamma_multiply(0.2), Stroke::new(1.0, tone.gamma_multiply(0.35)));
-                ui.painter().text(c, egui::Align2::CENTER_CENTER, &self.user_initials, theme::semibold(theme::FS_CAPTION), tone);
+                // Duas iniciais num disco no tom do nome (sempre o mesmo), um degrau acima da barra. O disco
+                // fica no meio da coluna antes do texto: o nome começa onde começam projetos e sessões.
+                self.paint_account_disc(ui.painter(), r.left_center() + Vec2::new(SESSION_X / 2.0, 0.0));
                 let short = short_name(&self.user_name);
-                paint_elided(ui.painter(), r.left_center() + Vec2::new(42.0, 0.0), &short, FontId::proportional(theme::FS_UI), p.ink, r.width() - 42.0 - 28.0);
+                paint_elided(ui.painter(), r.left_center() + Vec2::new(SESSION_X, 0.0), &short, FontId::proportional(theme::FS_UI), p.ink, r.width() - SESSION_X - 28.0);
                 paint_icon(ui.painter(), r.right_center() - Vec2::new(14.0, 0.0), "updown", 14.0, p.text3.lerp_to_gamma(p.ink, h));
                 focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
                 let resp = if short != self.user_name { resp.on_hover_text(&self.user_name) } else { resp };
                 egui::Popup::menu(&resp).align(egui::RectAlign::TOP_START).gap(6.0).show(|ui| {
                     ui.set_width(ACTION_MENU_W);
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
                     self.account_menu(ui);
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, "⚙", "Configurações (⌘ ,)", &p).clicked() {
-                        self.dialog = Some(Dialog::Settings);
-                    }
-                });
             });
-            ui.painter().hline(foot.response.rect.x_range(), foot.response.rect.top() - 4.0, Stroke::new(1.0, p.border));
+            ui.painter().hline(foot.response.rect.x_range(), foot.response.rect.top() - theme::SPACE_XS, Stroke::new(1.0, p.border));
         });
     }
 
-    /// Menu da conta: quem está usando, Configurações, o tema (três opções) e o Sobre.
+    /// O disco com as iniciais da conta, no tom do nome (sempre o mesmo), um degrau acima da barra.
+    fn paint_account_disc(&self, painter: &egui::Painter, c: egui::Pos2) {
+        let p = &self.palette;
+        let tone = theme::hue(theme::tag_hue(&self.user_name), p);
+        painter.circle(c, ACCOUNT_DISC_R, theme::raised_fill(p), Stroke::NONE);
+        painter.circle(c, ACCOUNT_DISC_R, tone.gamma_multiply(0.2), Stroke::new(1.0, tone.gamma_multiply(0.35)));
+        painter.text(c, egui::Align2::CENTER_CENTER, &self.user_initials, theme::semibold(ACCOUNT_INITIALS_FS), tone);
+    }
+
+    /// O trilho da sidebar recolhida: um ponto por projeto, na ordem da sidebar (leva à sessão mais
+    /// recente dele), e a conta embaixo. Mostrar a sidebar e a sessão nova ficam no cabeçalho.
+    fn sidebar_rail(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let current = self.selected_project_id();
+        let dots: Vec<(u64, Color32)> = self.store.sorted_projects().iter().map(|pr| (pr.id, project_tone(pr, &p))).collect();
+        // Uma passada pelas sessões: os projetos com alguém pedindo você e os com agente trabalhando.
+        let (mut asking, mut working) = (Vec::new(), Vec::new());
+        for s in self.store.sessions.iter().filter(|s| !s.archived) {
+            if self.asks.contains_key(&s.id) || self.paused.contains_key(&s.id) {
+                asking.push(s.project_id);
+            } else if self.busy(s.id) {
+                working.push(s.project_id);
+            }
+        }
+        // Os botões da janela ficam sobre o alto do trilho: os pontos começam abaixo deles.
+        ui.add_space(titlebar(ui.ctx()).0.max(theme::ICON_BUTTON) + theme::SPACE_M);
+        let mut go = None;
+        let list_h = (ui.available_height() - SIDEBAR_FOOT_H).max(theme::ICON_BUTTON);
+        egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
+                for (id, tone) in &dots {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(theme::ICON_BUTTON), Sense::click());
+                    let name = || self.store.project(*id).map_or("", |pr| pr.name.as_str());
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current == Some(*id), format!("Projeto: {}", name())));
+                    let h = anim(ui, resp.id.with("hover"), resp.hovered());
+                    if current == Some(*id) {
+                        ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.highlight);
+                    } else if h > 0.0 {
+                        ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
+                    }
+                    ui.painter().circle_filled(r.center(), RAIL_DOT_R, *tone);
+                    if asking.contains(id) {
+                        ui.painter().circle(r.right_top() + Vec2::new(-6.0, 6.0), 3.0, p.warning, Stroke::new(1.5, p.sidebar));
+                    } else if working.contains(id) {
+                        swarm_panel::paint_live_pulse(ui, ui.painter(), r.center(), RAIL_DOT_R, *tone);
+                    }
+                    focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_ui(|ui| drop(ui.label(name()))).clicked() {
+                        go = Some(*id);
+                    }
+                }
+            });
+        });
+        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(theme::ICON_BUTTON), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Conta: {}", self.user_name)));
+            let h = anim(ui, resp.id.with("hover"), resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)));
+            if h > 0.0 {
+                ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
+            }
+            self.paint_account_disc(ui.painter(), r.center());
+            focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
+            egui::Popup::menu(&resp.on_hover_text(&self.user_name)).align(egui::RectAlign::TOP_START).gap(6.0).show(|ui| {
+                ui.set_width(ACTION_MENU_W);
+                ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
+                self.account_menu(ui);
+            });
+        });
+        if let Some(pid) = go {
+            match self.store.project_sessions(pid, "", false).first().map(|s| s.id) {
+                Some(sid) => self.select_session(sid),
+                None => self.new_session_in(pid),
+            }
+        }
+    }
+
+    /// Seletor de tema (Sistema / Claro / Escuro): o mesmo em Configurações e no menu da conta.
+    fn theme_picker(&mut self, ui: &mut Ui, id: &'static str, width: f32) {
+        const ALL: [ThemePref; 3] = [ThemePref::System, ThemePref::Light, ThemePref::Dark];
+        let p = self.palette;
+        let at = ALL.iter().position(|t| *t == self.store.settings.theme).unwrap_or(0);
+        if let Some(i) = segmented(ui, &p, Id::unique(id), width, &theme_items(&p), at) {
+            self.store.settings.theme = ALL[i];
+            self.mark_dirty();
+        }
+    }
+
+    /// Menu da conta: quem está usando, Configurações, o tema (uma linha) e o Sobre.
     fn account_menu(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        ui.horizontal(|ui| {
-            ui.add_space(MENU_PAD);
-            ui.add(egui::Label::new(RichText::new(&self.user_name).size(theme::FS_SMALL).color(p.text3)).truncate());
-        });
-        ui.add_space(2.0);
+        menu_caption(ui, &p, &self.user_name);
         if menu_item(ui, &p, "⚙", "Configurações", "⌘,").clicked() {
             self.dialog = Some(Dialog::Settings);
         }
         providers::hairline(ui, &p);
-        let now = self.store.settings.theme;
-        for (pref, glyph, label) in [(ThemePref::System, "◐", "Tema do sistema"), (ThemePref::Light, "☀", "Tema claro"), (ThemePref::Dark, "☾", "Tema escuro")] {
-            if pick_row(ui, &p, Some((glyph, p.text2)), label, "", now == pref).clicked() && now != pref {
-                self.store.settings.theme = pref;
-                self.mark_dirty();
-            }
-        }
+        ui.horizontal(|ui| {
+            ui.add_space(MENU_PAD - 4.0);
+            self.theme_picker(ui, "tema-conta", ui.available_width() - (MENU_PAD - 4.0));
+        });
         providers::hairline(ui, &p);
         if menu_item(ui, &p, "ⓘ", "Sobre o Slim Desktop", "").clicked() {
             self.settings_tab = SettingsTab::About;
@@ -3281,7 +3500,7 @@ impl App {
             .inner_margin(Margin { left: ROW_PAD as i8, right: 4, top: 0, bottom: 0 })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                     let (ir, _) = ui.allocate_exact_size(Vec2::new(14.0, 28.0), Sense::hover());
                     paint_icon(ui.painter(), ir.center(), "⌕", 14.0, if focused { p.ink } else { p.text2 });
                     let right_w = 26.0 + found.map_or(0.0, |_| 74.0);
@@ -3320,24 +3539,32 @@ impl App {
                     });
                 });
             });
-        // Filtros: um de cada vez; clicar no que está ligado desliga.
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            ui.add_space(2.0);
-            for (f, label) in [(SearchFilter::Running, "Rodando"), (SearchFilter::Unread, "Não lidas"), (SearchFilter::Project, "Deste projeto")] {
-                let on = self.search_filter == Some(f);
-                if filter_chip(ui, label, on, &p).clicked() {
-                    self.search_filter = if on { None } else { Some(f) };
+        // Filtros: um de cada vez; clicar no que está ligado desliga. Só entram com algo digitado
+        // (ou um filtro ligado): abrir a busca não empurra a lista.
+        if !self.search.trim().is_empty() || self.search_filter.is_some() {
+            ui.add_space(theme::SPACE_S);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(theme::SPACE_S);
+                ui.add_space(theme::SPACE_XXS);
+                for (f, label) in [(SearchFilter::Running, "Rodando"), (SearchFilter::Unread, "Não lidas"), (SearchFilter::Project, "Deste projeto")] {
+                    let on = self.search_filter == Some(f);
+                    if filter_chip(ui, label, on, &p).clicked() {
+                        self.search_filter = if on { None } else { Some(f) };
+                    }
                 }
-            }
-        });
-        ui.add_space(4.0);
-        if close {
-            self.search_open = false;
-            self.search.clear();
-            self.search_filter = None;
+            });
+            ui.add_space(theme::SPACE_XS);
         }
+        if close {
+            self.close_search();
+        }
+    }
+
+    /// Fecha a busca da sidebar e solta o texto e o filtro, que seguiriam filtrando a lista.
+    fn close_search(&mut self) {
+        self.search_open = false;
+        self.search.clear();
+        self.search_filter = None;
     }
 
     fn sidebar_lists(&mut self, ui: &mut Ui) {
@@ -3367,7 +3594,7 @@ impl App {
             let pi = proj_idx.get(&s.project_id).copied();
             if let Some(pi) = pi {
                 let b = &mut buckets[pi];
-                b.last_ms = if b.has_any { b.last_ms.max(s.updated_ms) } else { s.updated_ms };
+                b.last_ms = if b.has_any { b.last_ms.max(s.order_ms()) } else { s.order_ms() };
                 b.has_any = true;
             }
             if !shown(s.id) {
@@ -3378,7 +3605,7 @@ impl App {
                 continue;
             }
             if s.pinned {
-                pinned.push((s.id, s.updated_ms));
+                pinned.push((s.id, s.order_ms()));
                 continue;
             }
             if let Some(pi) = pi {
@@ -3393,13 +3620,13 @@ impl App {
             }
         }
         pinned.sort_by_key(|&(_, t)| std::cmp::Reverse(t));
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
         if !pinned.is_empty() {
             section_label(ui, "Fixadas", &p);
             for (id, _) in pinned {
                 self.session_row(ui, id, now);
             }
-            ui.add_space(8.0);
+            ui.add_space(theme::SPACE_M);
         }
 
         if self.store.projects.is_empty() {
@@ -3407,41 +3634,41 @@ impl App {
             // qualquer lugar também cria o projeto): aqui só o que vai aparecer.
             ui.horizontal(|ui| {
                 ui.add_space(ROW_PAD);
-                ui.add(egui::Label::new(RichText::new("Seus projetos e as sessões de cada um aparecem aqui.").size(theme::FS_SMALL).color(p.text3)).wrap());
+                ui.add(egui::Label::new(RichText::new("Seus projetos e as sessões de cada um aparecem aqui.").size(theme::FS_SMALL).color(p.text2)).wrap());
             });
             return;
         }
         let (rect, resp) = section_label(ui, "Projetos", &p);
-        // A ordem ativa fica discreta à vista, na coluna dos atalhos e dos pontos das sessões; o "+"
-        // e o destaque total surgem ao passar o mouse, ao lado dela.
-        let ht = anim(ui, resp.id.with("hover"), ui.rect_contains_pointer(rect));
-        let sort = egui::Rect::from_center_size(rect.right_center() - Vec2::new(14.0, 0.0), Vec2::splat(22.0));
-        let plus = egui::Rect::from_center_size(rect.right_center() - Vec2::new(38.0, 0.0), Vec2::splat(22.0));
+        // A ordem (um menu) e o "+" (novo projeto) ficam discretos à vista, nas colunas das ações
+        // das linhas; o destaque total surge ao passar o mouse.
+        let [sort, plus] = edge_actions(rect.right_center());
         let r_plus = ui.interact(plus, Id::unique("projects-plus"), Sense::click()).on_hover_text("Novo projeto");
-        let (g, tip, next) = match self.store.settings.sort {
-            SortOrder::Recent => ("⏱", "Ordem: mais recentes (clique para alfabética)", SortOrder::Alphabetical),
-            SortOrder::Alphabetical => ("A–Z", "Ordem: alfabética (clique para manual)", SortOrder::Manual),
-            SortOrder::Manual => ("☰", "Ordem: manual (clique para recentes)", SortOrder::Recent),
-        };
-        let r_sort = ui.interact(sort, Id::unique("projects-sort"), Sense::click()).on_hover_text(tip);
-        if r_sort.hovered() {
-            ui.painter().rect_filled(r_sort.rect, CornerRadius::same(theme::RADIUS_S), p.border);
-        }
-        let sort_alpha = 0.45 + 0.55 * ht;
-        paint_glyph(ui.painter(), r_sort.rect, g, (if r_sort.hovered() { p.ink } else { p.text3 }).gamma_multiply(sort_alpha));
-        if ht > 0.0 {
-            if r_plus.hovered() {
-                ui.painter().rect_filled(r_plus.rect, CornerRadius::same(theme::RADIUS_S), p.border);
+        let r_sort = ui.interact(sort, Id::unique("projects-sort"), Sense::click()).on_hover_text("Ordem dos projetos");
+        let sort_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r_sort));
+        let ht = anim(ui, resp.id.with("hover"), ui.rect_contains_pointer(rect) || sort_open);
+        let sort_order = self.store.settings.sort;
+        let sort_glyph = SORT_CHOICES.iter().find(|c| c.0 == sort_order).map_or("☰", |c| c.1);
+        let quiet = 0.45 + 0.55 * ht;
+        for (r, glyph, hot) in [(&r_sort, sort_glyph, r_sort.hovered() || sort_open), (&r_plus, "＋", r_plus.hovered())] {
+            if hot {
+                ui.painter().rect_filled(r.rect, CornerRadius::same(theme::RADIUS_S), p.border);
             }
-            paint_glyph(ui.painter(), r_plus.rect, "＋", (if r_plus.hovered() { p.ink } else { p.text3 }).gamma_multiply(ht));
+            paint_glyph(ui.painter(), r.rect, glyph, (if hot { p.ink } else { p.text3 }).gamma_multiply(quiet));
         }
         if r_plus.clicked() {
             self.open_new_project();
         }
-        if r_sort.clicked() {
-            self.store.settings.sort = next;
-            self.mark_dirty();
-        }
+        egui::Popup::menu(&r_sort).show(|ui| {
+            ui.set_width(ACTION_MENU_W);
+            ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
+            menu_caption(ui, &p, "Ordem dos projetos");
+            for (order, glyph, label) in SORT_CHOICES {
+                if pick_row(ui, &p, Some((glyph, p.text2)), label, "", order == sort_order).clicked() {
+                    self.store.settings.sort = order;
+                    self.mark_dirty();
+                }
+            }
+        });
         let any_open = self.store.projects.iter().any(|pr| !pr.collapsed);
         resp.context_menu(|ui| {
             ui.set_width(ACTION_MENU_W);
@@ -3456,6 +3683,7 @@ impl App {
             }
         });
 
+        // Lida de novo: o menu acima pode ter acabado de trocar a ordem.
         let sort_order = self.store.settings.sort;
         let mut order: Vec<usize> = (0..self.store.projects.len()).collect();
         match sort_order {
@@ -3478,7 +3706,7 @@ impl App {
             let sessions: Vec<u64> = if !proj.collapsed || searching {
                 if b.session_indices.len() > 1 {
                     match sort_order {
-                        SortOrder::Recent | SortOrder::Manual => b.session_indices.sort_by(|&a, &c| self.store.sessions[c].updated_ms.cmp(&self.store.sessions[a].updated_ms)),
+                        SortOrder::Recent | SortOrder::Manual => b.session_indices.sort_by_key(|&i| std::cmp::Reverse(self.store.sessions[i].order_ms())),
                         SortOrder::Alphabetical => b.session_indices.sort_by_cached_key(|&i| self.store.sessions[i].title.to_lowercase()),
                     }
                 }
@@ -3502,21 +3730,21 @@ impl App {
             let r = self.project_row(ui, &proj, (b.any_running, b.any_attention, b.any_unread, b.count));
             row_rects.push((proj.id, r));
             providers::reveal(ui, Id::unique(("proj-sessions", proj.id)), !proj.collapsed || searching, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
                 for id in &sessions {
                     self.session_row(ui, *id, now);
                 }
                 if b.count == 0 && !searching {
-                    ui.add_space(1.0);
+                    ui.add_space(theme::SPACE_XXS);
                     ui.horizontal(|ui| {
-                        ui.add_space(ROW_PAD + 8.0);
+                        ui.add_space(SESSION_X);
                         if text_link(ui, "Nenhuma sessão. Começar uma", 12.5, &p).clicked() {
                             self.new_session_in(proj.id);
                         }
                     });
                 }
             });
-            ui.add_space(if proj.collapsed && !searching { 2.0 } else { 6.0 });
+            ui.add_space(if proj.collapsed && !searching { theme::SPACE_XXS } else { theme::SPACE_S });
         }
         // Reordenação manual por arraste: linha guia e aplicação ao soltar.
         if let Some(drag_id) = self.drag_project {
@@ -3549,16 +3777,12 @@ impl App {
         }
 
         if !archived.is_empty() {
-            ui.add_space(8.0);
-            let caret = ic(if self.show_archived { "⌄" } else { "›" });
-            ui.horizontal(|ui| {
-                ui.add_space(ROW_PAD);
-                if text_link(ui, &format!("Arquivadas ({})  {caret}", archived.len()), 12.5, &p).clicked() {
-                    self.show_archived = !self.show_archived;
-                }
-            });
+            ui.add_space(theme::SPACE_M);
+            if section_toggle(ui, "Arquivadas", archived.len(), self.show_archived, &p).clicked() {
+                self.show_archived = !self.show_archived;
+            }
             providers::reveal(ui, Id::unique("arquivadas"), self.show_archived, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
                 for id in &archived {
                     self.session_row(ui, *id, now);
                 }
@@ -3613,9 +3837,9 @@ impl App {
             }
         }
 
-        // Ações que surgem ao passar o mouse: nova sessão e menu do projeto.
-        let plus = egui::Rect::from_center_size(rect.right_center() - Vec2::new(14.0, 0.0), Vec2::splat(22.0));
-        let dots = egui::Rect::from_center_size(rect.right_center() - Vec2::new(38.0, 0.0), Vec2::splat(22.0));
+        // Ações que surgem ao passar o mouse, nas mesmas colunas do rótulo "Projetos" e das sessões:
+        // o menu na borda, a nova sessão ao lado.
+        let [dots, plus] = edge_actions(rect.right_center());
         let mut new_clicked = false;
         let mut open_menu = false;
         let mut hot = [false; 2];
@@ -3658,22 +3882,30 @@ impl App {
         rect
     }
 
+    /// Abre o diálogo de edição com os dados do projeto.
+    fn edit_project(&mut self, proj: &Project) {
+        self.dialog = Some(Dialog::EditProject {
+            id: proj.id,
+            name: proj.name.clone(),
+            path: proj.path.display().to_string(),
+            agent: proj.agent,
+            model: proj.model.clone(),
+            autonomy: proj.autonomy,
+            error: String::new(),
+        });
+    }
+
     fn project_menu(&mut self, ui: &mut Ui, proj: &Project) {
         let p = self.palette;
         ui.spacing_mut().item_spacing.y = 2.0;
         if menu_item(ui, &p, "＋", "Nova sessão", "⌘N").clicked() {
             self.new_session_in(proj.id);
         }
+        if menu_item(ui, &p, "⇄", "Nova sessão isolada (worktree)", "").clicked() {
+            self.create_lane_session(proj.id);
+        }
         if menu_item(ui, &p, "✏", "Editar projeto", "").clicked() {
-            self.dialog = Some(Dialog::EditProject {
-                id: proj.id,
-                name: proj.name.clone(),
-                path: proj.path.display().to_string(),
-                agent: proj.agent,
-                model: proj.model.clone(),
-                autonomy: proj.autonomy,
-                error: String::new(),
-            });
+            self.edit_project(proj);
         }
         if menu_item(ui, &p, "📂", "Abrir pasta no Finder", "").clicked() {
             open_in_file_manager(&proj.path);
@@ -3715,7 +3947,7 @@ impl App {
             return;
         }
         ui.ctx().request_repaint();
-        let base = if self.store.settings.two_line_rows || self.search_snippet(id).is_some() { 38.0 } else { 28.0 };
+        let base = session_row_h(self.store.settings.two_line_rows || self.search_snippet(id).is_some(), self.store.settings.compact_chat);
         ui.scope(|ui| {
             let clip = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), base * f));
             ui.set_clip_rect(clip.intersect(ui.clip_rect()));
@@ -3735,7 +3967,7 @@ impl App {
         // Achada pela busca dentro de uma mensagem: a segunda linha mostra o trecho.
         let snippet = self.search_snippet(id).map(str::to_owned);
         let two = self.store.settings.two_line_rows || snippet.is_some();
-        let h = if two { 38.0 } else { 28.0 };
+        let h = session_row_h(two, self.store.settings.compact_chat);
         let (alloc, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h * scale), Sense::click());
         // Durante a animação a linha ocupa menos altura; o desenho segue no tamanho cheio, cortado.
         let row = egui::Rect::from_min_size(alloc.min, Vec2::new(alloc.width(), h));
@@ -3776,25 +4008,26 @@ impl App {
         let is_swarm_coord = agent.is_none() && swarm.is_some();
         let x0 = match agent {
             Some(st) => {
-                ui.painter().vline(row.left() + ROW_PAD + 3.0, row.y_range(), Stroke::new(1.0, p.border));
-                let dot_c = egui::pos2(row.left() + ROW_PAD + 14.0, title_y);
+                ui.painter().vline(row.left() + SESSION_X - 12.0, row.y_range(), Stroke::new(1.0, p.border));
+                let dot_c = egui::pos2(row.left() + SESSION_X - 1.0, title_y);
                 swarm_panel::paint_state_dot(ui.painter(), dot_c, 3.6, st, &p, Color32::TRANSPARENT);
                 if st == crate::swarm::engine::State::Working {
                     swarm_panel::paint_live_pulse(ui, ui.painter(), dot_c, 3.6, p.ink);
                 }
-                row.left() + ROW_PAD + 25.0
+                row.left() + SESSION_X + 10.0
             }
             None if is_swarm_coord => {
-                paint_icon(ui.painter(), egui::pos2(row.left() + ROW_PAD + 6.0, title_y), "◇", 13.0, if selected { p.ink } else { p.text2 });
-                row.left() + ROW_PAD + 18.0
+                paint_icon(ui.painter(), egui::pos2(row.left() + ROW_PAD + 3.5, title_y), "◇", 12.0, if selected { p.ink } else { p.text2 });
+                row.left() + SESSION_X
             }
-            None => row.left() + ROW_PAD + 8.0,
+            None => row.left() + SESSION_X,
         };
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, spoken()));
         let color = if selected || unread || running { p.ink } else { p.text2.lerp_to_gamma(p.ink, ht) };
         let q = self.search.trim();
         // O tempo compacto é medido uma vez: o mesmo texto já montado dá a largura e é pintado.
-        let compact_time = (!two && !running && !unread).then(|| ui.painter().layout_no_wrap(store::compact_relative_time(at, now), FontId::proportional(theme::FS_CAPTION), Color32::PLACEHOLDER));
+        // Agente de swarm fica sem hora: o ponto de estado já diz o que ele faz, e "agora" se repetia.
+        let compact_time = (!two && !running && !unread && agent.is_none()).then(|| ui.painter().layout_no_wrap(store::compact_relative_time(at, now), FontId::proportional(theme::FS_CAPTION), Color32::PLACEHOLDER));
         let time_w = compact_time.as_ref().map_or(0.0, |g| g.size().x + 12.0);
         let title_trail = if is_archived && hovered {
             50.0
@@ -3803,7 +4036,7 @@ impl App {
         } else {
             26.0
         };
-        paint_match(ui.painter(), egui::pos2(x0, title_y), title, q, FontId::proportional(theme::FS_UI), color, search_mark(&p), row.right() - title_trail - x0);
+        let title_cut = paint_match(ui.painter(), egui::pos2(x0, title_y), title, q, FontId::proportional(theme::FS_UI), color, search_mark(&p), row.right() - title_trail - x0);
         // À direita: trabalhando / não lida / tempo compacto (1 linha). Ao passar o mouse dá lugar ao "⋯".
         let ind = egui::pos2(row.right() - 14.0, title_y);
         if ht < 1.0 {
@@ -3816,8 +4049,7 @@ impl App {
                 ui.painter().galley(at, g, p.text3.gamma_multiply(1.0 - ht));
             }
         }
-        let dots = egui::Rect::from_center_size(ind, Vec2::splat(22.0));
-        let unarch = egui::Rect::from_center_size(ind - Vec2::new(24.0, 0.0), Vec2::splat(22.0));
+        let [dots, unarch] = edge_actions(egui::pos2(row.right(), title_y));
         let mut open_menu = false;
         let mut unarch_clicked = false;
         let mut dots_hot = false;
@@ -3874,7 +4106,8 @@ impl App {
             }
             paint_elided(ui.painter(), egui::pos2(x, y), &status, FontId::proportional(theme::FS_SMALL), status_color, row.right() - x - 30.0);
         }
-        let resp = resp.on_hover_text(title);
+        // O título inteiro só vira dica quando não coube na linha.
+        let resp = if title_cut { resp.on_hover_text(title) } else { resp };
         if unarch_clicked {
             self.toggle_archive(id);
         } else if resp.clicked() && !open_menu {
@@ -3936,6 +4169,14 @@ impl App {
         let Some(s) = self.store.session(id) else { return };
         let path = self.store.project(s.project_id).map(|pr| pr.path.clone());
         ui.spacing_mut().item_spacing.y = 2.0;
+        // O que a sessão já gastou e quanto da janela de contexto ela ocupa (o que se souber).
+        let (tokens, cost) = self.session_spend(id);
+        let context = (s.context.1 > 0).then(|| format!("contexto {}%", context_pct(s.context.0, s.context.1)));
+        let usage = [Some(spend_label(tokens, cost)).filter(|t| !t.is_empty()), context].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+        if !usage.is_empty() {
+            menu_caption(ui, &p, &usage);
+            providers::hairline(ui, &p);
+        }
         if menu_item(ui, &p, "📄", "Copiar conversa em Markdown", "").clicked() {
             let md = conversation_markdown(s);
             ui.ctx().copy_text(md);
@@ -4103,15 +4344,14 @@ impl App {
 
     pub fn demo_settings(&mut self, tab: &str) {
         self.settings_tab = match tab {
+            "backdrop" => SettingsTab::Backdrop,
+            "shortcuts" => SettingsTab::Shortcuts,
             "providers" => SettingsTab::Providers,
             "mcp" => SettingsTab::Mcp,
             "projects" => SettingsTab::Projects,
             "about" => SettingsTab::About,
             _ => SettingsTab::General,
         };
-        if tab == "backdrop" {
-            self.settings_jump = Some(1);
-        }
         self.open_settings();
     }
 
@@ -4130,6 +4370,12 @@ impl App {
     fn chat_column(&mut self, ui: &mut Ui) {
         let sid = self.store.selected_session.filter(|s| self.store.session(*s).is_some());
         let p = self.palette;
+        let bd_state = match sid {
+            Some(id) if self.asks.contains_key(&id) || self.paused.contains_key(&id) => AgentBackdropState::Waiting,
+            Some(id) if self.busy(id) => AgentBackdropState::Working,
+            _ => AgentBackdropState::Idle,
+        };
+        self.backdrop.set_agent_state(bd_state);
         self.backdrop.paint(ui, &p, &self.store.settings.backdrop, sid.is_some(), self.store.settings.reduce_motion, self.dark_t);
         let Some(sid) = sid else {
             self.new_session_screen(ui);
@@ -4153,6 +4399,8 @@ impl App {
         // Pedido do botão "ir para o fim" (vale uma vez).
         let jump_id = Id::unique(("ir-para-o-fim", sid));
         let jump = ui.data_mut(|d| d.remove_temp::<bool>(jump_id)).unwrap_or(false);
+        let minimap_scroll_id = Id::unique(("minimap-scroll", sid));
+        let minimap_scroll = ui.data_mut(|d| d.remove_temp::<f32>(minimap_scroll_id));
         // Auto-scroll cooperativo: qualquer rolagem para cima desengata na hora, sem brigar com o usuário.
         let wheel_y = ui.input(|i| {
             let raw_y: f32 = i.raw.events.iter().filter_map(|e| match e {
@@ -4175,25 +4423,28 @@ impl App {
             ui.multiply_opacity(t);
             let rise = if reduce { 0.0 } else { (1.0 - t) * PAGE_RISE_PX };
             ui.add_space(rise);
-            let out = egui::ScrollArea::vertical()
+            let mut sa = egui::ScrollArea::vertical()
                 .id_salt(("transcript", sid))
                 .max_height(transcript_h - rise)
                 .auto_shrink([false, false])
-                .stick_to_bottom(initial_stick)
-                .show(ui, |ui| {
+                .stick_to_bottom(initial_stick && minimap_scroll.is_none());
+            if let Some(y) = minimap_scroll {
+                sa = sa.vertical_scroll_offset(y);
+            }
+            let out = sa.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(side);
                         ui.vertical(|ui| {
                             ui.set_width(col);
-                            ui.add_space(12.0);
+                            ui.add_space(theme::SPACE_L);
                             self.swarm_agent_banner(ui, sid);
                             self.transcript(ui, sid);
                             self.swarm_footer(ui, sid);
                             // O aviso de agente parado fica no fim da conversa, junto do bloco que trabalha.
-                            ui.add_space(8.0);
+                            ui.add_space(theme::SPACE_M);
                             self.recover_card(ui, sid);
                             self.stall_notice(ui, sid);
-                            ui.add_space(16.0);
+                            ui.add_space(theme::SPACE_XL);
                         });
                     });
                     // Indo até um resultado da busca: seguir o fim não puxa a conversa de volta.
@@ -4221,6 +4472,58 @@ impl App {
             let prev = self.chat_scroll_prev.insert(sid, (cur_off, cur_h));
             let next_pin = update_chat_pin(pinned, prev, cur_off, cur_h, hidden, wheel_y, jump);
             self.chat_pinned.insert(sid, next_pin);
+            // Minimapa na borda direita em conversas longas: clique ou arraste para navegar.
+            if cur_h > out.inner_rect.height() * 1.8
+                && let (Some(layout), Some(sess)) = (self.turn_layout.get(&sid), self.store.session(sid))
+            {
+                let find_hits_slice: &[usize] = if self.find.is_some() {
+                    self.find_hits
+                        .as_ref()
+                        .filter(|(id, rev, len, _, _)| *id == sid && *rev == sess.rev && *len == sess.messages.len())
+                        .map_or(&[], |(_, _, _, _, h)| h.as_ref())
+                } else {
+                    &[]
+                };
+                let est_heights: Vec<f32> = layout.segs.iter().map(|seg| seg.height(col).unwrap_or(seg.last.1.max(48.0))).collect();
+                let est_total = est_heights.iter().sum::<f32>().max(1.0);
+                let mut entries = Vec::with_capacity(layout.segs.len());
+                let mut y_acc = 0.0f32;
+                for (seg, sh) in layout.segs.iter().zip(est_heights.iter()) {
+                    if seg.from_user {
+                        let start = seg.start as usize;
+                        let end = start + seg.len as usize;
+                        let preview = match sess.messages.get(start) {
+                            Some(Msg::User { text, .. }) => minimap::first_line_preview(text, 90),
+                            _ => String::new(),
+                        };
+                        let is_find_hit = find_hits_slice.iter().any(|&h| h >= start && h < end);
+                        entries.push(minimap::MinimapEntry {
+                            y_frac: (y_acc / est_total).clamp(0.0, 1.0),
+                            edited: seg.edited,
+                            has_error: seg.has_error,
+                            is_find_hit,
+                            preview,
+                            at_ms: seg.user_at,
+                        });
+                    }
+                    y_acc += *sh;
+                }
+                if let Some(target_y) = minimap::paint_minimap(
+                    ui,
+                    &self.palette,
+                    Id::unique(("minimap", sid)),
+                    out.inner_rect,
+                    cur_off,
+                    cur_h,
+                    &entries,
+                    store::local_offset_s(),
+                    store::now_ms(),
+                ) {
+                    ui.data_mut(|d| d.insert_temp(minimap_scroll_id, target_y));
+                    self.chat_pinned.insert(sid, false);
+                    ui.ctx().request_repaint();
+                }
+            }
             // Longe do fim: um botão volta para lá e conta as mensagens que chegaram desde então.
             let p = self.palette;
             let seen_id = Id::unique(("mensagens-vistas", sid));
@@ -4263,23 +4566,13 @@ impl App {
                 }
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(theme::SPACE_M);
         ui.horizontal(|ui| {
             ui.add_space(side);
             ui.vertical(|ui| {
                 ui.set_width(col);
                 let top = ui.cursor().top();
-                self.swarm_strip(ui, sid);
-                self.plan_strip(ui, sid);
-                self.queued_chip(ui, sid);
-                self.subagents_strip(ui, sid);
-                self.jobs_line(ui, sid);
-                self.context_notice(ui, sid);
-                self.mode_transition_notice(ui, sid);
-                // O que espera a sua resposta fica preso logo acima do campo (como o plano), não
-                // perdido no meio da conversa.
-                self.pause_card(ui, sid);
-                self.ask_card(ui, sid);
+                self.dock(ui, sid);
                 self.composer_box(ui, Some(sid));
                 let h = ui.min_rect().bottom() - top;
                 if ui.data(|d| d.get_temp::<f32>(h_id)) != Some(h) {
@@ -4293,13 +4586,15 @@ impl App {
     fn header(&mut self, ui: &mut Ui, sid: Option<u64>) {
         let p = self.palette;
         self.drawn.header = true;
-        egui::Frame::new().inner_margin(Margin { left: 18, right: 12, top: 10, bottom: 6 }).show(ui, |ui| {
-            ui.set_min_height(30.0);
+        // A margem de cima é a da sidebar: os ícones dos dois lados ficam na mesma linha.
+        egui::Frame::new().inner_margin(Margin { left: 18, right: 12, top: SIDEBAR_PAD_TOP, bottom: 0 }).show(ui, |ui| {
+            ui.set_min_height(theme::ICON_BUTTON);
             ui.horizontal(|ui| {
                 // Sem a sidebar, os botões da janela ficam sobre o cabeçalho: ele começa depois deles,
                 // sinaliza atividade em segundo plano e dá atalho de nova sessão.
                 if self.store.settings.sidebar_collapsed {
-                    ui.add_space((titlebar(ui.ctx()).1 - 18.0).max(0.0));
+                    // O trilho já cobre o começo deles.
+                    ui.add_space((titlebar(ui.ctx()).1 - RAIL_W - 18.0).max(0.0));
                     let (mut n_run, mut n_attn, mut n_unread) = (0usize, 0usize, 0usize);
                     for s in self.store.sessions.iter().filter(|s| !s.archived && Some(s.id) != sid) {
                         if self.busy(s.id) {
@@ -4347,14 +4642,9 @@ impl App {
                 let Some(s) = self.store.session(id) else { return };
                 let title = s.title.clone();
                 let ctx_pair = (s.context.1 > 0).then_some(s.context);
-                let proj = self.store.project(s.project_id).cloned();
-                // À direita do título: o que a sessão já gastou, em cinza (some se faltar espaço).
-                // O modelo não: ele já está no seletor do campo, logo abaixo.
-                let (spent_tokens, spent_cost) = self.session_spend(id);
-                let info = proj.as_ref().map(|_| spend_label(spent_tokens, spent_cost, ctx_pair.is_none())).unwrap_or_default();
-                // Com o anel, os tokens vão para a dica dele (sem o anel, `spend_label` já os mostra).
-                let tokens = if ctx_pair.is_some() { spent_tokens } else { 0 };
-                // Trilha: projeto › sessão. O projeto abre o menu dele; o título renomeia com dois cliques.
+                // Trilha: projeto › sessão, só sem a sidebar (com ela aberta, o projeto já está à vista).
+                // O projeto abre o menu dele; o título renomeia com dois cliques.
+                let proj = if self.store.settings.sidebar_collapsed { self.store.project(s.project_id).cloned() } else { None };
                 if let Some(pr) = &proj {
                     let galley = ui.painter().layout_no_wrap(elide_chars(&pr.name, 24), FontId::proportional(theme::FS_UI), Color32::PLACEHOLDER);
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(8.0 + PROJECT_DOT_W + galley.size().x + 8.0, 28.0), Sense::click());
@@ -4379,13 +4669,13 @@ impl App {
                     paint_icon(ui.painter(), cr.center(), "›", 13.0, p.text3);
                     ui.add_space(-ui.spacing().item_spacing.x + 2.0);
                 }
-                let info_g = ui.painter().layout_no_wrap(info.clone(), FontId::proportional(theme::FS_SMALL), Color32::PLACEHOLDER);
-                let ctx_pct = ctx_pair.map(|(u, w)| ((u as f64 / w as f64) * 100.0).clamp(0.0, 999.0).round() as u32);
-                let ctx_w = if ctx_pct.is_some() { 54.0 } else { 0.0 };
-                // À direita ficam os botões de ícone (um a mais nas sessões de swarm).
-                let room = ui.available_width() - if self.swarm_of(id).is_some() { 126.0 } else { 90.0 };
-                let show_info = (!info.is_empty() || ctx_pct.is_some()) && room - info_g.size().x - ctx_w - 16.0 > 180.0;
-                let text_w = (room - if show_info { info_g.size().x + ctx_w + 16.0 } else { 0.0 }).max(80.0);
+                // O anel de contexto só entra quando pesa; antes disso ele e o gasto da sessão ficam
+                // no menu "⋯". O modelo e o modo não aparecem aqui: já estão no campo, logo abaixo.
+                let ring = ctx_pair.filter(|&(used, window)| used * 100 >= window * CTX_RING_FROM);
+                // À direita ficam os botões de ícone (um a mais nas sessões de swarm), o anel e o selo de worktree.
+                let has_lane_badge = self.store.session(id).is_some_and(|s| s.swarm.is_none() && s.work.is_some());
+                let buttons = if self.swarm_of(id).is_some() { 126.0 } else { 90.0 };
+                let text_w = (ui.available_width() - buttons - if ring.is_some() { CTX_RING_W + 8.0 } else { 0.0 } - if has_lane_badge { 150.0 } else { 0.0 }).max(80.0);
                 let label = ui
                     .scope(|ui| {
                         ui.set_max_width(text_w);
@@ -4394,12 +4684,6 @@ impl App {
                     .inner;
                 if label.on_hover_text("Dois cliques para renomear").double_clicked() {
                     self.dialog = Some(Dialog::RenameSession { id, title: title.clone() });
-                }
-                // Agente trabalhando: aparece aqui também, mesmo com a sidebar escondida.
-                if self.runs.contains_key(&id) {
-                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                    spinner(ui, r.center(), 5.0, p.accent);
-                    resp.on_hover_text("O agente está trabalhando");
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // Com o painel do swarm aberto, este botão troca para o painel do projeto.
@@ -4419,46 +4703,70 @@ impl App {
                         ui.set_width(ACTION_MENU_W);
                         self.conversation_menu(ui, id);
                     });
-                    if show_info && let Some((used, window)) = ctx_pair && let Some(pct) = ctx_pct {
-                        ui.add_space(8.0);
-                        let color = if pct >= 95 { p.danger } else if pct >= 80 { p.warning } else { p.text3 };
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(42.0, 20.0), Sense::hover());
-                        let share = (used as f32 / window as f32).clamp(0.0, 1.0);
-                        paint_ctx_ring(ui.painter(), egui::pos2(r.left() + 7.0, r.center().y), 5.0, share, color, p.border);
+                    if let Some((used, window)) = ring {
+                        ui.add_space(theme::SPACE_M);
+                        let pct = context_pct(used, window);
+                        let color = context_color(pct, p.text3, &p);
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(CTX_RING_W, 20.0), Sense::hover());
+                        paint_ctx_ring(ui.painter(), egui::pos2(r.left() + 7.0, r.center().y), 5.0, (used as f32 / window as f32).clamp(0.0, 1.0), color, p.border);
                         ui.painter().text(egui::pos2(r.left() + 17.0, r.center().y), egui::Align2::LEFT_CENTER, format!("{pct}%"), FontId::proportional(theme::FS_CAPTION), color);
-                        let total = if tokens > 0 { format!("\nNesta sessão: {}", fmt_tokens(tokens)) } else { String::new() };
-                        resp.on_hover_text(format!("Contexto da conversa: {} de {} tokens ({pct}%){total}", agent::int_br(used), agent::int_br(window)));
+                        resp.on_hover_text(format!("Contexto da conversa: {} de {} tokens ({pct}%)", agent::int_br(used), agent::int_br(window)));
                     }
-                    if show_info && let Some(pr) = &proj {
-                        ui.add_space(8.0);
-                        let eff_mode = self.effective_autonomy(Some(id), pr.id);
-                        let proj_mode = pr.autonomy.shown_for(pr.agent);
-                        let tip = format!("{}, modo {}. Os tokens somam a entrada e a saída de todas as respostas desta sessão.", pr.agent.label(), eff_mode.short().to_lowercase());
-                        if !info.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(&info).size(theme::FS_SMALL).color(p.text3)).selectable(false)).on_hover_text(tip);
-                        }
-                        if eff_mode == Autonomy::Code || eff_mode != proj_mode {
-                            ui.add_space(6.0);
-                            let tag = if eff_mode == Autonomy::Code { "Code" } else { eff_mode.short() };
-                            let (glyph, _) = mode_icon(eff_mode, &p);
-                            let font = FontId::proportional(theme::FS_CAPTION);
-                            let g = ui.painter().layout_no_wrap(tag.to_string(), font, Color32::PLACEHOLDER);
-                            let w = g.size().x + 26.0;
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
-                            ui.painter().rect(r, CornerRadius::same(theme::RADIUS_S), p.hover.gamma_multiply(0.75), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-                            paint_icon(ui.painter(), egui::pos2(r.left() + 11.0, r.center().y), glyph, 11.0, p.text2);
-                            ui.painter().galley(egui::pos2(r.left() + 20.0, r.center().y - g.size().y / 2.0), g, p.text2);
-                            let mode_tip = if eff_mode != proj_mode {
-                                format!("Modo desta conversa: {} (padrão do projeto: {})", eff_mode.short(), proj_mode.short())
-                            } else {
-                                format!("Modo desta conversa: {}", eff_mode.short())
-                            };
-                            resp.on_hover_text(mode_tip);
-                        }
+                    if has_lane_badge {
+                        ui.add_space(theme::SPACE_S);
+                        self.lane_header_badge(ui, id);
                     }
                 });
             });
         });
+    }
+
+    /// Bandeja acima do campo de mensagem: o que acompanha a conversa (swarm, a linha de chips do
+    /// trabalho em andamento, revisão, avisos) e, por último, o que espera a sua resposta, numa peça só
+    /// que sai de trás do campo, com um fio entre as linhas. Cada faixa desenha só o conteúdo
+    /// (`dock_row`) e não ocupa nada quando não tem o que mostrar.
+    fn dock(&mut self, ui: &mut Ui, sid: u64) {
+        const STRIPS: [fn(&mut App, &mut Ui, u64); 7] = [
+            App::swarm_strip,
+            App::work_strip,
+            App::review_strip,
+            App::context_notice,
+            App::mode_transition_notice,
+            App::pause_card,
+            App::ask_card,
+        ];
+        let p = self.palette;
+        // Quanto a bandeja entra por baixo do campo: o raio dele, para os cantos se encontrarem.
+        let tuck = theme::COMPOSER_RADIUS;
+        let top = CornerRadius { nw: theme::CARD_RADIUS, ne: theme::CARD_RADIUS, sw: 0, se: 0 };
+        let mut tray = egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.border)).corner_radius(top).inner_margin(Margin { bottom: tuck as i8, ..Margin::ZERO }).begin(ui);
+        // Onde cada faixa visível termina: entre uma e a seguinte passa o fio.
+        let mut ends = Vec::new();
+        {
+            let ui = &mut tray.content_ui;
+            ui.set_width(ui.available_width());
+            let inner = ui.spacing().item_spacing;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for strip in STRIPS {
+                let before = ui.cursor().top();
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing = inner;
+                    strip(self, ui, sid);
+                });
+                if ui.cursor().top() > before {
+                    ends.push(ui.cursor().top());
+                }
+            }
+        }
+        // Nenhuma faixa à vista: a bandeja não existe (a moldura preparada é descartada).
+        if ends.pop().is_none() {
+            return;
+        }
+        let r = tray.end(ui).rect;
+        for y in ends {
+            ui.painter().hline(r.x_range(), y, Stroke::new(1.0, p.border));
+        }
+        ui.add_space(-f32::from(tuck) - ui.spacing().item_spacing.y);
     }
 
     fn new_session_screen(&mut self, ui: &mut Ui) {
@@ -4466,7 +4774,8 @@ impl App {
         self.header(ui, None);
         let t = self.view_t(ui.ctx());
         ui.multiply_opacity(t);
-        let w = (ui.available_width() - 64.0).min(668.0);
+        // A mesma coluna da conversa: o campo não muda de largura ao enviar a primeira mensagem.
+        let w = chat_col(ui.available_width(), self.slide_pending);
         let side = ((ui.available_width() - w) / 2.0).max(16.0);
         // O bloco (marca, campo, sugestões e recentes) fica no centro que o olho percebe, um
         // pouco acima do meio da tela.
@@ -4479,7 +4788,7 @@ impl App {
                     // Mesmo desenho da tela com projetos: marca em cima e, no lugar do campo de
                     // mensagem, um cartão do mesmo tamanho que abre a escolha da pasta.
                     ui.horizontal(|ui| wordmark_large(ui, &p));
-                    ui.add_space(12.0);
+                    ui.add_space(theme::SPACE_L);
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 64.0), Sense::click());
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Escolher a pasta do projeto"));
                     // Arrastando algo sobre a janela: o cartão vira a área de soltar (borda tracejada).
@@ -4505,12 +4814,15 @@ impl App {
                     return;
                 }
                 ui.horizontal(|ui| wordmark_large(ui, &p));
-                ui.add_space(12.0);
+                ui.add_space(theme::SPACE_L);
                 self.composer_box(ui, None);
                 if self.composer.trim().is_empty() && self.attachments.is_empty() {
                     self.starters(ui);
                 }
-                self.recent_sessions(ui);
+                // Com a sidebar aberta, as sessões do projeto já estão nela.
+                if self.store.settings.sidebar_collapsed {
+                    self.recent_sessions(ui);
+                }
             });
         });
     }
@@ -4528,7 +4840,7 @@ impl App {
             items.push(("⇄", "Revise as mudanças", "Revise as mudanças ainda não commitadas no git: bugs, riscos e o que falta antes do commit."));
         }
         items.push(("◇", "Monte um swarm", "/swarm "));
-        ui.add_space(12.0);
+        ui.add_space(theme::SPACE_L);
         let rich_bg = self.backdrop.is_rich_on(&self.store.settings.backdrop, false);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
@@ -4559,25 +4871,22 @@ impl App {
     fn recent_sessions(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let Some(pid) = self.selected_project_id() else { return };
-        let mut recent: Vec<(u64, String, u64, bool, bool)> = self
-            .store
-            .sessions
-            .iter()
-            .filter(|s| s.project_id == pid && !s.archived)
-            .map(|s| (s.id, s.title.clone(), s.updated_ms, s.unread, matches!(s.messages.last(), Some(Msg::Status { is_error: true, .. }))))
-            .collect();
-        if recent.is_empty() {
+        // Pela última vez que a pessoa escreveu: as que estão rodando não trocam de lugar.
+        let mut latest: Vec<&store::Session> = self.store.sessions.iter().map(|s| &**s).filter(|s| s.project_id == pid && !s.archived).collect();
+        if latest.is_empty() {
             return;
         }
-        recent.sort_by_key(|r| std::cmp::Reverse(r.2));
-        recent.truncate(3);
+        latest.sort_by_key(|s| std::cmp::Reverse(s.order_ms()));
+        latest.truncate(3);
+        let recent: Vec<(u64, String, u64, bool, bool)> =
+            latest.into_iter().map(|s| (s.id, s.title.clone(), s.updated_ms, s.unread, matches!(s.messages.last(), Some(Msg::Status { is_error: true, .. })))).collect();
         let now = store::now_ms();
-        ui.add_space(28.0);
+        ui.add_space(theme::SPACE_XXL);
         ui.horizontal(|ui| {
             ui.add_space(ROW_PAD);
             ui.label(RichText::new("Continuar de onde parou").size(theme::FS_SMALL).color(p.text3));
         });
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
         ui.spacing_mut().item_spacing.y = 2.0;
         for (id, title, at, unread, failed) in recent {
             let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
@@ -4641,7 +4950,7 @@ impl App {
             ui.set_width(300.0);
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.horizontal(|ui| {
-                ui.add_space(8.0);
+                ui.add_space(theme::SPACE_M);
                 ui.label(RichText::new("Projetos").size(theme::FS_SMALL).color(p.text3));
             });
             let out = egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
@@ -4717,11 +5026,15 @@ impl App {
             }
         }
         // ⌥ Enter com o agente trabalhando: manda agora, sem esperar ele acabar (como no terminal).
-        let steer_now = has_focus && rows == 0 && running && consume_exact_key(ui, egui::Modifiers::ALT, Key::Enter);
+        let mut steer_now = has_focus && rows == 0 && running && consume_exact_key(ui, egui::Modifiers::ALT, Key::Enter);
         // Enter puro envia; Shift+Enter passa direto para o TextEdit::multiline e insere quebra de linha.
         let mut send = false;
         if has_focus && rows == 0 && consume_exact_key(ui, egui::Modifiers::NONE, Key::Enter) {
-            send = true;
+            if sid.is_some_and(|s| self.awaits_subagents(s)) {
+                steer_now = true;
+            } else {
+                send = true;
+            }
         }
         let composer_before = self.composer.clone();
         if std::mem::take(&mut self.cycle_mode)
@@ -4730,21 +5043,14 @@ impl App {
             self.cycle_autonomy(sid, pid);
         }
         let in_session = sid.is_some();
-        let in_code_mode = pid.is_some_and(|p| self.effective_autonomy(sid, p) == Autonomy::Code);
         let has_handoff = sid.is_some_and(|s| self.handoffs.contains_key(&s));
         let dropping = pid.is_some() && ui.input(|i| !i.raw.hovered_files.is_empty());
         let hint = if dropping {
             "Solte para anexar à mensagem"
         } else if running {
-            "Oriente o agente: Enter põe na fila, ⌥ Enter manda agora"
+            "Orientar o agente…"
         } else if has_handoff {
-            if in_code_mode {
-                "Próximo passo em Code Mode (ou Enter para continuar de onde parou)…"
-            } else {
-                "Próximo passo (ou Enter para continuar de onde parou)…"
-            }
-        } else if in_code_mode {
-            if in_session { "Responder em Code Mode…" } else { "Descreva a tarefa em Code Mode…" }
+            "Próximo passo (ou Enter para continuar de onde parou)…"
         } else if in_session {
             "Responder ao agente…"
         } else {
@@ -4764,14 +5070,14 @@ impl App {
             && !self.composer.contains('\n')
             && self.composer.len() < 400
             && ui.painter().layout_no_wrap(self.composer.clone(), font.clone(), Color32::PLACEHOLDER).size().x <= text_w - 8.0;
-        let one_line = in_session && ui.available_width() >= 640.0 && fits;
+        let one_line = in_session && ui.available_width() >= COMPOSER_PILL_MIN_W && fits;
         // Raio fixo: o contorno não muda de forma quando o texto quebra para a segunda linha.
         let radius = theme::COMPOSER_RADIUS;
         let focus = anim(ui, edit_id.with("focus"), has_focus);
         let drop_t = anim(ui, edit_id.with("drop"), dropping);
         let stroke = p.border.lerp_to_gamma(p.border_strong, focus).lerp_to_gamma(p.accent, drop_t);
         let shadow = theme::shadow_float(&p);
-        let margin = if one_line { Margin::same(7) } else { Margin { left: 7, right: 10, top: 14, bottom: 10 } };
+        let margin = if one_line { Margin::same(7) } else { Margin { left: 7, right: 10, top: 10, bottom: 10 } };
         let mut remove = None;
         let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
             let job = composer_layout_job(buf.as_str(), wrap_width, &font, &p);
@@ -4816,7 +5122,7 @@ impl App {
                                     let (r, resp) = ui.allocate_exact_size(Vec2::new(tag_width(ui.painter(), "swarm"), TAG_H), Sense::hover());
                                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, "Modo swarm: esta mensagem começa uma equipe de agentes"));
                                     paint_tag(ui.painter(), r.left_center(), "swarm", p.text2, p.border);
-                                    ui.label(RichText::new("Esta sessão vira o coordenador de uma equipe de agentes.").size(theme::FS_SMALL).color(p.text3));
+                                    ui.label(RichText::new("Esta sessão vira o coordenador de uma equipe de agentes.").size(theme::FS_SMALL).color(p.text2));
                                 });
                             });
                         }
@@ -4826,7 +5132,7 @@ impl App {
                                     let (r, resp) = ui.allocate_exact_size(Vec2::new(tag_width(ui.painter(), "subagents"), TAG_H), Sense::hover());
                                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Status, true, "Subagentes paralelos: esta mensagem paraleliza a tarefa com subagentes avulsos"));
                                     paint_tag(ui.painter(), r.left_center(), "subagents", p.text2, p.border);
-                                    ui.label(RichText::new("O agente vai paralelizar esta tarefa com até 6 subagentes avulsos nesta conversa.").size(theme::FS_SMALL).color(p.text3));
+                                    ui.label(RichText::new("O agente vai paralelizar esta tarefa com até 6 subagentes avulsos nesta conversa.").size(theme::FS_SMALL).color(p.text2));
                                 });
                             });
                         }
@@ -4884,9 +5190,9 @@ impl App {
                                             });
                                         });
                                         if h.expanded {
-                                            ui.add_space(6.0);
+                                            ui.add_space(theme::SPACE_S);
                                             ui.painter().hline(ui.available_rect_before_wrap().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
-                                            ui.add_space(6.0);
+                                            ui.add_space(theme::SPACE_S);
                                             if !h.files.is_empty() {
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -4895,7 +5201,7 @@ impl App {
                                                         ui.label(RichText::new(tag).font(FontId::monospace(theme::MONO_SMALL)).color(p.text3));
                                                     }
                                                 });
-                                                ui.add_space(4.0);
+                                                ui.add_space(theme::SPACE_XS);
                                             }
                                             let preview = elide_chars(h.summary.trim(), 420);
                                             ui.add(egui::Label::new(RichText::new(preview).size(theme::FS_CAPTION).color(p.text3)).wrap());
@@ -4915,7 +5221,7 @@ impl App {
                             text_edit(ui, &mut self.composer, if in_session { 1 } else { 2 }, f32::INFINITY, 0.0, TEXT_INSET);
                         });
                         scroll_fades(ui, &out, p.raised);
-                        ui.add_space(8.0);
+                        ui.add_space(theme::SPACE_M);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             self.attach_button(ui, pid);
@@ -4982,15 +5288,17 @@ impl App {
             self.attachments.remove(i);
             ui.memory_mut(|m| m.request_focus(edit_id));
         }
-        // As dicas de teclado ajudam no começo e depois só ocupam espaço.
+        // As dicas de teclado ajudam no começo e depois só ocupam espaço. Aparecem com o campo
+        // em foco (é quando as teclas valem); o lugar delas fica, para nada pular.
         if !in_session && self.store.settings.sent_count < HINTS_UNTIL {
-            ui.add_space(12.0);
+            ui.add_space(theme::SPACE_L);
             ui.horizontal(|ui| {
-                ui.add_space(12.0);
+                ui.multiply_opacity(focus);
+                ui.add_space(theme::SPACE_L);
                 key_hint(ui, "Enter", "envia", &p);
-                ui.add_space(16.0);
+                ui.add_space(theme::SPACE_XL);
                 key_hint(ui, "⇧ Enter", "nova linha", &p);
-                ui.add_space(16.0);
+                ui.add_space(theme::SPACE_XL);
                 key_hint(ui, "⇧ Tab", "troca o modo", &p);
             });
         }
@@ -5189,13 +5497,13 @@ impl App {
                         }
                     });
                 scroll_fades(ui, &scroll, p.menu);
-                ui.add_space(2.0);
+                ui.add_space(theme::SPACE_XXS);
                 menu_rule(ui, &p);
                 menu_footer(ui, |ui| {
                     key_hint(ui, "↑ ↓", "navegar", &p);
-                    ui.add_space(8.0);
+                    ui.add_space(theme::SPACE_M);
                     key_hint(ui, "Enter", "escolher", &p);
-                    ui.add_space(8.0);
+                    ui.add_space(theme::SPACE_M);
                     key_hint(ui, "Esc", "fechar", &p);
                 });
             });
@@ -5302,7 +5610,7 @@ impl App {
                                     step = -1;
                                 }
                                 if !status.is_empty() {
-                                    ui.add_space(4.0);
+                                    ui.add_space(theme::SPACE_XS);
                                     ui.label(RichText::new(status).size(theme::FS_SMALL).color(p.text3));
                                 }
                             });
@@ -5319,7 +5627,8 @@ impl App {
         }
     }
 
-    /// Contexto quase cheio: avisa acima do campo e oferece continuar numa sessão nova.
+    /// Contexto quase cheio: avisa acima do campo e oferece resumir aqui (`/compact`) ou
+    /// continuar numa sessão nova.
     fn context_notice(&mut self, ui: &mut Ui, sid: u64) {
         let Some(s) = self.store.session(sid) else { return };
         let (used, window) = s.context;
@@ -5328,41 +5637,53 @@ impl App {
         if t <= 0.0 {
             return;
         }
+        let can_compact = self.slim_session(sid).is_some();
+        let running = self.runs.contains_key(&sid);
         let p = self.palette;
         let mut fresh = false;
+        let mut compact_now = false;
         announce(ui, Id::unique(("aviso-contexto", sid)), "A conversa está perto do limite de contexto do modelo.");
         ui.scope(|ui| {
             ui.multiply_opacity(t);
-            // A moldura dos outros avisos, numa linha só: o ícone na mesma vertical dos cartões.
-            notice_frame(&p)
-                .inner_margin(Margin { left: 14, right: 6, top: 6, bottom: 6 })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = NOTICE_GAP;
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(NOTICE_ICON), Sense::hover());
-                        paint_icon(ui.painter(), r.center(), "alert", 15.0, p.warning);
-                        // O texto começa junto do ícone e quebra em linhas antes do botão: cortado,
-                        // sumia justo o porquê do aviso.
-                        let btn = Btn::new("Continuar em sessão nova", Kind::Secondary).small();
-                        let bw = btn.width(ui, &p);
-                        let pct = (share * 100.0).round() as u32;
-                        let text_w = (ui.available_width() - bw - NOTICE_GAP).max(0.0);
-                        // Medido antes: o bloco inteiro entra na linha e fica centrado com o ícone e o botão.
-                        let msg = format!("A conversa já usa {pct}% do contexto. Perto do limite, o agente esquece o começo.");
-                        let g = ui.painter().layout(msg.clone(), FontId::proportional(theme::FS_SMALL), p.text2, text_w);
-                        let (tr, tresp) = ui.allocate_exact_size(Vec2::new(text_w, g.size().y), Sense::hover());
-                        tresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &msg));
-                        ui.painter().galley(tr.left_top(), g, p.text2);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            fresh = btn.show(ui, &p).on_hover_text("Abre uma sessão neste projeto com o resumo desta conversa no campo, para você revisar e mandar").clicked();
-                        });
+            // Numa linha só: o ícone na mesma vertical dos avisos.
+            dock_row(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(DOCK_ROW_H);
+                    ui.spacing_mut().item_spacing.x = NOTICE_GAP;
+                    ui.add_space(DOCK_ICON_X - NOTICE_ICON / 2.0);
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(NOTICE_ICON), Sense::hover());
+                    paint_icon(ui.painter(), r.center(), "alert", 15.0, p.warning);
+                    // O texto começa junto do ícone e quebra em linhas antes dos botões: cortado,
+                    // sumia justo o porquê do aviso.
+                    let fresh_btn = Btn::new("Continuar em sessão nova", Kind::Secondary).small();
+                    let compact_btn = Btn::new("Resumir", Kind::Soft).small();
+                    let bw = fresh_btn.width(ui, &p)
+                        + if can_compact { compact_btn.width(ui, &p) + ui.spacing().item_spacing.x } else { 0.0 };
+                    let pct = (share * 100.0).round() as u32;
+                    let text_w = (ui.available_width() - bw - NOTICE_GAP).max(0.0);
+                    // Medido antes: o bloco inteiro entra na linha e fica centrado com o ícone e os botões.
+                    let msg = format!("A conversa já usa {pct}% do contexto. Perto do limite, o agente esquece o começo.");
+                    let g = ui.painter().layout(msg.clone(), FontId::proportional(theme::FS_SMALL), p.text2, text_w);
+                    let (tr, tresp) = ui.allocate_exact_size(Vec2::new(text_w, g.size().y), Sense::hover());
+                    tresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &msg));
+                    ui.painter().galley(tr.left_top(), g, p.text2);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        fresh = fresh_btn.show(ui, &p).on_hover_text("Abre uma sessão neste projeto com os últimos turnos desta conversa para você revisar e mandar").clicked();
+                        if can_compact {
+                            compact_now = compact_btn.show(ui, &p).on_hover_text("Roda /compact: resume o histórico preservando esta mesma sessão e decisões antigas").clicked();
+                        }
                     });
                 });
+            });
         });
-        ui.add_space(6.0);
         if fresh {
             self.continue_in_new_session(sid);
+        } else if compact_now {
+            if running {
+                self.command_while_running(sid, COMPACT_COMMAND);
+            } else {
+                self.compact(sid, COMPACT_COMMAND.to_string(), String::new());
+            }
         }
     }
 
@@ -5408,46 +5729,35 @@ impl App {
         let mut dismiss = false;
         ui.scope(|ui| {
             ui.multiply_opacity(t);
-            let tint = if has_job_risk {
-                p.raised.lerp_to_gamma(p.warning, if p.dark { 0.045 } else { 0.035 })
-            } else {
-                p.raised
-            };
-            let stroke = if has_job_risk { p.border.lerp_to_gamma(p.warning, 0.25) } else { p.border };
-            let r = egui::Frame::new()
-                .fill(tint)
-                .stroke(Stroke::new(1.0, stroke))
-                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-                .inner_margin(Margin { left: 14, right: 6, top: 6, bottom: 6 })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = NOTICE_GAP;
-                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(NOTICE_ICON), Sense::hover());
-                        paint_icon(ui.painter(), ir.center(), glyph, 14.0, glyph_c);
-                        let btn = Btn::new(cta, Kind::Secondary).small();
-                        let bw = btn.width(ui, &p) + 28.0;
-                        ui.scope(|ui| {
-                            ui.set_max_width((ui.available_width() - bw - NOTICE_GAP).max(40.0));
-                            ui.add(egui::Label::new(RichText::new(&msg).size(theme::FS_SMALL).color(p.text2)).truncate());
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if icon_button(ui, "✕", "Continuar nesta conversa", &p).clicked() {
-                                dismiss = true;
-                            }
-                            if btn.show(ui, &p).on_hover_text("Abre uma sessão nova já neste modo com o resumo e os arquivos desta conversa anexados").clicked() {
-                                open_fresh = true;
-                            }
-                        });
+            let r = dock_row(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(DOCK_ROW_H);
+                    ui.spacing_mut().item_spacing.x = NOTICE_GAP;
+                    ui.add_space(DOCK_ICON_X - NOTICE_ICON / 2.0);
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(NOTICE_ICON), Sense::hover());
+                    paint_icon(ui.painter(), ir.center(), glyph, 14.0, glyph_c);
+                    let btn = Btn::new(cta, Kind::Secondary).small();
+                    let bw = btn.width(ui, &p) + 28.0;
+                    ui.scope(|ui| {
+                        ui.set_max_width((ui.available_width() - bw - NOTICE_GAP).max(40.0));
+                        ui.add(egui::Label::new(RichText::new(&msg).size(theme::FS_SMALL).color(p.text2)).truncate());
                     });
-                })
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if icon_button(ui, "✕", "Continuar nesta conversa", &p).clicked() {
+                            dismiss = true;
+                        }
+                        if btn.show(ui, &p).on_hover_text("Abre uma sessão nova já neste modo com o resumo e os arquivos desta conversa anexados").clicked() {
+                            open_fresh = true;
+                        }
+                    });
+                });
+            })
                 .response
                 .rect;
             let bar = egui::Rect::from_min_max(egui::pos2(r.left() + 1.0, r.top() + 5.0), egui::pos2(r.left() + 3.5, r.bottom() - 5.0));
-            ui.painter().rect_filled(bar, CornerRadius::same(2), bar_c.gamma_multiply(0.75));
+            ui.painter().rect_filled(bar, CornerRadius::same(theme::RADIUS_XXS), bar_c.gamma_multiply(0.75));
         });
-        ui.add_space(6.0);
         if dismiss {
             self.mode_hints.remove(&sid);
         }
@@ -5476,7 +5786,10 @@ impl App {
     fn continue_in_new_session_in_mode(&mut self, sid: u64, target_mode: Option<Autonomy>) {
         let Some(s) = self.store.session(sid).cloned() else { return };
         let pid = s.project_id;
-        let bundle = handoff_bundle(&s);
+        let checkpoint = self
+            .slim_session(sid)
+            .and_then(|(agent_sid, cwd)| crate::slim::session_handoff_summary(&cwd, &agent_sid));
+        let bundle = handoff_bundle_with_checkpoint(&s, checkpoint.as_ref());
         let origin = store::ContinuedFrom {
             session_id: sid,
             title: bundle.from_title.clone(),
@@ -5511,88 +5824,102 @@ impl App {
         facts.todos.clone()
     }
 
-    /// Plano do agente fixo acima do campo enquanto ele trabalha: a tarefa atual e quantas já
-    /// foram feitas; um clique abre a lista inteira. Some quando o agente para ou termina tudo.
-    fn plan_strip(&mut self, ui: &mut Ui, sid: u64) {
-        let items = if self.runs.contains_key(&sid) { self.current_plan(sid) } else { None }.filter(|items| items.iter().any(|(_, st)| *st != TodoState::Done));
-        let t = ui.ctx().animate_bool_with_time(Id::unique(("plano", sid)), items.is_some(), MODAL_ANIM_S as f32);
-        let Some(items) = items else { return };
+    /// Plano, fila, subagentes e comandos em segundo plano numa linha só de chips: cada chip resume
+    /// a sua peça, e um clique abre o resto dela embaixo da linha (uma de cada vez).
+    fn work_strip(&mut self, ui: &mut Ui, sid: u64) {
+        // Fila que você parou: já vem aberta, porque é nela que está o "Enviar".
+        let held = self.queue_held.contains(&sid).then_some(TrayPart::Queue);
+        let open = self.tray_open.get(&sid).copied().unwrap_or(held);
+        let plan = self.plan_part(ui, sid, open == Some(TrayPart::Plan));
+        let queue = self.queue_chip(sid);
+        let subs = self.subagents_part(sid);
+        let jobs = self.jobs_part(sid);
+        let chips = [plan.as_ref().map(|x| &x.0), queue.as_ref(), subs.as_ref().map(|x| &x.0), jobs.as_ref().map(|x| &x.0)];
+        let count = chips.iter().flatten().count();
+        let t = ui.ctx().animate_bool_with_time(Id::unique(("bandeja-trabalho", sid)), count > 0, MODAL_ANIM_S as f32);
+        if count == 0 {
+            return;
+        }
         let p = self.palette;
-        let done = items.iter().filter(|(_, st)| *st == TodoState::Done).count();
-        // A tarefa em andamento; sem uma marcada (o Codex só diz feita ou não), a primeira que falta.
-        let now = items.iter().find(|(_, st)| *st == TodoState::Doing).or_else(|| items.iter().find(|(_, st)| *st == TodoState::Todo)).map_or("", |(t, _)| t.as_str());
-        let count = format!("{done} de {}", items.len());
-        let open = self.plan_open;
-        let mut toggle = false;
-        announce(ui, Id::unique(("aviso-plano", sid)), &format!("Tarefa atual: {now}"));
+        let mut pick = None;
         ui.scope(|ui| {
             ui.multiply_opacity(t);
-            egui::Frame::new()
-                .fill(p.raised)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-                .inner_margin(Margin::symmetric(6, 4))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
-                    let label = format!("Plano do agente, {done} de {} feitas. Agora: {now}", items.len());
-                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, &label));
-                    let h = anim(ui, resp.id.with("hover"), resp.hovered());
-                    let o = anim(ui, resp.id.with("open"), open);
-                    let painter = ui.painter();
-                    painter.rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
-                    let mid = r.center().y;
-                    paint_icon(painter, egui::pos2(r.left() + 13.0, mid), "☑", 13.0, p.text3);
-                    paint_chevron(painter, egui::pos2(r.right() - 12.0, mid), o, p.text3);
-                    let font = FontId::proportional(theme::FS_SMALL);
-                    let n = tabular_width(painter, &count, &font);
-                    let n_x = r.right() - 26.0 - n;
-                    paint_tabular(painter, egui::pos2(n_x, mid), &count, &font, p.text3);
-                    let left = r.left() + 28.0;
-                    // Aberto, a lista já destaca a tarefa atual: o cabeçalho só diz o que é.
-                    let (head, font, color) = if open { ("Plano do agente", FontId::proportional(theme::FS_SMALL), p.text2) } else { (now, theme::medium(theme::FS_SMALL), p.ink) };
-                    let mut job = egui::text::LayoutJob::single_section(head.to_owned(), egui::TextFormat::simple(font, color));
-                    job.wrap = egui::text::TextWrapping::truncate_at_width((n_x - 12.0 - left).max(0.0));
-                    let g = painter.layout_job(job);
-                    painter.galley(egui::pos2(left, mid - g.size().y / 2.0), g, color);
-                    focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
-                    toggle = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if open { "Mostrar só a tarefa atual" } else { "Mostrar o plano inteiro" }).clicked();
-                    if open {
-                        // Cresce só até a altura real dos itens (teto de `PLAN_LIST_MAX_H`), sem colapsar
-                        // no `ScrollArea` e sem reservar espaço morto quando há poucos itens.
-                        let est_h = items.len() as f32 * 24.0 + 10.0;
-                        let draw = |ui: &mut Ui| {
-                            ui.multiply_opacity(o);
-                            ui.add_space(2.0);
-                            egui::Frame::new().inner_margin(Margin { left: 6, right: 6, top: 0, bottom: 4 }).show(ui, |ui| todo_rows(ui, &p, &items));
-                        };
-                        if est_h <= PLAN_LIST_MAX_H {
-                            draw(ui);
-                        } else {
-                            let out = egui::ScrollArea::vertical()
-                                .id_salt(("plano-lista", sid))
-                                .min_scrolled_height(PLAN_LIST_MAX_H)
-                                .max_height(PLAN_LIST_MAX_H)
-                                .auto_shrink([false, false])
-                                .show(ui, draw);
-                            scroll_fades(ui, &out, p.raised);
-                        }
+            dock_row(ui, |ui| {
+                let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), DOCK_ROW_H), Sense::hover());
+                let w = (row.width() - CHIP_GAP * (count - 1) as f32) / count as f32;
+                for (k, chip) in chips.into_iter().flatten().enumerate() {
+                    let r = egui::Rect::from_min_size(egui::pos2(row.left() + k as f32 * (w + CHIP_GAP), row.top()), Vec2::new(w, row.height()));
+                    if let Some(c) = tray_chip(ui, &p, Id::unique(("chip-bandeja", sid, chip.part as u8)), r, chip, open == Some(chip.part)) {
+                        pick = Some((chip.part, c));
                     }
-                });
+                }
+            });
         });
-        ui.add_space(6.0);
-        if toggle {
-            self.plan_open = !open;
+        match open {
+            Some(TrayPart::Plan) => {
+                if let Some((_, items)) = &plan {
+                    dock_body(ui, |ui| plan_body(ui, &p, sid, items));
+                }
+            }
+            Some(TrayPart::Queue) if queue.is_some() => self.queue_body(ui, sid),
+            Some(TrayPart::Subagents) => {
+                if let Some((_, visible)) = &subs {
+                    dock_body(ui, |ui| self.subagents_body(ui, sid, visible));
+                }
+            }
+            Some(TrayPart::Jobs) => {
+                if let Some((_, part)) = &jobs {
+                    dock_body(ui, |ui| self.jobs_body(ui, sid, part));
+                }
+            }
+            _ => {}
+        }
+        match (pick, &subs, &jobs) {
+            (Some((part, ChipPick::Toggle)), ..) => {
+                self.tray_open.insert(sid, (open != Some(part)).then_some(part));
+            }
+            (Some((TrayPart::Subagents, ChipPick::Clear)), Some((_, visible)), _) => self.dismiss_subagents(sid, visible),
+            (Some((TrayPart::Jobs, ChipPick::Clear)), _, Some((_, part))) => self.dismiss_done_jobs(sid, part),
+            _ => {}
         }
     }
 
-    /// Mensagem na fila acima do campo: o que vai quando o agente terminar, com Editar e Cancelar.
-    /// "Enviar agora" só para texto sem anexo (o Slim só anexa no começo de uma resposta).
-    /// Depois de "Parar", a fila espera: "Enviar" a libera.
-    fn queued_chip(&mut self, ui: &mut Ui, sid: u64) {
-        let items = self.queued.get(&sid).cloned();
-        let t = ui.ctx().animate_bool_with_time(Id::unique(("fila", sid)), items.is_some(), MODAL_ANIM_S as f32);
-        let Some(items) = items else { return };
+    /// Plano do agente enquanto ele trabalha: a tarefa atual e quantas já foram feitas; aberto, a
+    /// lista inteira. Some quando o agente para ou termina tudo.
+    fn plan_part(&mut self, ui: &mut Ui, sid: u64, open: bool) -> Option<(TrayChip, Vec<(String, TodoState)>)> {
+        let items = if self.runs.contains_key(&sid) { self.current_plan(sid) } else { None }.filter(|items| items.iter().any(|(_, st)| *st != TodoState::Done))?;
+        let done = items.iter().filter(|(_, st)| *st == TodoState::Done).count();
+        // A tarefa em andamento; sem uma marcada (o Codex só diz feita ou não), a primeira que falta.
+        let now = items.iter().find(|(_, st)| *st == TodoState::Doing).or_else(|| items.iter().find(|(_, st)| *st == TodoState::Todo)).map_or("", |(t, _)| t.as_str());
+        announce(ui, Id::unique(("aviso-plano", sid)), &format!("Tarefa atual: {now}"));
+        let chip = TrayChip {
+            // Aberto, a lista já destaca a tarefa atual: o chip só diz o que é.
+            text: if open { "Plano do agente".to_owned() } else { now.to_owned() },
+            strong: !open,
+            meta: format!("{done} de {}", items.len()),
+            ..TrayChip::new(TrayPart::Plan, "Plano do agente", "☑", "Mostrar o plano inteiro")
+        };
+        Some((chip, items))
+    }
+
+    /// Mensagens na fila: o que vai quando o agente terminar.
+    fn queue_chip(&self, sid: u64) -> Option<TrayChip> {
+        let items = self.queued.get(&sid)?;
+        let head = items.first()?;
+        let label = match (self.queue_held.contains(&sid), items.len()) {
+            (true, _) => "Na fila · pausada".to_string(),
+            (false, 1) => "Na fila".to_string(),
+            (false, n) => format!("Na fila ({n})"),
+        };
+        let first = head.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        Some(TrayChip { text: format!("{label} · {first}"), ..TrayChip::new(TrayPart::Queue, "Fila", "⏱", "Editar, cancelar ou enviar a fila") })
+    }
+
+    /// A fila aberta: a primeira mensagem, com Editar e Cancelar. "Enviar agora" só para texto sem
+    /// anexo (o Slim só anexa no começo de uma resposta). Depois de "Parar", a fila espera:
+    /// "Enviar" a libera.
+    fn queue_body(&mut self, ui: &mut Ui, sid: u64) {
+        let Some(items) = self.queued.get(&sid).cloned() else { return };
         let Some(head) = items.first().cloned() else { return };
         let text = items.join("\n\n");
         let p = self.palette;
@@ -5609,40 +5936,26 @@ impl App {
                 a
             }
         };
-        let label = match (held, items.len()) {
-            (true, _) => "Na fila · pausada".to_string(),
-            (false, 1) => "Na fila".to_string(),
-            (false, n) => format!("Na fila ({n})"),
-        };
-        ui.scope(|ui| {
-            ui.multiply_opacity(t);
-            egui::Frame::new()
-                .fill(p.raised)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-                .inner_margin(Margin { left: 12, right: 6, top: 6, bottom: 6 })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (ir, _) = ui.allocate_exact_size(Vec2::new(15.0, theme::BUTTON_HEIGHT_SM), Sense::hover());
-                        paint_icon(ui.painter(), ir.center(), "⏱", 13.0, p.text3);
-                        ui.label(RichText::new(&label).size(theme::FS_SMALL).color(p.text3));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            cancel = Btn::new("Cancelar", Kind::Ghost).small().show(ui, &p).on_hover_text("Tira a mensagem da fila").clicked();
-                            edit = Btn::new("Editar", Kind::Ghost).small().show(ui, &p).on_hover_text("Volta a mensagem para o campo").clicked();
-                            if held {
-                                release = Btn::new("Enviar", Kind::Ghost).small().show(ui, &p).on_hover_text("Você parou o agente: a fila espera você. Manda a fila quando ele estiver livre").clicked();
-                            } else if live && !is_command(&head) && !attached {
-                                now = Btn::new("Enviar agora", Kind::Ghost).small().show(ui, &p).on_hover_text("Manda já para o agente, que lê na próxima pausa entre passos (⌥ Enter)").clicked();
-                            }
-                            let first = head.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-                            ui.add(egui::Label::new(RichText::new(first).size(theme::FS_SMALL).color(p.text2)).truncate()).on_hover_text(&text);
-                        });
+        dock_body(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(DOCK_ROW_H);
+                ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                ui.add_space(DOCK_TEXT_X);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    cancel = Btn::new("Cancelar", Kind::Ghost).small().show(ui, &p).on_hover_text("Tira a mensagem da fila").clicked();
+                    edit = Btn::new("Editar", Kind::Ghost).small().show(ui, &p).on_hover_text("Volta a mensagem para o campo").clicked();
+                    if held {
+                        release = Btn::new("Enviar", Kind::Ghost).small().show(ui, &p).on_hover_text("Você parou o agente: a fila espera você. Manda a fila quando ele estiver livre").clicked();
+                    } else if live && !is_command(&head) && !attached {
+                        now = Btn::new("Enviar agora", Kind::Ghost).small().show(ui, &p).on_hover_text("Manda já para o agente, que lê na próxima pausa entre passos (⌥ Enter)").clicked();
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let first = head.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                        ui.add(egui::Label::new(RichText::new(first).size(theme::FS_SMALL).color(p.text2)).truncate()).on_hover_text(&text);
                     });
                 });
+            });
         });
-        ui.add_space(6.0);
         if edit || cancel {
             self.queued.remove(&sid);
             self.queue_held.remove(&sid);
@@ -5674,7 +5987,7 @@ impl App {
     /// modelo, 4 px, modo. Devolve se o enviar foi clicado.
     fn composer_controls(&mut self, ui: &mut Ui, sid: Option<u64>, running: bool, pid: Option<u64>) -> bool {
         let send = self.send_or_stop(ui, sid, running);
-        ui.add_space(6.0);
+        ui.add_space(theme::SPACE_S);
         if let Some(pid) = pid {
             self.model_chip(ui, pid);
             self.mode_chip(ui, sid, pid);
@@ -5809,16 +6122,16 @@ impl App {
                 ui.add_space(MENU_PAD);
                 ui.label(RichText::new(scope_hdr).size(theme::FS_CAPTION).color(p.text3));
             });
-            ui.add_space(2.0);
+            ui.add_space(theme::SPACE_XXS);
             for &a in kind.autonomy_choices() {
                 if pick_row(ui, &p, Some(mode_icon(a, &p)), a.short(), a.hint(), current == a).clicked() {
                     picked_mode = Some(a);
                 }
             }
             if sid.is_some() && current != proj_default {
-                ui.add_space(2.0);
+                ui.add_space(theme::SPACE_XXS);
                 menu_rule(ui, &p);
-                ui.add_space(2.0);
+                ui.add_space(theme::SPACE_XXS);
                 let title = format!("Definir {} como padrão", current.short());
                 let trail = format!("atual: {}", proj_default.short());
                 let row = MenuRow { lead: Some(("✓", p.text3)), title: &title, trailing: &trail, ..MenuRow::default() };
@@ -5828,13 +6141,14 @@ impl App {
             }
             // O swarm não é um nível de permissão: fica num bloco à parte e liga/desliga.
             if let Some(here) = offer {
-                ui.add_space(2.0);
+                ui.add_space(theme::SPACE_XXS);
                 menu_rule(ui, &p);
-                ui.add_space(2.0);
-                let desc = if here { "Monta uma equipe de agentes; esta sessão coordena." } else { "Abre uma sessão nova para coordenar uma equipe de agentes." };
+                ui.add_space(theme::SPACE_XXS);
+                // Como as dos modos, cabe numa linha do menu (ver `mode_hints_fit_the_menu`).
+                let desc = if here { SWARM_HERE } else { SWARM_NEW };
                 swarm_clicked = pick_row(ui, &p, Some(("◇", p.text2)), "Swarm", desc, swarm_on).clicked();
             }
-            ui.add_space(2.0);
+            ui.add_space(theme::SPACE_XXS);
             menu_rule(ui, &p);
             let footer_text = if sid.is_some() { "trocar modo" } else { "trocar padrão" };
             menu_footer(ui, |ui| key_hint(ui, "⇧ Tab", footer_text, &p));
@@ -6024,7 +6338,7 @@ impl App {
                 field.request_focus();
             }
             menu_rule(ui, &p);
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             let typed = self.model_query.trim().to_string();
             let q = typed.to_lowercase();
             if typed != self.model_query_seen {
@@ -6051,7 +6365,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.set_height(30.0);
                             ui.add_space(MENU_PAD);
-                            ui.label(RichText::new(format!("Nenhum modelo com “{}”.", elide_chars(&typed, 32))).size(theme::FS_SMALL).color(p.text3));
+                            ui.label(RichText::new(format!("Nenhum modelo com “{}”.", elide_chars(&typed, 32))).size(theme::FS_SMALL).color(p.text2));
                         });
                     }
                     let title = format!("Usar “{}”", elide_chars(&typed, 36));
@@ -6063,13 +6377,13 @@ impl App {
                 }
             });
             scroll_fades(ui, &list, p.menu);
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             // Esforço de raciocínio do modelo do projeto.
             let levels = self.effort_levels(&proj);
             let default = self.default_effort(&proj);
             if !levels.is_empty() {
                 menu_rule(ui, &p);
-                ui.add_space(8.0);
+                ui.add_space(theme::SPACE_M);
                 let at = levels.iter().position(|l| *l == proj.effort.trim()).map_or(0, |i| i + 1);
                 let selected = if at == 0 { None } else { levels.get(at - 1).copied() };
                 let position = |level: &str| levels.iter().position(|l| *l == level);
@@ -6100,7 +6414,7 @@ impl App {
                         ui.label(RichText::new(hint).size(theme::FS_CAPTION).color(hint_color));
                     });
                 });
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
                 // Com 4+ níveis, "Padrão" sem parênteses dá respiro confortável a todos os segmentos.
                 let default_label = if levels.len() >= 4 {
                     None
@@ -6116,28 +6430,14 @@ impl App {
                     }
                     self.mark_dirty();
                 }
-                ui.add_space(8.0);
+                ui.add_space(theme::SPACE_M);
             }
             menu_rule(ui, &p);
-            let multi_provider = crate::accounts::PROVIDERS.iter().filter(|m| self.accounts.is_connected(m.login)).count() >= 2;
             menu_footer(ui, |ui| {
-                key_hint(ui, "↑ ↓", "navegar", &p);
-                if multi_provider && q.is_empty() {
-                    ui.add_space(6.0);
-                    key_hint(ui, "← →", "provedor", &p);
+                if icon_link(ui, "⚙", "Gerenciar provedores", &p).clicked() {
+                    self.open_providers();
+                    ui.close();
                 }
-                ui.add_space(6.0);
-                key_hint(ui, "Enter", "escolher", &p);
-                // Com as três dicas o texto não cabe (ficava por cima de "Enter escolher"): só a engrenagem.
-                let link_w = ICON + 6.0 + ui.painter().layout_no_wrap("Gerenciar provedores".into(), FontId::proportional(theme::FS_SMALL), Color32::PLACEHOLDER).size().x + 12.0;
-                let fits = ui.available_width() >= link_w + 8.0;
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let r = if fits { icon_link(ui, "⚙", "Gerenciar provedores", &p) } else { icon_button(ui, "⚙", "Gerenciar provedores", &p) };
-                    if r.clicked() {
-                        self.open_providers();
-                        ui.close();
-                    }
-                });
             });
             if let Some((provider, id)) = pick {
                 // O provedor do Slim vale para tudo (até o Slim no terminal): trocar avisa e dá para desfazer.
@@ -6168,11 +6468,28 @@ impl App {
                 let effort_reset = !same_model && kept_effort != proj.effort.trim();
                 if let Some(pr) = self.store.project_mut(pid) {
                     pr.agent = AgentKind::Slim;
-                    pr.model = id;
+                    pr.model = id.clone();
                     pr.effort = kept_effort;
                     // Nome digitado ("Usar …") fica no provedor que o projeto já usava.
                     if let Some(prov) = provider {
                         pr.provider = crate::accounts::meta(prov).store_key.to_string();
+                    }
+                }
+                let mut overflow_note: Option<String> = None;
+                if let Some(new_window) = model_context_window(new_provider, &id) {
+                    if let Some(sid) = self.store.selected_session
+                        && let Some(sess) = self.store.session_mut(sid)
+                        && sess.project_id == pid
+                        && sess.context.0 > 0
+                    {
+                        sess.context.1 = new_window;
+                        if sess.context.0 > new_window {
+                            overflow_note = Some(format!(
+                                "O contexto atual (~{}k) excede a janela deste modelo ({}k): o Slim vai compactar em partes antes de enviar.",
+                                sess.context.0.div_ceil(1000),
+                                new_window / 1000
+                            ));
+                        }
                     }
                 }
                 if let Some(now) = switched {
@@ -6183,9 +6500,20 @@ impl App {
                         message.push(' ');
                         message.push_str(&effort_reset_note(new_default));
                     }
+                    if let Some(note) = overflow_note {
+                        message.push(' ');
+                        message.push_str(&note);
+                    }
                     self.toast_with(message, ToastIcon::Info, Some(("Desfazer", undo)));
-                } else if effort_reset {
-                    self.toast_with(effort_reset_note(new_default), ToastIcon::Info, None);
+                } else if effort_reset || overflow_note.is_some() {
+                    let mut parts = Vec::new();
+                    if effort_reset {
+                        parts.push(effort_reset_note(new_default));
+                    }
+                    if let Some(note) = overflow_note {
+                        parts.push(note);
+                    }
+                    self.toast_with(parts.join(" "), ToastIcon::Info, None);
                 }
                 self.mark_dirty();
                 ui.close();
@@ -6199,7 +6527,7 @@ impl App {
         let cur_model = self.turn_model(sid);
         let Some((seen, len)) = self.store.session(sid).map(|s| (s.seen, s.messages.len())) else { return };
         if len == 0 {
-            ui.add_space(40.0);
+            ui.add_space(EMPTY_STATE_TOP);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("Envie a primeira mensagem para o agente começar.").color(p.text3));
             });
@@ -6246,6 +6574,12 @@ impl App {
         let reduce = self.store.settings.reduce_motion;
         let now = store::now_ms();
         let mut edit = None;
+        let mut rewind_req: Option<(usize, String)> = None;
+        let can_rewind = !running
+            && self
+                .store
+                .session(sid)
+                .is_some_and(|s| s.agent_session.is_some() && s.agent_session_kind == Some(AgentKind::Slim));
         let mut copied = false;
         // O turno atual: a mensagem da pessoa, o último bloco de passos e a última resposta.
         let mut turn_user: Option<usize> = None;
@@ -6255,6 +6589,7 @@ impl App {
         let mut retry: Option<String> = None;
         let mut reply_copied = false;
         let mut open_changes = false;
+        let mut review_turn: Option<usize> = None;
         let mut job_out: Option<String> = None;
         let mut open_providers = false;
         let mut error_copied = false;
@@ -6303,7 +6638,7 @@ impl App {
                     ui.label(RichText::new(label).size(theme::FS_SMALL).color(p.text3));
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(theme::SPACE_S);
         }
         let mark = |ui: &mut Ui, i: usize, r: egui::Rect| {
             if hits.binary_search(&i).is_ok() {
@@ -6311,7 +6646,7 @@ impl App {
                 // foco, apagado nos outros), sem moldura passando da coluna.
                 let current = focus_hit == Some(i);
                 let bar = egui::Rect::from_min_max(egui::pos2(r.left() - 12.0, r.top() + 2.0), egui::pos2(r.left() - 9.0, r.bottom() - 2.0));
-                ui.painter().rect_filled(bar, CornerRadius::same(2), if current { p.ink } else { p.border_strong });
+                ui.painter().rect_filled(bar, CornerRadius::same(theme::RADIUS_XXS), if current { p.ink } else { p.border_strong });
                 if current && scroll_hit {
                     ui.scroll_to_rect(r, Some(Align::Center));
                 }
@@ -6323,8 +6658,10 @@ impl App {
         // Turnos inteiros fora da tela viram um espaço só, com a altura estável já medida: o
         // quadro passa pelos turnos perto da tela, não pela conversa toda. O último turno (onde o
         // agente trabalha) e o do achado em foco na busca são sempre desenhados.
+        let collapse_lead_ins = self.store.settings.collapse_lead_ins;
         let mut layout = self.turn_layout.remove(&sid).unwrap_or_default();
-        layout.sync(msgs, sess.rev, TurnKey { ppp: ui.ctx().pixels_per_point().to_bits(), zoom: ui.ctx().zoom_factor().to_bits(), compact, today }, running);
+        layout.sync(msgs, sess.rev, TurnKey { ppp: ui.ctx().pixels_per_point().to_bits(), zoom: ui.ctx().zoom_factor().to_bits(), compact, collapse_lead_ins, today }, running);
+        let mut pending_lead_in: Option<String> = None;
         let turn_w = ui.available_width();
         let turn_left = ui.max_rect().left();
         let turn_gap = ui.spacing().item_spacing.y;
@@ -6341,10 +6678,18 @@ impl App {
                 }
                 let k = next_seg;
                 next_seg += 1;
+                let end = i + layout.segs[k].len as usize;
+                let focused = focus_hit.is_some_and(|f| (i..end).contains(&f));
+                // Turno antigo recolhe sozinho para uma linha, a não ser aberto à mão ou com o
+                // achado da busca dentro dele.
+                let old_turn = layout.segs[k].from_user && k + TURNS_OPEN < layout.segs.len();
+                let fold_id = Id::unique(("turno-aberto", sid, i));
+                let opened = old_turn && ui.data(|d| d.get_temp::<bool>(fold_id)).unwrap_or(false);
+                let folded = old_turn && !opened && !focused;
+                layout.segs[k].set_folded(folded);
                 let seg = layout.segs[k];
-                let end = i + seg.len as usize;
                 let top = ui.cursor().top() + skipped_h;
-                let off_screen = k + 1 < layout.segs.len() && !focus_hit.is_some_and(|f| (i..end).contains(&f));
+                let off_screen = k + 1 < layout.segs.len() && !focused;
                 if let Some(h) = seg.height(turn_w).filter(|h| off_screen && (top > turn_clip.bottom() || top + h < turn_clip.top())) {
                     // O que o desenho do turno deixaria para os seguintes (o dia sai de `last_at`
                     // quando o próximo turno desenhado abrir).
@@ -6372,12 +6717,38 @@ impl App {
                     last_day = last_at.map(|at| store::local_day(at, offset));
                 }
                 open_seg = Some((k, ui.cursor().top()));
+                if folded && let Msg::User { text, at_ms, .. } = &msgs[i] {
+                    let (steps, files) = *layout.segs[k].fold_meta.get_or_insert_with(|| turn_fold_meta(&msgs[i..end]));
+                    let row = folded_turn(ui, &p, Id::unique(("turno-recolhido", sid, i)), text, steps, files);
+                    if row.clicked() {
+                        ui.data_mut(|d| d.insert_temp(fold_id, true));
+                    }
+                    user_rects.push(row.rect);
+                    layout.segs[k].user = Some(row.rect.translate(-Vec2::new(turn_left, row.rect.top())));
+                    // O que o desenho do turno deixaria para os seguintes, como no turno pulado.
+                    if *at_ms > 0 {
+                        last_at = Some(*at_ms);
+                        day_stale = true;
+                    }
+                    turn_user = Some(i);
+                    work_start = None;
+                    reply = None;
+                    i = end;
+                    continue;
+                }
+                if opened {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        if text_link(ui, "Recolher o turno", theme::FS_CAPTION, &p).clicked() {
+                            ui.data_mut(|d| d.remove_temp::<bool>(fold_id));
+                        }
+                    });
+                }
             }
             if !drew_new && new_from.is_some_and(|f| starts_new(&msgs, i, f)) {
                 drew_new = true;
-                ui.add_space(6.0);
+                ui.add_space(theme::SPACE_S);
                 new_separator(ui, &p);
-                ui.add_space(6.0);
+                ui.add_space(theme::SPACE_S);
             }
             match &msgs[i] {
                 Msg::User { text, at_ms, model } => {
@@ -6388,11 +6759,9 @@ impl App {
                         let day = store::local_day(*at_ms, offset);
                         if last_day != Some(day) && (last_day.is_some() || day != today) {
                             day_separator(ui, &store::day_label(*at_ms, now, offset), &p);
-                            ui.add_space(14.0);
                         } else if turn_break(last_at, *at_ms) {
                             // Pausa longa no mesmo dia: a hora em que a conversa voltou.
                             day_separator(ui, &store::clock(*at_ms, offset), &p);
-                            ui.add_space(14.0);
                         }
                         last_day = Some(day);
                         last_at = Some(*at_ms);
@@ -6400,7 +6769,6 @@ impl App {
                     // O modelo mudou desde o pedido anterior: uma marca entre os turnos.
                     if let Some(m) = model_switch(&msgs, i) {
                         day_separator(ui, &format!("Trocou para {m}"), &p);
-                        ui.add_space(14.0);
                     }
                     // A mensagem que acabou de ser enviada entra subindo e clareando.
                     let age = store::now_ms().saturating_sub(*at_ms) as f32 / 1000.0;
@@ -6417,7 +6785,7 @@ impl App {
                     let open_long = ui.data(|d| d.get_temp::<bool>(long_id)).unwrap_or(false) || focus_hit == Some(i);
                     let ulen = text.len();
                     let usig = fast_msg_sig(text);
-                    let uflags = HeightEntry::flags(open_long, !model.is_empty(), compact);
+                    let uflags = HeightEntry::flags(open_long, !model.is_empty() && *model != cur_model, compact);
                     if !live
                         && enter >= 1.0
                         && !open_long
@@ -6493,7 +6861,7 @@ impl App {
                                     if cut.is_some() {
                                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                             draw(ui);
-                                            ui.add_space(2.0);
+                                            ui.add_space(theme::SPACE_XXS);
                                             let label = if open_long { "Mostrar menos".to_string() } else { format!("Mostrar tudo ({})", plural(shown.lines().count(), "linha", "linhas")) };
                                             if text_link(ui, &label, theme::FS_SMALL, &p).clicked() {
                                                 ui.data_mut(|d| d.insert_temp(long_id, !open_long));
@@ -6516,49 +6884,68 @@ impl App {
                         let when = if store::local_day(*at_ms, offset) == today { format!("Enviada às {}", store::clock(*at_ms, offset)) } else { format!("Enviada em {}, {}", store::day_label(*at_ms, now, offset), store::clock(*at_ms, offset)) };
                         ui.interact(bubble, Id::unique(("hora-msg", sid, i)), Sense::hover()).on_hover_text(when);
                     }
-                    // Ações da mensagem: altura estável para evitar layout shift ao passar o mouse.
-                    let near = ui.rect_contains_pointer(bubble.expand2(Vec2::new(0.0, 24.0)));
-                    let id = Id::unique(("acoes-msg", sid, i));
-                    let t = anim(ui, id, near);
-                    let row_h = if !model.is_empty() { 24.0 } else { 22.0 };
-                    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+                    // Quem respondeu só ganha linha quando ela diz algo: outro modelo que não o da
+                    // sessão, ou o turno ainda em andamento. Fora isso a resposta vem logo embaixo.
+                    let names_model = !model.is_empty() && (live || *model != cur_model);
+                    // As ações ficam ao lado do balão, sem linha própria; só numa coluna estreita
+                    // demais para isso elas descem para a linha de baixo, que então existe sempre.
+                    let origin = ui.cursor().min;
+                    let floats = bubble.left() - origin.x >= MSG_ACTIONS_W + theme::SPACE_M;
+                    // A linha só anima onde pode mudar: no turno que termina com o modelo da sessão.
+                    let shown = if !floats || (names_model && !live) {
+                        1.0
+                    } else if model.is_empty() || reduce {
+                        0.0
+                    } else {
+                        anim(ui, Id::unique(("linha-modelo", sid, i)), names_model)
+                    };
+                    let row = egui::Rect::from_min_size(origin, Vec2::new(avail_w, MODEL_ROW_H));
+                    let area = if floats {
+                        // Na altura da última linha do balão (no meio dele, se for de uma linha só).
+                        let mid = bubble.center().y.max(bubble.bottom() - 23.0);
+                        egui::Rect::from_min_max(egui::pos2(origin.x, mid - MODEL_ROW_H / 2.0), egui::pos2(bubble.left() - theme::SPACE_M, mid + MODEL_ROW_H / 2.0))
+                    } else {
+                        row.with_max_x(bubble.right())
+                    };
+                    let near = ui.rect_contains_pointer(bubble.union(area).expand(4.0));
+                    let t = anim(ui, Id::unique(("acoes-msg", sid, i)), near);
                     // À esquerda, abrindo a resposta que vem embaixo: quem respondeu (o modelo daquele turno).
-                    if !model.is_empty() {
+                    let who_t = if floats || names_model { shown } else { 0.0 };
+                    if who_t > 0.0 && !model.is_empty() {
+                        let ink = p.text3.gamma_multiply(who_t);
                         let mark = egui::Rect::from_center_size(egui::pos2(row.left() + 7.0, row.center().y), Vec2::splat(14.0));
-                        paint_agent_mark(ui.painter(), mark, AgentKind::Slim, p.text3);
+                        paint_agent_mark(ui.painter(), mark, AgentKind::Slim, ink);
                         // Turno em andamento: um arco gira sobre o anel (parado com "Reduzir animações").
                         if live && !reduce {
                             let turn = (ui.input(|inp| inp.time) * LOGO_SPIN_HZ).fract() as f32;
                             paint_logo_arc(ui.painter(), mark.center(), mark.width() * 0.5, turn, p.ink);
                             ui.ctx().request_repaint_after(Duration::from_millis(33));
                         }
-                        let max_w = (bubble.right() - row.left() - 90.0).max(60.0);
+                        let taken = if floats { 0.0 } else { MSG_ACTIONS_W + theme::SPACE_M };
+                        let max_w = (area.right() - row.left() - 20.0 - taken).max(60.0).min(avail_w - 20.0);
                         let label = answer_label(model, &cur_model);
-                        let r = paint_elided(ui.painter(), egui::pos2(row.left() + 20.0, row.center().y), &label, FontId::proportional(theme::FS_SMALL), p.text3, max_w);
+                        let r = paint_elided(ui.painter(), egui::pos2(row.left() + 20.0, row.center().y), &label, FontId::proportional(theme::FS_SMALL), ink, max_w);
                         let who = ui.interact(mark.union(r), Id::unique(("quem-respondeu", sid, i)), Sense::hover());
                         who.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Resposta do Slim com {model}")));
                         who.on_hover_text(format!("Respondida com {model}"));
-                    } else if *at_ms > 0 && t > 0.0 {
-                        let clock = store::clock(*at_ms, offset);
-                        ui.painter().text(egui::pos2(bubble.left(), row.center().y), egui::Align2::LEFT_CENTER, clock, FontId::proportional(theme::FS_CAPTION), p.text3.gamma_multiply(t));
                     }
                     if t > 0.0 {
-                        let area = egui::Rect::from_min_max(egui::pos2(row.left(), row.top()), egui::pos2(bubble.right(), row.bottom()));
                         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::right_to_left(Align::Center)));
                         bar.multiply_opacity(t);
-                        bar.spacing_mut().item_spacing.x = 2.0;
-                        if icon_link(&mut bar, "✎", "Editar e reenviar", &p).clicked() {
+                        bar.spacing_mut().item_spacing.x = MSG_ACTIONS_GAP;
+                        if bar_icon(&mut bar, "✎", "Editar e reenviar", &p).clicked() {
                             edit = Some(text.clone());
                         }
-                        if icon_link(&mut bar, "⧉", "Copiar", &p).clicked() {
+                        if can_rewind && bar_icon(&mut bar, "↩", "Voltar a este turno", &p).clicked() {
+                            rewind_req = Some((i, text.clone()));
+                        }
+                        if bar_icon(&mut bar, "⧉", "Copiar", &p).clicked() {
                             bar.ctx().copy_text(text.clone());
                             copied = true;
                         }
                     }
-                    if !model.is_empty() && den.after_model > 0.0 {
-                        ui.add_space(den.after_model);
-                    }
-                    if !near && t == 0.0 && !live && enter >= 1.0 {
+                    ui.add_space(egui::lerp(theme::SPACE_M..=MODEL_ROW_H + ui.spacing().item_spacing.y + den.after_model, shown));
+                    if !near && t == 0.0 && !live && enter >= 1.0 && shown.fract() == 0.0 {
                         let total_h = (ui.cursor().top() - user_y0 - ui.spacing().item_spacing.y).max(0.0);
                         HeightEntry::record(&mut self.user_heights, (sid, i), ulen, usig, uflags, avail_w, total_h);
                     }
@@ -6566,6 +6953,20 @@ impl App {
                 }
                 Msg::Assistant { text } => {
                     let streaming = running && i + 1 == msgs.len();
+                    if collapse_lead_ins
+                        && !streaming
+                        && focus_hit != Some(i)
+                        && matches!(msgs.get(i + 1), Some(Msg::Tool { .. } | Msg::Thinking { .. }))
+                        && timeline_polish::is_lead_in(text)
+                    {
+                        let title = timeline_polish::lead_in_title(text);
+                        if !title.is_empty() {
+                            pending_lead_in = Some(title);
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    pending_lead_in = None;
                     let narration = is_narration(&msgs, i);
                     // Narração no meio do turno: corpo ligeiramente menor (FS_UI) e cor suavizada
                     // (`p.text2`) para a resposta final (`FS_READ`, `p.ink`) saltar aos olhos.
@@ -6573,6 +6974,7 @@ impl App {
                     let pal = if dim > 0.0 { Palette { ink: p.ink.lerp_to_gamma(p.text2, dim), ..p } } else { p };
                     let font_sz = if narration { theme::FS_UI } else { theme::FS_READ };
                     let line_h = if narration { (den.line_height - 0.05).max(1.35) } else { den.line_height };
+                    let md = MdStyle::of(&den, font_sz, line_h);
                     // Resposta chegando: as letras aparecem num ritmo constante (que acelera se o
                     // texto que chegou ficar para trás), e continuam depois do fim até alcançá-lo.
                     let id = Id::unique(("chegou", sid, i));
@@ -6669,10 +7071,10 @@ impl App {
                             ui.scope(|ui| {
                                 ui.multiply_opacity(t);
                                 if !state.stable_blocks.is_empty() {
-                                    markdown_lite_blocks_styled(ui, &state.stable_blocks, &pal, 0, tail_blocks.first(), font_sz, line_h);
+                                    markdown_lite_blocks_styled(ui, &state.stable_blocks, &pal, 0, tail_blocks.first(), md);
                                 }
                                 if !tail_blocks.is_empty() {
-                                    markdown_lite_blocks_styled(ui, &tail_blocks, &pal, state.stable_blocks.len(), None, font_sz, line_h);
+                                    markdown_lite_blocks_styled(ui, &tail_blocks, &pal, state.stable_blocks.len(), None, md);
                                 }
                             });
                             if caret_ok {
@@ -6685,14 +7087,14 @@ impl App {
                                     }
                                     None => egui::Rect::from_min_size(egui::pos2(fallback_pos.x, fallback_pos.y + 2.0), Vec2::new(2.0, caret_h)),
                                 };
-                                ui.painter().rect_filled(caret_rect, CornerRadius::same(1), pal.ink.gamma_multiply(caret_alpha * t));
+                                ui.painter().rect_filled(caret_rect, CornerRadius::same(theme::RADIUS_XXS), pal.ink.gamma_multiply(caret_alpha * t));
                             }
                             if !reduce {
                                 // Parado: respiração suave a 30 Hz. Correndo: acorda quando a pausa do cursor aceso acaba.
                                 let wait = if flowing { CARET_HOLD_S } else { 0.033 };
                                 ui.ctx().request_repaint_after(Duration::from_secs_f64(wait));
                             }
-                            ui.add_space(4.0);
+                            ui.add_space(theme::SPACE_XS);
                             i += 1;
                             continue;
                         }
@@ -6745,7 +7147,7 @@ impl App {
                                         ui.data_mut(|d| d.insert_temp(fold_id, !folded));
                                     }
                                 });
-                                ui.add_space(2.0);
+                                ui.add_space(theme::SPACE_XXS);
                             }
                             let md_top = ui.cursor().top();
                             if let Some(k) = jump
@@ -6756,7 +7158,7 @@ impl App {
                             }
                             if folded {
                                 let cut = fold_cut(blocks);
-                                markdown_lite_blocks_styled(ui, &blocks[..cut], &pal, 0, None, font_sz, line_h);
+                                markdown_lite_blocks_styled(ui, &blocks[..cut], &pal, 0, None, md);
                                 ui.horizontal(|ui| {
                                     if text_link(ui, &format!("Mostrar o resto ({})", plural(blocks.len() - cut, "bloco", "blocos")), theme::FS_SMALL, &p).clicked() {
                                         ui.data_mut(|d| d.insert_temp(fold_id, false));
@@ -6767,9 +7169,9 @@ impl App {
                                     ui.data_mut(|d| d.insert_temp(heading_sink_id(), Vec::<f32>::new()));
                                 }
                                 if let Some(blocks) = &parsed {
-                                    markdown_lite_blocks_styled(ui, blocks, &pal, 0, None, font_sz, line_h);
+                                    markdown_lite_blocks_styled(ui, blocks, &pal, 0, None, md);
                                 } else {
-                                    markdown_lite_cached_styled(ui, text, &pal, &mut self.md_cache, font_sz, line_h);
+                                    markdown_lite_cached_styled(ui, text, &pal, &mut self.md_cache, md);
                                 }
                                 // Onde ficou cada título (para o índice), relativo ao começo da resposta.
                                 if long && let Some(tops) = ui.data_mut(|d| d.remove_temp::<Vec<f32>>(heading_sink_id())) && !tops.is_empty() {
@@ -6791,7 +7193,7 @@ impl App {
                 Msg::Status { text, is_error, at_ms } => {
                     // Divisor discreto de mudança de modo quando a pessoa optou por continuar na mesma conversa.
                     if !*is_error && let Some(mode_name) = mode_switch_label(text) {
-                        ui.add_space(6.0);
+                        ui.add_space(theme::SPACE_S);
                         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
                         let caption = format!("Alternou para {mode_name}");
                         let font = FontId::proportional(theme::FS_CAPTION);
@@ -6813,7 +7215,7 @@ impl App {
                             tx += 16.0;
                         }
                         ui.painter().galley(egui::pos2(tx, mid.y - g.size().y / 2.0), g, p.text3);
-                        ui.add_space(4.0);
+                        ui.add_space(theme::SPACE_XS);
                         i += 1;
                         continue;
                     }
@@ -6826,7 +7228,7 @@ impl App {
                                 attachment_chip(ui, &p, if *shell { ">_" } else { "📄" }, name).on_hover_text(tip);
                             }
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(theme::SPACE_XS);
                         i += 1;
                         continue;
                     }
@@ -6858,7 +7260,7 @@ impl App {
                         if tool_row(ui, &p, step).resp.on_hover_text("Comando que o agente deixou em segundo plano. Clique para ver a saída.").clicked() {
                             job_out = Some(job.id.to_string());
                         }
-                        ui.add_space(4.0);
+                        ui.add_space(theme::SPACE_XS);
                         i += 1;
                         continue;
                     }
@@ -6905,6 +7307,9 @@ impl App {
                     // Com arquivos mudados, o fim do turno vai no cabeçalho do cartão ("Concluído ·
                     // 1 arquivo alterado"), sem uma linha só para ele.
                     let in_card = !files.is_empty() && hosts_changes_card(&msgs, i, running);
+                    // Com passos, o cabeçalho do bloco já diz que o turno terminou ("trabalhou por
+                    // 42 s, 4 passos"): o "Concluído" sozinho não ganha uma linha para repetir isso.
+                    let merged = !*is_error && !in_card && work_start.is_some() && shown == DONE;
                     // O estado do git de cada arquivo (A, M, D), quando já se sabe.
                     // Só perto da tela: o git não precisa ser lido para um cartão que ninguém vê.
                     let near = ui.clip_rect().expand(400.0).contains(ui.cursor().min);
@@ -6913,16 +7318,22 @@ impl App {
                         let out = ui.scope(|ui| {
                             ui.multiply_opacity(enter);
                             let lead = CardLead { text: &shown, color: c, tip: &tip, toggles: work_start.is_some() };
-                            changes_card(ui, &p, Id::unique(("mudancas-do-turno", sid, i)), &files, &marks, Some(lead))
+                            changes_card(ui, &p, Id::unique(("mudancas-do-turno", sid, i)), &files, &marks, Some(lead), |ui| self.turn_review_foot(ui, sid, i))
                         });
                         let (pick, head) = out.inner;
                         match pick {
                             Some(CardPick::File(f)) => open_file = Some(f),
                             Some(CardPick::All) => open_changes = true,
                             Some(CardPick::Lead) => toggle_work = work_start,
+                            Some(CardPick::Review) => review_turn = Some(i),
                             None => {}
                         }
                         head
+                    } else if merged {
+                        // As ações da resposta flutuam no respiro antes do próximo pedido. Sem esse
+                        // respiro (fim da conversa, ou avisos logo embaixo), a linha delas é reservada.
+                        let size = Vec2::new(row_w, REPLY_ACTIONS_H);
+                        if matches!(msgs.get(i + 1), Some(Msg::User { .. })) { egui::Rect::from_min_size(ui.cursor().min, size) } else { ui.allocate_exact_size(size, Sense::hover()).0 }
                     } else {
                         let row = ui.scope(|ui| {
                             ui.multiply_opacity(enter);
@@ -6948,7 +7359,7 @@ impl App {
                                         if !detail.is_empty() {
                                             notice_error_detail(ui, &p, Id::unique(("erro-detalhe", sid, i)), &detail);
                                         }
-                                        ui.add_space(4.0);
+                                        ui.add_space(theme::SPACE_XS);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
                                             // A saída que cada tipo de erro pede, antes de tentar de novo.
@@ -7009,47 +7420,66 @@ impl App {
                                 }
                             });
                         });
-                        egui::Rect::from_min_size(row.response.rect.min, Vec2::new(row_w, row.response.rect.height()))
+                        // O que sobra à direita do texto do status: é onde as ações da resposta cabem.
+                        let r = row.response.rect;
+                        let right = r.left() + row_w;
+                        egui::Rect::from_min_max(egui::pos2((r.right() + ACTIONS_GAP).min(right), r.top()), egui::pos2(right, r.bottom()))
                     };
                     // Turno que parou com erro depois de mudar arquivos: o cartão vem embaixo do erro.
                     if *is_error && in_card {
                         let out = ui.scope(|ui| {
                             ui.multiply_opacity(enter);
-                            changes_card(ui, &p, Id::unique(("mudancas-do-turno", sid, i)), &files, &marks, None)
+                            changes_card(ui, &p, Id::unique(("mudancas-do-turno", sid, i)), &files, &marks, None, |ui| self.turn_review_foot(ui, sid, i))
                         });
                         match out.inner.0 {
                             Some(CardPick::File(f)) => open_file = Some(f),
                             Some(CardPick::All) => open_changes = true,
                             Some(CardPick::Lead) => toggle_work = work_start,
+                            Some(CardPick::Review) => review_turn = Some(i),
                             None => {}
                         }
                     }
                     // Ações da resposta: aparecem ao passar o mouse pela resposta ou pelo status dela.
                     if let (false, true, false, Some((_, rr))) = (*is_error, last_of_turn, running, reply) {
+                        // As ações dividem a linha com o status. Sem lugar ao lado dele (coluna
+                        // estreita, status longo), encolhem em vez de pintar por cima: sai a hora,
+                        // depois os rótulos; sem lugar nem para os ícones, ganham uma linha própria
+                        // (reservada sempre, para nada pular ao passar o mouse).
+                        let fit = ActionsFit::of(srow.width());
+                        let srow = if fit == ActionsFit::None { ui.allocate_exact_size(Vec2::new(row_w, REPLY_ACTIONS_H), Sense::hover()).0 } else { srow };
+                        let fit = if fit == ActionsFit::None { ActionsFit::of(srow.width()) } else { fit };
                         let hover = anim(ui, Id::unique(("acoes-resposta", sid, i)), ui.rect_contains_pointer(rr.union(srow)));
                         let t = hover.max(if reduce { 0.0 } else { fresh * enter });
                         if t > 0.0 {
                             let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(srow).layout(Layout::right_to_left(Align::Center)));
                             bar.multiply_opacity(t);
                             bar.spacing_mut().item_spacing.x = 2.0;
+                            let labeled = fit >= ActionsFit::Labeled;
+                            // Só o ícone: o nome vai na dica, que `bar_icon` já põe.
+                            let action = |bar: &mut Ui, glyph: &str, name: &str, tip: &str| match (labeled, tip.is_empty()) {
+                                (false, _) => bar_icon(bar, glyph, name, &p),
+                                (true, true) => icon_link(bar, glyph, name, &p),
+                                (true, false) => icon_link(bar, glyph, name, &p).on_hover_text(tip),
+                            };
                             if let Some(u) = turn_user
                                 && let Msg::User { text: asked, .. } = &msgs[u]
-                                && icon_link(&mut bar, "↻", "Tentar de novo", &p).on_hover_text("Manda a mesma mensagem outra vez").clicked()
+                                && action(&mut bar, "↻", "Tentar de novo", "Manda a mesma mensagem outra vez").clicked()
                             {
                                 retry = Some(asked.clone());
                             }
                             if let Some((ri, _)) = reply
                                 && let Msg::Assistant { text: answer } = &msgs[ri]
-                                && icon_link(&mut bar, "⧉", "Copiar resposta", &p).clicked()
+                                && action(&mut bar, "⧉", "Copiar resposta", "").clicked()
                             {
                                 bar.ctx().copy_text(answer.clone());
                                 reply_copied = true;
                             }
                             // Quando a resposta chegou (a resposta não guarda a hora; vale o que veio logo depois).
-                            if let Some((ri, _)) = reply
+                            if fit == ActionsFit::Timed
+                                && let Some((ri, _)) = reply
                                 && let Some(at) = reply_time(&msgs, ri)
                             {
-                                bar.add_space(6.0);
+                                bar.add_space(theme::SPACE_S);
                                 bar.label(RichText::new(format!("Respondida {}", when_label(at, now, offset))).size(theme::FS_CAPTION).color(p.text3));
                             }
                         }
@@ -7069,7 +7499,8 @@ impl App {
                         .take_while(|m| !matches!(m, Msg::User { .. }))
                         .any(|m| matches!(m, Msg::Assistant { .. } | Msg::Status { is_error: false, .. }));
                     work_start = Some(start);
-                    self.work_group(ui, sid, start, &msgs[start..i], active, turn_recovered, plan_visible, den, now, None);
+                    let lead = pending_lead_in.take();
+                    self.work_group(ui, sid, start, &msgs[start..i], active, turn_recovered, plan_visible, den, now, None, lead);
                 }
             }
         }
@@ -7088,7 +7519,7 @@ impl App {
                     _ => None,
                 })
             };
-            self.work_group(ui, sid, msgs.len(), &[], true, false, plan_visible, den, now, since);
+            self.work_group(ui, sid, msgs.len(), &[], true, false, plan_visible, den, now, since, None);
         }
         // ⌥↑ / ⌥↓: o pedido anterior ou o próximo, a partir do alto da tela. Com o campo de mensagem
         // em foco, só se ele estiver vazio (lá o ⌥↑ anda pelo texto).
@@ -7134,6 +7565,9 @@ impl App {
         if let Some(text) = retry {
             self.send(sid, text);
         }
+        if let Some(msg_idx) = review_turn {
+            self.request_turn_review(sid, msg_idx, None);
+        }
         if let Some(f) = open_file {
             self.show_file_diff(ui.ctx(), sid, &f);
         } else if open_changes {
@@ -7146,6 +7580,50 @@ impl App {
             // O texto volta para o campo, pronto para ajustar e mandar de novo.
             self.composer = text;
             ui.memory_mut(|m| m.request_focus(composer_id()));
+        }
+        if let Some((msg_idx, text)) = rewind_req {
+            let info = self
+                .store
+                .session(sid)
+                .and_then(|s| Some((self.run_cwd(s)?, s.agent_session.clone()?)));
+            if let Some((cwd, agent_sid)) = info {
+                let turns = crate::slim::session_turns(&cwd, &agent_sid);
+                let user_ord = self
+                    .store
+                    .session(sid)
+                    .map(|s| s.messages[..msg_idx].iter().filter(|m| matches!(m, Msg::User { .. })).count())
+                    .unwrap_or(0);
+                let needle = text.lines().next().unwrap_or("").trim();
+                let picked = turns
+                    .get(user_ord)
+                    .filter(|t| t.prompt == needle || text.trim_start().starts_with(&t.prompt))
+                    .or_else(|| {
+                        turns.iter().rfind(|t| {
+                            (!needle.is_empty() && t.prompt == needle) || text.trim_start().starts_with(&t.prompt)
+                        })
+                    })
+                    .or_else(|| turns.get(user_ord));
+                if let Some(turn) = picked {
+                    let has_checkpoint = turn.checkpoint.is_some();
+                    let preview = turn
+                        .checkpoint
+                        .as_ref()
+                        .and_then(|cp| crate::slim::preview_turn_restore(&cwd, cp).ok())
+                        .map(|sum| (sum.restored_files.len(), sum.removed_files.len()));
+                    self.dialog = Some(Dialog::RewindTurn {
+                        sid,
+                        msg_idx,
+                        first_seq: turn.first_seq,
+                        prompt: text,
+                        has_checkpoint,
+                        restore_files: has_checkpoint,
+                        preview,
+                        error: String::new(),
+                    });
+                } else {
+                    self.toast("Turno ainda não está salvo ou não finalizado no histórico do Slim.");
+                }
+            }
         }
         if let Some(cmd) = ui.data_mut(|d| d.remove_temp::<String>(terminal_request_id())) {
             self.take_to_terminal(ui.ctx(), cmd);
@@ -7173,10 +7651,24 @@ impl App {
         ui.data_mut(|d| d.remove::<String>(find_highlight_id()));
     }
 
+    fn switch_ws_project(&mut self, pid: u64) {
+        if self.ws.project == Some(pid) {
+            return;
+        }
+        let cur_tab = self.ws.tab;
+        let next = self.ws_saved.remove(&pid).unwrap_or_else(|| WsState { project: Some(pid), tab: cur_tab, ..Default::default() });
+        let mut prev = std::mem::replace(&mut self.ws, next);
+        if let Some(old_pid) = prev.project {
+            prev.discard_confirm = None;
+            self.ws_saved.insert(old_pid, prev);
+        }
+        self.ws.project = Some(pid);
+    }
+
     /// Abre no painel do projeto (aba Arquivos) um arquivo citado na conversa, se estiver dentro
     /// da pasta do projeto.
     fn open_project_file(&mut self, ctx: &egui::Context, sid: u64, rel: &str) {
-        let Some((pid, root)) = self.store.session(sid).and_then(|s| self.store.project(s.project_id)).map(|p| (p.id, p.path.clone())) else { return };
+        let Some((pid, root)) = self.store.session(sid).and_then(|s| Some((s.project_id, self.run_cwd(s)?))) else { return };
         let path = Path::new(rel);
         let full = if path.is_absolute() { path.to_path_buf() } else { root.join(rel.trim_start_matches("./")) };
         let inside = full.canonicalize().ok().zip(root.canonicalize().ok()).is_some_and(|(f, r)| f.starts_with(r));
@@ -7184,9 +7676,7 @@ impl App {
             self.toast(format!("Não achei {rel} na pasta do projeto."));
             return;
         }
-        if self.ws.project != Some(pid) {
-            self.ws = WsState { project: Some(pid), ..Default::default() };
-        }
+        self.switch_ws_project(pid);
         self.store.settings.show_workspace = true;
         self.ws.tab = Some(WsTab::Files);
         self.open_preview(ctx, &full);
@@ -7197,21 +7687,24 @@ impl App {
     /// e roda com Enter (nada roda sozinho).
     fn take_to_terminal(&mut self, _ctx: &egui::Context, cmd: String) {
         let Some(pid) = self.selected_project_id() else { return };
-        if self.ws.project != Some(pid) {
-            self.ws = WsState { project: Some(pid), ..Default::default() };
-        }
+        self.switch_ws_project(pid);
         self.store.settings.show_workspace = true;
         self.swarm_ui.open = false;
         self.ws.tab = Some(WsTab::Terminal);
         self.ws.focus_term = true;
-        if let Some(session) = self.terminals.get_mut(&pid) {
-            session.queue_text(cmd);
-        } else if let Some(proj) = self.store.project(pid).cloned()
-            && let Ok(mut session) = crate::terminal::TerminalSession::spawn(&proj.path, 24, 80)
+        let spawn_dir = self.store.project(pid).map(|p| self.active_workspace_dir(p));
+        let tabs = self.terminals.entry(pid).or_default();
+        if tabs.is_empty()
+            && let Some(dir) = spawn_dir
+            && let Ok(session) = crate::terminal::TerminalSession::spawn(&dir, 24, 80)
         {
-            session.queue_text(cmd);
-            self.terminals.insert(pid, session);
+            tabs.push(session);
             self.term_errors.remove(&pid);
+        }
+        let idx = *self.active_terminal.get(&pid).unwrap_or(&0);
+        let target = if idx < tabs.len() { idx } else { 0 };
+        if let Some(session) = tabs.get_mut(target) {
+            session.queue_text(cmd);
         }
         self.mark_dirty();
     }
@@ -7230,6 +7723,7 @@ impl App {
         den: theme::ChatDensity,
         now: u64,
         since: Option<u64>,
+        lead_in: Option<String>,
     ) {
         let p = self.palette;
         let first = steps
@@ -7282,36 +7776,37 @@ impl App {
             state.set_open(false);
         }
         // Quando aberto, o shimmer logo embaixo já mostra a fase atual — evita repetir o texto no cabeçalho.
-        let doing = if active && !state.is_open() {
-            activity_label(steps)
-                .or_else(|| self.activity.get(&sid).map(|a| friendly_live_activity(a)))
-                .map(|a| lower_first(&a))
-        } else {
-            None
+        let doing = active.then(|| Doing::of(steps, self.activity.get(&sid).map(String::as_str), self.subagent_pulse(sid)));
+        let doing = doing.and_then(|d| if state.is_open() { d.beyond_steps() } else { d.label() }).map(|a| lower_first(&a));
+        let base_title = work_title(active, secs, n, doing.as_deref());
+        let title = match lead_in {
+            Some(lead) if !lead.is_empty() && !active => format!("{lead} · {}", lower_first(&base_title)),
+            Some(lead) if !lead.is_empty() => format!("{base_title} · {}", lower_first(&lead)),
+            _ => base_title,
         };
-        let title = work_title(active, secs, n, doing.as_deref());
-        // Fechado e pronto: os tipos de passo e o arquivo mais mexido, sem precisar abrir.
-        let summary = if active || n == 0 { None } else { Some(self.work_summary(sid, start, steps)) };
+        // Fechado e pronto: o arquivo mais mexido, sem precisar abrir.
+        let main = if active || n == 0 { None } else { self.work_main_file(sid, start, steps) };
         let open_f = state.openness(ui.ctx());
         let shut = 1.0 - open_f;
+        let (fail_label, fail_color) = if unrecovered_failed > 0 {
+            (Some(format!(" · {}", plural(unrecovered_failed, "falhou", "falharam"))), p.danger)
+        } else if recovered_failed > 0 {
+            (Some(format!(" · {}", plural(recovered_failed, "falha recuperada", "falhas recuperadas"))), p.text3)
+        } else {
+            (None, p.text3)
+        };
         let header = ui.horizontal(|ui| {
             let font = FontId::proportional(theme::FS_UI);
             let small = FontId::proportional(theme::FS_SMALL);
             let text_w = if active { tabular_width(ui.painter(), &title, &font) } else { ui.painter().layout_no_wrap(title.clone(), font.clone(), Color32::PLACEHOLDER).size().x };
             // Falha não recuperada fica vermelha; falha recuperada no mesmo turno fica neutra/discreta.
-            let (fail_g, fail_color) = if unrecovered_failed > 0 {
-                (Some(ui.painter().layout_no_wrap(format!(" · {}", plural(unrecovered_failed, "falhou", "falharam")), font.clone(), p.danger)), p.danger)
-            } else if recovered_failed > 0 {
-                (Some(ui.painter().layout_no_wrap(format!(" · {}", plural(recovered_failed, "falha recuperada", "falhas recuperadas")), font.clone(), p.text3)), p.text3)
-            } else {
-                (None, p.text3)
-            };
+            let fail_g = fail_label.as_ref().map(|s| ui.painter().layout_no_wrap(s.clone(), font.clone(), fail_color));
             let fail_w = fail_g.as_ref().map_or(0.0, |g| g.size().x);
-            let file_g = summary.as_ref().and_then(|(_, f)| f.as_ref()).map(|f| ui.painter().layout_no_wrap(elide_middle(f, 32), small.clone(), Color32::PLACEHOLDER));
-            let extra = summary.as_ref().map_or(0.0, |(g, _)| 8.0 + g.len() as f32 * SUMMARY_ICON_STEP + file_g.as_ref().map_or(0.0, |g| g.size().x + 4.0));
+            let file_g = main.as_ref().map(|f| ui.painter().layout_no_wrap(elide_middle(f, 32), small, Color32::PLACEHOLDER));
+            let extra = file_g.as_ref().map_or(0.0, |g| 8.0 + g.size().x + 4.0);
             // Quando aberto, o resumo recolhe junto com `shut`: sem cauda fantasma na pílula de hover.
             let shown_extra = extra * shut;
-            let (r, resp) = ui.allocate_exact_size(Vec2::new((text_w + fail_w + 28.0 + shown_extra).min(ui.available_width()), 22.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(Vec2::new((text_w + fail_w + 28.0 + shown_extra).min(ui.available_width()), theme::ROW_DENSE), Sense::click());
             let said = if unrecovered_failed > 0 {
                 format!("{title}, {}", plural(unrecovered_failed, "passo falhou", "passos falharam"))
             } else if recovered_failed > 0 {
@@ -7341,18 +7836,11 @@ impl App {
             } else {
                 let t = paint_elided(ui.painter(), r.left_center() + Vec2::new(18.0, 0.0), &title, font, c, r.width() - 24.0 - shown_extra - fail_w);
                 let t_right = fail_at(t.right());
-                if let Some((glyphs, _)) = &summary
+                if let Some(g) = file_g
                     && shut > 0.01
                 {
                     let ink = p.text3.lerp_to_gamma(p.text2, h).gamma_multiply(shut);
-                    let mut x = t_right + 8.0 + 7.0;
-                    for g in glyphs {
-                        paint_icon(ui.painter(), egui::pos2(x, r.center().y), g, 12.0, ink.gamma_multiply(0.75));
-                        x += SUMMARY_ICON_STEP;
-                    }
-                    if let Some(g) = file_g {
-                        ui.painter().galley(egui::pos2(x - 5.0, r.center().y - g.size().y / 2.0), g, ink);
-                    }
+                    ui.painter().galley(egui::pos2(t_right + 8.0, r.center().y - g.size().y / 2.0), g, ink);
                 }
             }
             focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
@@ -7388,7 +7876,7 @@ impl App {
             None
         };
         let hidden = if active && !show_all && drawn > KEEP_STEPS + 1 { drawn - KEEP_STEPS } else { 0 };
-        // Deduplica `TodoWrite`: enquanto `plan_strip` está visível, oculta no bloco ativo; em blocos
+        // Deduplica `TodoWrite`: enquanto o chip do plano (`plan_part`) está visível, oculta no bloco ativo; em blocos
         // concluídos, mantém apenas o último snapshot da lista de tarefas.
         let last_todo = steps.iter().rposition(|m| matches!(m, Msg::Tool { name, .. } if is_todo_tool(name)));
         let hidden_mask: Vec<bool> = steps
@@ -7414,38 +7902,19 @@ impl App {
         let groups = smart_step_groups(steps, &hidden_mask, |k, _, _| single_files.get(k).cloned().flatten());
         state.show_body_unindented(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add_space(12.0);
+                ui.add_space(theme::SPACE_L);
                 let top = ui.cursor().top();
                 // A linha-guia vai do cabeçalho até o último passo, sem sobrar embaixo dele.
                 let mut guide_end = top;
                 ui.vertical(|ui| {
-                    ui.add_space(2.0);
+                    ui.add_space(theme::SPACE_XXS);
                     if hidden > 0 {
                         let note_str = hidden_steps_summary(&steps[..hidden]);
                         let target = format!("{} anteriores", plural(hidden, "passo", "passos"));
                         let fold = tool_row(
                             ui,
                             &p,
-                            StepRow {
-                                glyph: "ok",
-                                verb: "Concluiu",
-                                target: &target,
-                                prose: true,
-                                error: false,
-                                recovered: false,
-                                running: false,
-                                took: "",
-                                stats: None,
-                                enter: 1.0,
-                                flash: 0.0,
-                                indent: 0.0,
-                                note: (!note_str.is_empty()).then_some(note_str.as_str()),
-                                share: 0.0,
-                                slow: false,
-                                row_h: den.tool_row_h,
-                                chevron: Some(0.0),
-                                open_file: None,
-                            },
+                            StepRow { glyph: "ok", verb: "Concluiu", target: &target, note: (!note_str.is_empty()).then_some(note_str.as_str()), row_h: den.tool_row_h, chevron: Some(0.0), ..StepRow::PLAIN },
                         );
                         guide_end = fold.resp.rect.center().y;
                         if fold.resp.on_hover_text("Clique para expandir todos os passos anteriores").clicked() {
@@ -7575,23 +8044,9 @@ impl App {
                                     }
                                     script_st.show_body_unindented(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.add_space(32.0);
+                                            ui.add_space(STEP_ICON_X);
                                             ui.vertical(|ui| {
-                                                let (c, _) = tool_output_box(ui, &p, Id::unique(("cm-in", sid, start + k)), "Programa · JS", input, Some("js"), input, None);
-                                                if c {
-                                                    copied = true;
-                                                }
-                                                if let Some(o) = output
-                                                    && !o.trim().is_empty()
-                                                {
-                                                    ui.add_space(4.0);
-                                                    let shown = if is_error { codemode_clean_failure(o) } else { o.as_str() };
-                                                    let lbl = if is_error { "Erro" } else { "Retorno" };
-                                                    let (c, _) = tool_output_box(ui, &p, Id::unique(("saida", sid, start + k)), lbl, shown, None, o, None);
-                                                    if c {
-                                                        copied = true;
-                                                    }
-                                                }
+                                                copied |= codemode_box(ui, &p, (Id::unique(("cm-in", sid, start + k)), Id::unique(("saida", sid, start + k))), input, codemode_result(output.as_deref(), is_error));
                                             });
                                         });
                                     });
@@ -7908,11 +8363,11 @@ impl App {
                                 // Comando rodando: as últimas linhas num container limpo com barra lateral.
                                 if running && Some(k) == last_tool && !tail.is_empty() {
                                     ui.horizontal(|ui| {
-                                        ui.add_space(36.0 + row_indent);
+                                        ui.add_space(STEP_ICON_X + row_indent);
                                         let fr = egui::Frame::new()
                                             .fill(p.code_bg)
                                             .stroke(Stroke::new(1.0, p.border))
-                                            .corner_radius(CornerRadius::same(theme::RADIUS_S))
+                                            .corner_radius(CornerRadius::same(theme::BLOCK_RADIUS))
                                             .inner_margin(Margin::symmetric(8, 4))
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
@@ -7932,8 +8387,8 @@ impl App {
                                 {
                                     ui.add_space(-ui.spacing().item_spacing.y + 1.0);
                                     ui.horizontal(|ui| {
-                                        ui.add_space(36.0 + row_indent);
-                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.add_space(STEP_TEXT_X + row_indent);
+                                        ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                                         let mono = FontId::monospace(theme::MONO_SMALL);
                                         if let Some(code) = &code {
                                             ui.label(RichText::new(code).font(mono.clone()).color(if recovered { p.warning } else { p.danger }));
@@ -7950,7 +8405,7 @@ impl App {
                                         }
                                         if fix {
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                ui.add_space(6.0);
+                                                ui.add_space(theme::SPACE_S);
                                                 if text_link(ui, "Pedir para corrigir", theme::FS_SMALL, &p).on_hover_text("Manda a saída do erro ao agente e pede a correção").clicked() {
                                                     let ask = fix_request_text(&target, output.as_deref().unwrap_or(""));
                                                     ui.data_mut(|d| d.insert_temp(fix_request_id(), ask));
@@ -7961,13 +8416,14 @@ impl App {
                                 }
                                 st.show_body_unindented(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.add_space(36.0 + row_indent);
+                                        ui.add_space(STEP_ICON_X + row_indent);
                                         ui.vertical(|ui| {
                                             if let Some(items) = todos {
                                                 todo_list(ui, &p, items);
                                             } else if let Some(lines) = edit_diff(name, input) {
                                                 let file_ref = facts.files.first().map(String::as_str);
-                                                if inline_diff(ui, &p, Id::unique(("diff-passo", sid, start + k)), &lines, file_ref, facts.stats)
+                                                let scope = format!("step:{sid}:{}", start + k);
+                                                if inline_diff(ui, &p, Id::unique(("diff-passo", sid, start + k)), &lines, file_ref, facts.stats, Some((&mut self.review, sid, scope.as_str())))
                                                     && let Some(f) = facts.files.first()
                                                 {
                                                     open_diff = Some(f.clone());
@@ -7976,7 +8432,7 @@ impl App {
                                                     && !o.trim().is_empty()
                                                     && (*is_error || !is_trivial_edit_output(o))
                                                 {
-                                                    ui.add_space(4.0);
+                                                    ui.add_space(theme::SPACE_XS);
                                                     let lbl = if *is_error { "Erro" } else { "Saída" };
                                                     let (c, _) = tool_output_box(ui, &p, Id::unique(("saida", sid, start + k)), lbl, o, None, o, None);
                                                     if c {
@@ -8034,27 +8490,13 @@ impl App {
                                                     tool_input_view(ui, input, &p);
                                                 }
                                             } else if is_cm {
-                                                let (c, _) = tool_output_box(ui, &p, Id::unique(("cm-in", sid, start + k)), "Programa · JS", input, Some("js"), input, None);
-                                                if c {
-                                                    copied = true;
-                                                }
-                                                if let Some(o) = output
-                                                    && !o.trim().is_empty()
-                                                {
-                                                    ui.add_space(4.0);
-                                                    let shown = if *is_error { codemode_clean_failure(o) } else { o.as_str() };
-                                                    let lbl = if *is_error { "Erro" } else { "Retorno" };
-                                                    let (c, _) = tool_output_box(ui, &p, Id::unique(("saida", sid, start + k)), lbl, shown, None, o, None);
-                                                    if c {
-                                                        copied = true;
-                                                    }
-                                                }
+                                                copied |= codemode_box(ui, &p, (Id::unique(("cm-in", sid, start + k)), Id::unique(("saida", sid, start + k))), input, codemode_result(output.as_deref(), *is_error));
                                             } else {
                                                 tool_input_view(ui, input, &p);
                                                 if let Some(o) = output
                                                     && !o.trim().is_empty()
                                                 {
-                                                    ui.add_space(4.0);
+                                                    ui.add_space(theme::SPACE_XS);
                                                     let lbl = if *is_error { "Erro" } else { "Saída" };
                                                     let (c, _) = tool_output_box(ui, &p, Id::unique(("saida", sid, start + k)), lbl, o, None, o, None);
                                                     if c {
@@ -8063,7 +8505,7 @@ impl App {
                                                 }
                                             }
                                             if *is_error && recovered && idle {
-                                                ui.add_space(2.0);
+                                                ui.add_space(theme::SPACE_XXS);
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                     if text_link(ui, "Pedir para corrigir", theme::FS_SMALL, &p).clicked() {
                                                         let ask = fix_request_text(&target, output.as_deref().unwrap_or(""));
@@ -8089,6 +8531,16 @@ impl App {
                                 };
                                 let more_id = ui.make_persistent_id(("pensou", sid, start + k));
                                 let open: bool = ui.data(|d| d.get_temp(more_id)).unwrap_or(false);
+                                // Terminado e fechado: uma linha de passo ("Pensou", com o tempo na coluna dos
+                                // tempos); o clique abre o texto inteiro.
+                                if !streaming_now && !open {
+                                    let row = tool_row(ui, &p, StepRow { glyph: "spark", verb: "Pensou", took: &took, row_h: den.tool_row_h, ..StepRow::PLAIN }).resp;
+                                    guide_end = row.rect.center().y;
+                                    if row.on_hover_text("Mostrar o raciocínio").clicked() {
+                                        ui.data_mut(|d| d.insert_temp(more_id, true));
+                                    }
+                                    continue;
+                                }
                                 let cap = FontId::proportional(theme::FS_CAPTION);
                                 let took_w = match (took.is_empty(), live_t) {
                                     (true, _) => 0.0,
@@ -8096,10 +8548,10 @@ impl App {
                                     (false, false) => ui.painter().layout_no_wrap(took.clone(), cap.clone(), Color32::PLACEHOLDER).size().x,
                                 };
                                 let right = ui.cursor().left() + ui.available_width();
-                                ui.add_space(4.0);
+                                ui.add_space(theme::SPACE_XS);
                                 let mut first_row = 0.0;
                                 ui.horizontal(|ui| {
-                                    ui.add_space(12.0);
+                                    ui.add_space(theme::SPACE_L);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 2.0;
                                         let (preview, truncated) = if streaming_now && !open {
@@ -8108,14 +8560,10 @@ impl App {
                                             (text.trim().to_owned(), false)
                                         };
                                         let wrap_w = ui.available_width() - if took_w > 0.0 { took_w + 20.0 } else { 10.0 };
-                                        let mut job = egui::text::LayoutJob::simple(preview, FontId::proportional(theme::FS_SMALL), p.text3, wrap_w.max(80.0));
-                                        if !open && !streaming_now {
-                                            job.wrap.max_rows = THINKING_ROWS;
-                                        }
-                                        let galley = ui.painter().layout_job(job);
+                                        let galley = ui.painter().layout_job(egui::text::LayoutJob::simple(preview, FontId::proportional(theme::FS_SMALL), p.text3, wrap_w.max(80.0)));
                                         let row_h = galley.rows.first().map_or(galley.size().y, |r| r.rect().height());
-                                        let cut = galley.elided || truncated;
-                                        if open || !cut {
+                                        // Ainda chegando: só o fim do texto; o clique mostra tudo.
+                                        if open || !truncated {
                                             let resp = ui.add(egui::Label::new(galley).selectable(true));
                                             first_row = resp.rect.top() + row_h / 2.0;
                                         } else {
@@ -8146,7 +8594,7 @@ impl App {
                                     }
                                 }
                                 guide_end = first_row;
-                                ui.add_space(4.0);
+                                ui.add_space(theme::SPACE_XS);
                             }
                             _ => {}
                         }
@@ -8155,7 +8603,7 @@ impl App {
                     let thinking_now = matches!(steps.last(), Some(Msg::Thinking { .. })) && live_phase.as_deref().is_none_or(|ph| ph.starts_with("Pensando"));
                     if active && !thinking_now && steps.last().is_none_or(|m| !matches!(m, Msg::Tool { output: None, .. })) {
                         let r = ui.horizontal(|ui| {
-                            ui.add_space(12.0);
+                            ui.add_space(theme::SPACE_L);
                             let idle = if let Some(phase) = &live_phase {
                                 phase.clone()
                             } else if !steps.is_empty() {
@@ -8169,7 +8617,7 @@ impl App {
                         });
                         guide_end = r.response.rect.center().y;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(theme::SPACE_XS);
                 });
                 let x = ui.min_rect().left() + 7.0;
                 // A linha-guia cresce até o passo novo em vez de saltar.
@@ -8179,6 +8627,25 @@ impl App {
                 }
             });
         });
+        let body_bottom = ui.cursor().top();
+        if timeline_polish::paint_sticky_work_header(
+            ui,
+            &p,
+            ui.clip_rect(),
+            header.response.rect,
+            body_bottom,
+            ui.max_rect().x_range(),
+            &title,
+            fail_label.as_deref(),
+            fail_color,
+            active,
+            open_f,
+            id.with("sticky"),
+        ) {
+            state.set_open(false);
+            state.store(ui.ctx());
+            self.user_toggled_work.insert(key);
+        }
         let after = if state.is_open() { den.after_work_open } else { den.after_work_closed };
         ui.add_space((after - ui.spacing().item_spacing.y).max(2.0));
         if copied {
@@ -8189,34 +8656,25 @@ impl App {
         }
     }
 
-    /// Resumo de um bloco de passos pronto: os tipos de passo na ordem em que apareceram (até 5)
-    /// e o arquivo mais editado (só o nome).
-    fn work_summary(&mut self, sid: u64, start: usize, steps: &[Msg]) -> (Vec<&'static str>, Option<String>) {
-        let mut glyphs = Vec::new();
+    /// O arquivo mais mexido de um bloco de passos (só o nome), para o cabeçalho fechado.
+    fn work_main_file(&mut self, sid: u64, start: usize, steps: &[Msg]) -> Option<String> {
         let mut edited = Vec::new();
         for (k, m) in steps.iter().enumerate() {
             let Msg::Tool { name, input, is_error, .. } = m else { continue };
-            let g = tool_icon(name).0;
-            if glyphs.len() < 5 && !glyphs.contains(&g) {
-                glyphs.push(g);
-            }
             if !*is_error && is_edit_tool(name) {
                 edited.extend(self.facts(sid, start + k, name, input).files.iter().cloned());
             }
         }
-        let main = main_file(&edited).map(|f| Path::new(&f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into_owned()));
-        (glyphs, main)
+        main_file(&edited).map(|f| Path::new(&f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into_owned()))
     }
 
     /// O estado do git de cada arquivo de um cartão de mudanças, quando já se sabe: o git é lido
     /// fora da tela (a cada 4 s), o mesmo que marca a árvore do painel.
     fn turn_file_marks(&mut self, ctx: &egui::Context, sid: u64, files: &[TurnFile]) -> Vec<Option<GitMark>> {
         let Some(proj) = self.store.session(sid).and_then(|s| self.store.project(s.project_id)).cloned() else { return vec![None; files.len()] };
-        if self.ws.project != Some(proj.id) {
-            let tab = self.ws.tab;
-            self.ws = WsState { project: Some(proj.id), tab, ..Default::default() };
-        }
-        if self.fs_kind(&proj.path) == FsKind::Dir {
+        let ws_dir = self.active_workspace_dir(&proj);
+        self.switch_ws_project(proj.id);
+        if self.fs_kind(&ws_dir) == FsKind::Dir {
             self.poll_changes(ctx, &proj);
         }
         let p = self.palette;
@@ -8224,7 +8682,7 @@ impl App {
             .iter()
             .map(|f| {
                 let path = Path::new(&f.path);
-                let abs = if path.is_absolute() { path.to_path_buf() } else { proj.path.join(f.path.trim_start_matches("./")) };
+                let abs = if path.is_absolute() { path.to_path_buf() } else { ws_dir.join(f.path.trim_start_matches("./")) };
                 self.ws.changed.get(&abs).map(|code| change_mark(code, &p))
             })
             .collect()
@@ -8233,14 +8691,17 @@ impl App {
     /// Abre a aba Mudanças do painel com o diff do arquivo (o caminho como o agente escreveu).
     fn show_file_diff(&mut self, ctx: &egui::Context, sid: u64, file: &str) {
         let Some(proj) = self.store.session(sid).and_then(|s| self.store.project(s.project_id)).cloned() else { return };
-        // O git fala em caminhos relativos à pasta do projeto.
-        let rel = Path::new(file).strip_prefix(&proj.path).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| file.trim_start_matches("./").to_string());
+        let ws_dir = self.active_workspace_dir(&proj);
+        self.switch_ws_project(proj.id);
+        // O git fala em caminhos relativos à pasta do projeto (ou worktree da sessão).
+        let rel = Path::new(file).strip_prefix(&ws_dir).or_else(|_| Path::new(file).strip_prefix(&proj.path)).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| file.trim_start_matches("./").to_string());
         self.store.settings.show_workspace = true;
         self.ws.tab = Some(WsTab::Changes);
         self.ws.changes_at = None;
+        self.ws.diff_staged = false;
         self.ws.diff = Ok(workspace::Diff::default());
         self.ws.diff_file = Some(rel.clone());
-        self.load_diff(ctx, &proj, rel);
+        self.load_diff(ctx, &proj, rel, false);
         self.mark_dirty();
     }
 
@@ -8251,9 +8712,48 @@ impl App {
         self.drawn.workspace = true;
         let Some(pid) = self.selected_project_id() else { return };
         let Some(proj) = self.store.project(pid).cloned() else { return };
-        if self.ws.project != Some(pid) {
-            let tab = self.ws.tab;
-            self.ws = WsState { project: Some(pid), tab, ..Default::default() };
+        self.switch_ws_project(pid);
+        let ws_dir = self.active_workspace_dir(&proj);
+        if self.ws.dir.as_ref() != Some(&ws_dir) {
+            self.ws.dir = Some(ws_dir.clone());
+            self.ws.dir_cache.clear();
+            self.ws.all_files = None;
+            self.ws.all_files_rx = None;
+            self.ws.all_files_stale = false;
+            self.ws.files_hits = None;
+            self.ws.changes = None;
+            self.ws.changed.clear();
+            self.ws.changed_dirs.clear();
+            self.ws.changes_at = None;
+            self.ws.changes_loaded = false;
+            self.ws.changes_rx = None;
+            self.ws.diff_file = None;
+            self.ws.diff = Ok(workspace::Diff::default());
+            self.ws.diff_rx = None;
+            self.ws.file = None;
+            self.ws.file_reload_at = None;
+            self.ws.discard_confirm = None;
+            self.ws.index_wake = None;
+            self.ws.index_daemon = slim_core::project_index::for_workspace(&ws_dir).ok();
+            self.ws.index_fs_epoch = self.ws.index_daemon.as_ref().map_or(0, |d| d.fs_epoch());
+            self.ws.index_git_epoch = 0;
+            if let Some(daemon) = &self.ws.index_daemon {
+                let repaint_ctx = ui.ctx().clone();
+                self.ws.index_wake = Some(daemon.register_wake_hook(std::sync::Arc::new(move || {
+                    repaint_ctx.request_repaint();
+                })));
+            }
+        }
+        // Invalidação dirigida por FSEvents: se `fs_epoch` avançou no daemon, limpa o cache da árvore
+        // sem precisar de polling nem de `ws_mutated` manual.
+        if let Some(daemon) = &self.ws.index_daemon {
+            let fs_epoch = daemon.fs_epoch();
+            if fs_epoch != self.ws.index_fs_epoch {
+                self.ws.index_fs_epoch = fs_epoch;
+                self.ws.dir_cache.clear();
+                self.ws.all_files_stale = true;
+                self.ws.file_reload_at = None;
+            }
         }
         // A aba dos subagentes só existe enquanto a conversa aberta tem algum (ou está escolhida).
         let sub_n = self.store.selected_session.map_or(0, |sid| self.session_subagents(sid).len());
@@ -8263,32 +8763,44 @@ impl App {
         }
         let tab = self.ws.tab.filter(|t| tabs.contains(t)).unwrap_or(WsTab::Files);
         // O git é lido em todas as abas: a árvore marca os arquivos mudados e a aba mostra quantos.
-        if self.fs_kind(&proj.path) == FsKind::Dir {
+        if self.fs_kind(&ws_dir) == FsKind::Dir {
             self.poll_changes(ui.ctx(), &proj);
         }
-        // Topo a 7 px: as abas (36 px) ficam na mesma altura do título da conversa ao lado.
-        egui::Frame::new().inner_margin(Margin { left: 14, right: 14, top: 7, bottom: 10 }).show(ui, |ui| {
+        // Topo a 10 px: as abas (28 px) ficam na mesma altura do título da conversa ao lado.
+        egui::Frame::new().inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 10 }).show(ui, |ui| {
             ui.horizontal(|ui| {
-                // Abas no mesmo seletor das Configurações; "Mudanças" mostra quantas já foram lidas,
-                // num número cinza à parte.
-                let changes = match self.ws.changes.as_ref().map(|c| c.len()) {
-                    Some(n) if n > 0 => format!("Mudanças\t{n}"),
-                    _ => "Mudanças".to_string(),
+                // "Mudanças" mostra quantas já foram lidas, num número cinza à parte.
+                let changes = self.ws.changes.as_ref().map_or(0, |c| c.len());
+                let count = |tab: WsTab| match tab {
+                    WsTab::Changes if changes > 0 => format!("\t{changes}"),
+                    WsTab::Subagents if sub_n > 0 => format!("\t{sub_n}"),
+                    _ => String::new(),
                 };
-                let subs = if sub_n > 0 { format!("Subagentes\t{sub_n}") } else { "Subagentes".to_string() };
-                let labels = ["Arquivos", changes.as_str(), "Terminal", subs.as_str()];
-                let items: Vec<(&str, Option<(&str, Color32)>)> = labels.iter().take(tabs.len()).map(|l| (*l, None)).collect();
+                let names: Vec<&str> = tabs.iter().map(|t| t.label()).collect();
+                let counts: Vec<String> = tabs.iter().map(|t| count(*t)).collect();
+                let full: Vec<std::borrow::Cow<str>> = names.iter().zip(&counts).map(|(name, n)| if n.is_empty() { (*name).into() } else { format!("{name}{n}").into() }).collect();
+                let labeled: Vec<(&str, Option<(&str, Color32)>)> = full.iter().map(|l| (l.as_ref(), None)).collect();
                 let now = tabs.iter().position(|t| *t == tab).unwrap_or(0);
+                let has_swarm = self.store.selected_session.is_some_and(|sid| self.swarm_of(sid).is_some());
+                let extra_right = if has_swarm { 82.0 } else { 0.0 };
                 // Reserva espaço para os dois botões de ícone à direita (↻ e ✕) para as abas
-                // nunca encavalarem neles nem no nome da pasta.
-                let max_tabs_w = (ui.available_width() - (theme::ICON_BUTTON * 2.0 + 24.0)).max(220.0);
-                let w = seg_fit_width(ui, &items).clamp(220.0, max_tabs_w);
-                if let Some(k) = segmented(ui, &p, Id::unique("ws-tabs"), w, &items, now) {
+                // nunca encavalarem neles.
+                let room = ui.available_width() - (theme::ICON_BUTTON * 2.0 + 24.0 + extra_right);
+                let fit = seg_fit_width(ui, &labeled);
+                // Sem largura para os nomes, cada aba fica só com o ícone (e o contador): o nome vai na dica.
+                let picked = if fit <= room {
+                    segmented_sized(ui, &p, Id::unique("ws-tabs"), Vec2::new(fit, WS_TABS_H), &labeled, &[], now)
+                } else {
+                    let icons: Vec<(&str, Option<(&str, Color32)>)> = tabs.iter().zip(&counts).map(|(t, n)| (n.as_str(), Some((t.icon(), p.text2)))).collect();
+                    let w = seg_fit_width(ui, &icons).min(room.max(0.0));
+                    segmented_sized(ui, &p, Id::unique("ws-tabs"), Vec2::new(w, WS_TABS_H), &icons, &names, now)
+                };
+                if let Some(k) = picked {
                     self.ws.tab = Some(tabs[k]);
                     match tabs[k] {
                         WsTab::Changes => self.ws.changes_at = None,
                         WsTab::Terminal => self.ws.focus_term = true,
-                        WsTab::Files | WsTab::Subagents => {}
+                        WsTab::Files | WsTab::Context | WsTab::Subagents => {}
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -8301,26 +8813,41 @@ impl App {
                         self.ws.dir_cache.clear();
                         self.ws.all_files_stale = true;
                         self.ws.changes_at = None;
+                        self.ws.file_reload_at = None;
+                    }
+                    if has_swarm
+                        && ui
+                            .add(
+                                egui::Button::new(RichText::new("Swarm ⇄").size(theme::FS_CAPTION).color(p.text2))
+                                    .fill(p.raised)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .corner_radius(CornerRadius::same(theme::RADIUS_S)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Voltar para o painel do Swarm")
+                            .clicked()
+                    {
+                        self.swarm_ui.open = true;
                     }
                     // Só mostra o nome da pasta se realmente houver espaço livre entre as abas e ↻;
                     // com truncamento no limite exato para nunca sobrepor a última aba (ex.: Subagentes).
                     let avail = ui.available_width() - 8.0;
                     if avail >= 36.0 {
-                        let full = agent::short_path(&proj.path);
+                        let full = agent::short_path(&ws_dir);
                         let font = FontId::proportional(theme::FS_CAPTION);
                         let shown = elide_path(&full, |t| ui.painter().layout_no_wrap(t.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x <= avail);
                         ui.allocate_ui_with_layout(Vec2::new(avail, theme::ICON_BUTTON), Layout::right_to_left(Align::Center), |ui| {
                             let r = ui.add(egui::Label::new(RichText::new(&shown).font(font).color(p.text3)).truncate().sense(Sense::click()));
                             if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{full}\nClique para copiar")).clicked() {
-                                ui.ctx().copy_text(proj.path.display().to_string());
+                                ui.ctx().copy_text(ws_dir.display().to_string());
                                 self.toast_with("Caminho copiado.", ToastIcon::Ok, None);
                             }
                         });
                     }
                 });
             });
-            ui.add_space(8.0);
-            if self.fs_kind(&proj.path) != FsKind::Dir {
+            ui.add_space(theme::SPACE_S);
+            if self.fs_kind(&ws_dir) != FsKind::Dir {
                 ui.label(RichText::new("A pasta deste projeto não foi encontrada. Edite o projeto e escolha a pasta de novo.").color(p.danger));
                 return;
             }
@@ -8328,6 +8855,7 @@ impl App {
                 WsTab::Files => self.files_tab(ui, &proj),
                 WsTab::Changes => self.changes_tab(ui, &proj),
                 WsTab::Terminal => self.terminal_tab(ui, &proj),
+                WsTab::Context => self.context_tab(ui),
                 WsTab::Subagents => self.subagents_tab(ui),
             });
         });
@@ -8350,9 +8878,14 @@ impl App {
         }
         if self.ws.all_files.is_none() || std::mem::take(&mut self.ws.all_files_stale) {
             let (tx, rx) = std::sync::mpsc::channel();
-            let (dir, ctx) = (proj.path.clone(), ctx.clone());
+            let (dir, ctx) = (self.active_workspace_dir(proj), ctx.clone());
+            let daemon = self.ws.index_daemon.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(workspace::project_files(&dir, FILES_INDEX_MAX));
+                let files = match daemon {
+                    Some(d) => d.snapshot_files(FILES_INDEX_MAX).0,
+                    None => workspace::project_files(&dir, FILES_INDEX_MAX),
+                };
+                let _ = tx.send(files);
                 ctx.request_repaint();
             });
             self.ws.all_files_rx = Some(rx);
@@ -8361,28 +8894,50 @@ impl App {
 
     fn files_tab(&mut self, ui: &mut Ui, proj: &Project) {
         let p = self.palette;
+        let ws_dir = self.active_workspace_dir(proj);
         let h = ui.available_height();
+        let focus_filter = std::mem::take(&mut self.ws.focus_files_filter);
         let tree = |this: &mut Self, ui: &mut Ui| {
             ui.horizontal(|ui| {
                 let collapse = !this.ws.open_dirs.is_empty() && this.ws.files_filter.is_empty();
-                let reserve = if collapse { theme::ICON_BUTTON + 6.0 } else { 0.0 };
+                let mod_w = 26.0 + 4.0;
+                let reserve = mod_w + if collapse { theme::ICON_BUTTON + 6.0 } else { 0.0 };
                 ui.scope(|ui| {
                     ui.set_width((ui.available_width() - reserve).max(60.0));
-                    ws_filter_box(ui, &p, Id::unique("ws-files-filter"), &mut this.ws.files_filter, "Filtrar arquivos…");
+                    ws_filter_box(ui, &p, Id::unique("ws-files-filter"), &mut this.ws.files_filter, "Filtrar arquivos…", focus_filter);
                 });
+                let mod_on = this.ws.files_modified_only;
+                let mod_btn = ui.add(
+                    egui::Button::new(RichText::new("M").monospace().size(theme::FS_CAPTION).color(if mod_on { p.warning } else { p.text3 }))
+                        .min_size(Vec2::new(26.0, 26.0))
+                        .fill(if mod_on { p.warning.gamma_multiply(0.16) } else { p.raised })
+                        .stroke(Stroke::new(1.0, if mod_on { p.warning.gamma_multiply(0.55) } else { p.border }))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_S)),
+                );
+                if mod_btn
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Mostrar apenas arquivos modificados no git")
+                    .clicked()
+                {
+                    this.ws.files_modified_only = !this.ws.files_modified_only;
+                }
                 if collapse && icon_button(ui, "⌃", "Recolher todas as pastas", &p).clicked() {
                     this.ws.open_dirs.clear();
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(theme::SPACE_S);
             let q = this.ws.files_filter.trim().to_string();
             if !q.is_empty() {
                 this.poll_project_files(ui.ctx(), proj);
             }
             let out = egui::ScrollArea::vertical().id_salt("tree").auto_shrink([false, false]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
                 if q.is_empty() {
-                    this.tree(ui, &proj.path.clone(), 0);
+                    if this.ws.files_modified_only && this.ws.changed.is_empty() {
+                        empty_note(ui, &p, "ok", "Nenhum arquivo modificado no git.");
+                    } else {
+                        this.tree(ui, &ws_dir, 0);
+                    }
                     return;
                 }
                 let Some(files) = &this.ws.all_files else {
@@ -8402,18 +8957,22 @@ impl App {
                         h
                     }
                 };
-                if hits.is_empty() {
+                let visible_hits: Vec<&String> = hits
+                    .iter()
+                    .filter(|rel| !this.ws.files_modified_only || this.ws.changed.contains_key(&ws_dir.join(rel)))
+                    .collect();
+                if visible_hits.is_empty() {
                     empty_note(ui, &p, "⌕", "Nenhum arquivo encontrado.");
                     return;
                 }
                 let mut ctx_act: Option<(PathBuf, String, u8)> = None;
-                for rel in hits.iter() {
-                    let full = proj.path.join(rel);
+                for rel in visible_hits {
+                    let full = ws_dir.join(rel);
                     let selected = this.ws.file.as_ref() == Some(&full);
                     let change = this.ws.changed.get(&full).cloned();
                     let trail = if change.is_some() { 22.0 } else { 0.0 };
                     let tint = change.as_deref().map(|c| change_mark(c, &p).1);
-                    let mut row = list_row_with(ui, &p, 0.0, ws_file_lead(&rel, false, false, &p), &rel, Some(&q), true, trail, selected, tint);
+                    let mut row = list_row_with(ui, &p, 0.0, ws_file_lead(rel, &p), rel, Some(&q), true, trail, selected, tint);
                     if let Some(code) = &change {
                         let (letter, color, what) = change_mark(code, &p);
                         ui.painter().text(row.rect.right_center() - Vec2::new(12.0, 0.0), egui::Align2::CENTER_CENTER, letter, FontId::monospace(theme::MONO_SMALL), color);
@@ -8482,9 +9041,65 @@ impl App {
         });
     }
 
+    fn poll_open_file_reload(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.ws.file.clone() else { return };
+        if let Some(until) = self.ws.file_highlight_until {
+            if Instant::now() < until {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            } else {
+                self.ws.file_highlight_until = None;
+                self.ws.file_changed_lines.clear();
+            }
+        }
+        if self.ws.file_reload_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.ws.file_reload_at = Some(Instant::now());
+        let new_stamp = file_stamp_of(&path);
+        if new_stamp == self.ws.file_stamp {
+            return;
+        }
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            && let Some(img) = png_full(&path)
+        {
+            let size = img.size;
+            let tex = ctx.load_texture(format!("previa:{}", path.display()), img, egui::TextureOptions::LINEAR);
+            self.ws.file_image = Some((tex, size));
+            self.ws.file_lines = Ok(Vec::new());
+            self.ws.file_meta = format!("{}×{}, {}", size[0], size[1], fmt_size(bytes));
+            self.ws.file_stamp = new_stamp;
+            return;
+        }
+        let next = workspace::preview_file(&path).map(|t| t.lines().map(|l| l.replace('\t', "    ")).collect::<Vec<_>>());
+        if let (Ok(old), Ok(new)) = (&self.ws.file_lines, &next) {
+            let changed = diff_changed_lines(old, new);
+            if !changed.is_empty() {
+                self.ws.file_changed_lines = changed;
+                self.ws.file_highlight_until = Some(Instant::now() + Duration::from_secs(3));
+            }
+            if let Some((lo, hi)) = self.ws.sel_range {
+                if new.is_empty() || lo >= new.len() {
+                    self.ws.sel_range = None;
+                    self.ws.sel_anchor = None;
+                } else if hi >= new.len() {
+                    self.ws.sel_range = Some((lo, new.len() - 1));
+                }
+            }
+        }
+        self.ws.file_meta = match &next {
+            Ok(l) if l.len() == 1 => format!("1 linha, {}", fmt_size(bytes)),
+            Ok(l) => format!("{} linhas, {}", agent::int_br(l.len() as u64), fmt_size(bytes)),
+            Err(_) => fmt_size(bytes),
+        };
+        self.ws.file_lines = next;
+        self.ws.file_stamp = new_stamp;
+    }
+
     /// O arquivo aberto no painel: nome, tamanho, ações e o conteúdo com números de linha (ou imagem PNG).
     /// `back` põe ← antes do nome (painel estreito, onde a árvore some enquanto o arquivo está aberto).
     fn file_view(&mut self, ui: &mut Ui, proj: &Project, back: bool) {
+        self.poll_open_file_reload(ui.ctx());
         let p = self.palette;
         let Some(f) = self.ws.file.clone() else { return };
         let rel = f.strip_prefix(&proj.path).unwrap_or(&f).display().to_string();
@@ -8530,7 +9145,85 @@ impl App {
         if copied {
             self.toast_with("Arquivo copiado.", ToastIcon::Ok, None);
         }
-        ui.add_space(8.0);
+        if !is_img
+            && let Some((lo, hi)) = self.ws.sel_range
+            && let Ok(lines) = &self.ws.file_lines
+            && lo <= hi
+            && hi < lines.len()
+        {
+            ui.add_space(theme::SPACE_S);
+            let range_lbl = if lo == hi { format!("L{}", lo + 1) } else { format!("L{}–L{}", lo + 1, hi + 1) };
+            let mention = if lo == hi { format!("@{rel}#L{}", lo + 1) } else { format!("@{rel}#L{}-L{}", lo + 1, hi + 1) };
+            let mut copy_sel = false;
+            let mut clear_sel = false;
+            egui::Frame::new()
+                .fill(p.raised)
+                .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.35)))
+                .corner_radius(CornerRadius::same(theme::RADIUS_S))
+                .inner_margin(Margin { left: 8, right: 6, top: 4, bottom: 4 })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new(&range_lbl).monospace().size(theme::FS_CAPTION).color(p.accent));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if icon_button(ui, "✕", "Limpar seleção de linhas", &p).clicked() {
+                                clear_sel = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("⧉ Copiar").size(theme::FS_CAPTION).color(p.text2))
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(lines[lo..=hi].join("\n"));
+                                copy_sel = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("? Explicar").size(theme::FS_CAPTION).color(p.text2))
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                if !self.composer.is_empty() && !self.composer.ends_with(' ') && !self.composer.ends_with('\n') {
+                                    self.composer.push(' ');
+                                }
+                                self.composer.push_str(&format!("Explique {mention} "));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(mention.as_str()).monospace().size(theme::FS_CAPTION).color(p.ink))
+                                        .fill(p.hover)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_S)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Inserir referência cirúrgica na mensagem")
+                                .clicked()
+                            {
+                                if !self.composer.is_empty() && !self.composer.ends_with(' ') && !self.composer.ends_with('\n') {
+                                    self.composer.push(' ');
+                                }
+                                self.composer.push_str(&format!("{mention} "));
+                            }
+                        });
+                    });
+                });
+            if copy_sel {
+                self.toast_with("Linhas copiadas.", ToastIcon::Ok, None);
+            }
+            if clear_sel {
+                self.ws.sel_anchor = None;
+                self.ws.sel_range = None;
+            }
+        }
+        ui.add_space(theme::SPACE_M);
         if let Some((tex, [iw, ih])) = &self.ws.file_image {
             let avail = ui.available_size();
             let scale = ((avail.x - 24.0) / *iw as f32).min((avail.y - 24.0) / *ih as f32).clamp(0.05, 1.0);
@@ -8543,9 +9236,30 @@ impl App {
             return;
         }
         let lang = path_lang(&f);
-        match &self.ws.file_lines {
-            Ok(lines) => numbered_view(ui, &p, "preview", lines, lang, self.ws.code_wrap),
-            Err(note) => empty_note(ui, &p, "📄", note),
+        let highlight_alpha = self
+            .ws
+            .file_highlight_until
+            .map(|until| (until.saturating_duration_since(Instant::now()).as_secs_f32() / 3.0).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let changed_info = (!self.ws.file_changed_lines.is_empty() && highlight_alpha > 0.0).then_some((&self.ws.file_changed_lines, highlight_alpha));
+        let sel_range = self.ws.sel_range;
+        let clicked_line = match &self.ws.file_lines {
+            Ok(lines) => numbered_view(ui, &p, "preview", lines, lang, self.ws.code_wrap, changed_info, sel_range),
+            Err(note) => {
+                empty_note(ui, &p, "📄", note);
+                None
+            }
+        };
+        if let Some((idx, shift)) = clicked_line {
+            if shift && let Some(anchor) = self.ws.sel_anchor {
+                self.ws.sel_range = Some((anchor.min(idx), anchor.max(idx)));
+            } else if self.ws.sel_range == Some((idx, idx)) {
+                self.ws.sel_anchor = None;
+                self.ws.sel_range = None;
+            } else {
+                self.ws.sel_anchor = Some(idx);
+                self.ws.sel_range = Some((idx, idx));
+            }
         }
     }
 
@@ -8555,19 +9269,45 @@ impl App {
             return;
         }
         if !self.ws.dir_cache.contains_key(dir) {
-            let (entries, more) = workspace::list_dir_counted(dir).unwrap_or_default();
+            let (entries, more) = if let Some(daemon) = &self.ws.index_daemon {
+                match daemon.list_dir(dir) {
+                    Ok(children) => {
+                        let total = children.len();
+                        let cap = workspace::MAX_ENTRIES_PER_DIR;
+                        let list: Vec<Entry> = children
+                            .iter()
+                            .take(cap)
+                            .map(|c| Entry {
+                                name: c.name.clone(),
+                                path: c.path.clone(),
+                                is_dir: c.is_dir,
+                            })
+                            .collect();
+                        (list, total.saturating_sub(cap))
+                    }
+                    Err(_) => workspace::list_dir_counted(dir).unwrap_or_default(),
+                }
+            } else {
+                workspace::list_dir_counted(dir).unwrap_or_default()
+            };
             self.ws.dir_cache.insert(dir.clone(), (entries.into(), more));
         }
         let Some((entries, more)) = self.ws.dir_cache.get(dir).cloned() else { return };
         let mut ctx_act: Option<(PathBuf, u8)> = None;
         for e in entries.iter() {
+            if self.ws.files_modified_only {
+                let keep = if e.is_dir { self.ws.changed_dirs.contains(&e.path) } else { self.ws.changed.contains_key(&e.path) };
+                if !keep {
+                    continue;
+                }
+            }
             // Só pastas ficam em `open_dirs`.
             let open = e.is_dir && self.ws.open_dirs.contains(&e.path);
             let selected = self.ws.file.as_ref() == Some(&e.path);
             // Fora da área visível (e sem filhos à vista para desenhar): a linha só ocupa o lugar,
             // ainda alcançável pelo teclado e pelo leitor de tela; ícone, marcas do git e cor não
             // são calculados para o que ninguém vê.
-            if !open && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 26.0))) {
+            if !open && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), WS_ROW_H))) {
                 // (Com o foco do teclado nela, Enter ainda abre.)
                 if list_row_with(ui, &p, 0.0, Lead::Icon(""), &e.name, None, false, 0.0, selected, None).clicked() {
                     if e.is_dir {
@@ -8578,20 +9318,16 @@ impl App {
                 }
                 continue;
             }
-            let icon = ws_file_icon(&e.name, e.is_dir, open);
-            // Pastas ganham a seta (que gira ao abrir); arquivos ficam na mesma vertical do nome.
-            let indent = depth as f32 * 14.0 + 14.0;
+            let indent = depth as f32 * 14.0;
             let has_mark = if e.is_dir { self.ws.changed_dirs.contains(&e.path) } else { self.ws.changed.contains_key(&e.path) };
             let trail = if has_mark { 22.0 } else { 0.0 };
             // O arquivo mudado leva o nome na cor da letra do git (âmbar, verde ou vermelho).
             let tint = if e.is_dir { None } else { self.ws.changed.get(&e.path).map(|c| change_mark(c, &p).1) };
-            let lead = if e.is_dir { Lead::Icon(icon) } else { ws_file_lead(&e.name, false, false, &p) };
+            let lead = if e.is_dir { Lead::Folder { open } } else { ws_file_lead(&e.name, &p) };
             let mut row = list_row_with(ui, &p, indent, lead, &e.name, None, false, trail, selected, tint);
             if e.is_dir {
-                let t = anim(ui, row.id.with("aberta"), open);
-                paint_chevron(ui.painter(), egui::pos2(row.rect.left() + 8.0 + indent - 6.0, row.rect.center().y), t, p.text3);
                 // Pasta com algo mudado dentro: um ponto discreto à direita.
-                if self.ws.changed_dirs.contains(&e.path) {
+                if has_mark {
                     ui.painter().circle_filled(row.rect.right_center() - Vec2::new(12.0, 0.0), 2.5, p.text3);
                     row = row.on_hover_text("Contém alterações");
                 }
@@ -8665,6 +9401,7 @@ impl App {
     /// Pergunta ao git o que mudou, fora da tela (num repositório grande ele leva segundos), e
     /// de novo a cada 4 s. Quando chega, atualiza as marcas da árvore e relê o diff aberto.
     fn poll_changes(&mut self, ctx: &egui::Context, proj: &Project) {
+        let ws_dir = self.active_workspace_dir(proj);
         if let Some(rx) = &self.ws.changes_rx {
             let got = match rx.try_recv() {
                 Ok(found) => Some(found),
@@ -8677,34 +9414,46 @@ impl App {
             self.ws.changes_at = Some(Instant::now());
             // Nada mudou desde a última leitura: as marcas e o diff aberto continuam valendo.
             if let Some(found) = got.filter(|f| f.as_ref() != self.ws.changes.as_deref()) {
-                let (changed, dirs) = changed_paths(&proj.path, found.as_deref().unwrap_or_default());
+                let (changed, dirs) = changed_paths(&ws_dir, found.as_deref().unwrap_or_default());
                 self.ws.changed = changed;
                 self.ws.changed_dirs = dirs;
                 self.ws.changes = found.map(std::rc::Rc::new);
                 self.ws.all_files_stale = true;
                 self.ws.dir_cache.clear();
                 if let Some(f) = self.ws.diff_file.clone() {
-                    self.load_diff(ctx, proj, f);
+                    self.load_diff(ctx, proj, f, self.ws.diff_staged);
                 }
             }
-        } else if self.ws.changes_at.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (dir, ctx) = (proj.path.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(workspace::git_status(&dir));
-                ctx.request_repaint();
-            });
-            self.ws.changes_rx = Some(rx);
+        } else {
+            let watcher_active = self.ws.index_daemon.as_ref().is_some_and(|d| d.watcher_active());
+            let git_epoch = self.ws.index_daemon.as_ref().map_or(0, |d| d.git_dirty_epoch());
+            let should_poll = if watcher_active {
+                self.ws.changes_at.is_none()
+                    || git_epoch != self.ws.index_git_epoch
+                    || self.ws.changes_at.is_some_and(|t| t.elapsed() > Duration::from_secs(30))
+            } else {
+                self.ws.changes_at.is_none_or(|t| t.elapsed() > Duration::from_secs(4))
+            };
+            if should_poll {
+                self.ws.index_git_epoch = git_epoch;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (dir, ctx) = (ws_dir, ctx.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(workspace::git_status(&dir));
+                    ctx.request_repaint();
+                });
+                self.ws.changes_rx = Some(rx);
+            }
         }
     }
 
     /// Lê o diff de um arquivo fora da tela; o anterior continua à vista até o novo chegar.
-    fn load_diff(&mut self, ctx: &egui::Context, proj: &Project, file: String) {
+    fn load_diff(&mut self, ctx: &egui::Context, proj: &Project, file: String, staged: bool) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let (dir, ctx) = (proj.path.clone(), ctx.clone());
+        let (dir, ctx) = (self.active_workspace_dir(proj), ctx.clone());
         std::thread::spawn(move || {
-            let text = workspace::git_diff(&dir, &file);
-            let _ = tx.send((file, workspace::parse_diff(&text).ok_or(text)));
+            let text = workspace::git_diff_mode(&dir, &file, staged);
+            let _ = tx.send((file, staged, workspace::parse_diff(&text).ok_or(text)));
             ctx.request_repaint();
         });
         self.ws.diff_rx = Some(rx);
@@ -8712,6 +9461,12 @@ impl App {
 
     fn open_preview(&mut self, ctx: &egui::Context, path: &Path) {
         let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        self.ws.file_stamp = file_stamp_of(path);
+        self.ws.file_reload_at = Some(Instant::now());
+        self.ws.file_changed_lines.clear();
+        self.ws.file_highlight_until = None;
+        self.ws.sel_anchor = None;
+        self.ws.sel_range = None;
         self.ws.file_image = None;
         if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png"))
             && let Some(img) = png_full(path)
@@ -8733,13 +9488,51 @@ impl App {
         self.ws.file = Some(path.to_path_buf());
     }
 
+    fn session_touched_rel_paths(&mut self, sid: u64, proj: &Project) -> HashSet<String> {
+        let edits: Vec<(usize, String, String)> = self
+            .store
+            .session(sid)
+            .map(|s| {
+                s.messages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, m)| {
+                        let Msg::Tool { name, input, is_error, .. } = m else { return None };
+                        (!*is_error && is_edit_tool(name)).then(|| (k, name.clone(), input.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ws_dir = self.active_workspace_dir(proj);
+        let mut out = HashSet::new();
+        for (k, name, input) in edits {
+            for f in &self.facts(sid, k, &name, &input).files {
+                let rel = Path::new(f)
+                    .strip_prefix(&ws_dir)
+                    .or_else(|_| Path::new(f).strip_prefix(&proj.path))
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| f.trim_start_matches("./").to_string());
+                if !rel.is_empty() {
+                    out.insert(rel);
+                }
+            }
+        }
+        out
+    }
+
     fn changes_tab(&mut self, ui: &mut Ui, proj: &Project) {
         let p = self.palette;
+        if let Some(sid) = self.store.selected_session {
+            self.lane_changes_banner(ui, sid, proj);
+        }
+        let ws_dir = self.active_workspace_dir(proj);
         if let Some(rx) = &self.ws.diff_rx {
             match rx.try_recv() {
-                Ok((file, diff)) => {
-                    if self.ws.diff_file.as_deref() == Some(file.as_str()) {
+                Ok((file, staged, diff)) => {
+                    if self.ws.diff_file.as_deref() == Some(file.as_str()) && self.ws.diff_staged == staged {
                         self.ws.diff = diff;
+                        self.ws.diff_hunk_idx = 0;
+                        self.ws.diff_scroll_to_hunk = None;
                     }
                     self.ws.diff_rx = None;
                 }
@@ -8762,63 +9555,222 @@ impl App {
             empty_note(ui, &p, "ok", "Nenhuma mudança desde o último commit.");
             return;
         }
+        let session_touched = if self.ws.changes_session_only {
+            self.store.selected_session.map(|sid| self.session_touched_rel_paths(sid, proj)).unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let list = |this: &mut Self, ui: &mut Ui| {
-            ws_filter_box(ui, &p, Id::unique("ws-changes-filter"), &mut this.ws.changes_filter, "Filtrar mudanças…");
-            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.scope(|ui| {
+                    ui.set_width((ui.available_width() - 68.0).max(60.0));
+                    ws_filter_box(ui, &p, Id::unique("ws-changes-filter"), &mut this.ws.changes_filter, "Filtrar mudanças…", false);
+                });
+                let sess_on = this.ws.changes_session_only;
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Sessão").size(theme::FS_CAPTION).color(if sess_on { p.accent } else { p.text3 }))
+                            .min_size(Vec2::new(58.0, 26.0))
+                            .fill(if sess_on { p.accent.gamma_multiply(0.14) } else { p.raised })
+                            .stroke(Stroke::new(1.0, if sess_on { p.accent.gamma_multiply(0.5) } else { p.border }))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_S)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Mostrar apenas arquivos editados nesta sessão")
+                    .clicked()
+                {
+                    this.ws.changes_session_only = !this.ws.changes_session_only;
+                }
+            });
+            ui.add_space(theme::SPACE_S);
             let q = this.ws.changes_filter.trim().to_lowercase();
-            let filtered: Vec<&Change> = changes.iter().filter(|c| q.is_empty() || c.path.to_lowercase().contains(&q)).collect();
-            let count = if q.is_empty() {
-                plural(changes.len(), "arquivo alterado", "arquivos alterados")
-            } else {
-                format!("{} de {}", filtered.len(), plural(changes.len(), "arquivo alterado", "arquivos alterados"))
-            };
-            ui.label(RichText::new(count).size(theme::FS_SMALL).color(p.text3));
+            let filtered: Vec<&Change> = changes
+                .iter()
+                .filter(|c| (q.is_empty() || c.path.to_lowercase().contains(&q)) && (!this.ws.changes_session_only || session_touched.contains(&c.path)))
+                .collect();
+            // O total já está na aba; aqui só o recorte do filtro.
+            if !q.is_empty() || this.ws.changes_session_only {
+                let count = format!("{} de {}", filtered.len(), plural(changes.len(), "arquivo alterado", "arquivos alterados"));
+                ui.label(RichText::new(count).size(theme::FS_SMALL).color(p.text3));
+            }
             if filtered.is_empty() {
-                empty_note(ui, &p, "⌕", "Nenhuma mudança com esse filtro.");
+                empty_note(ui, &p, "⌕", if this.ws.changes_session_only && q.is_empty() { "Nenhum arquivo desta sessão está modificado." } else { "Nenhuma mudança com esse filtro." });
                 return;
             }
-            // Agrupa alterações: Conflitos, Modificados/Renomeados e Novos/Apagados quando há mistura.
-            let group_rank = |code: &str| match code {
-                c if c.contains('U') => 0usize,
-                "??" | "A" | "AM" => 2,
-                _ => 1,
-            };
-            let mut grouped: Vec<(usize, &Change)> = filtered.iter().map(|c| (group_rank(&c.code), *c)).collect();
-            grouped.sort_by_key(|(g, _)| *g);
-            let show_groups = filtered.len() > 6 && grouped.first().map(|x| x.0) != grouped.last().map(|x| x.0);
-            let out = egui::ScrollArea::vertical().id_salt("changes").auto_shrink([false, false]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let mut cur_group: Option<usize> = None;
-                for (grp, c) in grouped {
-                    if show_groups && cur_group != Some(grp) {
-                        if cur_group.is_some() {
-                            ui.add_space(6.0);
-                        }
-                        cur_group = Some(grp);
-                        let title = match grp {
-                            0 => "Em conflito",
-                            1 => "Modificados",
-                            _ => "Novos e removidos",
-                        };
-                        ui.label(RichText::new(title).size(theme::FS_CAPTION).color(p.text3));
-                    }
+            let staged_items: Vec<&Change> = filtered.iter().copied().filter(|c| c.staged).collect();
+            let unstaged_items: Vec<&Change> = filtered.iter().copied().filter(|c| c.unstaged).collect();
+            let has_staged = !staged_items.is_empty();
+            let commit_reserve = if has_staged { COMMIT_BAR_H + theme::SPACE_S } else { 0.0 };
+            let stats_font = FontId::monospace(theme::MONO_SMALL);
+
+            #[derive(Clone)]
+            enum FileGitAct {
+                Stage(String),
+                Unstage(String),
+                DiscardAsk(String),
+                DiscardConfirm(String, bool),
+            }
+            let mut git_act: Option<FileGitAct> = None;
+            let mut pick_diff: Option<(String, bool)> = None;
+
+            let list_h = (ui.available_height() - commit_reserve).max(60.0);
+            let out = egui::ScrollArea::vertical().id_salt("changes").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
+                let query = (!q.is_empty()).then_some(q.as_str());
+                let focused = ui.memory(|m| m.focused());
+                let mut change_row = |ui: &mut Ui, c: &Change, staged: bool| {
                     let (letter, color, what) = change_mark(&c.code, &p);
-                    let sel = this.ws.diff_file.as_deref() == Some(c.path.as_str());
-                    if list_row_with(ui, &p, 0.0, Lead::Code(letter, color), &c.path, (!q.is_empty()).then_some(q.as_str()), true, 0.0, sel, None)
-                        // A dica só é montada quando aparece.
-                        .on_hover_ui(|ui| {
-                            ui.label(format!("{}\n{what}", c.path));
-                        })
-                        .clicked()
-                        && !sel
-                    {
-                        this.ws.diff = Ok(workspace::Diff::default());
-                        this.ws.diff_file = Some(c.path.clone());
-                        this.load_diff(ui.ctx(), proj, c.path.clone());
+                    let sel = this.ws.diff_staged == staged && this.ws.diff_file.as_deref() == Some(c.path.as_str());
+                    let confirm = !staged && this.ws.discard_confirm.as_deref() == Some(c.path.as_str());
+                    let id = Id::unique(("ws-mudança", staged, c.path.as_str()));
+                    let at = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), WS_ROW_H));
+                    let visible = ui.is_rect_visible(at);
+                    // As ações tomam o lugar das estatísticas só na linha em uso: sob o mouse, com o
+                    // foco do teclado numa delas ou com um descarte à espera da confirmação.
+                    let active = visible && (confirm || ui.rect_contains_pointer(at) || focused.is_some_and(|f| f == id.with(0) || f == id.with(1)));
+                    let ask_w = if confirm { ui.painter().layout_no_wrap(DISCARD_ASK.to_owned(), FontId::proportional(theme::FS_CAPTION), Color32::PLACEHOLDER).size().x + 2.0 * theme::SPACE_S } else { WS_ROW_H };
+                    let stats = c.lines.filter(|_| visible && !active).map(|(a, d)| (a, d, line_stats_width(ui.painter(), a, d, &stats_font)));
+                    let trail = match stats {
+                        _ if active && staged => WS_ROW_H,
+                        _ if active => WS_ROW_H + ask_w,
+                        Some((_, _, w)) => w + theme::SPACE_M,
+                        None => 0.0,
+                    };
+                    let row = list_row_with(ui, &p, 0.0, Lead::Code(letter, color), &c.path, query, true, trail, sel, None);
+                    let r = row.rect;
+                    if let Some((a, d, w)) = stats {
+                        paint_line_stats(ui.painter(), egui::pos2(r.right() - theme::SPACE_M - w, r.center().y), a, d, &stats_font, &p);
                     }
+                    let state = if staged { " (preparado)" } else { "" };
+                    if row.on_hover_ui(|ui| { ui.label(format!("{}\n{what}{state}", c.path)); }).clicked() && !sel {
+                        pick_diff = Some((c.path.clone(), staged));
+                    }
+                    if !visible {
+                        return;
+                    }
+                    let slot = |right: f32, w: f32| egui::Rect::from_min_size(egui::pos2(right - w, r.top()), Vec2::new(w, WS_ROW_H));
+                    if staged {
+                        if row_action(ui, &p, slot(r.right(), WS_ROW_H), id.with(0), "−", "Tirar do commit", active).clicked() {
+                            git_act = Some(FileGitAct::Unstage(c.path.clone()));
+                        }
+                        return;
+                    }
+                    let ask = slot(r.right(), ask_w);
+                    if row_action(ui, &p, slot(ask.left(), WS_ROW_H), id.with(0), "+", "Preparar para o commit", active).clicked() {
+                        git_act = Some(FileGitAct::Stage(c.path.clone()));
+                    }
+                    if confirm {
+                        if row_confirm(ui, &p, ask, id.with(1), DISCARD_ASK, "Clique de novo para descartar as mudanças deste arquivo").clicked() {
+                            git_act = Some(FileGitAct::DiscardConfirm(c.path.clone(), c.untracked));
+                        }
+                    } else if row_action(ui, &p, ask, id.with(1), "↩", "Descartar alterações deste arquivo", active).clicked() {
+                        git_act = Some(FileGitAct::DiscardAsk(c.path.clone()));
+                    }
+                };
+                if has_staged {
+                    ui.label(RichText::new(format!("Preparadas ({})", staged_items.len())).size(theme::FS_CAPTION).color(p.success));
+                    for c in &staged_items {
+                        change_row(ui, c, true);
+                    }
+                    if !unstaged_items.is_empty() {
+                        ui.add_space(theme::SPACE_S);
+                        ui.label(RichText::new(format!("Alterações ({})", unstaged_items.len())).size(theme::FS_CAPTION).color(p.text3));
+                    }
+                }
+                for c in &unstaged_items {
+                    change_row(ui, c, false);
                 }
             });
             scroll_fades(ui, &out, p.sidebar);
+
+            if let Some((path, staged)) = pick_diff {
+                this.ws.diff = Ok(workspace::Diff::default());
+                this.ws.diff_file = Some(path.clone());
+                this.ws.diff_staged = staged;
+                this.ws.discard_confirm = None;
+                this.load_diff(ui.ctx(), proj, path, staged);
+            }
+            if let Some(act) = git_act {
+                let res = match act {
+                    FileGitAct::Stage(f) => {
+                        this.ws.discard_confirm = None;
+                        workspace::git_stage_file(&ws_dir, &f).map(|()| None)
+                    }
+                    FileGitAct::Unstage(f) => {
+                        this.ws.discard_confirm = None;
+                        workspace::git_unstage_file(&ws_dir, &f).map(|()| None)
+                    }
+                    FileGitAct::DiscardAsk(f) => {
+                        this.ws.discard_confirm = Some(f);
+                        Ok(None)
+                    }
+                    FileGitAct::DiscardConfirm(f, untracked) => {
+                        this.ws.discard_confirm = None;
+                        workspace::git_discard_file(&ws_dir, &f, untracked).map(|()| Some(format!("Alterações revertidas em {f}.")))
+                    }
+                };
+                match res {
+                    Ok(Some(msg)) => this.toast_with(msg, ToastIcon::Ok, None),
+                    Ok(None) => {}
+                    Err(e) => this.toast_with(e, ToastIcon::Error, None),
+                }
+                this.ws.changes_at = None;
+                this.ws.dir_cache.clear();
+                this.ws.all_files_stale = true;
+                this.ws.file_reload_at = None;
+                if let Some(f) = this.ws.diff_file.clone() {
+                    this.load_diff(ui.ctx(), proj, f, this.ws.diff_staged);
+                }
+            }
+
+            if has_staged {
+                ui.add_space(theme::SPACE_S);
+                // Uma linha só: a mensagem, a sugestão e o commit. O campo é a própria moldura.
+                egui::Frame::new()
+                    .fill(p.raised)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_S))
+                    .inner_margin(Margin { left: 8, right: 4, top: 4, bottom: 4 })
+                    .show(ui, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
+                            let can_commit = !this.ws.commit_msg.trim().is_empty();
+                            let mut do_commit = ui.add_enabled_ui(can_commit, |ui| Btn::new("Commit", Kind::Primary).small().show(ui, &p).clicked()).inner;
+                            if this.commit_draft_busy() {
+                                spinner_inline(ui, &p);
+                            } else if ui
+                                .add_enabled_ui(!this.accounts.offline, |ui| icon_button(ui, "spark", "Sugerir a mensagem a partir do que está preparado", &p).clicked())
+                                .inner
+                            {
+                                this.request_commit_draft(ws_dir.clone());
+                            }
+                            let edit = ui.add(
+                                TextEdit::singleline(&mut this.ws.commit_msg)
+                                    .hint_text(RichText::new("Mensagem do commit…").color(p.text3))
+                                    .desired_width(ui.available_width())
+                                    .frame(egui::Frame::NONE)
+                                    .font(FontId::proportional(theme::FS_SMALL)),
+                            );
+                            do_commit |= edit.has_focus()
+                                && !this.ws.commit_msg.trim().is_empty()
+                                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
+                            if do_commit {
+                                match workspace::git_commit(&ws_dir, &this.ws.commit_msg) {
+                                    Ok(summary) => {
+                                        this.ws.commit_msg.clear();
+                                        this.ws.changes_at = None;
+                                        this.ws.diff_file = None;
+                                        this.ws.diff = Ok(workspace::Diff::default());
+                                        this.ws.dir_cache.clear();
+                                        this.ws.all_files_stale = true;
+                                        this.toast_with(summary, ToastIcon::Ok, None);
+                                    }
+                                    Err(e) => this.toast_with(e, ToastIcon::Error, None),
+                                }
+                            }
+                        });
+                    });
+            }
         };
         // Painel estreito: a lista ou o diff, um de cada vez (o diff tem ← para voltar).
         if ui.available_width() < WS_SPLIT_MIN {
@@ -8850,53 +9802,81 @@ impl App {
     fn diff_pane(&mut self, ui: &mut Ui, proj: &Project, back: bool) {
         let p = self.palette;
         let Some(file) = self.ws.diff_file.clone() else { return };
-        let full = proj.path.join(&file);
+        let ws_dir = self.active_workspace_dir(proj);
+        let full = ws_dir.join(&file);
+        let staged = self.ws.diff_staged;
+        let hunk_indices: Vec<usize> = match &self.ws.diff {
+            Ok(d) => d.lines.iter().enumerate().filter_map(|(i, l)| (l.kind == workspace::DiffKind::Hunk).then_some(i)).collect(),
+            Err(_) => Vec::new(),
+        };
         let mut copied = false;
         let mut open_in_files = false;
         let esc_back = back && self.dialog.is_none() && self.find.is_none() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(Key::Escape));
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
             if (back && icon_button(ui, "←", "Voltar às mudanças (Esc)", &p).clicked()) || esc_back {
                 self.ws.diff_file = None;
                 self.ws.diff = Ok(workspace::Diff::default());
                 return;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if icon_button(ui, "@", "Mencionar na mensagem", &p).clicked() {
-                    self.composer.push_str(&format!("@{file} "));
-                }
-                if let Ok(d) = &self.ws.diff
-                    && !d.lines.is_empty()
-                    && icon_button(ui, "⧉", "Copiar diff", &p).clicked()
-                {
-                    let out: String = d
-                        .lines
-                        .iter()
-                        .map(|l| match l.kind {
-                            workspace::DiffKind::Add => format!("+{}", l.text),
-                            workspace::DiffKind::Del => format!("-{}", l.text),
-                            workspace::DiffKind::Hunk => format!("@@ {} @@", l.text),
-                            workspace::DiffKind::Same => format!(" {}", l.text),
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    ui.ctx().copy_text(out);
-                    copied = true;
-                }
-                let kind = self.fs_kind(&full);
-                if kind == FsKind::File && icon_button(ui, "📄", "Abrir arquivo inteiro", &p).clicked() {
-                    open_in_files = true;
-                }
-                if kind != FsKind::Missing && icon_button(ui, "📂", "Mostrar no Finder", &p).clicked() {
-                    reveal_in_finder(&full);
-                }
-                if icon_toggle(ui, "☰", if self.ws.code_wrap { "Rolar linhas longas" } else { "Quebrar linhas longas" }, &p, self.ws.code_wrap).clicked() {
-                    self.ws.code_wrap = !self.ws.code_wrap;
+                ui.spacing_mut().item_spacing.x = theme::SPACE_XXS;
+                // Fica à vista o que se usa a cada bloco (↑ ↓); o resto mora no "⋯".
+                let dots = icon_button(ui, "⋯", "Mais opções", &p);
+                egui::Popup::menu(&dots).show(|ui| {
+                    ui.set_width(ACTION_MENU_W);
+                    if menu_item(ui, &p, "☰", if self.ws.code_wrap { "Rolar linhas longas" } else { "Quebrar linhas longas" }, "").clicked() {
+                        self.ws.code_wrap = !self.ws.code_wrap;
+                    }
+                    let kind = self.fs_kind(&full);
+                    if kind == FsKind::File && menu_item(ui, &p, "📄", "Abrir arquivo inteiro", "").clicked() {
+                        open_in_files = true;
+                    }
+                    if kind != FsKind::Missing && menu_item(ui, &p, "📂", "Mostrar no Finder", "").clicked() {
+                        reveal_in_finder(&full);
+                    }
+                    if let Ok(d) = &self.ws.diff
+                        && !d.lines.is_empty()
+                        && menu_item(ui, &p, "⧉", "Copiar diff", "").clicked()
+                    {
+                        let out: String = d
+                            .lines
+                            .iter()
+                            .map(|l| match l.kind {
+                                workspace::DiffKind::Add => format!("+{}", l.text),
+                                workspace::DiffKind::Del => format!("-{}", l.text),
+                                workspace::DiffKind::Hunk => format!("@@ {} @@", l.text),
+                                workspace::DiffKind::Same => format!(" {}", l.text),
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.ctx().copy_text(out);
+                        copied = true;
+                    }
+                    if menu_item(ui, &p, "@", "Mencionar na mensagem", "").clicked() {
+                        self.composer.push_str(&format!("@{file} "));
+                    }
+                });
+                if !hunk_indices.is_empty() {
+                    if self.ws.diff_hunk_idx >= hunk_indices.len() {
+                        self.ws.diff_hunk_idx = 0;
+                    }
+                    if icon_button(ui, "↓", "Próximo bloco alterado", &p).clicked() {
+                        self.ws.diff_hunk_idx = (self.ws.diff_hunk_idx + 1) % hunk_indices.len();
+                        self.ws.diff_scroll_to_hunk = Some(hunk_indices[self.ws.diff_hunk_idx]);
+                    }
+                    if icon_button(ui, "↑", "Bloco alterado anterior", &p).clicked() {
+                        self.ws.diff_hunk_idx = if self.ws.diff_hunk_idx == 0 { hunk_indices.len() - 1 } else { self.ws.diff_hunk_idx - 1 };
+                        self.ws.diff_scroll_to_hunk = Some(hunk_indices[self.ws.diff_hunk_idx]);
+                    }
+                    ui.label(RichText::new(format!("{}/{}", self.ws.diff_hunk_idx + 1, hunk_indices.len())).monospace().size(theme::FS_CAPTION).color(p.text3));
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                     path_label(ui, &file);
+                    if staged {
+                        ui.label(RichText::new("preparado").size(theme::FS_CAPTION).color(p.success));
+                    }
                     if let Ok(d) = &self.ws.diff
                         && !d.lines.is_empty()
                     {
@@ -8914,16 +9894,58 @@ impl App {
             self.open_preview(ui.ctx(), &full);
             return;
         }
-        ui.add_space(8.0);
-        match &self.ws.diff {
+        ui.add_space(theme::SPACE_M);
+        let scroll_to = self.ws.diff_scroll_to_hunk.take().or_else(|| {
+            if let Ok(d) = &self.ws.diff {
+                self.review.take_jump(&file, staged, &d.lines)
+            } else {
+                None
+            }
+        });
+        let rev_scope = if staged { "changes:staged" } else { "changes:unstaged" };
+        let rev_sid = self.store.selected_session;
+        let hunk_act = match &self.ws.diff {
             Ok(d) if d.lines.is_empty() => {
                 ui.horizontal(|ui| {
                     spinner_inline(ui, &p);
                     ui.label(RichText::new("Lendo o diff…").color(p.text3));
                 });
+                None
             }
-            Ok(d) => diff_view(ui, &p, &d.lines, path_lang(Path::new(&file)), self.ws.code_wrap),
-            Err(note) => empty_note(ui, &p, "⇄", note.lines().next().unwrap_or("")),
+            Ok(d) => diff_view(
+                ui,
+                &p,
+                &d.lines,
+                path_lang(Path::new(&file)),
+                self.ws.code_wrap,
+                staged,
+                scroll_to,
+                rev_sid.map(|sid| (&mut self.review, sid, rev_scope, file.as_str())),
+            ),
+            Err(note) => {
+                empty_note(ui, &p, "⇄", note.lines().next().unwrap_or(""));
+                None
+            }
+        };
+        if let Some((line_idx, act)) = hunk_act
+            && let Ok(d) = &self.ws.diff
+            && let Some(patch) = workspace::build_hunk_patch(&file, &d.lines, line_idx)
+        {
+            let res = match act {
+                HunkAct::Stage => workspace::git_apply_hunk(&ws_dir, &patch, true, false),
+                HunkAct::Unstage => workspace::git_apply_hunk(&ws_dir, &patch, true, true),
+                HunkAct::Revert => workspace::git_apply_hunk(&ws_dir, &patch, false, true),
+            };
+            match res {
+                Ok(()) => {
+                    self.ws.changes_at = None;
+                    self.ws.dir_cache.clear();
+                    self.ws.all_files_stale = true;
+                    self.ws.file_reload_at = None;
+                    self.load_diff(ui.ctx(), proj, file, staged);
+                }
+                Err(e) => self.toast_with(e, ToastIcon::Error, None),
+            }
         }
     }
 
@@ -8959,14 +9981,18 @@ impl App {
 
     fn terminal_tab(&mut self, ui: &mut Ui, proj: &Project) {
         let p = self.palette;
-        // Se o projeto mudou de pasta, recria a sessão PTY na pasta nova.
-        if self.terminals.get(&proj.id).is_some_and(|s| s.cwd != proj.path) {
+        let ws_dir = self.active_workspace_dir(proj);
+        // Se o projeto (ou worktree da sessão) mudou de pasta, recria as sessões PTY na pasta nova.
+        if self.terminals.get(&proj.id).is_some_and(|list| list.iter().any(|s| s.cwd != ws_dir)) {
             self.terminals.remove(&proj.id);
+            self.active_terminal.remove(&proj.id);
         }
-        if !self.terminals.contains_key(&proj.id) && !self.term_errors.contains_key(&proj.id) {
-            match crate::terminal::TerminalSession::spawn(&proj.path, 24, 80) {
+        let needs_spawn = self.terminals.get(&proj.id).is_none_or(Vec::is_empty);
+        if needs_spawn && !self.term_errors.contains_key(&proj.id) {
+            match crate::terminal::TerminalSession::spawn(&ws_dir, 24, 80) {
                 Ok(session) => {
-                    self.terminals.insert(proj.id, session);
+                    self.terminals.entry(proj.id).or_default().push(session);
+                    self.active_terminal.insert(proj.id, 0);
                 }
                 Err(err) => {
                     self.term_errors.insert(proj.id, err);
@@ -8974,7 +10000,7 @@ impl App {
             }
         }
         if let Some(err) = self.term_errors.get(&proj.id).cloned() {
-            card(ui, &p, |ui| {
+            option_group(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(RichText::new("Não foi possível abrir o terminal").font(theme::medium(theme::FS_UI)).color(p.danger));
                 ui.add(egui::Label::new(RichText::new(err).size(theme::FS_SMALL).color(p.text2)).wrap());
@@ -8984,10 +10010,153 @@ impl App {
             });
             return;
         }
-        let focus = std::mem::take(&mut self.ws.focus_term);
-        self.term_shown = Some(proj.id);
-        let action = if let Some(session) = self.terminals.get_mut(&proj.id) {
-            crate::terminal::show_terminal(ui, session, &p, focus)
+        // O nome e se o shell ainda roda; o número só entra havendo mais de um.
+        let tab_meta: Vec<(String, bool)> = self
+            .terminals
+            .get(&proj.id)
+            .map(|list| {
+                let many = list.len() > 1;
+                list.iter().enumerate().map(|(i, t)| (if many { format!("{} {}", t.shell_name, i + 1) } else { t.shell_name.clone() }, !t.is_exited())).collect()
+            })
+            .unwrap_or_default();
+        let active_idx = self
+            .active_terminal
+            .get(&proj.id)
+            .copied()
+            .unwrap_or(0)
+            .min(tab_meta.len().saturating_sub(1));
+        self.active_terminal.insert(proj.id, active_idx);
+        let scripts: Vec<term_extras::ProjectScript> = self.scripts_cache.scripts_for(&ws_dir).to_vec();
+        let local_urls: Vec<String> = self
+            .terminals
+            .get_mut(&proj.id)
+            .and_then(|list| list.get_mut(active_idx))
+            .map(|s| s.local_urls().to_vec())
+            .unwrap_or_default();
+        let mut switch_to: Option<usize> = None;
+        let mut close_idx: Option<usize> = None;
+        let mut add_tab = false;
+        let mut run_script: Option<String> = None;
+        let mut head: Option<TermHead> = None;
+        let alive = tab_meta.get(active_idx).is_some_and(|(_, alive)| *alive);
+        // Um cabeçalho só: as abas (com o estado de cada shell) à esquerda, as ações à direita.
+        // (A altura vem dada: um `with_layout` solto tomaria a aba inteira.)
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), theme::BUTTON_HEIGHT_SM), Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = theme::SPACE_XXS;
+            let dots = bar_icon(ui, "⋯", "Mais opções", &p);
+            egui::Popup::menu(&dots).show(|ui| {
+                ui.set_width(ACTION_MENU_W);
+                if alive && menu_item(ui, &p, "🗑", "Limpar a tela", "⌃L").clicked() {
+                    head = Some(TermHead::Clear);
+                }
+                if menu_item(ui, &p, "↻", "Reiniciar o shell", "").clicked() {
+                    head = Some(TermHead::Restart);
+                }
+            });
+            if bar_icon(ui, "⧉", "Copiar a seleção ou a tela visível", &p).clicked() {
+                head = Some(TermHead::Copy);
+            }
+            if bar_icon(ui, "📎", "Anexar a seleção ou as últimas linhas à mensagem", &p).clicked() {
+                head = Some(TermHead::Send);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(theme::SPACE_XS);
+                for (i, (label, alive)) in tab_meta.iter().enumerate() {
+                    let (picked, closed) = term_tab(ui, &p, label, *alive, i == active_idx, tab_meta.len() > 1);
+                    if picked {
+                        switch_to = Some(i);
+                    }
+                    if closed {
+                        close_idx = Some(i);
+                    }
+                }
+                if bar_icon(ui, "+", "Novo terminal", &p).clicked() {
+                    add_tab = true;
+                }
+                if !scripts.is_empty() {
+                    let btn = Btn::new("Executar", Kind::Secondary).small().chevron().show(ui, &p);
+                    egui::Popup::menu(&btn).show(|ui| {
+                        ui.set_width(240.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for sc in &scripts {
+                            let resp = menu_item(ui, &p, ">_", &sc.name, sc.source);
+                            if resp.on_hover_text(&sc.run).clicked() {
+                                run_script = Some(sc.run.clone());
+                            }
+                        }
+                    });
+                }
+                for url in &local_urls {
+                    let short = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")).unwrap_or(url);
+                    let chip = ui.add(
+                        egui::Button::new(RichText::new(format!("↗ {}", elide_chars(short, 28))).monospace().size(theme::FS_CAPTION).color(p.info))
+                            .fill(p.info.gamma_multiply(0.10))
+                            .stroke(Stroke::new(1.0, p.info.gamma_multiply(0.35)))
+                            .corner_radius(CornerRadius::same(theme::RADIUS_S)),
+                    );
+                    if chip.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Abrir {url} no navegador")).clicked() {
+                        let _ = open_url(url);
+                    }
+                }
+            });
+        });
+        ui.add_space(theme::SPACE_S);
+        if let Some(i) = switch_to {
+            self.active_terminal.insert(proj.id, i);
+            self.ws.focus_term = true;
+        }
+        if let Some(i) = close_idx
+            && let Some(tabs) = self.terminals.get_mut(&proj.id)
+            && tabs.len() > 1
+            && i < tabs.len()
+        {
+            tabs.remove(i);
+            let next = if active_idx >= tabs.len() { tabs.len() - 1 } else if i < active_idx { active_idx - 1 } else { active_idx };
+            self.active_terminal.insert(proj.id, next);
+            self.ws.focus_term = true;
+        }
+        if add_tab {
+            match crate::terminal::TerminalSession::spawn(&ws_dir, 24, 80) {
+                Ok(session) => {
+                    let tabs = self.terminals.entry(proj.id).or_default();
+                    tabs.push(session);
+                    self.active_terminal.insert(proj.id, tabs.len() - 1);
+                    self.ws.focus_term = true;
+                }
+                Err(e) => self.toast_with(e, ToastIcon::Error, None),
+            }
+        }
+        let cur_idx = self.active_terminal.get(&proj.id).copied().unwrap_or(0);
+        if let Some(cmd) = run_script
+            && let Some(tabs) = self.terminals.get_mut(&proj.id)
+            && let Some(session) = tabs.get_mut(cur_idx)
+        {
+            session.queue_text(format!("{cmd}\r"));
+            self.ws.focus_term = true;
+        }
+        let focus = std::mem::take(&mut self.ws.focus_term) || head == Some(TermHead::Clear);
+        let action = if let Some(tabs) = self.terminals.get_mut(&proj.id)
+            && let Some(session) = tabs.get_mut(cur_idx)
+        {
+            self.term_shown = Some((proj.id, session.id));
+            let asked = match head {
+                Some(TermHead::Send) => crate::terminal::TermUiAction::SendToAgent(session.recent_output(40)),
+                Some(TermHead::Copy) => {
+                    ui.ctx().copy_text(session.copy_text());
+                    crate::terminal::TermUiAction::Copied
+                }
+                Some(TermHead::Clear) => {
+                    session.clear_screen();
+                    crate::terminal::TermUiAction::None
+                }
+                Some(TermHead::Restart) => crate::terminal::TermUiAction::Restart,
+                None => crate::terminal::TermUiAction::None,
+            };
+            // O que o cabeçalho pediu vale; sem pedido, o que veio do teclado dentro do terminal.
+            match (asked, crate::terminal::show_terminal(ui, session, &p, focus)) {
+                (crate::terminal::TermUiAction::None, typed) => typed,
+                (asked, _) => asked,
+            }
         } else {
             crate::terminal::TermUiAction::None
         };
@@ -8996,11 +10165,344 @@ impl App {
             crate::terminal::TermUiAction::Copied => {
                 self.toast_with("Copiado.", ToastIcon::Ok, None);
             }
+            crate::terminal::TermUiAction::SendToAgent(text) => {
+                if text.trim().is_empty() {
+                    self.toast("Nada no terminal para enviar.");
+                } else {
+                    if !self.composer.is_empty() && !self.composer.ends_with('\n') {
+                        self.composer.push('\n');
+                    }
+                    self.composer.push_str(&format!("```\n{}\n```\n", text.trim_end()));
+                    self.toast_with("Saída do terminal adicionada à mensagem.", ToastIcon::Ok, None);
+                }
+            }
             crate::terminal::TermUiAction::Restart => {
-                self.terminals.remove(&proj.id);
-                self.term_errors.remove(&proj.id);
+                if let Some(tabs) = self.terminals.get_mut(&proj.id) {
+                    match crate::terminal::TerminalSession::spawn(&ws_dir, 24, 80) {
+                        Ok(new_sess) if cur_idx < tabs.len() => tabs[cur_idx] = new_sess,
+                        Ok(new_sess) => tabs.push(new_sess),
+                        Err(e) => {
+                            if cur_idx < tabs.len() {
+                                tabs.remove(cur_idx);
+                            }
+                            self.term_errors.insert(proj.id, e);
+                        }
+                    }
+                }
                 self.ws.focus_term = true;
                 ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    fn context_tab(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let Some(sid) = self.store.selected_session else { return };
+        let Some(s) = self.store.session(sid).cloned() else { return };
+        let tel = self
+            .run_cwd(&s)
+            .and_then(|cwd| crate::slim::context_telemetry_snapshot(&cwd, s.agent_session.as_deref().unwrap_or("")));
+        let (used, window) = tel
+            .as_ref()
+            .filter(|t| t.context_window_tokens > 0)
+            .map(|t| (t.estimated_tokens, t.context_window_tokens))
+            .unwrap_or(s.context);
+        let cache_read = tel.as_ref().map_or(0, |t| t.cache_read_tokens);
+        let cache_write = tel.as_ref().map_or(0, |t| t.cache_write_tokens);
+        let uncached = tel.as_ref().map_or(0, |t| t.uncached_input_tokens);
+        let mut do_compact = false;
+        let mut do_undo_rewind = false;
+        let mut mem_add: Option<(slim_core::memory::MemoryKind, String)> = None;
+        let mut mem_remove: Option<String> = None;
+        let busy = self.busy(sid);
+        let cwd = self.run_cwd(&s);
+        let can_undo_rewind = !busy && cwd.as_deref().is_some_and(crate::slim::has_undo_rewind);
+        let mem_entries: Vec<slim_core::memory::MemoryEntry> = if let Some(cwd_path) = cwd.as_deref() {
+            let fresh = self.ws.memory_cache.as_ref().is_some_and(|(cached_cwd, at, _)| {
+                cached_cwd == cwd_path && at.elapsed() < Duration::from_secs(2)
+            });
+            if !fresh {
+                let loaded = slim_core::memory::load_project_memory(cwd_path);
+                self.ws.memory_cache = Some((cwd_path.to_path_buf(), Instant::now(), loaded));
+            }
+            self.ws
+                .memory_cache
+                .as_ref()
+                .map(|(_, _, mem)| mem.entries.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        egui::ScrollArea::vertical().id_salt(("context-tab", sid)).auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            option_group(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Janela de contexto").font(theme::medium(theme::FS_SMALL)).color(p.ink));
+                    if window > 0 {
+                        let pct = ((used as f64 / window as f64) * 100.0).min(100.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{:.0}% · {} / {}", pct, agent::int_br(used), agent::int_br(window))).monospace().size(theme::FS_CAPTION).color(p.text2));
+                        });
+                    }
+                });
+                if window > 0 {
+                    let frac = (used as f32 / window as f32).clamp(0.0, 1.0);
+                    let bar_c = context_color(context_pct(used, window), p.accent, &p);
+                    let (bar_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+                    ui.painter().rect_filled(bar_r, CornerRadius::same(theme::RADIUS_XS), p.hover);
+                    let fill_w = (bar_r.width() * frac).max(if used > 0 { 4.0 } else { 0.0 });
+                    ui.painter().rect_filled(egui::Rect::from_min_size(bar_r.min, Vec2::new(fill_w, bar_r.height())), CornerRadius::same(theme::RADIUS_XS), bar_c);
+                } else {
+                    ui.label(RichText::new("Aguardando a primeira chamada ao provedor nesta sessão.").size(theme::FS_SMALL).color(p.text2));
+                }
+                if let Some(t) = &tel
+                    && (!t.provider.is_empty() || !t.model.is_empty())
+                {
+                    ui.label(RichText::new(format!("{} · {}", t.provider, t.model)).size(theme::FS_CAPTION).color(p.text3));
+                }
+            });
+
+            if let Some(t) = &tel {
+                let total_b = t.system_bytes + t.tool_schema_bytes + t.history_bytes + t.tool_result_bytes;
+                if total_b > 0 {
+                    option_group(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(RichText::new("Composição do prompt").font(theme::medium(theme::FS_SMALL)).color(p.ink));
+                        let segments = [
+                            ("Sistema", t.system_bytes, p.accent),
+                            ("Ferramentas", t.tool_schema_bytes, p.text2),
+                            ("Histórico", t.history_bytes, p.success),
+                            ("Saídas de tools", t.tool_result_bytes, p.warning),
+                        ];
+                        let (bar_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+                        ui.painter().rect_filled(bar_r, CornerRadius::same(theme::RADIUS_XS), p.hover);
+                        let mut x = bar_r.left();
+                        for (k, (_, bytes, color)) in segments.iter().enumerate() {
+                            if *bytes == 0 {
+                                continue;
+                            }
+                            let w = if k + 1 == segments.len() { (bar_r.right() - x).max(0.0) } else { (bar_r.width() * (*bytes as f32 / total_b as f32)).max(2.0) };
+                            let seg_r = egui::Rect::from_min_size(egui::pos2(x, bar_r.top()), Vec2::new(w.min(bar_r.right() - x), bar_r.height()));
+                            ui.painter().rect_filled(seg_r, CornerRadius::ZERO, *color);
+                            x += seg_r.width();
+                        }
+                        for (label, bytes, color) in segments {
+                            let pct = (bytes as f64 / total_b as f64) * 100.0;
+                            ui.horizontal(|ui| {
+                                let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3.5, color);
+                                ui.label(RichText::new(label).size(theme::FS_SMALL).color(p.text2));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{} ({:.0}%)", fmt_size(bytes), pct)).monospace().size(theme::FS_CAPTION).color(p.text3));
+                                });
+                            });
+                        }
+                    });
+                }
+            }
+
+            option_group(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Prompt cache").font(theme::medium(theme::FS_SMALL)).color(p.ink));
+                    if let Some(hit_pct) = tel.as_ref().and_then(crate::slim::ContextTelemetry::cache_hit_pct) {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{hit_pct}% hit")).monospace().size(theme::FS_CAPTION).color(if hit_pct >= 60 { p.success } else { p.warning }));
+                        });
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Leitura: {} · Escrita: {} · Sem cache: {}",
+                        agent::int_br(cache_read),
+                        agent::int_br(cache_write),
+                        agent::int_br(uncached)
+                    ))
+                    .size(theme::FS_CAPTION)
+                    .color(p.text3),
+                );
+                // Os contadores internos ficam atrás de "Detalhes": só são lidos com ele aberto.
+                if details_toggle(ui, &p, Id::unique("ctx-detalhes"), "Detalhes") {
+                    if let Some(w) = tel.as_ref().map(crate::slim::ContextTelemetry::weighted_tokens).filter(|w| *w > 0) {
+                        ui.label(RichText::new(format!("Orçamento ponderado: {} equiv.", agent::int_br(w))).size(theme::FS_CAPTION).color(p.text3));
+                    }
+                    let idx_stats = slim_core::project_index::aggregate_stats();
+                    let (mcp_hits, _) = slim_core::mcp::read_only_cache_stats();
+                    let l4_stats = slim_core::cache_db::global_stats();
+                    ui.label(
+                        RichText::new(format!(
+                            "Caches locais · Slab: {} · Trigram: {} · MCP RO: {} · L4: {} · Validações: {}",
+                            idx_stats.slab_hits,
+                            idx_stats.trigram_docs,
+                            mcp_hits,
+                            l4_stats.provider_l4_hits,
+                            l4_stats.validation_hits,
+                        ))
+                        .size(theme::FS_CAPTION)
+                        .color(p.text3),
+                    );
+                }
+            });
+
+            if let Some(t) = &tel
+                && let Some(drift) = &t.drift
+            {
+                egui::Frame::new()
+                    .fill(p.warning.gamma_multiply(0.10))
+                    .stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.45)))
+                    .corner_radius(CornerRadius::same(theme::ROW_RADIUS))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            let suffix = if t.drift_count > 1 { format!(" · {} ocorrências", t.drift_count) } else { String::new() };
+                            ui.label(RichText::new(format!("Drift de cache detectado ({}% hit{suffix})", drift.hit_ratio_pct)).font(theme::medium(theme::FS_SMALL)).color(p.warning));
+                            if !drift.cause.is_empty() {
+                                let remediation = if drift.cause == "provider_eviction_or_ttl_expired" {
+                                    " (keep-alive automático ativado)"
+                                } else {
+                                    ""
+                                };
+                                ui.add(egui::Label::new(RichText::new(format!("{}{remediation}", drift.cause)).size(theme::FS_CAPTION).color(p.text2)).wrap());
+                            }
+                        });
+                    });
+            }
+
+            if let Some(t) = &tel
+                && let Some((before, after, ms)) = t.last_compaction
+            {
+                ui.label(
+                    RichText::new(format!("Última compactação: {} → {} tokens ({ms} ms)", agent::int_br(before), agent::int_br(after)))
+                        .size(theme::FS_CAPTION)
+                        .color(p.text3),
+                );
+            }
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled_ui(!busy, |ui| Btn::new("Compactar conversa (/compact)", Kind::Secondary).small().show(ui, &p).clicked())
+                    .inner
+                {
+                    do_compact = true;
+                }
+                if can_undo_rewind && Btn::new("Desfazer rewind", Kind::Secondary).small().show(ui, &p).clicked() {
+                    do_undo_rewind = true;
+                }
+            });
+
+            if cwd.is_some() {
+                option_group(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Memória do projeto").font(theme::medium(theme::FS_SMALL)).color(p.ink));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{}/{}", mem_entries.len(), slim_core::memory::MAX_MEMORY_ENTRIES))
+                                    .monospace()
+                                    .size(theme::FS_CAPTION)
+                                    .color(p.text3),
+                            );
+                        });
+                    });
+                    if mem_entries.is_empty() {
+                        ui.label(
+                            RichText::new("Nenhuma nota durável salva neste projeto. Use /memory add ou salve abaixo.")
+                                .size(theme::FS_CAPTION)
+                                .color(p.text3),
+                        );
+                    } else {
+                        for entry in &mem_entries {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new(format!("[{}]", entry.kind.label_pt()))
+                                        .monospace()
+                                        .size(theme::FS_CAPTION)
+                                        .color(p.text3),
+                                );
+                                ui.add(
+                                    egui::Label::new(RichText::new(&entry.text).size(theme::FS_SMALL).color(p.text2))
+                                        .wrap(),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_link(ui, "✕", "Remover memória", &p).clicked() {
+                                        mem_remove = Some(entry.id.clone());
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let kind_label = self.ws.memory_kind.label_pt();
+                        if Btn::new(kind_label, Kind::Secondary).small().show(ui, &p).clicked() {
+                            let all = slim_core::memory::MemoryKind::ALL;
+                            let idx = all.iter().position(|k| *k == self.ws.memory_kind).unwrap_or(0);
+                            self.ws.memory_kind = all[(idx + 1) % all.len()];
+                        }
+                        let resp = ui.add(
+                            TextEdit::singleline(&mut self.ws.memory_input)
+                                .desired_width((ui.available_width() - 78.0).max(90.0))
+                                .hint_text("Regra ou comando do projeto..."),
+                        );
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let ready = !self.ws.memory_input.trim().is_empty();
+                        if ui
+                            .add_enabled_ui(ready, |ui| Btn::new("+ Salvar", Kind::Secondary).small().show(ui, &p).clicked())
+                            .inner
+                            || (enter && ready)
+                        {
+                            mem_add = Some((self.ws.memory_kind, std::mem::take(&mut self.ws.memory_input)));
+                        }
+                    });
+                });
+            }
+        });
+
+        if do_compact {
+            self.send(sid, "/compact".to_string());
+        }
+        if do_undo_rewind && let Some(cwd_path) = cwd.as_deref() {
+            match crate::slim::undo_last_rewind(cwd_path) {
+                Ok(sum) => {
+                    self.ws.changes_at = None;
+                    self.ws.all_files_stale = true;
+                    self.ws.dir_cache.clear();
+                    self.ws.file_stamp = None;
+                    self.toast_with(
+                        format!(
+                            "Rewind desfeito: {} restaurado(s), {} removido(s).",
+                            sum.restored_files.len(),
+                            sum.removed_files.len()
+                        ),
+                        ToastIcon::Ok,
+                        None,
+                    );
+                }
+                Err(err) => self.toast(err),
+            }
+        }
+        if let Some((kind, text)) = mem_add
+            && let Some(cwd_path) = cwd.as_deref()
+        {
+            match slim_core::memory::add_memory_entry(cwd_path, kind, &text, slim_core::memory::MemorySource::User) {
+                Ok(_) => {
+                    self.ws.memory_cache = None;
+                    self.toast_with("Memória do projeto salva.", ToastIcon::Ok, None);
+                }
+                Err(err) => self.toast(err),
+            }
+        }
+        if let Some(id) = mem_remove
+            && let Some(cwd_path) = cwd.as_deref()
+        {
+            match slim_core::memory::remove_memory_entry(cwd_path, &id) {
+                Ok(_) => self.ws.memory_cache = None,
+                Err(err) => self.toast(err),
             }
         }
     }
@@ -9090,7 +10592,8 @@ impl App {
             .stroke(Stroke::new(1.0, if p.dark { p.border } else { p.border.gamma_multiply(0.5) }))
             .corner_radius(CornerRadius::same(theme::RADIUS_XL))
             .shadow(theme::shadow_modal(&p))
-            .inner_margin(Margin::same(24));
+            // A paleta é uma lista: margem de menu. Os outros diálogos são formulários.
+            .inner_margin(Margin::same(if matches!(dialog, Dialog::CommandPalette { .. }) { theme::SPACE_M } else { theme::SPACE_XXL } as i8));
         card.show(ui, |ui| {
             eased_height(ui, Id::unique(height), |ui| {
                 ui.set_width(match *dialog {
@@ -9106,13 +10609,13 @@ impl App {
                         let from_folder = if path.trim().is_empty() { String::new() } else { store::folder_name(Path::new(path.trim())) };
                         let title = if !name.trim().is_empty() { name.trim().to_string() } else if !from_folder.is_empty() { from_folder.clone() } else { "Novo projeto".to_string() };
                         plate(ui, &p, 40.0, false, |painter, r| project_tile(painter, r, &p), &title, &sub);
-                        ui.add_space(16.0);
+                        ui.add_space(theme::SPACE_XL);
                         folder_field(ui, path, &mut self.folder_pick, &p);
                         let hint = if from_folder.is_empty() { "Fica com o nome da pasta se você não mudar" } else { from_folder.as_str() };
                         field_label(ui, "Nome", &p);
                         text_field(ui, name, hint);
                         self.mode_fields(ui, kind, autonomy);
-                        ui.add_space(20.0);
+                        ui.add_space(theme::SPACE_XL);
                         let shown = error.clone();
                         let ready = !path.trim().is_empty();
                         // Enter cria (fora de um campo de várias linhas); Esc fecha pelo próprio diálogo.
@@ -9149,7 +10652,7 @@ impl App {
                     }
                     Dialog::EditProject { id, name, path, agent: kind, model, autonomy, error } => {
                         plate(ui, &p, 40.0, false, |painter, r| project_tile(painter, r, &p), "Editar projeto", &agent::short_path(Path::new(path.trim())));
-                        ui.add_space(16.0);
+                        ui.add_space(theme::SPACE_XL);
                         folder_field(ui, path, &mut self.folder_pick, &p);
                         field_label(ui, "Nome", &p);
                         text_field(ui, name, "Nome do projeto");
@@ -9189,7 +10692,7 @@ impl App {
                                 });
                             });
                         }
-                        ui.add_space(20.0);
+                        ui.add_space(theme::SPACE_XL);
                         let shown = error.clone();
                         let ready = !name.trim().is_empty() && !path.trim().is_empty();
                         let enter = ready && !egui::Popup::is_any_open(ui.ctx()) && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
@@ -9257,14 +10760,15 @@ impl App {
                                 ui.label(RichText::new(name).size(theme::FS_SMALL).color(p.text3));
                             });
                         }
-                        ui.add_space(12.0);
+                        ui.add_space(theme::SPACE_L);
                         text_field(ui, title, "Título da sessão").request_focus();
-                        ui.add_space(16.0);
+                        ui.add_space(theme::SPACE_XL);
                         button_row(ui, |ui| {
                             let enter = ui.input(|i| i.key_pressed(Key::Enter));
                             if (Btn::new("Salvar", Kind::Primary).show(ui, &p).clicked() || enter) && !title.trim().is_empty() {
                                 if let Some(s) = self.store.session_mut(*id) {
                                     s.title = title.trim().to_string();
+                                    s.title_custom = true;
                                 }
                                 self.mark_dirty();
                                 keep = false;
@@ -9278,9 +10782,9 @@ impl App {
                         let (name, path) = self.store.project(*id).map(|pr| (pr.name.clone(), agent::short_path(&pr.path))).unwrap_or_default();
                         let n = self.store.sessions.iter().filter(|s| s.project_id == *id).count();
                         ui.label(RichText::new("Remover da lista?").font(theme::medium(theme::FS_TITLE)));
-                        ui.add_space(12.0);
+                        ui.add_space(theme::SPACE_L);
                         plate(ui, &p, 32.0, true, |painter, r| project_tile(painter, r, &p), &name, &path);
-                        ui.add_space(12.0);
+                        ui.add_space(theme::SPACE_L);
                         let mut lose = match n {
                             0 => "Ele não tem sessões.".to_string(),
                             1 => "A sessão dele some do app.".to_string(),
@@ -9292,13 +10796,16 @@ impl App {
                             lose = format!("{lose} {}", jobs_stop_text(jobs));
                         }
                         consequence(ui, &p, &lose, "A pasta e os arquivos no seu computador não são tocados.");
-                        ui.add_space(16.0);
+                        ui.add_space(theme::SPACE_XL);
                         button_row(ui, |ui| {
                             if Btn::new("Remover", Kind::Danger).show(ui, &p).clicked() {
                                 let sids: Vec<u64> = self.store.sessions.iter().filter(|s| s.project_id == *id).map(|s| s.id).collect();
                                 for s in sids {
                                     self.drop_runs(s);
                                     self.swarm_session_deleted(s);
+                                    self.clear_session_reviews(s);
+                                    self.cleanup_session_lane(s);
+                                    self.clear_session_assist(s);
                                 }
                                 self.store.remove_project(*id);
                                 if self.draft_project == Some(*id) {
@@ -9316,10 +10823,10 @@ impl App {
                         let (title, msgs, pid) = self.store.session(*id).map(|s| (s.title.clone(), s.messages.len(), s.project_id)).unwrap_or_default();
                         let pname = self.store.project(pid).map(|pr| pr.name.clone()).unwrap_or_default();
                         ui.label(RichText::new("Excluir esta sessão?").font(theme::medium(theme::FS_TITLE)));
-                        ui.add_space(12.0);
+                        ui.add_space(theme::SPACE_L);
                         let sub = format!("{pname} · {}", if msgs == 1 { "1 mensagem".to_string() } else { format!("{msgs} mensagens") });
                         plate(ui, &p, 32.0, true, |painter, r| project_tile(painter, r, &p), &title, &sub);
-                        ui.add_space(12.0);
+                        ui.add_space(theme::SPACE_L);
                         let mut lose = match self.store.session(*id).and_then(|s| s.swarm.as_ref()).map(|l| l.member == crate::swarm::mentions::COORDINATOR) {
                             Some(true) => "A conversa some deste app e o swarm que ela coordena para.",
                             Some(false) => "A conversa some deste app e o agente sai do swarm (fica como removido).",
@@ -9332,12 +10839,15 @@ impl App {
                             lose = format!("{lose} {}", jobs_stop_text(jobs));
                         }
                         consequence(ui, &p, &lose, "Os arquivos do projeto continuam como estão.");
-                        ui.add_space(16.0);
+                        ui.add_space(theme::SPACE_XL);
                         button_row(ui, |ui| {
                             if Btn::new("Excluir", Kind::Danger).show(ui, &p).clicked() {
                                 self.drop_runs(*id);
                                 // Sessão de um agente de swarm: ele fica como removido no painel.
                                 self.swarm_session_deleted(*id);
+                                self.clear_session_reviews(*id);
+                                self.cleanup_session_lane(*id);
+                                self.clear_session_assist(*id);
                                 self.store.remove_session(*id);
                                 self.mark_dirty();
                                 keep = false;
@@ -9349,9 +10859,9 @@ impl App {
                     }
                     Dialog::RemoveAgent { swarm, name, lose } => {
                         ui.label(RichText::new(format!("Remover @{name} do swarm?")).font(theme::medium(theme::FS_TITLE)));
-                        ui.add_space(12.0);
+                        ui.add_space(theme::SPACE_L);
                         consequence(ui, &p, lose, "A conversa dele continua na lista de sessões e o que já entrou na sua pasta fica.");
-                        ui.add_space(16.0);
+                        ui.add_space(theme::SPACE_XL);
                         button_row(ui, |ui| {
                             if Btn::new("Remover", Kind::Danger).show(ui, &p).clicked() {
                                 self.swarm_remove_agent(swarm, name);
@@ -9374,14 +10884,122 @@ impl App {
                     }
                     Dialog::CloseApp { jobs } => {
                         ui.label(RichText::new("Fechar o Slim Desktop?").font(theme::medium(theme::FS_TITLE)));
-                        ui.add_space(12.0);
+                        ui.add_space(theme::SPACE_L);
                         consequence(ui, &p, &jobs_stop_text(*jobs), "As conversas ficam salvas e continuam quando o app abrir.");
-                        ui.add_space(16.0);
+                        ui.add_space(theme::SPACE_XL);
                         button_row(ui, |ui| {
                             if Btn::new("Fechar mesmo assim", Kind::Danger).show(ui, &p).clicked() {
                                 self.close_confirmed = true;
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                                 keep = false;
+                            }
+                            if Btn::new("Cancelar", Kind::Secondary).show(ui, &p).clicked() {
+                                keep = false;
+                            }
+                        });
+                    }
+                    Dialog::RewindTurn {
+                        sid,
+                        msg_idx,
+                        first_seq,
+                        prompt,
+                        has_checkpoint,
+                        restore_files,
+                        preview,
+                        error,
+                    } => {
+                        ui.label(RichText::new("Voltar para este turno?").font(theme::medium(theme::FS_TITLE)));
+                        ui.add_space(theme::SPACE_L);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("\"{}\"", agent::clip(prompt.trim(), 140)))
+                                    .size(theme::FS_UI)
+                                    .color(p.text2),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(theme::SPACE_L);
+                        if *has_checkpoint {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                if switch(ui, &p, *restore_files, "Restaurar arquivos no disco").clicked() {
+                                    *restore_files = !*restore_files;
+                                }
+                                ui.label(RichText::new("Restaurar arquivos no disco").size(theme::FS_UI).color(p.ink));
+                            });
+                            ui.add_space(theme::SPACE_XS);
+                            let note = if *restore_files {
+                                match *preview {
+                                    Some((0, 0)) => {
+                                        "Nenhum arquivo difere do checkpoint deste turno.".to_string()
+                                    }
+                                    Some((rest, rem)) => format!(
+                                        "{rest} arquivo(s) restaurado(s), {rem} removido(s). Backup automático salvo antes."
+                                    ),
+                                    None => "Restaura os arquivos do workspace para o início deste turno.".to_string(),
+                                }
+                            } else {
+                                "Somente a conversa volta; os arquivos no disco permanecem intactos.".to_string()
+                            };
+                            ui.add(egui::Label::new(RichText::new(note).size(theme::FS_SMALL).color(p.text2)).wrap());
+                        } else {
+                            consequence(
+                                ui,
+                                &p,
+                                "Somente a conversa volta para este ponto e o prompt retorna para o campo.",
+                                "Este turno não possui checkpoint de disco.",
+                            );
+                        }
+                        ui.add_space(theme::SPACE_XL);
+                        let shown = error.clone();
+                        footer(ui, &p, &shown, |ui| {
+                            if Btn::new("Voltar", Kind::Primary).show(ui, &p).clicked() {
+                                let info = self
+                                    .store
+                                    .session(*sid)
+                                    .and_then(|s| Some((self.run_cwd(s)?, s.agent_session.clone()?)));
+                                match info {
+                                    Some((cwd, agent_sid)) => {
+                                        match crate::slim::rewind_turn(&cwd, &agent_sid, *first_seq, *restore_files) {
+                                            Ok((child_id, draft_prompt, summary)) => {
+                                                if let Some(s) = self.store.session_mut(*sid) {
+                                                    s.agent_session = Some(child_id);
+                                                    let cut = (*msg_idx).min(s.messages.len());
+                                                    s.messages.truncate(cut);
+                                                    s.rev += 1;
+                                                }
+                                                self.user_heights.retain(|(s, _), _| *s != *sid);
+                                                self.turn_layout.remove(sid);
+                                                self.composer = draft_prompt;
+                                                self.mark_dirty();
+                                                if let Some(sum) = summary {
+                                                    self.ws.changes_at = None;
+                                                    self.ws.all_files_stale = true;
+                                                    self.ws.dir_cache.clear();
+                                                    self.ws.file_stamp = None;
+                                                    self.toast_with(
+                                                        format!(
+                                                            "Turno e disco restaurados ({} restaurado(s), {} removido(s)).",
+                                                            sum.restored_files.len(),
+                                                            sum.removed_files.len()
+                                                        ),
+                                                        ToastIcon::Ok,
+                                                        None,
+                                                    );
+                                                } else {
+                                                    self.toast_with(
+                                                        "Conversa restaurada para o turno selecionado.",
+                                                        ToastIcon::Ok,
+                                                        None,
+                                                    );
+                                                }
+                                                keep = false;
+                                            }
+                                            Err(err) => *error = err,
+                                        }
+                                    }
+                                    None => *error = "Sessão do Slim indisponível.".to_string(),
+                                }
                             }
                             if Btn::new("Cancelar", Kind::Secondary).show(ui, &p).clicked() {
                                 keep = false;
@@ -9414,8 +11032,8 @@ impl App {
                         ui.label(RichText::new("Configurações").font(theme::medium(theme::FS_TITLE)));
                     }
                 });
-                ui.add_space(12.0);
-                // ⌘1 a ⌘4 pulam direto para uma aba.
+                ui.add_space(theme::SPACE_L);
+                // ⌘1 a ⌘7 pulam direto para uma aba.
                 let pick = ui.input_mut(|i| SETTINGS_KEYS.iter().position(|k| i.consume_key(egui::Modifiers::COMMAND, *k)));
                 if let Some(n) = pick {
                     self.settings_tab = SETTINGS_TABS[n].0;
@@ -9467,10 +11085,10 @@ impl App {
                     });
                 }
             });
-            ui.add_space(12.0);
+            ui.add_space(theme::SPACE_L);
             let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, height), Sense::hover());
             ui.painter().rect_filled(sep, CornerRadius::ZERO, p.border);
-            ui.add_space(24.0);
+            ui.add_space(theme::SPACE_XXL);
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
                 // Trocar de aba: a página nova entra subindo e clareando, como as telas do app.
@@ -9493,7 +11111,7 @@ impl App {
                     ui.multiply_opacity(t);
                     ui.add_space((1.0 - t) * PAGE_RISE_PX);
                     self.settings_page(ui);
-                    ui.add_space(20.0);
+                    ui.add_space(theme::SPACE_XXL);
                 });
                 scroll_fades_h(ui, &out, p.raised, BIG_FADE);
             });
@@ -9532,7 +11150,7 @@ impl App {
             self.palette_nav.cursor = Some(0);
         }
         menu_rule(ui, &p);
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
         self.palette_nav.begin(up, down, enter);
         if self.palette_nav.cursor.is_none() && self.palette_nav.count > 0 {
             self.palette_nav.cursor = Some(0);
@@ -9541,6 +11159,7 @@ impl App {
         #[derive(Clone)]
         enum PalAct {
             NewSession(u64),
+            NewLaneSession(u64),
             NewProject,
             ToggleSidebar,
             ToggleWorkspace,
@@ -9550,7 +11169,6 @@ impl App {
             TogglePin(u64),
             ToggleArchive(u64),
             CycleTheme,
-            OpenBackdrop,
             OpenSettings(SettingsTab),
             SelectSession(u64),
         }
@@ -9558,6 +11176,7 @@ impl App {
         let mut items: Vec<(&'static str, &'static str, String, String, PalAct)> = Vec::new();
         if let Some(pid) = self.selected_project_id() {
             items.push(("Ações", "＋", "Nova sessão".into(), "⌘ N".into(), PalAct::NewSession(pid)));
+            items.push(("Ações", "⇄", "Nova sessão isolada (worktree)".into(), String::new(), PalAct::NewLaneSession(pid)));
         }
         items.push(("Ações", "▣", "Novo projeto".into(), String::new(), PalAct::NewProject));
         items.push(("Ações", "▯", if self.store.settings.sidebar_collapsed { "Mostrar sidebar".into() } else { "Esconder sidebar".into() }, "⌘ B".into(), PalAct::ToggleSidebar));
@@ -9567,7 +11186,7 @@ impl App {
             ThemePref::Dark => "Alternar tema: Sistema",
         };
         items.push(("Ações", "◐", next_theme.into(), String::new(), PalAct::CycleTheme));
-        items.push(("Ações", "spark", "Escolher fundo…".into(), String::new(), PalAct::OpenBackdrop));
+        items.push(("Ações", "spark", "Escolher fundo…".into(), String::new(), PalAct::OpenSettings(SettingsTab::Backdrop)));
         if let Some(sid) = self.store.selected_session
             && let Some(s) = self.store.session(sid)
         {
@@ -9575,17 +11194,18 @@ impl App {
             items.push(("Sessão atual", "✏", "Renomear sessão".into(), "⌘ R".into(), PalAct::RenameSession(sid)));
             items.push(("Sessão atual", "📌", if s.pinned { "Desafixar sessão".into() } else { "Fixar sessão".into() }, "⌘ ⇧ P".into(), PalAct::TogglePin(sid)));
             items.push(("Sessão atual", "🗄", if s.archived { "Desarquivar sessão".into() } else { "Arquivar sessão".into() }, "⌘ ⇧ A".into(), PalAct::ToggleArchive(sid)));
-            items.push(("Sessão atual", "◫", if self.store.settings.show_workspace { "Esconder painel do projeto".into() } else { "Mostrar painel do projeto".into() }, String::new(), PalAct::ToggleWorkspace));
-            items.push(("Sessão atual", "📁", "Painel: Arquivos".into(), String::new(), PalAct::WsTab(WsTab::Files)));
-            items.push(("Sessão atual", "⇄", "Painel: Mudanças".into(), String::new(), PalAct::WsTab(WsTab::Changes)));
-            items.push(("Sessão atual", ">_", "Painel: Terminal".into(), String::new(), PalAct::WsTab(WsTab::Terminal)));
+            items.push(("Sessão atual", "◫", if self.store.settings.show_workspace { "Esconder painel do projeto".into() } else { "Mostrar painel do projeto".into() }, "⌘ ⌥ B".into(), PalAct::ToggleWorkspace));
+            items.push(("Sessão atual", "📁", "Painel: Arquivos".into(), "⌘ ⇧ 1".into(), PalAct::WsTab(WsTab::Files)));
+            items.push(("Sessão atual", "⇄", "Painel: Mudanças".into(), "⌘ ⇧ 2".into(), PalAct::WsTab(WsTab::Changes)));
+            items.push(("Sessão atual", ">_", "Painel: Terminal".into(), "⌘ J".into(), PalAct::WsTab(WsTab::Terminal)));
+            items.push(("Sessão atual", "◎", "Painel: Contexto".into(), "⌘ ⇧ 5".into(), PalAct::WsTab(WsTab::Context)));
         }
         for (tab, glyph, name) in SETTINGS_TABS {
             items.push(("Configurações", glyph, format!("Configurações: {name}"), String::new(), PalAct::OpenSettings(tab)));
         }
         let q = query.trim().to_lowercase();
         let mut sessions: Vec<_> = self.store.sessions.iter().filter(|s| !s.archived).collect();
-        sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.order_ms()));
         // Sem texto, as 20 mais recentes. Com texto, a busca passa por todas as sessões (antes só
         // achava as que já estavam entre as 20) e mostra as mais recentes que batem.
         let (group, limit) = if q.is_empty() { ("Sessões recentes", 20) } else { ("Sessões", 50) };
@@ -9610,14 +11230,14 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.set_height(theme::ROW_H);
                     ui.add_space(MENU_PAD);
-                    ui.label(RichText::new("Nenhum comando encontrado.").size(theme::FS_SMALL).color(p.text3));
+                    ui.label(RichText::new("Nenhum comando encontrado.").size(theme::FS_SMALL).color(p.text2));
                 });
             }
             let mut last_group: Option<&str> = None;
             for (group, glyph, title, trailing, act) in &filtered {
                 if last_group != Some(*group) {
                     if last_group.is_some() {
-                        ui.add_space(6.0);
+                        ui.add_space(theme::SPACE_S);
                     }
                     last_group = Some(*group);
                     ui.horizontal(|ui| {
@@ -9632,33 +11252,43 @@ impl App {
             }
         });
         scroll_fades(ui, &out, p.raised);
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
         menu_rule(ui, &p);
         menu_footer(ui, |ui| {
             key_hint(ui, "↑ ↓", "navegar", &p);
-            ui.add_space(8.0);
+            ui.add_space(theme::SPACE_M);
             key_hint(ui, "Enter", "abrir", &p);
-            ui.add_space(8.0);
+            ui.add_space(theme::SPACE_M);
             key_hint(ui, "Esc", "fechar", &p);
         });
 
         let Some(act) = picked else { return false };
         match act {
             PalAct::NewSession(pid) => self.new_session_in(pid),
+            PalAct::NewLaneSession(pid) => self.create_lane_session(pid),
             PalAct::NewProject => self.open_new_project(),
             PalAct::ToggleSidebar => {
                 self.store.settings.sidebar_collapsed = !self.store.settings.sidebar_collapsed;
                 self.mark_dirty();
             }
             PalAct::ToggleWorkspace => {
-                self.store.settings.show_workspace = !self.store.settings.show_workspace;
+                if self.swarm_panel_shown() {
+                    self.swarm_ui.open = false;
+                    self.store.settings.show_workspace = false;
+                } else {
+                    self.store.settings.show_workspace = !self.store.settings.show_workspace;
+                }
                 self.mark_dirty();
             }
             PalAct::WsTab(tab) => {
+                self.swarm_ui.open = false;
                 self.store.settings.show_workspace = true;
                 self.ws.tab = Some(tab);
                 if tab == WsTab::Terminal {
                     self.ws.focus_term = true;
+                }
+                if tab == WsTab::Changes {
+                    self.ws.changes_at = None;
                 }
                 self.mark_dirty();
             }
@@ -9677,11 +11307,6 @@ impl App {
                 };
                 self.mark_dirty();
             }
-            PalAct::OpenBackdrop => {
-                self.settings_tab = SettingsTab::General;
-                self.settings_jump = Some(1);
-                self.dialog = Some(Dialog::Settings);
-            }
             PalAct::OpenSettings(tab) => {
                 self.settings_tab = tab;
                 self.open_settings();
@@ -9695,6 +11320,13 @@ impl App {
         let p = self.palette;
         match self.settings_tab {
                     SettingsTab::General => self.settings_general(ui),
+                    SettingsTab::Backdrop => {
+                        page_header(ui, &p, "Fundo", "A cor, a animação ou a imagem atrás da janela.", |_| {});
+                        // Com a página aberta, o véu do diálogo abre para o fundo aparecer.
+                        self.backdrop.preview_active = true;
+                        self.settings_backdrop_card(ui);
+                    }
+                    SettingsTab::Shortcuts => settings_shortcuts(ui, &p),
                     SettingsTab::Providers => self.settings_providers(ui),
                     SettingsTab::Mcp => self.settings_mcp(ui),
                     SettingsTab::Projects => self.settings_projects(ui),
@@ -9702,10 +11334,10 @@ impl App {
                         // O nome do app é o título da página, com a marca e a versão ao lado.
                         page_header_with(ui, &p, "Seus agentes de código, nas pastas dos seus projetos.", |ui| {
                             wordmark_large(ui, &p);
-                            ui.add_space(2.0);
+                            ui.add_space(theme::SPACE_XXS);
                             providers::pill(ui, concat!("v", env!("CARGO_PKG_VERSION")), p.text2, 1.0);
                         }, |_| {});
-                        card(ui, &p, |ui| {
+                        option_group(ui, |ui| {
                             info_row(ui, &p, "Plano", "Tudo liberado: sem assinatura, sem limites e sem recursos bloqueados.");
                             providers::hairline(ui, &p);
                             info_row(ui, &p, "Onde roda", "Só no seu computador, nas pastas dos seus projetos. Sem VM e sem nuvem própria.");
@@ -9720,7 +11352,7 @@ impl App {
                         if copied_fresh {
                             ui.ctx().request_repaint_after(Duration::from_millis(200));
                         }
-                        card(ui, &p, |ui| {
+                        option_group(ui, |ui| {
                             if let Some(path) = self.state_path.clone() {
                                 let full = agent::short_path(&path);
                                 // O texto usa tudo até o botão (uma reserva fixa quebrava a descrição cedo).
@@ -9731,7 +11363,6 @@ impl App {
                                         open_in_file_manager(path.parent().unwrap_or(&path));
                                     }
                                 });
-                                providers::hairline(ui, &p);
                             }
                             let copy = if copied_fresh {
                                 Btn::new("Copiado", Kind::Secondary).small().icon("✓", p.success)
@@ -9748,10 +11379,10 @@ impl App {
                         });
                         ui.add_space(GROUP_GAP);
                         // Créditos: uma linha do cartão que abre a lista logo abaixo, no mesmo cartão.
-                        card(ui, &p, |ui| {
+                        option_group(ui, |ui| {
                             let id = Id::unique("creditos");
                             let mut open: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false);
-                            ui.add_space(4.0);
+                            ui.add_space(theme::SPACE_XS);
                             let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), SETTING_ROW_H), Sense::click());
                             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, "Créditos e licenças"));
                             let h = anim(ui, resp.id.with("hover"), resp.hovered());
@@ -9767,7 +11398,7 @@ impl App {
                                     resp.scroll_to_me(Some(Align::Center));
                                 }
                             }
-                            ui.add_space(4.0);
+                            ui.add_space(theme::SPACE_XS);
                             providers::reveal(ui, id.with("painel"), open, |ui| {
                                 for (what, license) in CREDITS.iter() {
                                     providers::hairline(ui, &p);
@@ -9783,17 +11414,13 @@ impl App {
         let p = self.palette;
         let jump_id = Id::unique("geral-pular");
         let tops_id = jump_id.with("onde");
-        let mut jump_to: Option<usize> = self.settings_jump.take();
-        if let Some(k) = jump_to {
-            ui.data_mut(|d| d.insert_temp(jump_id, k));
-        }
-        page_header(ui, &p, "Geral", "Aparência, fundo, avisos e atalhos do teclado.", |_| {});
+        let mut jump_to: Option<usize> = None;
+        page_header(ui, &p, "Geral", "Aparência, sidebar, conversa, agente e avisos.", |_| {});
         // As seções em links de texto; a que está à vista fica sublinhada (lida no quadro anterior).
         let area = ui.data(|d| d.get_temp::<egui::Rect>(settings_area_id())).unwrap_or_else(|| ui.clip_rect());
         let clip = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), area.y_range());
         let tops: [f32; 6] = ui.data(|d| d.get_temp(tops_id)).unwrap_or([f32::MAX; 6]);
         let current = section_in_view(&tops, clip.top(), clip.bottom());
-        self.backdrop.preview_active = current == 1;
         let nav = ui
             .horizontal(|ui| {
                 if let Some(k) = section_links(ui, &p, &GENERAL_SECTIONS, current) {
@@ -9803,7 +11430,7 @@ impl App {
             })
             .response
             .rect;
-        ui.add_space(10.0);
+        ui.add_space(theme::SPACE_L);
         let want_jump = jump_to.or_else(|| ui.data_mut(|d| d.remove_temp::<usize>(jump_id)));
         let mut seen = [0.0f32; 6];
         // Ao pular, a seção para logo abaixo da barra de links presa no alto.
@@ -9814,22 +11441,36 @@ impl App {
                 ui.scroll_to_rect(r.translate(Vec2::new(0.0, -SECTION_BAR_H)), Some(Align::TOP));
             }
         };
+        // A primeira seção fica sem nome: ele já está logo acima, no link marcado.
         anchor(ui, 0);
-        settings_group(ui, &p, "Aparência");
-        card(ui, &p, |ui| {
+        option_group(ui, |ui| {
             // Cada seletor do tamanho do próprio texto, todos encostados na direita.
-            let theme = self.store.settings.theme;
-            let items = [("Sistema", Some(("◐", p.ink))), ("Claro", Some(("☀", p.ink))), ("Escuro", Some(("☾", p.ink)))];
+            let w = seg_fit_width(ui, &theme_items(&p));
+            setting_row(ui, &p, "Tema", "Claro, escuro ou igual ao sistema.", w + 12.0, |ui| self.theme_picker(ui, "tema", w));
+            let scale = self.store.settings.text_scale;
+            let items: Vec<(&str, Option<(&str, Color32)>)> = ["90%", "100%", "110%", "125%"].iter().map(|s| (*s, None)).collect();
             let w = seg_fit_width(ui, &items);
-            setting_row(ui, &p, "Tema", "Claro, escuro ou igual ao sistema.", w + 12.0, |ui| {
-                let all = [ThemePref::System, ThemePref::Light, ThemePref::Dark];
-                let at = all.iter().position(|t| *t == theme).unwrap_or(0);
-                if let Some(i) = segmented(ui, &p, Id::unique("tema"), w, &items, at) {
-                    self.store.settings.theme = all[i];
+            setting_row(ui, &p, "Tamanho do texto", "Também muda com ⌘ + e ⌘ −.", w + 12.0, |ui| {
+                if let Some(i) = segmented(ui, &p, Id::unique("tamanho"), w, &items, nearest_step(scale)) {
+                    self.store.settings.text_scale = ZOOM_STEPS[i];
                     self.dirty = true;
                 }
             });
-            providers::hairline(ui, &p);
+            let compact = self.store.settings.compact_chat;
+            let items = [("Confortável", None), ("Compacta", None)];
+            let w = seg_fit_width(ui, &items);
+            setting_row(ui, &p, "Densidade", "Compacta aperta a conversa, a lista de sessões e o quadro do Swarm.", w + 12.0, |ui| {
+                if let Some(i) = segmented(ui, &p, Id::unique("densidade"), w, &items, compact as usize) {
+                    self.store.settings.compact_chat = i == 1;
+                    self.dirty = true;
+                }
+            });
+            self.dirty |= switch_row(ui, &p, "Reduzir animações", "Tira os movimentos, o brilho do “Pensando…” e o cursor piscando.", &mut self.store.settings.reduce_motion);
+        });
+        ui.add_space(GROUP_GAP);
+        anchor(ui, 1);
+        settings_group(ui, &p, "Sidebar");
+        option_group(ui, |ui| {
             let two = self.store.settings.two_line_rows;
             let items = [("Uma linha", None), ("Duas linhas", None)];
             let w = seg_fit_width(ui, &items);
@@ -9839,7 +11480,6 @@ impl App {
                     self.dirty = true;
                 }
             });
-            providers::hairline(ui, &p);
             let sort = self.store.settings.sort;
             let items: Vec<(&str, Option<(&str, Color32)>)> = SortOrder::ALL.iter().map(|s| (s.label(), None)).collect();
             let w = seg_fit_width(ui, &items);
@@ -9850,130 +11490,44 @@ impl App {
                     self.dirty = true;
                 }
             });
-            providers::hairline(ui, &p);
-            let scale = self.store.settings.text_scale;
-            let items: Vec<(&str, Option<(&str, Color32)>)> = ["90%", "100%", "110%", "125%"].iter().map(|s| (*s, None)).collect();
-            let w = seg_fit_width(ui, &items);
-            setting_row(ui, &p, "Tamanho do texto", "Também muda com ⌘ + e ⌘ −.", w + 12.0, |ui| {
-                if let Some(i) = segmented(ui, &p, Id::unique("tamanho"), w, &items, nearest_step(scale)) {
-                    self.store.settings.text_scale = ZOOM_STEPS[i];
-                    self.dirty = true;
-                }
-            });
-            providers::hairline(ui, &p);
-            let compact = self.store.settings.compact_chat;
-            let items = [("Confortável", None), ("Compacta", None)];
-            let w = seg_fit_width(ui, &items);
-            setting_row(ui, &p, "Densidade da conversa", "Compacta põe menos espaço entre os passos e os turnos.", w + 12.0, |ui| {
-                if let Some(i) = segmented(ui, &p, Id::unique("densidade"), w, &items, compact as usize) {
-                    self.store.settings.compact_chat = i == 1;
-                    self.dirty = true;
-                }
-            });
-            providers::hairline(ui, &p);
-            let show_thinking = self.store.settings.show_thinking;
-            setting_row(ui, &p, "Mostrar o raciocínio", "Desligado, o modelo continua pensando, mas o resumo não aparece e a resposta começa mais cedo.", SWITCH_W + 12.0, |ui| {
-                if switch(ui, &p, show_thinking, "Mostrar o raciocínio").clicked() {
-                    self.store.settings.show_thinking = !show_thinking;
-                    self.dirty = true;
-                }
-            });
-            providers::hairline(ui, &p);
-            let reduce = self.store.settings.reduce_motion;
-            setting_row(ui, &p, "Reduzir animações", "Tira os movimentos, o brilho do “Pensando…” e o cursor piscando.", SWITCH_W + 12.0, |ui| {
-                if switch(ui, &p, reduce, "Reduzir animações").clicked() {
-                    self.store.settings.reduce_motion = !reduce;
-                    self.dirty = true;
-                }
-            });
         });
         ui.add_space(GROUP_GAP);
-        anchor(ui, 1);
-        settings_group(ui, &p, "Fundo");
-        self.settings_backdrop_card(ui);
-        ui.add_space(GROUP_GAP);
         anchor(ui, 2);
-        settings_group(ui, &p, "Projetos novos");
-        card(ui, &p, |ui| {
-            // A mesma linha das outras opções: título e descrição à esquerda, seletor à direita.
+        settings_group(ui, &p, "Conversa");
+        option_group(ui, |ui| {
+            let s = &mut self.store.settings;
+            let mut changed = switch_row(ui, &p, "Mostrar o raciocínio", "Desligado, o modelo continua pensando, mas o resumo não aparece e a resposta começa mais cedo.", &mut s.show_thinking);
+            changed |= switch_row(ui, &p, "Títulos automáticos", "Gera um título curto para a conversa após a primeira resposta.", &mut s.auto_titles);
+            changed |= switch_row(ui, &p, "Agrupar frases de transição", "Recolhe frases curtas antes das chamadas de ferramentas no bloco de passos.", &mut s.collapse_lead_ins);
+            self.dirty |= changed;
+        });
+        ui.add_space(GROUP_GAP);
+        anchor(ui, 3);
+        settings_group(ui, &p, "Agente");
+        option_group(ui, |ui| {
             // Só os níveis que o Slim distingue: "Editar" nele roda como acesso total.
             let all = AgentKind::Slim.autonomy_choices();
             let current = self.store.settings.default_autonomy.shown_for(AgentKind::Slim);
             let items: Vec<(&str, Option<(&str, Color32)>)> = all.iter().map(|a| (a.short(), Some(mode_icon(*a, &p)))).collect();
             let at = all.iter().position(|a| *a == current).unwrap_or(0);
             let w = seg_fit_width(ui, &items);
-            let desc = format!("{} Cada projeto pode trocar o modo no campo de mensagem.", current.hint());
-            setting_row(ui, &p, "Modo do agente", &desc, w + 12.0, |ui| {
+            let desc = format!("{} Vale para projetos novos; cada projeto troca o seu no campo de mensagem.", current.hint());
+            setting_row(ui, &p, "Modo padrão", &desc, w + 12.0, |ui| {
                 if let Some(i) = segmented(ui, &p, Id::unique("modo-padrao"), w, &items, at) {
                     self.store.settings.default_autonomy = all[i];
                     self.dirty = true;
                 }
             });
-        });
-        ui.add_space(GROUP_GAP);
-        anchor(ui, 3);
-        settings_group(ui, &p, "Avisos");
-        card(ui, &p, |ui| {
-            let on = self.store.settings.notify_done;
-            setting_row(ui, &p, "Avisar quando o agente terminar", "Com o app em segundo plano, o ícone pula no Dock e aparece uma notificação.", SWITCH_W + 12.0, |ui| {
-                if switch(ui, &p, on, "Avisar quando o agente terminar").clicked() {
-                    self.store.settings.notify_done = !on;
-                    self.dirty = true;
-                }
-            });
+            let s = &mut self.store.settings;
+            let mut changed = switch_row(ui, &p, "Sessões paralelas isoladas (worktree)", "Cria uma cópia isolada do git automaticamente ao abrir conversas em paralelo no mesmo projeto.", &mut s.auto_lanes);
+            changed |= switch_row(ui, &p, "Manter o computador acordado", "Impede a suspensão do sistema enquanto um agente ou tarefa estiver rodando.", &mut s.keep_awake);
+            self.dirty |= changed;
         });
         ui.add_space(GROUP_GAP);
         anchor(ui, 4);
-        settings_group(ui, &p, "Atalhos");
-        card(ui, &p, |ui| {
-            // Duas colunas temáticas: Janela/Navegação à esquerda, Conversa/Edição à direita.
-            const NAV_KEYS: [(&str, &str); 9] = [
-                ("⌘ N", "Nova sessão"),
-                ("⌘ P", "Paleta rápida de comandos"),
-                ("⌘ K", "Buscar sessões na sidebar"),
-                ("⌘ B", "Mostrar ou esconder a sidebar"),
-                ("⌘ ,", "Abrir as Configurações"),
-                ("↑ ↓", "Andar nos menus"),
-                ("Esc", "Fechar menu ou janela"),
-                ("⌘ +", "Aumentar o texto"),
-                ("⌘ −", "Diminuir o texto"),
-            ];
-            const CHAT_KEYS: [(&str, &str); 10] = [
-                ("Enter", "Enviar a mensagem"),
-                ("⌥ Enter", "Enviar agora enquanto trabalha"),
-                ("⇧ Enter", "Nova linha"),
-                ("⇧ Tab", "Trocar o modo do agente"),
-                ("⌘ F", "Buscar na conversa"),
-                ("⌘ ↓", "Ir para o fim da conversa"),
-                ("⌥ ↑ ↓", "Pedido anterior ou seguinte"),
-                ("⌘ R", "Renomear a sessão"),
-                ("⌘ ⇧ P", "Fixar a sessão"),
-                ("⌘ ⇧ A", "Arquivar a sessão"),
-            ];
-            let cap_w = NAV_KEYS
-                .iter()
-                .chain(CHAT_KEYS.iter())
-                .map(|(k, _)| tracked(ui.painter(), &fmt_keys(k), FontId::proportional(theme::FS_CAPTION), p.text2, theme::TRACK_SMALL).size().x + 12.0)
-                .fold(52.0, f32::max);
-            ui.add_space(4.0);
-            ui.columns(2, |cols| {
-                for (col, title, list) in [(0, "Janela e navegação", &NAV_KEYS[..]), (1, "Conversa e sessão", &CHAT_KEYS[..])] {
-                    let ui = &mut cols[col];
-                    ui.label(RichText::new(title).size(theme::FS_CAPTION).color(p.text3));
-                    ui.add_space(4.0);
-                    for (k, d) in list {
-                        ui.horizontal(|ui| {
-                            ui.set_min_height(30.0);
-                            let cap = egui::Rect::from_min_size(ui.cursor().min + Vec2::new(0.0, 5.0), Vec2::new(cap_w, 20.0));
-                            ui.allocate_exact_size(Vec2::new(cap_w, 30.0), Sense::hover());
-                            key_cap(ui.painter(), cap, k, &p);
-                            ui.add_space(4.0);
-                            ui.add(egui::Label::new(RichText::new(*d).size(theme::FS_UI).color(p.text2)).truncate());
-                        });
-                    }
-                }
-            });
-            ui.add_space(2.0);
+        settings_group(ui, &p, "Avisos");
+        option_group(ui, |ui| {
+            self.dirty |= switch_row(ui, &p, "Avisar quando o agente terminar", "Com o app em segundo plano, o ícone pula no Dock e aparece uma notificação.", &mut self.store.settings.notify_done);
         });
         seen[5] = ui.min_rect().bottom();
         ui.data_mut(|d| d.insert_temp(tops_id, seen));
@@ -9991,14 +11545,14 @@ impl App {
         }
     }
 
-    /// Cartão da seção Fundo em Configurações → Geral: galeria visual escalável de presets
+    /// A página Fundo das Configurações: galeria visual escalável de presets
     /// (animados, estáticos e importados) + controles de escopo, intensidade, animação e desfoque.
     fn settings_backdrop_card(&mut self, ui: &mut Ui) {
         use crate::backdrop::catalog::{self, BackdropCategory};
         let p = self.palette;
         self.backdrop.ensure_shader_thumbs(ui, &p);
 
-        card(ui, &p, |ui| {
+        option_group(ui, |ui| {
             let total_count = catalog::BUILTINS.len() + self.backdrop.user_wallpapers().len();
             // Filtros aparecem automaticamente quando o catálogo crescer acima de 6 itens.
             if total_count > 6 {
@@ -10015,7 +11569,7 @@ impl App {
                 if let Some(i) = segmented(ui, &p, Id::unique("fundo-filtro"), w, &labels, at) {
                     self.backdrop.filter = cats[i];
                 }
-                ui.add_space(12.0);
+                ui.add_space(theme::SPACE_L);
             } else {
                 self.backdrop.filter = None;
             }
@@ -10053,7 +11607,7 @@ impl App {
             let mut remove_id: Option<String> = None;
             let mut trigger_import = false;
 
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             for chunk in tiles.chunks(cols) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
@@ -10080,12 +11634,12 @@ impl App {
                                 // Selo discreto nos fundos animados.
                                 if spec.is_animated() {
                                     let badge = egui::Rect::from_min_size(egui::pos2(thumb_r.right() - 24.0, thumb_r.top() + 6.0), Vec2::splat(18.0));
-                                    ui.painter().rect_filled(badge, CornerRadius::same(9), Color32::from_black_alpha(if p.dark { 130 } else { 85 }));
+                                    ui.painter().rect_filled(badge, CornerRadius::same(theme::RADIUS_FULL), Color32::from_black_alpha(if p.dark { 130 } else { 85 }));
                                     paint_glyph(ui.painter(), badge, "spark", Color32::from_rgb(0xf2, 0xf2, 0xf5));
                                 }
                                 if active {
                                     let check = egui::Rect::from_min_size(egui::pos2(thumb_r.left() + 6.0, thumb_r.top() + 6.0), Vec2::splat(18.0));
-                                    ui.painter().rect_filled(check, CornerRadius::same(9), p.accent);
+                                    ui.painter().rect_filled(check, CornerRadius::same(theme::RADIUS_FULL), p.accent);
                                     let check_ink = if p.dark { Color32::from_rgb(0x14, 0x14, 0x16) } else { Color32::WHITE };
                                     paint_glyph(ui.painter(), check, "✓", check_ink);
                                 }
@@ -10111,7 +11665,7 @@ impl App {
 
                                 if active {
                                     let check = egui::Rect::from_min_size(egui::pos2(thumb_r.left() + 6.0, thumb_r.top() + 6.0), Vec2::splat(18.0));
-                                    ui.painter().rect_filled(check, CornerRadius::same(9), p.accent);
+                                    ui.painter().rect_filled(check, CornerRadius::same(theme::RADIUS_FULL), p.accent);
                                     let check_ink = if p.dark { Color32::from_rgb(0x14, 0x14, 0x16) } else { Color32::WHITE };
                                     paint_glyph(ui.painter(), check, "✓", check_ink);
                                 }
@@ -10123,7 +11677,7 @@ impl App {
                                 let x_hovered = x_resp.hovered();
                                 if pointer_over_tile || x_hovered {
                                     let xh = anim(ui, x_resp.id.with("hover"), x_hovered);
-                                    ui.painter().rect_filled(x_rect, CornerRadius::same(9), Color32::from_black_alpha((130.0 + 70.0 * xh) as u8));
+                                    ui.painter().rect_filled(x_rect, CornerRadius::same(theme::RADIUS_FULL), Color32::from_black_alpha((130.0 + 70.0 * xh) as u8));
                                     paint_glyph(ui.painter(), x_rect, "✕", Color32::from_rgb(0xf2, 0xf2, 0xf5));
                                 }
                                 if x_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Remover fundo").clicked() {
@@ -10155,7 +11709,7 @@ impl App {
                         }
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(theme::SPACE_L);
             }
 
             if let Some(id) = pick_id {
@@ -10187,7 +11741,6 @@ impl App {
                     }
                 });
 
-                providers::hairline(ui, &p);
                 const INTENSITY_STEPS: [f32; 3] = [0.40, 0.75, 1.0];
                 let cur_i = self.store.settings.backdrop.intensity;
                 let at_i = INTENSITY_STEPS
@@ -10205,7 +11758,6 @@ impl App {
                 });
 
                 if resolved.is_animated() {
-                    providers::hairline(ui, &p);
                     let reduce = self.store.settings.reduce_motion;
                     let on = self.store.settings.backdrop.animate && !reduce;
                     let desc = if reduce {
@@ -10223,7 +11775,6 @@ impl App {
                     });
 
                     if on {
-                        providers::hairline(ui, &p);
                         const SPEED_STEPS: [f32; 2] = [0.5, 1.0];
                         let cur_s = self.store.settings.backdrop.speed;
                         let at_s = usize::from((cur_s - 1.0).abs() < (cur_s - 0.5).abs());
@@ -10239,7 +11790,6 @@ impl App {
                 }
 
                 if resolved.is_image() {
-                    providers::hairline(ui, &p);
                     let blur = self.store.settings.backdrop.blur;
                     let items: Vec<(&str, Option<(&str, Color32)>)> = BackdropBlur::ALL.iter().map(|b| (b.label(), None)).collect();
                     let w = seg_fit_width(ui, &items);
@@ -10267,7 +11817,7 @@ impl App {
         if let Some(i) = segmented(ui, &p, Id::unique("modo-projeto"), width, &items, at) {
             *autonomy = choices[i];
         }
-        ui.add_space(2.0);
+        ui.add_space(theme::SPACE_XXS);
         ui.label(RichText::new(shown.hint()).size(theme::FS_SMALL).color(p.text3));
     }
 
@@ -10279,15 +11829,15 @@ impl App {
         });
         if self.store.projects.is_empty() {
             // Lista vazia: um convite no meio, com o mesmo botão do cabeçalho.
-            ui.add_space(40.0);
+            ui.add_space(EMPTY_STATE_TOP);
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
                 paint_icon(ui.painter(), r.center(), "📁", 22.0, p.text3);
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
                 ui.label(RichText::new("Nenhum projeto ainda").font(theme::medium(theme::FS_UI)).color(p.text2));
-                ui.label(RichText::new("Escolha uma pasta do seu computador para o agente trabalhar nela.").size(theme::FS_SMALL).color(p.text3));
-                ui.add_space(12.0);
+                ui.label(RichText::new("Escolha uma pasta do seu computador para o agente trabalhar nela.").size(theme::FS_SMALL).color(p.text2));
+                ui.add_space(theme::SPACE_L);
                 new_project |= Btn::new("Novo projeto", Kind::Secondary).icon("＋", p.text2).show(ui, &p).clicked();
             });
         }
@@ -10299,7 +11849,7 @@ impl App {
         }
         self.ensure_logos(ui.ctx());
         let projects: Vec<Project> = self.store.projects.clone();
-        card(ui, &p, |ui| {
+        option_group(ui, |ui| {
             for (n, proj) in projects.into_iter().enumerate() {
                 if n > 0 {
                     providers::hairline(ui, &p);
@@ -10309,15 +11859,15 @@ impl App {
                 let missing = self.fs_kind(&proj.path) != FsKind::Dir;
                 let shown_mode = proj.autonomy.shown_for(proj.agent).short();
                 let shown_model = if proj.model.trim().is_empty() { "padrão".to_string() } else { elide_chars(proj.model.trim(), 22) };
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
                 ui.horizontal(|ui| {
                     ui.set_min_height(SETTING_ROW_H);
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let (tile, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
                     project_tile(ui.painter(), tile, &p);
                     ui.vertical(|ui| {
-                        ui.set_max_width((ui.available_width() - 200.0).max(120.0));
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.set_max_width((ui.available_width() - PROJECT_ACTIONS_W).max(120.0));
+                        ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.add(egui::Label::new(RichText::new(&proj.name).font(theme::medium(theme::FS_UI))).truncate());
@@ -10340,26 +11890,23 @@ impl App {
                         });
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if Btn::new("Remover", Kind::Quiet).small().show(ui, &p).on_hover_text("Tira o projeto da lista (pede confirmação)").clicked() {
-                            self.dialog = Some(Dialog::RemoveProject { id: proj.id });
-                        }
-                        if Btn::new("Editar", Kind::Ghost).small().show(ui, &p).clicked() {
-                            self.dialog = Some(Dialog::EditProject {
-                                id: proj.id,
-                                name: proj.name.clone(),
-                                path: proj.path.display().to_string(),
-                                agent: proj.agent,
-                                model: proj.model.clone(),
-                                autonomy: proj.autonomy,
-                                error: String::new(),
-                            });
-                        }
+                        let dots = icon_button(ui, "⋯", "Ações do projeto", &p);
+                        egui::Popup::menu(&dots).show(|ui| {
+                            ui.set_width(ACTION_MENU_W);
+                            ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
+                            if menu_item(ui, &p, "✏", "Editar projeto", "").clicked() {
+                                self.edit_project(&proj);
+                            }
+                            if menu_danger(ui, &p, "🗑", "Remover da lista").clicked() {
+                                self.dialog = Some(Dialog::RemoveProject { id: proj.id });
+                            }
+                        });
                         if !missing && icon_button(ui, "📂", "Abrir no Finder", &p).clicked() {
                             open_in_file_manager(&proj.path);
                         }
                     });
                 });
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
             }
         });
     }
@@ -10501,6 +12048,47 @@ impl Toast {
     }
 }
 
+fn is_readonly_tool_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "read"
+            | "notebookread"
+            | "list"
+            | "ls"
+            | "glob"
+            | "grep"
+            | "find"
+            | "search"
+            | "code_intel"
+            | "webfetch"
+            | "websearch"
+            | "fetch"
+            | "web_search"
+            | "todowrite"
+            | "todoread"
+            | "update_plan"
+            | "write_todos"
+            | "todo_write"
+    )
+}
+
+fn tool_may_mutate_workspace(messages: &[Msg], call_id: &str) -> bool {
+    let tool_name = messages.iter().rev().find_map(|m| match m {
+        Msg::Tool { id, name, output, .. }
+            if (!call_id.is_empty() && id == call_id)
+                || (call_id.is_empty() && output.is_none()) =>
+        {
+            Some(name.as_str())
+        }
+        _ => None,
+    });
+    match tool_name {
+        Some(name) => !is_readonly_tool_name(name),
+        // Sem correspondência prévia: preserva comportamento conservador para ferramentas desconhecidas.
+        None => true,
+    }
+}
+
 fn apply_event(s: &mut store::Session, ev: AgentEvent, kind: Option<AgentKind>, finished: &mut bool) {
     match ev {
         AgentEvent::SessionId(id) => {
@@ -10615,7 +12203,7 @@ fn paint_logo_mark(ui: &mut Ui, p: &Palette, size: f32) {
 
 fn wordmark_large(ui: &mut Ui, p: &Palette) {
     paint_logo_mark(ui, p, 28.0);
-    ui.add_space(4.0);
+    ui.add_space(theme::SPACE_XS);
     ui.label(RichText::new("Slim Desktop").font(theme::medium(theme::FS_PAGE)).extra_letter_spacing(theme::TRACK_PAGE).color(p.ink));
 }
 
@@ -10651,22 +12239,14 @@ fn logo_ring_width(r: f32) -> f32 {
     (r * LOGO_RING_W / LOGO_RING).max(1.3)
 }
 
-/// Cartão das Configurações. No claro ele é branco sobre o branco do diálogo, só com o
-/// contorno: o cinza parecia área desligada e escondia a trilha dos controles segmentados.
-fn card(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
-        .fill(card_fill(p))
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-        .inner_margin(Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        });
-}
-
-fn card_fill(p: &Palette) -> Color32 {
-    if p.dark { p.surface } else { p.raised }
+/// Grupo de opções das Configurações: sem caixa. O diálogo já é a superfície; o nome do grupo
+/// e as linhas finas entre as opções separam o bastante, e uma moldura dentro da outra só
+/// somava traço.
+fn option_group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.scope(|ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
 }
 
 /// Cabeçalho de cada página das Configurações: título, ação à direita (se houver) e subtítulo.
@@ -10688,15 +12268,16 @@ fn page_header_with(ui: &mut Ui, p: &Palette, sub: &str, title: impl FnOnce(&mut
             action(ui);
         });
     });
-    ui.add(egui::Label::new(RichText::new(sub).size(theme::FS_SMALL).color(p.text3)).wrap());
-    ui.add_space(16.0);
+    let sub = prose(ui, sub, p.text2, ui.available_width());
+    ui.label(sub);
+    ui.add_space(theme::SPACE_XL);
 }
 
 /// Nome de um grupo de ajustes, logo acima do cartão: menor e em peso médio, para não se
 /// confundir com o título das linhas.
 fn settings_group(ui: &mut Ui, p: &Palette, title: &str) {
     ui.label(RichText::new(title).font(theme::medium(theme::FS_SMALL)).color(p.text2));
-    ui.add_space(8.0);
+    ui.add_space(theme::SPACE_M);
 }
 
 /// Onde fica, na tela, a área que rola das Configurações (gravada a cada quadro).
@@ -10705,7 +12286,7 @@ fn settings_area_id() -> Id {
 }
 
 /// As seções da aba Geral, na ordem da página.
-const GENERAL_SECTIONS: [&str; 5] = ["Aparência", "Fundo", "Projetos novos", "Avisos", "Atalhos"];
+const GENERAL_SECTIONS: [&str; 5] = ["Aparência", "Sidebar", "Conversa", "Agente", "Avisos"];
 
 /// Altura da barra de links das seções quando ela fica presa no alto.
 const SECTION_BAR_H: f32 = 36.0;
@@ -10787,19 +12368,83 @@ const SETTING_ROW_H: f32 = 48.0;
 
 /// Linha só de informação (sem controle): o texto usa a largura toda do cartão.
 fn info_row(ui: &mut Ui, p: &Palette, title: &str, desc: &str) {
-    ui.add_space(4.0);
+    ui.add_space(theme::SPACE_XS);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(RichText::new(title).size(theme::FS_UI));
-        ui.add(egui::Label::new(RichText::new(desc).size(theme::FS_SMALL).color(p.text3)).wrap());
+        ui.add(egui::Label::new(RichText::new(desc).size(theme::FS_SMALL).color(p.text2)).wrap());
     });
-    ui.add_space(4.0);
+    ui.add_space(theme::SPACE_XS);
+}
+
+/// A página Atalhos das Configurações: duas colunas, janela e navegação à esquerda, conversa e
+/// sessão à direita.
+fn settings_shortcuts(ui: &mut Ui, p: &Palette) {
+    const NAV_KEYS: [(&str, &str); 9] = [
+        ("⌘ N", "Nova sessão"),
+        ("⌘ P", "Paleta rápida de comandos"),
+        ("⌘ K", "Buscar sessões na sidebar"),
+        ("⌘ B", "Mostrar ou esconder a sidebar"),
+        ("⌘ ,", "Abrir as Configurações"),
+        ("↑ ↓", "Andar nos menus"),
+        ("Esc", "Fechar menu ou janela"),
+        ("⌘ +", "Aumentar o texto"),
+        ("⌘ −", "Diminuir o texto"),
+    ];
+    const CHAT_KEYS: [(&str, &str); 10] = [
+        ("Enter", "Enviar a mensagem"),
+        ("⌥ Enter", "Enviar agora enquanto trabalha"),
+        ("⇧ Enter", "Nova linha"),
+        ("⇧ Tab", "Trocar o modo do agente"),
+        ("⌘ F", "Buscar na conversa"),
+        ("⌘ ↓", "Ir para o fim da conversa"),
+        ("⌥ ↑ ↓", "Pedido anterior ou seguinte"),
+        ("⌘ R", "Renomear a sessão"),
+        ("⌘ ⇧ P", "Fixar a sessão"),
+        ("⌘ ⇧ A", "Arquivar a sessão"),
+    ];
+    /// Altura de uma linha de atalho e da tecla dentro dela.
+    const KEY_ROW_H: f32 = theme::LIST_STEP;
+    const KEY_CAP_H: f32 = 20.0;
+    page_header(ui, p, "Atalhos", "As teclas para andar pelo app e pela conversa.", |_| {});
+    let cap_w = NAV_KEYS
+        .iter()
+        .chain(CHAT_KEYS.iter())
+        .map(|(k, _)| tracked(ui.painter(), &fmt_keys(k), FontId::proportional(theme::FS_CAPTION), p.text2, theme::TRACK_SMALL).size().x + 12.0)
+        .fold(52.0, f32::max);
+    ui.columns(2, |cols| {
+        for (col, title, list) in [(0, "Janela e navegação", &NAV_KEYS[..]), (1, "Conversa e sessão", &CHAT_KEYS[..])] {
+            let ui = &mut cols[col];
+            settings_group(ui, p, title);
+            for (k, d) in list {
+                ui.horizontal(|ui| {
+                    let (slot, _) = ui.allocate_exact_size(Vec2::new(cap_w, KEY_ROW_H), Sense::hover());
+                    key_cap(ui.painter(), egui::Rect::from_min_size(slot.min + Vec2::new(0.0, (KEY_ROW_H - KEY_CAP_H) / 2.0), Vec2::new(cap_w, KEY_CAP_H)), k, p);
+                    ui.add_space(theme::SPACE_XS);
+                    ui.add(egui::Label::new(RichText::new(*d).size(theme::FS_UI).color(p.text2)).truncate());
+                });
+            }
+        }
+    });
+}
+
+/// Linha de ajuste com interruptor; devolve se o valor mudou.
+fn switch_row(ui: &mut Ui, p: &Palette, title: &str, desc: &str, on: &mut bool) -> bool {
+    let mut changed = false;
+    setting_row(ui, p, title, desc, SWITCH_W + 12.0, |ui| {
+        if switch(ui, p, *on, title).clicked() {
+            *on = !*on;
+            changed = true;
+        }
+    });
+    changed
 }
 
 /// Linha de ajuste: título e descrição à esquerda, controle à direita. `reserve` é a largura
 /// guardada para o controle; a descrição quebra antes de encostar nele.
 fn setting_row(ui: &mut Ui, p: &Palette, title: &str, desc: &str, reserve: f32, control: impl FnOnce(&mut Ui)) {
-    ui.add_space(4.0);
+    // Sem fio entre as linhas: 2 px aqui, a linha de 48 e os 6 px entre itens dão o passo de 56.
+    ui.add_space(theme::SPACE_XXS);
     ui.horizontal(|ui| {
         // Todas as linhas com a mesma altura, com ou sem descrição.
         ui.set_min_height(SETTING_ROW_H);
@@ -10810,22 +12455,18 @@ fn setting_row(ui: &mut Ui, p: &Palette, title: &str, desc: &str, reserve: f32, 
             // A coluna de texto começa no alto da linha; o respiro medido a centra na altura
             // mínima, como o controle à direita.
             let text_w = ui.available_width() - reserve;
-            let painter = ui.painter();
-            let h = painter.layout_no_wrap(title.to_owned(), FontId::proportional(theme::FS_UI), p.ink).size().y
-                + 2.0
-                + painter.layout(desc.to_owned(), FontId::proportional(theme::FS_SMALL), p.text3, text_w).size().y;
+            let desc = prose(ui, desc, p.text2, text_w);
+            let h = ui.painter().layout_no_wrap(title.to_owned(), FontId::proportional(theme::FS_UI), p.ink).size().y + 2.0 + desc.size().y;
             ui.vertical(|ui| {
                 ui.set_max_width(text_w);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(((SETTING_ROW_H - h) / 2.0).max(0.0));
                 ui.label(RichText::new(title).size(theme::FS_UI));
-                ui.add(egui::Label::new(RichText::new(desc).size(theme::FS_SMALL).color(p.text3)).wrap());
+                ui.label(desc);
             });
         }
         ui.with_layout(Layout::right_to_left(Align::Center), control);
     });
-    // Embaixo já entra o espaço entre itens do egui: o resto completa os 4 px de cima.
-    ui.add_space((4.0 - ui.spacing().item_spacing.y).max(0.0));
 }
 
 /// Linha de escolha dos menus: texto (e descrição) à esquerda, ✓ à direita na escolhida e fundo
@@ -10855,6 +12496,14 @@ struct MenuRow<'a> {
 
 /// Recuo do conteúdo das linhas de menu; o ícone da busca usa a mesma vertical.
 const MENU_PAD: f32 = 10.0;
+
+/// Quantas letras de descrição cabem numa linha dos menus do campo, com ícone e ✓: além disso
+/// ela termina em reticências.
+#[cfg(test)]
+const MENU_DESC_MAX: usize = 44;
+/// O swarm no menu de modo: nesta sessão ou numa nova.
+const SWARM_HERE: &str = "Esta sessão coordena uma equipe de agentes.";
+const SWARM_NEW: &str = "Abre uma sessão para coordenar uma equipe.";
 
 /// Largura de todos os menus de ações (⋯, clique direito, conta, filtros): a mesma em toda parte.
 const ACTION_MENU_W: f32 = 260.0;
@@ -10909,7 +12558,7 @@ impl MenuRow<'_> {
         let title_font = if self.selected { theme::medium(theme::FS_UI) } else { FontId::proportional(theme::FS_UI) };
         paint_elided(ui.painter(), egui::pos2(x, title_y), self.title, title_font, ink, max_w);
         if !self.desc.is_empty() {
-            paint_elided(ui.painter(), egui::pos2(x, r.top() + 33.0), self.desc, FontId::proportional(theme::FS_SMALL), p.text3, max_w);
+            paint_elided(ui.painter(), egui::pos2(x, r.top() + 33.0), self.desc, FontId::proportional(theme::FS_SMALL), p.text2, max_w);
         }
         focus_ring(ui, &resp, r, theme::ROW_RADIUS, p);
         resp
@@ -11015,7 +12664,7 @@ fn menu_search(ui: &mut Ui, p: &Palette, text: &mut String, hint: &str) -> egui:
         let xresp = ui.interact(xr, resp.id.with("clear"), Sense::click());
         let xh = anim(ui, xresp.id.with("hover"), xresp.hovered());
         if xh > 0.0 {
-            ui.painter().rect_filled(xr, CornerRadius::same(10), p.hover.gamma_multiply(xh));
+            ui.painter().rect_filled(xr, CornerRadius::same(theme::RADIUS_FULL), p.hover.gamma_multiply(xh));
         }
         paint_icon(ui.painter(), xr.center(), "✕", 11.0, p.text3.lerp_to_gamma(p.ink, xh));
         if xresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Limpar busca").clicked() {
@@ -11104,7 +12753,7 @@ fn paint_splitter_pill(ui: &Ui, ctx: &egui::Context, resize_id: Id, p: &Palette)
     }
     let c = resp.rect.center();
     let pill = egui::Rect::from_center_size(c, Vec2::new(3.0, 28.0));
-    ui.painter().rect_filled(pill, CornerRadius::same(2), p.text3.lerp_to_gamma(p.ink, h * 0.5).gamma_multiply(h));
+    ui.painter().rect_filled(pill, CornerRadius::same(theme::RADIUS_XXS), p.text3.lerp_to_gamma(p.ink, h * 0.5).gamma_multiply(h));
 }
 
 /// Multiplica a opacidade de um `Shape` já montado (usado na entrada suave da sessão escolhida).
@@ -11208,7 +12857,7 @@ fn tool_input_view(ui: &mut Ui, input: &str, p: &Palette) {
         code_block(ui, input, None, p);
         return;
     }
-    egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::ROW_RADIUS)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
+    egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::BLOCK_RADIUS)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 4.0;
         for (k, v) in rows {
@@ -11246,21 +12895,25 @@ fn path_lang(path: &Path) -> &'static str {
     }
 }
 
-/// Abas das Configurações: ícone e nome, na ordem da coluna e dos atalhos ⌘1 a ⌘5.
-const SETTINGS_TABS: [(SettingsTab, &str, &str); 5] = [
+/// Abas das Configurações: ícone e nome, na ordem da coluna e dos atalhos ⌘1 a ⌘7.
+const SETTINGS_TABS: [(SettingsTab, &str, &str); 7] = [
     (SettingsTab::General, "⚌", "Geral"),
+    (SettingsTab::Backdrop, "image", "Fundo"),
     (SettingsTab::Providers, "🌐", "Provedores"),
     (SettingsTab::Mcp, "plug", "MCP"),
     (SettingsTab::Projects, "📁", "Projetos"),
+    (SettingsTab::Shortcuts, "keyboard", "Atalhos"),
     (SettingsTab::About, "ⓘ", "Sobre"),
 ];
 /// Abaixo desta largura (do conteúdo do diálogo) a coluna das abas fica só com os ícones.
 const SETTINGS_WIDE: f32 = 760.0;
-const SETTINGS_KEYS: [Key; 5] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
+const SETTINGS_KEYS: [Key; 7] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7];
 /// Folga entre os cartões e a barra de rolagem das Configurações.
 const SCROLL_GUTTER: f32 = 12.0;
 /// Coluna que o cabeçalho de cada página deixa livre para o × de fechar.
 const HEADER_CLOSE_W: f32 = theme::ICON_BUTTON + 8.0;
+/// Coluna das ações de uma linha de projeto: abrir a pasta, o "⋯" e os vãos.
+const PROJECT_ACTIONS_W: f32 = theme::ICON_BUTTON * 2.0 + theme::SPACE_XXL;
 /// Respiro entre os grupos de uma página das Configurações.
 const GROUP_GAP: f32 = 24.0;
 
@@ -11307,21 +12960,67 @@ fn key_hint(ui: &mut Ui, keys: &str, what: &str, p: &Palette) {
     ui.painter().galley(egui::pos2(kr.right() + 6.0, r.center().y - word.size().y / 2.0), word, p.text3);
 }
 
+/// Vão entre o texto do status de fim de turno e as ações da resposta, na mesma linha.
+const ACTIONS_GAP: f32 = 12.0;
+/// Altura da linha das ações da resposta, quando ela não divide a linha com o status.
+const REPLY_ACTIONS_H: f32 = 24.0;
+
+/// Quanto das ações da resposta ("Tentar de novo", "Copiar resposta" e a hora) cabe ao lado do
+/// status, do mais completo ao mais enxuto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ActionsFit {
+    /// Nem os dois ícones: as ações vão para uma linha própria.
+    None,
+    /// Só os ícones (o nome fica na dica).
+    Icons,
+    /// Ícones com rótulo.
+    Labeled,
+    /// Rótulos e a hora da resposta.
+    Timed,
+}
+
+impl ActionsFit {
+    /// Larguras medidas na tela, com folga: dois ícones de 24; os dois rótulos em `FS_SMALL`
+    /// (236); mais a hora em `FS_CAPTION` ("Respondida ontem às 14:32", 150).
+    fn of(room: f32) -> Self {
+        match room {
+            r if r >= 400.0 => ActionsFit::Timed,
+            r if r >= 250.0 => ActionsFit::Labeled,
+            r if r >= 52.0 => ActionsFit::Icons,
+            _ => ActionsFit::None,
+        }
+    }
+}
+
 /// Link com ícone do rodapé dos menus: clareia ao passar o mouse.
 fn icon_link(ui: &mut Ui, glyph: &str, text: &str, p: &Palette) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(theme::FS_SMALL), Color32::PLACEHOLDER);
-    let size = Vec2::new(ICON + 6.0 + galley.size().x + 12.0, 24.0);
-    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    icon_action(ui, glyph, text, true, p)
+}
+
+/// Botão da barra de um bloco (código, saída, diff): só o ícone, com o nome na dica. Assim
+/// "Copiar" e "Terminal" não se repetem por extenso em cada bloco da resposta.
+fn bar_icon(ui: &mut Ui, glyph: &str, tip: &str, p: &Palette) -> egui::Response {
+    icon_action(ui, glyph, tip, false, p).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+}
+
+/// O miolo de `icon_link` e `bar_icon`: ícone e, se `labeled`, o texto ao lado. O texto é
+/// sempre o nome que o leitor de tela diz.
+fn icon_action(ui: &mut Ui, glyph: &str, text: &str, labeled: bool, p: &Palette) -> egui::Response {
+    let galley = labeled.then(|| ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(theme::FS_SMALL), Color32::PLACEHOLDER));
+    let width = galley.as_ref().map_or(24.0, |g| ICON + 6.0 + g.size().x + 12.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
     let h = anim(ui, resp.id.with("hover"), resp.hovered());
     ui.painter().rect_filled(pressed(ui, &resp, r), CornerRadius::same(theme::RADIUS_S), p.hover.gamma_multiply(h));
     let c = p.text3.lerp_to_gamma(p.ink, h);
-    let at = egui::pos2(r.left() + 6.0 + ICON / 2.0 - 1.0, r.center().y);
+    let at = if labeled { egui::pos2(r.left() + 6.0 + ICON / 2.0 - 1.0, r.center().y) } else { r.center() };
     match copy_check(ui, &resp, glyph) {
         Some(t) => paint_check(ui.painter(), at, 13.0, t, p.success),
         None => paint_icon(ui.painter(), at, glyph, 13.0, c),
     }
-    ui.painter().galley(egui::pos2(r.left() + 6.0 + ICON + 4.0, r.center().y - galley.size().y / 2.0), galley, c);
+    if let Some(galley) = galley {
+        ui.painter().galley(egui::pos2(r.left() + 6.0 + ICON + 4.0, r.center().y - galley.size().y / 2.0), galley, c);
+    }
     focus_ring(ui, &resp, r, theme::RADIUS_S, p);
     resp
 }
@@ -11333,13 +13032,12 @@ fn branch_tag(ui: &mut Ui, p: &Palette, room: egui::Rect, name: &str) {
     if room.width() < 64.0 {
         return;
     }
-    // Ícone discreto e nome do branch no meio cortável, liberando largura útil no compositor.
+    // Cortado no fim: o começo do nome ("feat/…", "fix/…") é o que se reconhece de relance, e o
+    // nome inteiro está na dica.
     let at = egui::pos2(room.left() + 6.0, room.center().y);
     paint_icon(ui.painter(), egui::pos2(at.x + 6.0, at.y), "repo", 13.0, p.text3);
-    let font = FontId::monospace(theme::MONO_SMALL);
     let max_w = (room.right() - (at.x + 17.0) - 10.0).max(24.0);
-    let shown = fit_middle(ui.painter(), name, &font, max_w);
-    let r = paint_elided(ui.painter(), egui::pos2(at.x + 17.0, at.y), &shown, font, p.text2, max_w);
+    let r = paint_elided(ui.painter(), egui::pos2(at.x + 17.0, at.y), name, FontId::monospace(theme::MONO_SMALL), p.text2, max_w);
     let resp = ui.interact(egui::Rect::from_min_max(egui::pos2(at.x, r.top()), r.max), Id::unique("branch-do-projeto"), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Branch do git: {name}")));
     resp.on_hover_text(format!("Branch do git nesta pasta: {name}"));
@@ -11411,6 +13109,32 @@ fn effort_reset_note(default: Option<&str>) -> String {
     match default {
         Some(default) => format!("Esforço voltou ao padrão do modelo ({}).", AgentKind::effort_label(default)),
         None => "Esforço voltou ao padrão do modelo.".to_string(),
+    }
+}
+
+/// Janela de contexto conhecida (em tokens) para o provedor/modelo escolhido, usada para atualizar
+/// o medidor de contexto imediatamente ao trocar de modelo.
+fn model_context_window(provider: Option<slim_tui::api::LoginProvider>, model: &str) -> Option<u64> {
+    use slim_core::provider as sp;
+    use slim_tui::api::LoginProvider;
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    match provider? {
+        LoginProvider::Anthropic => sp::command_code_model(model)
+            .map(|m| m.context_window)
+            .or_else(|| sp::claude_context_window(model)),
+        LoginProvider::OpenAiCodex => sp::codex_model(model).map(|m| m.context_window),
+        LoginProvider::OpenCodeGo => {
+            sp::resolve_open_code_model(model).and_then(|m| m.context_window)
+        }
+        LoginProvider::OpenCodeZen => sp::zen_model(model).and_then(|m| m.context_window),
+        LoginProvider::ClinePass => sp::clinepass_model(model).map(|m| m.context_window),
+        LoginProvider::CommandCode => sp::command_code_model(model).map(|m| m.context_window),
+        LoginProvider::Xai => sp::xai_model(model).map(|m| m.context_window),
+        LoginProvider::OpenDesign => sp::open_design_model(model).map(|m| m.context_window),
+        LoginProvider::Devin => sp::devin_model(model).map(|m| m.context_window),
     }
 }
 
@@ -11576,14 +13300,227 @@ fn update_chat_pin(pinned: bool, prev: Option<(f32, f32)>, cur_off: f32, cur_h: 
     pinned
 }
 
-/// Moldura comum aos avisos da conversa (erro, pedido do agente, pausa, recuperação, agente
-/// parado, contexto): neutra, sem fundo colorido; erros fatais e alertas críticos podem ganhar
-/// um filete lateral sutil para hierarquia imediata.
-fn notice_frame(p: &Palette) -> egui::Frame {
-    egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::CARD_RADIUS)).inner_margin(Margin::symmetric(14, 12))
+/// Respiro interno dos avisos.
+const NOTICE_MARGIN: Margin = Margin { left: 14, right: 14, top: 12, bottom: 12 };
+
+/// Respiro de uma faixa da bandeja acima do campo e a altura do miolo dela: com os dois, toda
+/// faixa de uma linha mede 32 (o miolo é a altura do botão pequeno).
+const DOCK_PAD: Margin = Margin { left: 6, right: 6, top: 2, bottom: 2 };
+const DOCK_ROW_H: f32 = theme::BUTTON_HEIGHT_SM;
+/// A partir da borda interna da faixa: o centro do ícone e o começo do texto.
+const DOCK_ICON_X: f32 = 13.0;
+const DOCK_TEXT_X: f32 = 28.0;
+
+/// Uma faixa da bandeja acima do campo (`App::dock`): o mesmo respiro em todas. O fundo, a borda
+/// e o fio entre as faixas são da bandeja.
+fn dock_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    dock_frame(ui, DOCK_PAD, add)
 }
 
-/// Um aviso na largura da conversa: `notice_head` e, se houver, `notice_body` vão dentro.
+/// O que um chip abre, logo embaixo da linha dele e sem respiro entre os dois.
+fn dock_body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    dock_frame(ui, Margin { top: 0, ..DOCK_PAD }, add)
+}
+
+fn dock_frame<R>(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui)
+    })
+}
+
+/// As peças de trabalho da bandeja, que dividem a linha de chips (`App::work_strip`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TrayPart {
+    Plan,
+    Queue,
+    Subagents,
+    Jobs,
+}
+
+/// O resumo de uma peça na linha de chips.
+struct TrayChip {
+    part: TrayPart,
+    /// O nome da peça, para o leitor de tela.
+    name: &'static str,
+    icon: &'static str,
+    /// O que um clique abre (a dica com o chip fechado).
+    hint: &'static str,
+    text: String,
+    /// O texto é o assunto do momento (a tarefa atual), não um rótulo.
+    strong: bool,
+    /// À direita, em algarismos alinhados ("2 de 5", o tempo).
+    meta: String,
+    /// Trabalhando: um giro no lugar do ícone.
+    busy: bool,
+    failed: bool,
+    /// A peça já terminou e pode sair da bandeja: a dica do ✕.
+    clear: Option<&'static str>,
+}
+
+impl TrayChip {
+    fn new(part: TrayPart, name: &'static str, icon: &'static str, hint: &'static str) -> Self {
+        TrayChip { part, name, icon, hint, text: String::new(), strong: false, meta: String::new(), busy: false, failed: false, clear: None }
+    }
+}
+
+enum ChipPick {
+    Toggle,
+    Clear,
+}
+
+/// Vão entre os chips da linha.
+const CHIP_GAP: f32 = theme::SPACE_XS;
+/// Largura do ✕ de um chip e da seta dele.
+const CHIP_END_W: f32 = 24.0;
+
+/// Um chip da bandeja em `r`: ícone (ou giro), texto cortado no que couber, o número e a seta que
+/// abre a peça; com `clear`, o ✕ que a dispensa.
+fn tray_chip(ui: &mut Ui, p: &Palette, id: Id, r: egui::Rect, chip: &TrayChip, open: bool) -> Option<ChipPick> {
+    let hit = if chip.clear.is_some() { r.with_max_x(r.right() - CHIP_END_W) } else { r };
+    let resp = ui.interact(hit, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, format!("{}: {} {}", chip.name, chip.text, chip.meta)));
+    let h = anim(ui, id.with("hover"), resp.hovered());
+    let o = anim(ui, id.with("open"), open);
+    // Aberto, o chip fica marcado: é ele que diz de quem é a lista embaixo.
+    ui.painter().rect_filled(hit, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h.max(o)));
+    let mid = r.center().y;
+    let icon_at = egui::pos2(r.left() + DOCK_ICON_X, mid);
+    if chip.busy {
+        spinner(ui, icon_at, 3.5, p.accent);
+    } else {
+        paint_icon(ui.painter(), icon_at, chip.icon, 13.0, if chip.failed { p.danger } else { p.text3 });
+    }
+    let painter = ui.painter();
+    paint_chevron(painter, egui::pos2(hit.right() - CHIP_END_W / 2.0, mid), o, p.text3.lerp_to_gamma(p.ink, h));
+    let font = FontId::proportional(theme::FS_SMALL);
+    let mut right = hit.right() - CHIP_END_W;
+    if !chip.meta.is_empty() {
+        right -= tabular_width(painter, &chip.meta, &font);
+        paint_tabular(painter, egui::pos2(right, mid), &chip.meta, &font, p.text3);
+        right -= theme::SPACE_M;
+    }
+    let left = r.left() + DOCK_TEXT_X;
+    let (font, color) = if chip.strong { (theme::medium(theme::FS_SMALL), p.ink) } else { (font, p.text2.lerp_to_gamma(p.ink, h)) };
+    paint_elided(painter, egui::pos2(left, mid), &chip.text, font, color, (right - left).max(0.0));
+    focus_ring(ui, &resp, hit, theme::ROW_RADIUS, p);
+    let mut pick = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if open { "Recolher" } else { chip.hint }).clicked().then_some(ChipPick::Toggle);
+    if let Some(tip) = chip.clear {
+        let end = egui::Rect::from_min_max(egui::pos2(hit.right(), r.top()), r.max);
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(end).layout(Layout::right_to_left(Align::Center)));
+        if bar_icon(&mut bar, "✕", tip, p).clicked() {
+            pick = Some(ChipPick::Clear);
+        }
+    }
+    pick
+}
+
+/// A lista do plano: cresce só até a altura real dos itens (teto de `PLAN_LIST_MAX_H`), sem
+/// colapsar no `ScrollArea` e sem reservar espaço morto quando há poucos itens.
+fn plan_body(ui: &mut Ui, p: &Palette, sid: u64, items: &[(String, TodoState)]) {
+    let draw = |ui: &mut Ui| {
+        egui::Frame::new().inner_margin(Margin { left: 6, right: 6, top: 0, bottom: 4 }).show(ui, |ui| todo_rows(ui, p, items));
+    };
+    if items.len() as f32 * 24.0 + 10.0 <= PLAN_LIST_MAX_H {
+        draw(ui);
+    } else {
+        let out = egui::ScrollArea::vertical().id_salt(("plano-lista", sid)).min_scrolled_height(PLAN_LIST_MAX_H).max_height(PLAN_LIST_MAX_H).auto_shrink([false, false]).show(ui, draw);
+        scroll_fades(ui, &out, p.surface);
+    }
+}
+
+/// Os comandos em segundo plano de uma conversa, como o Slim os deu neste quadro.
+struct JobsPart {
+    id: String,
+    cwd: PathBuf,
+    running: Vec<crate::slim::JobView>,
+    done_all: Vec<crate::slim::JobView>,
+}
+
+impl JobsPart {
+    /// Os terminados que ainda aparecem: sem os dispensados, até `JOBS_DONE_SHOWN`.
+    fn done(&self, dismissed: Option<&HashSet<String>>) -> Vec<&crate::slim::JobView> {
+        self.done_all.iter().filter(|j| !dismissed.is_some_and(|set| set.contains(&j.id))).take(JOBS_DONE_SHOWN).collect()
+    }
+}
+
+/// O texto do chip dos comandos: quantos rodam ou, sem nenhum rodando, quantos terminaram.
+fn jobs_summary(running: usize, done: usize, failed: usize) -> String {
+    match (running, failed) {
+        (0, 0) => plural(done, "comando terminado", "comandos terminados"),
+        (0, _) => format!("{} · {}", plural(done, "comando terminado", "comandos terminados"), plural(failed, "falhou", "falharam")),
+        _ => plural(running, "comando rodando", "comandos rodando"),
+    }
+}
+
+/// Um comando terminou mal: é o que pinta o estado dele (e o do chip) de vermelho.
+fn job_failed(j: &crate::slim::JobView) -> bool {
+    j.outcome.as_deref().is_some_and(|o| o.starts_with("falhou") || o.contains("erro"))
+}
+
+/// Uma linha por comando: o estado, o comando em mono e, à direita, o tempo; com o mouse em cima,
+/// as ações no lugar do tempo (links curtos, sem botões ocupando a linha toda).
+fn job_row(ui: &mut Ui, p: &Palette, j: &crate::slim::JobView, act: &mut Option<(String, Option<bool>)>, dismiss_one: &mut Option<String>) {
+    let (r, row) = ui.allocate_exact_size(Vec2::new(ui.available_width(), JOB_ROW_H), Sense::hover());
+    let hovered = ui.rect_contains_pointer(r);
+    let h = anim(ui, row.id.with(("job-hover", &j.id)), hovered);
+    if h > 0.0 {
+        ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
+    }
+    let failed = job_failed(j);
+    let meta = match &j.outcome {
+        Some(outcome) => format!("{} · {outcome}", fmt_secs(j.elapsed_s)),
+        None if j.state != "running" => format!("{} · parando", fmt_secs(j.elapsed_s)),
+        None => fmt_secs(j.elapsed_s),
+    };
+    let right_edge = if hovered {
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(8.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
+        bar.spacing_mut().item_spacing.x = 12.0;
+        if j.outcome.is_some() {
+            if text_link(&mut bar, "Dispensar", theme::FS_CAPTION, p).on_hover_text("Tira este comando da lista").clicked() {
+                *dismiss_one = Some(j.id.clone());
+            }
+        } else {
+            if text_link(&mut bar, "Parar", theme::FS_CAPTION, p).on_hover_text("Encerra o comando (só no Acesso total)").clicked() {
+                *act = Some((j.id.clone(), Some(false)));
+            }
+            if text_link(&mut bar, "Ctrl-C", theme::FS_CAPTION, p).on_hover_text("Interrompe o comando como um Ctrl-C (só no Acesso total)").clicked() {
+                *act = Some((j.id.clone(), Some(true)));
+            }
+        }
+        if text_link(&mut bar, "Ver saída", theme::FS_CAPTION, p).on_hover_text("Mostra o fim da saída na conversa").clicked() {
+            *act = Some((j.id.clone(), None));
+        }
+        bar.min_rect().left() - 12.0
+    } else {
+        let meta_r = ui.painter().text(egui::pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, meta, FontId::proportional(theme::FS_CAPTION), if failed { p.danger } else { p.text3 });
+        meta_r.left() - 12.0
+    };
+    let mark = egui::pos2(r.left() + DOCK_ICON_X, r.center().y);
+    if j.outcome.is_none() {
+        spinner(ui, mark, 3.5, p.accent);
+    } else {
+        ui.painter().circle_filled(mark, 2.5, if failed { p.danger } else { p.text3 });
+    }
+    let cmd_left = r.left() + DOCK_TEXT_X;
+    let first = j.command.lines().next().unwrap_or("").trim();
+    let cmd_c = if j.outcome.is_some() { p.text2 } else { p.ink };
+    paint_elided(ui.painter(), egui::pos2(cmd_left, r.center().y), first, FontId::monospace(theme::MONO), cmd_c, (right_edge - cmd_left).max(0.0));
+    let who = if j.user { "Começado por você (!&)" } else { "Começado pelo agente" };
+    row.on_hover_text(format!("{}\n{who}", j.command));
+}
+
+/// O miolo comum dos avisos, em qualquer moldura: a largura toda e o vão entre ícone, texto e botões.
+fn notice_in<R>(frame: egui::Frame, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = Vec2::new(NOTICE_GAP, 4.0);
+        add(ui)
+    })
+}
+
+/// Um aviso na largura da conversa (erro, recuperação, agente parado): `notice_head` e, se
+/// houver, `notice_body` vão dentro. Moldura neutra, sem fundo colorido.
 fn notice_card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
     notice_card_tinted(ui, p, None, add)
 }
@@ -11598,17 +13535,8 @@ fn notice_card_tinted<R>(ui: &mut Ui, p: &Palette, accent: Option<Color32>, add:
         Some(c) => p.border.lerp_to_gamma(c, 0.25),
         None => p.border,
     };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, stroke_c))
-        .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
-        // Sem faixa lateral: o ícone, a borda e o fundo tingidos já dizem o tom.
-        .inner_margin(Margin { left: 14, right: 14, top: 12, bottom: 12 })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = Vec2::new(NOTICE_GAP, 4.0);
-            add(ui)
-        })
+    // Sem faixa lateral: o ícone, a borda e o fundo tingidos já dizem o tom.
+    notice_in(egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, stroke_c)).corner_radius(CornerRadius::same(theme::CARD_RADIUS)).inner_margin(NOTICE_MARGIN), ui, add)
 }
 
 /// Detalhe técnico de erro fatal: quando longo (>3 linhas ou >280 chars), trunca numa caixa
@@ -11652,24 +13580,37 @@ fn notice_error_detail(ui: &mut Ui, p: &Palette, id: Id, text: &str) {
 /// Cabeçalho de um aviso: o ícone, o título (quebra se precisar) e, na ponta direita, um dado
 /// curto (ex.: há quanto tempo).
 fn notice_head(ui: &mut Ui, p: &Palette, icon: &str, tint: Color32, title: &str, right: Option<&str>) {
+    let title_font = theme::medium(theme::FS_UI);
+    // As três peças seguem a primeira linha do título (ele pode quebrar): o ícone centrado nela
+    // e o dado da direita na mesma linha de base. Antes cada um se alinhava por conta própria
+    // (título no topo, os outros no meio da caixa do ícone) e a linha saía torta.
+    let title_h = ui.painter().layout_no_wrap("Ag".to_owned(), title_font.clone(), p.ink).size().y;
+    let line = title_h.max(NOTICE_ICON);
+    let pad = (line - title_h) / 2.0;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = NOTICE_GAP;
-        let (r, _) = ui.allocate_exact_size(Vec2::splat(NOTICE_ICON), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(Vec2::new(NOTICE_ICON, line), Sense::hover());
         paint_icon(ui.painter(), r.center(), icon, 15.0, tint);
         let right_g = right.map(|a| ui.painter().layout_no_wrap(a.to_owned(), FontId::proportional(theme::FS_CAPTION), p.text3));
         let right_w = right_g.as_ref().map_or(0.0, |g| g.size().x + 12.0);
-        ui.scope(|ui| {
+        ui.vertical(|ui| {
             ui.set_max_width(ui.available_width() - right_w);
-            ui.add(egui::Label::new(RichText::new(title).font(theme::medium(theme::FS_UI)).color(p.ink)).wrap().selectable(true));
+            ui.add_space(pad);
+            ui.add(egui::Label::new(RichText::new(title).font(title_font).color(p.ink)).wrap().selectable(true));
         });
         if let Some(g) = right_g {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(g.size().x, NOTICE_ICON), Sense::hover());
-                ui.painter().galley(egui::pos2(r.left(), r.center().y - g.size().y / 2.0), g, p.text3);
+                let (r, _) = ui.allocate_exact_size(Vec2::new(g.size().x, line), Sense::hover());
+                let y = r.top() + pad + (title_h - g.size().y) * FONT_ASCENT;
+                ui.painter().galley(egui::pos2(r.left(), y), g, p.text3);
             });
         }
     });
 }
+
+/// Quanto da altura de uma linha fica acima da linha de base, na fonte da interface: dois textos
+/// de tamanhos diferentes dividem a linha de base quando o menor desce essa fração da diferença.
+const FONT_ASCENT: f32 = 0.8;
 
 /// Corpo de um aviso, recuado até a vertical do título.
 fn notice_body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -11687,7 +13628,17 @@ fn notice_body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// Texto de apoio de um aviso (o motivo, o que cada botão faz).
 fn notice_detail(ui: &mut Ui, p: &Palette, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).size(theme::FS_SMALL).color(p.text2)).wrap().selectable(true));
+    let g = prose(ui, text, p.text2, ui.available_width());
+    ui.add(egui::Label::new(g).selectable(true));
+}
+
+/// Texto secundário que quebra em linhas (descrição de uma opção, detalhe de um aviso): no
+/// tamanho pequeno e com a entrelinha de leitura. A do egui (~1,2) cola uma linha na outra.
+fn prose(ui: &Ui, text: &str, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let format = egui::TextFormat { font_id: FontId::proportional(theme::FS_SMALL), color, line_height: Some(theme::FS_SMALL * theme::PROSE_LINE), ..Default::default() };
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), format);
+    job.wrap.max_width = width;
+    ui.painter().layout_job(job)
 }
 
 /// Opção de uma pergunta do agente: uma linha na largura do cartão, com o título e, embaixo, a
@@ -11697,7 +13648,7 @@ fn option_row(ui: &mut Ui, p: &Palette, title: &str, desc: &str) -> egui::Respon
     let w = ui.available_width();
     let inner = (w - PAD.x * 2.0).max(40.0);
     let t = ui.painter().layout(title.to_owned(), FontId::proportional(theme::FS_UI), p.ink, inner);
-    let d = (!desc.is_empty()).then(|| ui.painter().layout(desc.to_owned(), FontId::proportional(theme::FS_SMALL), p.text3, inner));
+    let d = (!desc.is_empty()).then(|| prose(ui, desc, p.text2, inner));
     let content = t.size().y + d.as_ref().map_or(0.0, |d| 2.0 + d.size().y);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, (content + PAD.y * 2.0).max(theme::ROW_H)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if desc.is_empty() { title.to_owned() } else { format!("{title}. {desc}") }));
@@ -11763,6 +13714,9 @@ pub(crate) fn composer_id() -> Id {
 
 /// Largura reservada aos controles da pílula de uma linha (anexar, modo, modelo, enviar).
 const COMPOSER_CONTROLS_W: f32 = 360.0;
+/// Largura mínima da coluna para o campo em pílula: sobram 160 px de texto, o bastante para a
+/// dica; abaixo disso (painel aberto em janela estreita) o campo usa duas linhas.
+const COMPOSER_PILL_MIN_W: f32 = COMPOSER_CONTROLS_W + 160.0;
 /// Do fim do ícone "+" até o texto: o texto e os anexos começam 16 px depois da borda.
 const TEXT_INSET: f32 = 9.0;
 /// O campo cresce com o texto até umas 8 linhas; depois rola.
@@ -11872,7 +13826,7 @@ fn attachment_pill(ui: &mut Ui, p: &Palette, path: &str, thumbs: &mut HashMap<St
         Some(tex) => {
             let fit = tex.size_vec2() * (icon.width() / tex.size_vec2().max_elem());
             let at = egui::Rect::from_center_size(icon.center(), fit);
-            egui::Image::new((tex.id(), fit)).corner_radius(CornerRadius::same(3)).paint_at(ui, at);
+            egui::Image::new((tex.id(), fit)).corner_radius(CornerRadius::same(theme::RADIUS_XS)).paint_at(ui, at);
         }
         None => paint_icon(ui.painter(), icon.center(), "📄", 13.5, p.text2),
     }
@@ -11984,6 +13938,102 @@ fn activity_label(msgs: &[Msg]) -> Option<String> {
     }
 }
 
+/// O agente está preso numa chamada de subagente (`subagent` sem `background`, ou
+/// `subagent_control` esperando): olha o lote de chamadas ainda abertas no fim do turno.
+fn awaits_subagents(msgs: &[Msg]) -> bool {
+    msgs.iter()
+        .rev()
+        .take_while(|m| matches!(m, Msg::Tool { .. }))
+        .any(|m| matches!(m, Msg::Tool { name, output: None, .. } if tool_icon(name).1 == "Subagente"))
+}
+
+/// O que o agente está fazendo de fato. Fonte única do rótulo de atividade (cabeçalho dos
+/// passos, sidebar) e do aviso de agente parado, para os dois nunca se contradizerem.
+#[derive(Clone, Debug, PartialEq)]
+enum Doing {
+    /// Preso numa chamada de subagente: quem trabalha são eles. `live` rodam, `paused` esperam
+    /// a pessoa; os dois em zero quando o app não enxerga os subagentes desse agente.
+    Delegating { live: usize, paused: usize },
+    /// Um passo próprio aberto (comando, edição, leitura), com `parallel` subagentes ao lado.
+    Step { label: String, parallel: usize },
+    /// Entre passos: pensando, escrevendo ou esperando o provedor (`label` vazio = sem notícia).
+    Model { label: Option<String>, parallel: usize },
+}
+
+impl Doing {
+    /// `live_activity`: a fase que o provedor informou por último, crua.
+    fn of(msgs: &[Msg], live_activity: Option<&str>, subs: crate::slim::SubagentPulse) -> Self {
+        if awaits_subagents(msgs) {
+            return Doing::Delegating { live: subs.live, paused: subs.paused };
+        }
+        let label = activity_label(msgs);
+        match (msgs.last(), label) {
+            (Some(Msg::Tool { output: None, .. }), Some(label)) => Doing::Step { label, parallel: subs.live },
+            (_, label) => {
+                let phase = live_activity.map(friendly_live_activity).filter(|a| !a.is_empty());
+                Doing::Model { label: label.or(phase), parallel: subs.live }
+            }
+        }
+    }
+
+    /// Todos os subagentes esperados estão pausados: a vez é da pessoa, não do agente.
+    fn waits_on_person(&self) -> bool {
+        matches!(self, Doing::Delegating { live: 0, paused } if *paused > 0)
+    }
+
+    /// Rótulo curto de atividade ("Esperando 2 subagentes", "Rodando cargo test · 1 subagente em
+    /// paralelo"); `None` quando não há nada a dizer além de "trabalhando".
+    fn label(&self) -> Option<String> {
+        let (own, parallel) = match self {
+            Doing::Delegating { live: 0, paused: 0 } => return Some("Esperando o subagente".to_string()),
+            Doing::Delegating { live: 0, paused } => return Some(format!("Esperando você retomar {}", plural(*paused, "subagente", "subagentes"))),
+            Doing::Delegating { live, paused } => return Some(format!("Esperando {}", plural(live + paused, "subagente", "subagentes"))),
+            Doing::Step { label, parallel } => (Some(label.as_str()), *parallel),
+            Doing::Model { label, parallel } => (label.as_deref(), *parallel),
+        };
+        match (own, Self::beside(parallel)) {
+            (Some(own), Some(side)) => Some(format!("{own} · {side}")),
+            (Some(own), None) => Some(own.to_string()),
+            (None, side) => side,
+        }
+    }
+
+    fn beside(parallel: usize) -> Option<String> {
+        (parallel > 0).then(|| format!("{} em paralelo", plural(parallel, "subagente", "subagentes")))
+    }
+
+    /// O que a lista de passos aberta ainda não mostra: a espera e os subagentes ao lado (o
+    /// passo ou a fase do próprio agente já aparecem logo abaixo do cabeçalho).
+    fn beyond_steps(&self) -> Option<String> {
+        match self {
+            Doing::Delegating { .. } => self.label(),
+            Doing::Step { parallel, .. } | Doing::Model { parallel, .. } => Self::beside(*parallel),
+        }
+    }
+
+    /// Título e detalhe do aviso de agente parado há `t` (já formatado), dizendo quem está calado.
+    fn stall_copy(&self, t: &str) -> (String, &'static str) {
+        match self {
+            Doing::Delegating { live, paused } => (
+                if live + paused > 1 { format!("Os subagentes não dão sinal há {t}") } else { format!("O subagente não dá sinal há {t}") },
+                "O agente espera o resultado deles e segue assim que terminarem. Esperar dá mais tempo; parar encerra o agente e o que ele abriu, e a conversa fica salva.",
+            ),
+            Doing::Step { label, .. } => (
+                format!("{label}: sem saída há {t}"),
+                "Um passo demorado pode ficar em silêncio até terminar. Esperar dá mais tempo; parar encerra o agente e o que ele abriu, e a conversa fica salva.",
+            ),
+            Doing::Model { label: Some(phase), .. } if ["Escrevendo arquivo", "Editando arquivo", "Preparando"].iter().any(|p| phase.starts_with(p)) => (
+                format!("{phase} há {t} (sem novos bytes)"),
+                "O provedor pode estar montando um arquivo ou bloco grande antes de enviar. Esperar dá mais tempo; parar encerra a execução e salva a conversa.",
+            ),
+            Doing::Model { .. } => (format!("O agente não manda nada há {t}"), "O provedor pode estar lento ou a conexão caiu sem avisar. Parar encerra o agente e o que ele abriu; a conversa fica salva."),
+        }
+    }
+}
+
+/// O fim do turno sem mais nada a dizer: com passos, nem linha ganha (o cabeçalho do bloco já diz).
+const DONE: &str = "Concluído";
+
 /// Texto da linha de fim do turno. Com passos, o tempo e a contagem já estão no cabeçalho do
 /// bloco ("Trabalhou por 48 s, 3 passos"): aqui sobra "Concluído" e o custo, se houver.
 fn done_label(text: &str, has_steps: bool) -> String {
@@ -11992,7 +14042,7 @@ fn done_label(text: &str, has_steps: bool) -> String {
         return text.to_string();
     }
     let cost: Vec<&str> = rest.split(", ").filter(|part| part.starts_with("US$")).collect();
-    if cost.is_empty() { "Concluído".to_string() } else { format!("Concluído: {}", cost.join(", ")) }
+    if cost.is_empty() { DONE.to_string() } else { format!("{DONE}: {}", cost.join(", ")) }
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -12161,8 +14211,9 @@ impl Saver {
         let thread = std::thread::Builder::new()
             .name("slim-desktop-salvar".into())
             .spawn(move || {
-                // O tamanho do último estado gravado: o próximo já nasce com esse espaço.
-                let mut last_len = 0usize;
+                // Reaproveita o buffer e o mapa de revisões já gravadas em disco por sessão.
+                let mut buf = Vec::with_capacity(4096);
+                let mut saved_revs = HashMap::new();
                 while let Ok(mut task) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
                         task = newer;
@@ -12170,13 +14221,10 @@ impl Saver {
                     let res = match task {
                         SaveTask::Bytes(bytes) => store::write_atomic(&path, &bytes),
                         SaveTask::Store(snapshot) => {
-                            let mut bytes = Vec::with_capacity(last_len + last_len / 8 + 1024);
-                            let done = serde_json::to_writer(&mut bytes, &*snapshot).map_err(std::io::Error::other);
-                            // Solta o retrato antes de ir ao disco: enquanto ele vive, a primeira
-                            // alteração de cada sessão na tela copia a sessão inteira.
+                            let res = store::save_sharded(&path, &snapshot, &mut saved_revs, &mut buf);
+                            // Solta o retrato logo após serializar.
                             drop(snapshot);
-                            last_len = bytes.len();
-                            done.and_then(|()| store::write_atomic(&path, &bytes))
+                            res
                         }
                     };
                     if let Err(e) = res {
@@ -12376,7 +14424,7 @@ fn todo_list(ui: &mut Ui, p: &Palette, items: &[(String, TodoState)]) {
     egui::Frame::new()
         .fill(p.code_bg)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(theme::ROW_RADIUS))
+        .corner_radius(CornerRadius::same(theme::BLOCK_RADIUS))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| todo_rows(ui, p, items));
 }
@@ -12390,7 +14438,7 @@ fn todo_rows(ui: &mut Ui, p: &Palette, items: &[(String, TodoState)]) {
             let (icon, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
             // As três marcas no mesmo tamanho: ✓ feita, anel com miolo na atual, anel vazio na que falta.
             let rich = match state {
-                TodoState::Done => RichText::new(text).size(theme::FS_SMALL).color(p.text3).strikethrough(),
+                TodoState::Done => RichText::new(text).size(theme::FS_SMALL).color(p.text3),
                 TodoState::Doing => RichText::new(text).font(theme::medium(theme::FS_SMALL)).color(p.ink),
                 TodoState::Todo => RichText::new(text).size(theme::FS_SMALL).color(p.text2),
             };
@@ -12413,19 +14461,52 @@ fn todo_rows(ui: &mut Ui, p: &Palette, items: &[(String, TodoState)]) {
 const REVEAL_MIN_CPS: f32 = 180.0;
 const REVEAL_CATCH_UP: f32 = 14.0;
 
-fn wordmark(ui: &mut Ui, p: &Palette) {
-    paint_logo_mark(ui, p, 20.0);
-    ui.add_space(2.0);
-    ui.label(RichText::new("Slim Desktop").font(theme::medium(theme::FS_UI)).color(p.ink.gamma_multiply(0.92)));
+/// As três opções do seletor de tema, com os ícones.
+fn theme_items(p: &Palette) -> [(&'static str, Option<(&'static str, Color32)>); 3] {
+    [("Sistema", Some(("◐", p.ink))), ("Claro", Some(("☀", p.ink))), ("Escuro", Some(("☾", p.ink)))]
 }
 
-/// Título de seção da sidebar ("Fixadas", "Projetos"), no mesmo recuo das linhas.
+/// Altura dos títulos de seção da sidebar.
+const SECTION_H: f32 = theme::ROW_DENSE;
+/// Respiro acima do convite de uma tela vazia.
+const EMPTY_STATE_TOP: f32 = theme::SPACE_XXL + theme::SPACE_XL;
+
+/// Título de seção da sidebar ("Fixadas", "Projetos"), no eixo dos nomes de projeto e de sessão.
 fn section_label(ui: &mut Ui, t: &str, p: &Palette) -> (egui::Rect, egui::Response) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), SECTION_H), Sense::hover());
     let g = tracked(ui.painter(), t, FontId::proportional(theme::FS_CAPTION), p.text3.gamma_multiply(0.85), theme::TRACK_SMALL);
-    ui.painter().galley(rect.left_center() + Vec2::new(ROW_PAD, -g.size().y / 2.0), g, Color32::PLACEHOLDER);
+    ui.painter().galley(rect.left_center() + Vec2::new(SESSION_X, -g.size().y / 2.0), g, Color32::PLACEHOLDER);
     (rect, resp)
 }
+
+/// Título de seção que abre e fecha ("Arquivadas"): a linha inteira é o alvo, com a seta ao lado
+/// do nome (como nos projetos) e a contagem na coluna dos indicadores.
+fn section_toggle(ui: &mut Ui, t: &str, count: usize, open: bool, p: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), SECTION_H), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, format!("{t}: {count}")));
+    let h = anim(ui, resp.id.with("hover"), resp.hovered());
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
+    }
+    let color = p.text3.gamma_multiply(0.85).lerp_to_gamma(p.text2, h);
+    let g = tracked(ui.painter(), t, FontId::proportional(theme::FS_CAPTION), color, theme::TRACK_SMALL);
+    let name = egui::Rect::from_min_size(rect.left_center() + Vec2::new(SESSION_X, -g.size().y / 2.0), g.size());
+    ui.painter().galley(name.min, g, Color32::PLACEHOLDER);
+    paint_chevron(ui.painter(), name.right_center() + Vec2::new(9.0, 0.5), anim(ui, resp.id.with("open"), open), color);
+    ui.painter().text(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(theme::FS_CAPTION), p.text3.gamma_multiply(0.8));
+    focus_ring(ui, &resp, rect, theme::ROW_RADIUS, p);
+    resp
+}
+
+/// As duas colunas de ação na ponta direita das linhas da sidebar: a da borda (o menu) e a do
+/// lado (a ação direta). As mesmas no rótulo "Projetos", nos projetos e nas sessões.
+fn edge_actions(right_center: egui::Pos2) -> [egui::Rect; 2] {
+    [14.0, 38.0].map(|dx| egui::Rect::from_center_size(right_center - Vec2::new(dx, 0.0), Vec2::splat(22.0)))
+}
+
+/// As ordens da lista de projetos, com o ícone e o nome de cada uma no menu.
+const SORT_CHOICES: [(SortOrder, &str, &str); 3] =
+    [(SortOrder::Recent, "⏱", "Mais recentes"), (SortOrder::Alphabetical, "A–Z", "Alfabética"), (SortOrder::Manual, "☰", "Manual")];
 
 /// Texto numa linha com espaço extra entre as letras (ver `theme::TRACK_SMALL`).
 fn tracked(painter: &egui::Painter, text: &str, font: FontId, color: Color32, spacing: f32) -> std::sync::Arc<egui::Galley> {
@@ -12449,9 +14530,9 @@ fn paint_tag(painter: &egui::Painter, left_center: egui::Pos2, text: &str, ink: 
     r
 }
 
-/// Rótulo de campo: 20 px acima (separa os grupos) e os 6 px do egui até o campo.
+/// Rótulo de campo: 18 px acima (separa os grupos) e os 6 px do egui até o campo.
 fn field_label(ui: &mut Ui, t: &str, p: &Palette) {
-    ui.add_space(14.0);
+    ui.add_space(theme::SPACE_L);
     ui.label(RichText::new(t).font(theme::medium(theme::FS_SMALL)).color(p.text2));
 }
 
@@ -12623,19 +14704,20 @@ fn mode_icon(a: Autonomy, p: &Palette) -> (&'static str, Color32) {
 /// `well` põe a placa num quadro, para mostrar o que um diálogo de exclusão vai remover.
 fn plate(ui: &mut Ui, p: &Palette, tile: f32, well: bool, paint: impl FnOnce(&egui::Painter, egui::Rect), title: &str, sub: &str) {
     let frame = if well {
-        egui::Frame::new().fill(if p.dark { p.highlight } else { p.surface }).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::BUTTON_RADIUS)).inner_margin(Margin::same(10))
+        egui::Frame::new().fill(if p.dark { p.highlight } else { p.surface }).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::BUTTON_RADIUS)).inner_margin(Margin::same(theme::SPACE_L as i8))
     } else {
         egui::Frame::NONE
     };
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.spacing_mut().item_spacing.x = theme::SPACE_L;
             let (r, _) = ui.allocate_exact_size(Vec2::splat(tile), Sense::hover());
             paint(ui.painter(), r);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.add(egui::Label::new(RichText::new(title).font(theme::medium(if well { 14.0 } else { 17.0 }))).truncate());
+                ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
+                // No alto de um diálogo, o título de todos os diálogos; dentro de um poço, o do texto.
+                ui.add(egui::Label::new(RichText::new(title).font(theme::medium(if well { theme::FS_READ } else { theme::FS_TITLE }))).truncate());
                 ui.add(egui::Label::new(RichText::new(sub).size(theme::FS_SMALL).color(p.text3)).truncate());
             });
         });
@@ -12646,7 +14728,7 @@ fn plate(ui: &mut Ui, p: &Palette, tile: f32, well: bool, paint: impl FnOnce(&eg
 fn consequence(ui: &mut Ui, p: &Palette, lose: &str, keep: &str) {
     ui.spacing_mut().item_spacing.y = 2.0;
     ui.add(egui::Label::new(RichText::new(lose).size(theme::FS_UI)).wrap());
-    ui.add(egui::Label::new(RichText::new(keep).size(theme::FS_UI).color(p.text3)).wrap());
+    ui.add(egui::Label::new(RichText::new(keep).size(theme::FS_UI).color(p.text2)).wrap());
 }
 
 /// Rodapé de um formulário: o erro (se houver) à esquerda e os botões à direita.
@@ -12730,7 +14812,13 @@ fn seg_icon_color(p: &Palette, on: bool, h: f32) -> Color32 {
 /// escolhida. Cada segmento tem o tamanho do texto, com a sobra da trilha dividida por igual.
 /// `items` são o texto e, se houver, um ícone. Devolve o índice clicado.
 fn segmented(ui: &mut Ui, p: &Palette, id: Id, width: f32, items: &[(&str, Option<(&str, Color32)>)], selected: usize) -> Option<usize> {
-    let (track, _) = ui.allocate_exact_size(Vec2::new(width, theme::BUTTON_HEIGHT), Sense::hover());
+    segmented_sized(ui, p, id, Vec2::new(width, theme::BUTTON_HEIGHT), items, &[], selected)
+}
+
+/// O `segmented` numa altura própria. `names`, quando vem, dá a cada opção o nome que o leitor
+/// de tela diz e que aparece na dica: é o que uma opção só de ícone precisa.
+fn segmented_sized(ui: &mut Ui, p: &Palette, id: Id, size: Vec2, items: &[(&str, Option<(&str, Color32)>)], names: &[&str], selected: usize) -> Option<usize> {
+    let (track, _) = ui.allocate_exact_size(size, Sense::hover());
     let contents = seg_contents(ui, items);
     let extra = ((track.width() - 2.0 * SEG_INSET - contents.iter().sum::<f32>()) / items.len().max(1) as f32).max(0.0);
     let mut x = SEG_INSET;
@@ -12762,7 +14850,12 @@ fn segmented(ui: &mut Ui, p: &Palette, id: Id, width: f32, items: &[(&str, Optio
         let r = rect(spans[i]);
         let resp = ui.interact(r, id.with(i), Sense::click());
         let on = i == selected;
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label.replace('\t', " ")));
+        let name = names.get(i).copied();
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name.map_or_else(|| label.replace('\t', " "), str::to_owned)));
+        let resp = match name {
+            Some(name) => resp.on_hover_text(name),
+            None => resp,
+        };
         if resp.clicked() && !on {
             clicked = Some(i);
         }
@@ -12859,13 +14952,13 @@ fn fit_segmented(ui: &mut Ui, p: &Palette, id: Id, labels: &[&str], selected: us
 fn paint_glyph(painter: &egui::Painter, r: egui::Rect, glyph: &str, c: Color32) {
     let size = (r.width().min(r.height()) * 0.66).clamp(14.0, 16.5);
     // Os desenhos que a fonte de ícones não tem (ou que são vetoriais próprios, como o Swarm).
-    if matches!(glyph, "dot-ring" | "lock-open" | "code" | "◇") {
+    if is_vector_icon(glyph) {
         paint_icon(painter, r.center(), glyph, size, c);
         return;
     }
     if glyph == "■" {
         let q = egui::Rect::from_center_size(r.center(), Vec2::splat(size * 0.6));
-        painter.rect_filled(q, CornerRadius::same(2), c);
+        painter.rect_filled(q, CornerRadius::same(theme::RADIUS_XXS), c);
         return;
     }
     // Mencionar (@arquivo): o próprio caractere, no tamanho do ícone.
@@ -12878,6 +14971,11 @@ fn paint_glyph(painter: &egui::Painter, r: egui::Rect, glyph: &str, c: Color32) 
         return;
     };
     painter.text(r.center(), egui::Align2::CENTER_CENTER, ch, theme::icons(size), c);
+}
+
+/// Os ícones que o `paint_icon` desenha em vetor, por não estarem na fonte.
+fn is_vector_icon(glyph: &str) -> bool {
+    matches!(glyph, "dot-ring" | "lock-open" | "code" | "image" | "keyboard" | "◇" | "−" | "↓" | "↩")
 }
 
 /// Ícone Lucide num tamanho exato, centrado em `c` (o `paint_glyph` escolhe o tamanho pela caixa).
@@ -12912,6 +15010,28 @@ pub(crate) fn paint_icon(painter: &egui::Painter, c: egui::Pos2, glyph: &str, si
             painter.add(egui::Shape::line(vec![at(16.0, 6.0), at(22.0, 12.0), at(16.0, 18.0)], stroke));
             return;
         }
+        // O "image" do Lucide (grade de 24, traço 2): a moldura, o sol e a encosta.
+        "image" => {
+            let u = size / 24.0;
+            let at = |x: f32, y: f32| c + Vec2::new((x - 12.0) * u, (y - 12.0) * u);
+            let stroke = Stroke::new((2.0 * u).max(1.1), color);
+            painter.rect_stroke(egui::Rect::from_min_max(at(3.0, 3.0), at(21.0, 21.0)), CornerRadius::same((2.0 * u).round() as u8), stroke, egui::StrokeKind::Middle);
+            painter.circle_stroke(at(9.0, 9.0), 2.0 * u, stroke);
+            painter.add(egui::Shape::line(vec![at(21.0, 15.0), at(16.0, 10.0), at(5.0, 21.0)], stroke));
+            return;
+        }
+        // O "keyboard" do Lucide (grade de 24, traço 2): a caixa, duas fileiras de teclas e a barra.
+        "keyboard" => {
+            let u = size / 24.0;
+            let at = |x: f32, y: f32| c + Vec2::new((x - 12.0) * u, (y - 12.0) * u);
+            let stroke = Stroke::new((2.0 * u).max(1.1), color);
+            painter.rect_stroke(egui::Rect::from_min_max(at(2.0, 4.0), at(22.0, 20.0)), CornerRadius::same((2.0 * u).round() as u8), stroke, egui::StrokeKind::Middle);
+            for (x, y) in [(6.0, 8.0), (10.0, 8.0), (14.0, 8.0), (18.0, 8.0), (8.0, 12.0), (12.0, 12.0), (16.0, 12.0)] {
+                painter.circle_filled(at(x, y), stroke.width * 0.5, color);
+            }
+            painter.line_segment([at(7.0, 16.0), at(17.0, 16.0)], stroke);
+            return;
+        }
         // Ícone vetorial do Swarm (grade de 24, traço fino Lucide): constelação/grafo de 3 nós conectados
         // (coordenador no topo + dois agentes na base) no lugar do robô antigo.
         "◇" => {
@@ -12937,6 +15057,31 @@ pub(crate) fn paint_icon(painter: &egui::Painter, c: egui::Pos2, glyph: &str, si
             painter.circle_filled(n0, (1.0 * u).max(0.8), color);
             painter.circle_stroke(n1, r1, stroke);
             painter.circle_stroke(n2, r1, stroke);
+            return;
+        }
+        // "minus", "arrow-down" e "undo-2" do Lucide (grade de 24, traço 2).
+        "−" | "↓" | "↩" => {
+            let u = size / 24.0;
+            let at = |x: f32, y: f32| c + Vec2::new((x - 12.0) * u, (y - 12.0) * u);
+            let stroke = Stroke::new((2.0 * u).max(1.1), color);
+            let line = |pts: Vec<egui::Pos2>| {
+                painter.add(egui::Shape::line(pts, stroke));
+            };
+            match glyph {
+                "−" => line(vec![at(5.0, 12.0), at(19.0, 12.0)]),
+                "↓" => {
+                    line(vec![at(12.0, 5.0), at(12.0, 19.0)]);
+                    line(vec![at(5.0, 12.0), at(12.0, 19.0), at(19.0, 12.0)]);
+                }
+                _ => {
+                    // A ponta em (4,9), a haste até (14,5, 9), a meia-volta (raio 5,5, centro em 14,5, 14,5) e o fim em (11,20).
+                    line(vec![at(9.0, 14.0), at(4.0, 9.0), at(9.0, 4.0)]);
+                    let mut pts = vec![at(4.0, 9.0)];
+                    pts.extend((0..=16).map(|k| std::f32::consts::PI * (k as f32 / 16.0 - 0.5)).map(|a| at(14.5 + 5.5 * a.cos(), 14.5 + 5.5 * a.sin())));
+                    pts.push(at(11.0, 20.0));
+                    line(pts);
+                }
+            }
             return;
         }
         _ => {}
@@ -13069,8 +15214,34 @@ fn ease_to(ctx: &egui::Context, id: Id, target: f32, dur: f32) -> f32 {
     current
 }
 
+/// A linha de quem respondeu, embaixo do balão do pedido.
+const MODEL_ROW_H: f32 = 24.0;
+/// Vão entre as ações da mensagem (editar, voltar, copiar) e a largura que as três ocupam.
+const MSG_ACTIONS_GAP: f32 = 2.0;
+const MSG_ACTIONS_W: f32 = 3.0 * 24.0 + 2.0 * MSG_ACTIONS_GAP;
+
 /// Recuo do conteúdo das linhas da sidebar: tudo começa na mesma vertical.
 const ROW_PAD: f32 = 10.0;
+/// Margem acima da faixa de ações da sidebar e do cabeçalho da conversa (menor sob a barra de
+/// título do macOS, que já dá o respiro).
+const SIDEBAR_PAD_TOP: i8 = if theme::TITLEBAR_PX > 0.0 { 6 } else { 10 };
+/// Largura do trilho que fica no lugar da sidebar recolhida e o raio do ponto de cada projeto.
+const RAIL_W: f32 = 48.0;
+const RAIL_DOT_R: f32 = 5.0;
+/// Rodapé da sidebar: a linha da conta mais o fio acima dela.
+const SIDEBAR_FOOT_H: f32 = theme::ROW_H + theme::SPACE_XS;
+/// Raio do disco com as iniciais na linha da conta.
+const ACCOUNT_DISC_R: f32 = 9.0;
+/// Corpo das iniciais dentro do disco da conta.
+const ACCOUNT_INITIALS_FS: f32 = 9.5;
+/// Linha de sessão com segunda linha (trecho da busca ou o ajuste "Linhas da sessão").
+const SESSION_ROW_TWO: f32 = 38.0;
+
+/// Altura da linha de sessão na sidebar; a densidade compacta tira um passo da escala de cada linha.
+fn session_row_h(two_lines: bool, compact: bool) -> f32 {
+    let h = if two_lines { SESSION_ROW_TWO } else { theme::LIST_ROW };
+    if compact { h - theme::SPACE_XXS } else { h }
+}
 
 /// Altura máxima do texto de um pedido do agente (preso acima do campo) antes de rolar.
 const ASK_TEXT_MAX_H: f32 = 180.0;
@@ -13085,14 +15256,14 @@ fn chat_col(full: f32, pending: f32) -> f32 {
     col(full).min(col(full - pending.max(0.0)).max(theme::CHAT_MIN - 48.0))
 }
 
-/// Passo entre os ícones do resumo de um bloco de passos fechado.
-const SUMMARY_ICON_STEP: f32 = 20.0;
 
 /// Altura do degradê nas pontas das áreas grandes que rolam.
 const BIG_FADE: f32 = 32.0;
 
 /// Vão do ponto de cor do projeto até o nome dele (o ponto mais o respiro).
 const PROJECT_DOT_W: f32 = 14.0;
+/// Onde começa o título de uma sessão na sidebar: embaixo do nome do projeto dela.
+const SESSION_X: f32 = ROW_PAD + PROJECT_DOT_W;
 
 /// O tom do projeto: vem da pasta, que não muda quando o projeto é renomeado.
 fn project_tone(proj: &Project, p: &Palette) -> Color32 {
@@ -13115,7 +15286,7 @@ fn ic(glyph: &str) -> char {
 /// Código do ícone Lucide (lucide-static 1.72) para cada nome curto usado na interface.
 fn lucide(glyph: &str) -> Option<char> {
     let code = match glyph {
-        "＋" => 0xe13d,  // plus
+        "＋" | "+" => 0xe13d,  // plus
         "✎" => 0xe172,  // square-pen (nova sessão)
         "⌕" => 0xe151,  // search
         "⚙" => 0xe154,  // settings
@@ -13213,7 +15384,7 @@ fn filter_chip(ui: &mut Ui, label: &str, on: bool, p: &Palette) -> egui::Respons
     let (r, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 20.0, 24.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
     let h = anim(ui, resp.id.with("hover"), resp.hovered());
-    let radius = CornerRadius::same(12);
+    let radius = CornerRadius::same(theme::RADIUS_FULL);
     let fill = if resp.is_pointer_button_down_on() { p.border } else if on { p.highlight } else { p.hover.gamma_multiply(h) };
     let stroke = Stroke::new(1.0, if on { p.border_strong } else { p.border });
     ui.painter().rect(pressed(ui, &resp, r), radius, fill, stroke, egui::StrokeKind::Inside);
@@ -13223,15 +15394,6 @@ fn filter_chip(ui: &mut Ui, label: &str, on: bool, p: &Palette) -> egui::Respons
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn sidebar_action_key(ui: &mut Ui, glyph: &str, label: &str, keys: &str, p: &Palette, active: bool) -> egui::Response {
-    let resp = sidebar_item(ui, glyph, label, p, active, true);
-    if !keys.is_empty() {
-        ui.painter().text(resp.rect.right_center() - Vec2::new(ROW_PAD, 0.0), egui::Align2::RIGHT_CENTER, keys, FontId::proportional(theme::FS_CAPTION), p.text3);
-    }
-    resp
-}
-
-#[allow(dead_code)]
 fn sidebar_action(ui: &mut Ui, glyph: &str, label: &str, p: &Palette, active: bool) -> egui::Response {
     sidebar_item(ui, glyph, label, p, active, true)
 }
@@ -13513,7 +15675,7 @@ fn paint_bars(painter: &egui::Painter, left_center: egui::Pos2, lit: usize, n: u
         let h = 4.0 + 7.0 * if n > 1 { i as f32 / (n - 1) as f32 } else { 1.0 };
         let x = left_center.x + i as f32 * BAR_STEP;
         let r = egui::Rect::from_min_max(egui::pos2(x, base - h), egui::pos2(x + BAR_W, base));
-        painter.rect_filled(r, CornerRadius::same(1), if i < lit { on } else { off });
+        painter.rect_filled(r, CornerRadius::same(theme::RADIUS_XXS), if i < lit { on } else { off });
     }
 }
 
@@ -13562,8 +15724,6 @@ const ACTIONS_SHOWN_S: f32 = 2.0;
 const CLOSING_GRACE: Duration = Duration::from_secs(10);
 /// Passos à vista enquanto o agente trabalha (os anteriores ficam dobrados no topo).
 const KEEP_STEPS: usize = 5;
-/// Linhas de raciocínio à vista antes do "Mostrar mais".
-const THINKING_ROWS: usize = 2;
 /// Quanto tempo (s) o ✓ verde fica no passo que acabou de terminar.
 const STEP_FLASH_S: f32 = 0.6;
 const CARET_BLINK_HZ: f64 = 0.9;
@@ -13696,6 +15856,36 @@ struct StepRow<'a> {
     open_file: Option<&'a str>,
 }
 
+impl StepRow<'static> {
+    /// Uma linha parada, já na tela e sem nada além do ícone e do verbo: a base das linhas simples.
+    const PLAIN: Self = StepRow {
+        glyph: "",
+        verb: "",
+        target: "",
+        prose: true,
+        error: false,
+        recovered: false,
+        running: false,
+        took: "",
+        stats: None,
+        enter: 1.0,
+        flash: 0.0,
+        indent: 0.0,
+        note: None,
+        share: 0.0,
+        slow: false,
+        row_h: 0.0,
+        chevron: None,
+        open_file: None,
+    };
+}
+
+/// Colunas da linha de passo, a partir da borda dela: a seta dos grupos, o ícone e o texto. As
+/// caixas de detalhe (saída, diff) abrem embaixo do ícone; a linha que explica uma falha, embaixo do texto.
+const STEP_CHEVRON_X: f32 = 6.0;
+const STEP_ICON_X: f32 = 22.0;
+const STEP_TEXT_X: f32 = 36.0;
+
 /// Resposta de `tool_row`: distingue o clique na linha do clique no botão rápido de abrir arquivo.
 struct StepRowOut {
     resp: egui::Response,
@@ -13725,13 +15915,13 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> StepRowOut {
     if h > 0.0 {
         ui.painter().rect_filled(r, CornerRadius::same(theme::RADIUS_S), p.hover.gamma_multiply(h));
     }
-    // Coluna fixa de chevron (+6) → ícone (+22) → verbo (+36): respiro limpo mesmo com `<>` (Code Mode).
+    // Colunas fixas (seta → ícone → verbo): respiro limpo mesmo com `<>` (Code Mode).
     if let Some(open) = chevron {
         let chev_c = p.text3.lerp_to_gamma(p.ink, h);
-        paint_chevron(ui.painter(), egui::pos2(r.left() + 6.0, r.center().y), open, chev_c);
+        paint_chevron(ui.painter(), egui::pos2(r.left() + STEP_CHEVRON_X, r.center().y), open, chev_c);
     }
     let color = p.text2.lerp_to_gamma(p.ink, h);
-    let icon = egui::pos2(r.left() + 22.0, r.center().y);
+    let icon = egui::pos2(r.left() + STEP_ICON_X, r.center().y);
     if running {
         // Na cor do texto, como o resto dos passos.
         spinner(ui, icon, 5.0, p.text2);
@@ -13749,7 +15939,7 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> StepRowOut {
         }
     }
     let verb_c = p.text3.lerp_to_gamma(p.text2, h);
-    let mut at = r.left() + 36.0;
+    let mut at = r.left() + STEP_TEXT_X;
     let room = r.right() - 10.0 - at;
     let vr = paint_elided(ui.painter(), egui::pos2(at, r.center().y), verb, FontId::proportional(theme::FS_SMALL), verb_c, room);
     at = vr.right() + 5.0;
@@ -13828,7 +16018,7 @@ fn tool_row(ui: &mut Ui, p: &Palette, step: StepRow) -> StepRowOut {
             let right = r.right() - 10.0 - TIME_COL - 8.0;
             let w = BAR_W * share.min(1.0);
             let bar = egui::Rect::from_min_max(egui::pos2(right - w, r.center().y - 1.5), egui::pos2(right, r.center().y + 1.5));
-            ui.painter().rect_filled(bar, CornerRadius::same(2), if slow { p.text3 } else { p.border_strong });
+            ui.painter().rect_filled(bar, CornerRadius::same(theme::RADIUS_XXS), if slow { p.text3 } else { p.border_strong });
         }
     }
     focus_ring(ui, &resp, r, theme::RADIUS_S, p);
@@ -13851,30 +16041,6 @@ fn push_tail(tail: &mut Vec<String>, line: &str) {
         tail.remove(0);
     }
     tail.push(elide_chars(line, 200));
-}
-
-/// Sequências de 3 ou mais passos terminados, sem erro, do mesmo tipo e seguidos (o raciocínio
-/// no meio quebra): (onde começa, quantos). Tarefas ficam de fora (cada uma diz outra coisa).
-#[cfg(test)]
-fn step_runs(steps: &[Msg]) -> Vec<(usize, usize)> {
-    let kind = |m: &Msg| match m {
-        Msg::Tool { name, output: Some(_), is_error: false, .. } => Some(tool_icon(name).1).filter(|v| v != "Tarefas"),
-        _ => None,
-    };
-    let mut out = Vec::new();
-    let mut k = 0;
-    while k < steps.len() {
-        let Some(v) = kind(&steps[k]) else {
-            k += 1;
-            continue;
-        };
-        let len = steps[k..].iter().take_while(|m| kind(m).as_deref() == Some(v.as_str())).count();
-        if len >= 3 {
-            out.push((k, len));
-        }
-        k += len;
-    }
-    out
 }
 
 /// O que um grupo de passos iguais fez, contado ("6 arquivos", "3 comandos").
@@ -13906,16 +16072,24 @@ fn step_is_recovered(steps: &[Msg], k: usize, turn_recovered: bool) -> bool {
             .any(|m| matches!(m, Msg::Tool { output: Some(_), is_error: false, .. }))
 }
 
-/// Quantos passos filhos imediatos (`parent_id:*`) pertencem a uma célula `codemode`.
+/// Reconhece se `child_id` pertence à célula `codemode` de `parent_id`, tanto no formato real
+/// emitido pelo `slim-core` (`"{batch_id}:{parent_id}:{seq}"`) quanto em mocks (`"{parent_id}:{seq}"`).
+fn is_codemode_child_id(parent_id: &str, child_id: &str) -> bool {
+    let Some((head, _seq)) = child_id.rsplit_once(':') else {
+        return false;
+    };
+    head == parent_id || head.strip_suffix(parent_id).is_some_and(|prefix| prefix.ends_with(':'))
+}
+
+/// Quantos passos filhos imediatos pertencem a uma célula `codemode`.
 fn codemode_children(steps: &[Msg], parent_idx: usize) -> usize {
     let Some(Msg::Tool { id, name, .. }) = steps.get(parent_idx) else { return 0 };
     if !name.eq_ignore_ascii_case("codemode") || id.is_empty() {
         return 0;
     }
-    let prefix = format!("{id}:");
     steps[parent_idx + 1..]
         .iter()
-        .take_while(|m| matches!(m, Msg::Tool { id: cid, .. } if cid.starts_with(&prefix)))
+        .take_while(|m| matches!(m, Msg::Tool { id: cid, .. } if is_codemode_child_id(id, cid)))
         .count()
 }
 
@@ -14012,7 +16186,7 @@ enum SmartGroup {
     SameFileEdit { len: usize, file: String },
     /// 2+ passos de exploração seguidos (leitura, busca, análise) sem erro.
     Explore { len: usize, reads: usize, searches: usize, analyses: usize },
-    /// 3+ passos homogêneos seguidos de outro tipo.
+    /// 2+ passos homogêneos seguidos de outro tipo.
     Homogeneous { len: usize },
 }
 
@@ -14100,7 +16274,7 @@ fn smart_step_groups(steps: &[Msg], hidden_mask: &[bool], single_file_of: impl F
                 continue;
             }
         }
-        // 3. Sequência homogênea de outros passos (≥3).
+        // 3. Sequência homogênea de outros passos (≥2).
         let mut len = 1;
         while k + len < steps.len() {
             if codemode_children(steps, k + len) > 0 {
@@ -14112,7 +16286,7 @@ fn smart_step_groups(steps: &[Msg], hidden_mask: &[bool], single_file_of: impl F
             }
             len += 1;
         }
-        if len >= 3 {
+        if len >= 2 {
             out.push((k, SmartGroup::Homogeneous { len }));
             k += len;
             continue;
@@ -14616,19 +16790,18 @@ fn text_link(ui: &mut Ui, text: &str, size: f32, p: &Palette) -> egui::Response 
     resp
 }
 
-/// O que vem antes do nome numa linha de lista: um ícone ou o código do git colorido.
+/// O que vem antes do nome numa linha de lista: um ícone, a seta da pasta ou o código do git colorido.
 enum Lead<'a> {
     Icon(&'a str),
+    /// Pasta: a seta, que gira ao abrir. Ocupa a coluna do ícone dos arquivos.
+    Folder { open: bool },
     /// Ícone na cor do tipo de arquivo.
     Tinted(&'a str, Color32),
     Code(&'a str, Color32),
 }
 
-/// Ícone da linha no painel do projeto conforme pasta ou extensão.
-fn ws_file_icon(name: &str, is_dir: bool, open: bool) -> &'static str {
-    if is_dir {
-        return if open { "📂" } else { "📁" };
-    }
+/// Ícone do arquivo no painel do projeto, conforme a extensão.
+fn ws_file_icon(name: &str) -> &'static str {
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     match ext.as_str() {
         "json" | "toml" | "yaml" | "yml" | "ini" | "env" | "lock" => "⚙",
@@ -14657,16 +16830,16 @@ fn ws_file_tone(name: &str, p: &Palette) -> Option<Color32> {
 }
 
 /// O que vem antes do nome de um arquivo no painel: o ícone, na cor do tipo quando ele tem uma.
-fn ws_file_lead<'a>(name: &str, is_dir: bool, open: bool, p: &Palette) -> Lead<'a> {
-    let icon = ws_file_icon(name, is_dir, open);
-    match (is_dir, ws_file_tone(name, p)) {
-        (false, Some(c)) => Lead::Tinted(icon, c),
-        _ => Lead::Icon(icon),
+fn ws_file_lead<'a>(name: &str, p: &Palette) -> Lead<'a> {
+    let icon = ws_file_icon(name);
+    match ws_file_tone(name, p) {
+        Some(c) => Lead::Tinted(icon, c),
+        None => Lead::Icon(icon),
     }
 }
 
 /// Caixa de filtro compacto compartilhada entre as abas Arquivos e Mudanças.
-fn ws_filter_box(ui: &mut Ui, p: &Palette, id: Id, query: &mut String, hint: &str) {
+fn ws_filter_box(ui: &mut Ui, p: &Palette, id: Id, query: &mut String, hint: &str, focus: bool) {
     let focused = ui.memory(|m| m.has_focus(id));
     egui::Frame::new()
         .fill(p.raised)
@@ -14679,7 +16852,7 @@ fn ws_filter_box(ui: &mut Ui, p: &Palette, id: Id, query: &mut String, hint: &st
                 let (ir, _) = ui.allocate_exact_size(Vec2::new(13.0, 26.0), Sense::hover());
                 paint_icon(ui.painter(), ir.center(), "⌕", 13.0, if focused { p.ink } else { p.text3 });
                 let clear_w = if query.is_empty() { 4.0 } else { 26.0 };
-                ui.add(
+                let resp = ui.add(
                     TextEdit::singleline(query)
                         .id(id)
                         .hint_text(RichText::new(hint).color(p.text3))
@@ -14689,6 +16862,9 @@ fn ws_filter_box(ui: &mut Ui, p: &Palette, id: Id, query: &mut String, hint: &st
                         .font(FontId::proportional(theme::FS_SMALL))
                         .align(egui::Align2::LEFT_CENTER),
                 );
+                if focus {
+                    resp.request_focus();
+                }
                 if !query.is_empty() && icon_button(ui, "✕", "Limpar filtro", p).clicked() {
                     query.clear();
                 }
@@ -14717,9 +16893,92 @@ fn ws_split_handle(ui: &mut Ui, p: &Palette, h: f32, left_w: f32, total: f32, fr
 /// Linha das listas do painel do projeto (arquivos, mudanças): reserva margem opcional à direita
 /// (`trail`) para marcadores git, opcionalmente destaca a busca (`query`) e corta caminhos no meio.
 /// `tint` pinta o nome (o arquivo mudado, na cor da letra do git).
+/// Linha que abre e fecha um detalhe: a seta e o rótulo. O estado mora na memória do egui e
+/// começa fechado. Devolve se está aberto.
+fn details_toggle(ui: &mut Ui, p: &Palette, id: Id, label: &str) -> bool {
+    const TEXT_X: f32 = 18.0;
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(theme::FS_CAPTION), Color32::PLACEHOLDER);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(TEXT_X + galley.size().x + theme::SPACE_S, 20.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, label));
+    if resp.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    let c = p.text3.lerp_to_gamma(p.ink, anim(ui, id.with("hover"), resp.hovered()));
+    paint_chevron(ui.painter(), r.left_center() + Vec2::new(7.0, 0.0), anim(ui, id.with("seta"), open), c);
+    ui.painter().galley(egui::pos2(r.left() + TEXT_X, r.center().y - galley.size().y / 2.0), galley, c);
+    focus_ring(ui, &resp, r, theme::RADIUS_XS, p);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    open
+}
+
+/// O que o cabeçalho do terminal pede ao shell da aba ativa.
+#[derive(Clone, Copy, PartialEq)]
+enum TermHead {
+    Send,
+    Copy,
+    Clear,
+    Restart,
+}
+
+/// Uma aba de terminal: o ponto do estado do shell, o nome e, havendo mais de uma, o × de fechar.
+/// Devolve (escolhida, fechada).
+fn term_tab(ui: &mut Ui, p: &Palette, label: &str, alive: bool, selected: bool, closable: bool) -> (bool, bool) {
+    const H: f32 = 24.0;
+    const DOT: f32 = 6.0;
+    const CLOSE: f32 = 18.0;
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(theme::FS_SMALL), Color32::PLACEHOLDER);
+    let close_w = if closable { CLOSE } else { theme::SPACE_XS };
+    let text_x = theme::SPACE_M + DOT + theme::SPACE_S;
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(text_x + galley.size().x + theme::SPACE_XS + close_w, H), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    let h = anim(ui, resp.id.with("hover"), resp.hovered());
+    ui.painter().rect_filled(r, CornerRadius::same(theme::RADIUS_S), if selected { p.highlight } else { p.hover.gamma_multiply(h) });
+    ui.painter().circle_filled(egui::pos2(r.left() + theme::SPACE_M + DOT / 2.0, r.center().y), DOT / 2.0, if alive { p.success } else { p.text3 });
+    ui.painter().galley(egui::pos2(r.left() + text_x, r.center().y - galley.size().y / 2.0), galley, if selected { p.ink } else { p.text2.lerp_to_gamma(p.ink, h) });
+    focus_ring(ui, &resp, r, theme::RADIUS_S, p);
+    let x = egui::Rect::from_center_size(egui::pos2(r.right() - theme::SPACE_XXS - CLOSE / 2.0, r.center().y), Vec2::splat(CLOSE));
+    let closed = closable && row_action(ui, p, x, resp.id.with("fechar"), "✕", "Fechar este terminal", true).clicked();
+    let tip = if alive { "Shell em execução" } else { "Shell encerrado" };
+    (resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked(), closed)
+}
+
+/// Ação pintada sobre a linha de uma lista, à direita. Só aparece com a linha em uso (`shown`),
+/// mas existe sempre: o teclado chega nela e, com o foco, ela se mostra.
+fn row_action(ui: &mut Ui, p: &Palette, r: egui::Rect, id: Id, glyph: &str, tip: &str, shown: bool) -> egui::Response {
+    let resp = ui.interact(r, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    if shown || resp.has_focus() {
+        let h = anim(ui, id.with("hover"), resp.hovered());
+        ui.painter().rect_filled(pressed(ui, &resp, r), CornerRadius::same(theme::RADIUS_XS), p.border.gamma_multiply(h));
+        paint_glyph(ui.painter(), r, glyph, p.text2.lerp_to_gamma(p.ink, h));
+        focus_ring(ui, &resp, r, theme::RADIUS_XS, p);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+}
+
+/// O segundo clique de uma ação destrutiva da linha: a pergunta, em vermelho, no lugar do ícone.
+fn row_confirm(ui: &mut Ui, p: &Palette, r: egui::Rect, id: Id, label: &str, tip: &str) -> egui::Response {
+    let resp = ui.interact(r, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let r = r.shrink2(Vec2::new(0.0, 2.0));
+    ui.painter().rect(r, CornerRadius::same(theme::RADIUS_XS), p.danger.gamma_multiply(if resp.hovered() { 0.24 } else { 0.14 }), Stroke::new(1.0, p.danger.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(theme::FS_CAPTION), p.danger);
+    focus_ring(ui, &resp, r, theme::RADIUS_XS, p);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+}
+
+const DISCARD_ASK: &str = "Reverter?";
+/// A barra do commit: o botão pequeno, a margem de 4 e a borda.
+const COMMIT_BAR_H: f32 = theme::BUTTON_HEIGHT_SM + 10.0;
+const WS_ROW_H: f32 = theme::ROW_DENSE;
+/// Onde o nome começa, depois do ícone de 16.
+const WS_ROW_TEXT_X: f32 = 16.0 + theme::SPACE_S;
+
 #[allow(clippy::too_many_arguments)]
 fn list_row_with(ui: &mut Ui, p: &Palette, indent: f32, lead: Lead, text: &str, query: Option<&str>, middle_path: bool, trail: f32, selected: bool, tint: Option<Color32>) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), WS_ROW_H), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, text));
     if !ui.is_rect_visible(r) {
         return resp;
@@ -14729,22 +16988,24 @@ fn list_row_with(ui: &mut Ui, p: &Palette, indent: f32, lead: Lead, text: &str, 
     if bg.a() > 0 {
         ui.painter().rect_filled(r, CornerRadius::same(theme::RADIUS_S), bg);
     }
-    let x = r.left() + 8.0 + indent;
+    let x = r.left() + theme::SPACE_M + indent;
     let color = match tint {
         Some(c) => c,
         None if selected => p.ink,
         None => p.text2.lerp_to_gamma(p.ink, h),
     };
+    let lead_at = egui::pos2(x + 8.0, r.center().y);
     match lead {
-        Lead::Icon(g) => paint_glyph(ui.painter(), egui::Rect::from_center_size(egui::pos2(x + 8.0, r.center().y), Vec2::splat(16.0)), g, color),
-        Lead::Tinted(g, c) => paint_glyph(ui.painter(), egui::Rect::from_center_size(egui::pos2(x + 8.0, r.center().y), Vec2::splat(16.0)), g, c),
+        Lead::Icon(g) => paint_glyph(ui.painter(), egui::Rect::from_center_size(lead_at, Vec2::splat(16.0)), g, color),
+        Lead::Tinted(g, c) => paint_glyph(ui.painter(), egui::Rect::from_center_size(lead_at, Vec2::splat(16.0)), g, c),
+        Lead::Folder { open } => paint_chevron(ui.painter(), lead_at, anim(ui, resp.id.with("aberta"), open), p.text3),
         Lead::Code(code, c) => {
-            ui.painter().text(egui::pos2(x + 8.0, r.center().y), egui::Align2::CENTER_CENTER, code, FontId::monospace(theme::MONO), c);
+            ui.painter().text(lead_at, egui::Align2::CENTER_CENTER, code, FontId::monospace(theme::MONO), c);
         }
     }
     let font = FontId::proportional(theme::FS_SMALL);
-    let max_w = (r.right() - 8.0 - trail - (x + 24.0)).max(24.0);
-    let pos = egui::pos2(x + 24.0, r.center().y);
+    let max_w = (r.right() - theme::SPACE_M - trail - (x + WS_ROW_TEXT_X)).max(24.0);
+    let pos = egui::pos2(x + WS_ROW_TEXT_X, r.center().y);
     if let Some(q) = query.filter(|s| !s.is_empty()) {
         let shown = if middle_path { elide_path(text, |t| ui.painter().layout_no_wrap(t.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x <= max_w) } else { text.to_string() };
         paint_match(ui.painter(), pos, &shown, q, font, color, search_mark(p), max_w);
@@ -14763,12 +17024,17 @@ fn list_row_with(ui: &mut Ui, p: &Palette, indent: f32, lead: Lead, text: &str, 
 fn paint_elided(painter: &egui::Painter, left_center: egui::Pos2, text: &str, font: FontId, color: Color32, max_w: f32) -> egui::Rect {
     // A cor vai na hora de pintar: o mesmo texto com outra cor (passar o mouse, tema) reaproveita
     // a galley guardada em vez de montar outra a cada quadro.
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, Color32::PLACEHOLDER);
+    paint_line(painter, left_center, egui::text::LayoutJob::simple_singleline(text.to_owned(), font, Color32::PLACEHOLDER), color, max_w).0
+}
+
+/// Pinta `job` numa linha só, cortada em `max_w`. Devolve onde ficou e se foi cortada.
+fn paint_line(painter: &egui::Painter, left_center: egui::Pos2, mut job: egui::text::LayoutJob, color: Color32, max_w: f32) -> (egui::Rect, bool) {
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(0.0));
     let galley = painter.layout_job(job);
     let rect = egui::Rect::from_min_size(left_center - Vec2::new(0.0, galley.size().y / 2.0), galley.size());
+    let cut = galley.elided;
     painter.galley(rect.min, galley, color);
-    rect
+    (rect, cut)
 }
 
 /// A conversa em Markdown, para colar em outro lugar: título, mensagens da pessoa e do agente
@@ -14813,21 +17079,20 @@ fn search_mark(p: &Palette) -> Color32 {
     p.ink.gamma_multiply(if p.dark { 0.18 } else { 0.11 })
 }
 
-/// Como `paint_elided`, com o trecho buscado (`q`) com fundo marcado.
+/// Como `paint_elided`, com o trecho buscado (`q`) com fundo marcado. Diz se o texto foi cortado.
 #[allow(clippy::too_many_arguments)]
-fn paint_match(painter: &egui::Painter, left_center: egui::Pos2, text: &str, q: &str, font: FontId, color: Color32, mark: Color32, max_w: f32) -> egui::Rect {
-    let Some(m) = match_range(text, q) else { return paint_elided(painter, left_center, text, font, color, max_w) };
-    let plain = egui::TextFormat { font_id: font.clone(), color: Color32::PLACEHOLDER, ..Default::default() };
-    let marked = egui::TextFormat { background: mark, ..plain.clone() };
+fn paint_match(painter: &egui::Painter, left_center: egui::Pos2, text: &str, q: &str, font: FontId, color: Color32, mark: Color32, max_w: f32) -> bool {
+    let plain = egui::TextFormat { font_id: font, color: Color32::PLACEHOLDER, ..Default::default() };
     let mut job = egui::text::LayoutJob::default();
-    job.append(&text[..m.start], 0.0, plain.clone());
-    job.append(&text[m.clone()], 0.0, marked);
-    job.append(&text[m.end..], 0.0, plain);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(0.0));
-    let galley = painter.layout_job(job);
-    let rect = egui::Rect::from_min_size(left_center - Vec2::new(0.0, galley.size().y / 2.0), galley.size());
-    painter.galley(rect.min, galley, color);
-    rect
+    match match_range(text, q) {
+        Some(m) => {
+            job.append(&text[..m.start], 0.0, plain.clone());
+            job.append(&text[m.clone()], 0.0, egui::TextFormat { background: mark, ..plain.clone() });
+            job.append(&text[m.end..], 0.0, plain);
+        }
+        None => job.append(text, 0.0, plain),
+    }
+    paint_line(painter, left_center, job, color, max_w).1
 }
 
 /// Nome curto para a sidebar: primeiro e último nome ("Ana Maria Souza Lima" → "Ana Lima").
@@ -14841,6 +17106,15 @@ fn short_name(full: &str) -> String {
 }
 
 /// Item de menu com ícone à esquerda e atalho (ou nada) à direita.
+/// Linha de informação no alto de um menu (de quem é, quanto gastou): cinza, sem clique.
+fn menu_caption(ui: &mut Ui, p: &Palette, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(MENU_PAD);
+        ui.add(egui::Label::new(RichText::new(text).size(theme::FS_SMALL).color(p.text3)).truncate());
+    });
+    ui.add_space(theme::SPACE_XXS);
+}
+
 fn menu_item(ui: &mut Ui, p: &Palette, glyph: &str, label: &str, keys: &str) -> egui::Response {
     let keys = fmt_keys(keys);
     MenuRow { lead: Some((glyph, p.text2)), title: label, trailing: &keys, ..MenuRow::default() }.show(ui, p)
@@ -14930,7 +17204,7 @@ fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p: &Palette) {
     let base_id = ui.next_auto_id();
     let wrap_id = base_id.with("quebra-linhas");
     let exp_id = base_id.with("expandido");
-    let mut wrap = ui.data(|d| d.get_temp::<bool>(wrap_id)).unwrap_or(false);
+    let wrap = ui.data(|d| d.get_temp::<bool>(wrap_id)).unwrap_or(false);
     let total_lines = text.lines().count();
     let can_fold = total_lines > COLLAPSE_AT;
     let mut expanded = ui.data(|d| d.get_temp::<bool>(exp_id)).unwrap_or(false);
@@ -14946,74 +17220,79 @@ fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p: &Palette) {
     } else {
         std::borrow::Cow::Borrowed(text)
     };
-    egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::ROW_RADIUS)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 0.0;
-        if copy.is_some() {
+    // Trecho curto: sem barra; os mesmos botões flutuam no canto ao passar o mouse.
+    let bare = copy.is_some() && total_lines <= CODE_BARE_LINES;
+    // Os botões do bloco, da direita para a esquerda, na barra ou flutuando. `room` é a largura
+    // que as linhas têm: a quebra só aparece quando alguma não cabe (ou já está quebrando).
+    let actions = |slot: &mut Ui, room: f32| {
+        if bar_icon(slot, "⧉", "Copiar", p).clicked() {
+            slot.ctx().copy_text(text.to_owned());
+        }
+        let longest = shown_text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+        let cell = cached_mono_cell(slot.painter(), FontId::monospace(theme::FS_SMALL), slot.ctx().pixels_per_point().to_bits(), slot.ctx().zoom_factor().to_bits());
+        if (wrap || longest as f32 * cell + 2.0 * BLOCK_PAD > room) && bar_icon(slot, "☰", if wrap { "Rolar linhas longas de lado" } else { "Quebrar linhas longas" }, p).clicked() {
+            slot.data_mut(|d| d.insert_temp(wrap_id, !wrap));
+        }
+        if let Some(cmd) = shell_command(lang, text)
+            && bar_icon(slot, ">_", "Levar ao terminal do projeto (Enter roda)", p).clicked()
+        {
+            slot.data_mut(|d| d.insert_temp(terminal_request_id(), cmd));
+        }
+        if let Some(f) = file
+            && bar_icon(slot, "↗", &format!("Abrir {f} no painel"), p).clicked()
+        {
+            slot.data_mut(|d| d.insert_temp(file_request_id(), f.to_string()));
+        }
+    };
+    let block = block_frame(ui, p, |ui| {
+        if copy.is_some() && !bare {
             let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CODE_BAR_H), Sense::hover());
             ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
             let name = if lang.is_empty() { "código" } else { lang };
-            let name = if total_lines > 1 { format!("{name} · {total_lines} linhas") } else { name.to_string() };
-            ui.painter().text(bar.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, name, FontId::proportional(theme::FS_CAPTION), p.text3);
-            let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(4.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
-            slot.spacing_mut().item_spacing.x = 2.0;
-            if icon_link(&mut slot, "⧉", "Copiar", p).on_hover_text("Copiar conteúdo").clicked() {
-                ui.ctx().copy_text(text.to_owned());
-            }
-            // A quebra só aparece quando alguma linha não cabe (ou já está quebrando).
-            let font = FontId::monospace(theme::FS_SMALL);
-            let longest = shown_text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
-            let cell = cached_mono_cell(slot.painter(), font, ui.ctx().pixels_per_point().to_bits(), ui.ctx().zoom_factor().to_bits());
-            if (wrap || longest as f32 * cell + 20.0 > bar.width()) && icon_link(&mut slot, "☰", if wrap { "Rolar" } else { "Quebrar" }, p).on_hover_text(if wrap { "Rolar linhas longas de lado" } else { "Quebrar linhas longas" }).clicked() {
-                wrap = !wrap;
-                ui.data_mut(|d| d.insert_temp(wrap_id, wrap));
-            }
-            if let Some(cmd) = shell_command(lang, text)
-                && icon_link(&mut slot, ">_", "Terminal", p).on_hover_text("Leva o comando ao terminal do projeto; Enter roda").clicked()
-            {
-                ui.data_mut(|d| d.insert_temp(terminal_request_id(), cmd));
-            }
-            if let Some(f) = file
-                && icon_link(&mut slot, "↗", "Abrir", p).on_hover_text(format!("Abrir {f} no painel")).clicked()
-            {
-                ui.data_mut(|d| d.insert_temp(file_request_id(), f.to_string()));
-            }
+            let name = format!("{name} · {total_lines} linhas");
+            ui.painter().text(bar.left_center() + Vec2::new(BLOCK_PAD, 0.0), egui::Align2::LEFT_CENTER, name, FontId::proportional(theme::FS_CAPTION), p.text3);
+            let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(theme::SPACE_XS, 0.0))).layout(Layout::right_to_left(Align::Center)));
+            slot.spacing_mut().item_spacing.x = theme::SPACE_XXS;
+            actions(&mut slot, bar.width());
         }
         let mut job = code_job(&shown_text, lang, p);
         // Bloco da resposta com 5 linhas ou mais: números numa calha à esquerda, fora da rolagem
         // de lado e da seleção (copiar leva só o código). Quebrando linhas, a contagem não alinha.
         let rows = shown_text.lines().count();
         if wrap {
-            egui::Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+            egui::Frame::new().inner_margin(BLOCK_MARGIN).show(ui, |ui| {
                 job.wrap.max_width = ui.available_width();
                 ui.add(egui::Label::new(job).wrap().selectable(true));
             });
         } else if copy.is_some() && rows >= CODE_NUMBERS_FROM {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                egui::Frame::new().inner_margin(Margin { left: 10, right: 0, top: 8, bottom: 8 }).show(ui, |ui| {
+                egui::Frame::new().inner_margin(Margin { right: 0, ..BLOCK_MARGIN }).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(line_numbers(rows)).font(FontId::monospace(theme::FS_SMALL)).color(p.text3.gamma_multiply(0.7))).selectable(false));
                 });
                 egui::ScrollArea::horizontal().id_salt(base_id.with("h")).auto_shrink([false, true]).show(ui, |ui| {
-                    egui::Frame::new().inner_margin(Margin { left: 12, right: 10, top: 8, bottom: 8 }).show(ui, |ui| ui.add(egui::Label::new(job).extend().selectable(true)));
+                    egui::Frame::new().inner_margin(BLOCK_MARGIN).show(ui, |ui| ui.add(egui::Label::new(job).extend().selectable(true)));
                 });
             });
         } else {
             egui::ScrollArea::horizontal().id_salt(base_id.with("h")).auto_shrink([false, true]).show(ui, |ui| {
-                egui::Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| ui.add(egui::Label::new(job).extend().selectable(true)));
+                egui::Frame::new().inner_margin(BLOCK_MARGIN).show(ui, |ui| ui.add(egui::Label::new(job).extend().selectable(true)));
             });
         }
         if can_fold {
-            let (foot, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+            let (foot, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CODE_BAR_H), Sense::hover());
             ui.painter().hline(foot.x_range(), foot.top() + 0.5, Stroke::new(1.0, p.border));
             let label = if expanded { "Recolher".to_string() } else { format!("Mostrar todas as {total_lines} linhas") };
-            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(foot.shrink2(Vec2::new(10.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(foot.shrink2(Vec2::new(BLOCK_PAD, 0.0))).layout(Layout::left_to_right(Align::Center)));
             if text_link(&mut inner, &label, theme::FS_CAPTION, p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 expanded = !expanded;
                 ui.data_mut(|d| d.insert_temp(exp_id, expanded));
             }
         }
     });
+    if bare {
+        floating_actions(ui, block, base_id.with("ações"), p.code_bg, |slot| actions(slot, block.width()));
+    }
 }
 
 /// Pedido de um bloco de código para levar um comando ao terminal do painel (o app atende
@@ -15063,8 +17342,14 @@ fn shell_command(lang: &str, text: &str) -> Option<String> {
     if cmds.len() == 1 { cmds.pop() } else { None }
 }
 
-/// Altura da faixa da linguagem no alto dos blocos de código.
-const CODE_BAR_H: f32 = 28.0;
+/// Altura da barra dos blocos (código, saída) e da faixa dos botões que flutuam nos blocos sem barra.
+const CODE_BAR_H: f32 = 24.0;
+/// Até quantas linhas um bloco de código fica sem barra.
+const CODE_BARE_LINES: usize = 2;
+/// Respiro do texto dentro dos blocos da conversa (código, saída): dos lados (o mesmo recuo do
+/// rótulo da barra) e em cima e embaixo.
+const BLOCK_PAD: f32 = theme::SPACE_L;
+const BLOCK_MARGIN: Margin = Margin { left: BLOCK_PAD as i8, right: BLOCK_PAD as i8, top: theme::SPACE_M as i8, bottom: theme::SPACE_M as i8 };
 
 /// A partir de quantas linhas um bloco de código da resposta ganha os números.
 const CODE_NUMBERS_FROM: usize = 5;
@@ -15302,7 +17587,7 @@ fn empty_state(ui: &mut Ui, p: &Palette, glyph: &str, text: &str, action: Option
     let r = ui.available_rect_before_wrap();
     let c = egui::pos2(r.center().x, r.top() + (r.height() * 0.4).min(220.0));
     paint_icon(ui.painter(), c - Vec2::new(0.0, 16.0), glyph, 22.0, p.text3.gamma_multiply(0.7));
-    let mut job = egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(theme::FS_UI), p.text3, (r.width() - 48.0).clamp(120.0, 320.0));
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(theme::FS_UI), p.text2, (r.width() - 48.0).clamp(120.0, 320.0));
     job.halign = Align::Center;
     let g = ui.painter().layout_job(job);
     let bottom = c.y + 3.0 + g.size().y;
@@ -15386,8 +17671,23 @@ fn find_hits(msgs: &[Msg], query: &str) -> Vec<usize> {
         .collect()
 }
 
-/// A partir de que parte do contexto ocupada o app avisa.
-const CONTEXT_WARN: f32 = 0.8;
+/// Porcentagens do contexto ocupado em que a cor muda para aviso e para perigo. Valem para o
+/// número arredondado que a pessoa lê, no anel do cabeçalho e na barra da aba Contexto.
+const CONTEXT_WARN_PCT: u32 = 80;
+const CONTEXT_DANGER_PCT: u32 = 95;
+/// A partir de que parte do contexto ocupada o app avisa acima do campo.
+const CONTEXT_WARN: f32 = CONTEXT_WARN_PCT as f32 / 100.0;
+
+/// Cor do uso de contexto; `calm` é a cor de quem mostra, enquanto não há o que avisar.
+fn context_color(pct: u32, calm: Color32, p: &Palette) -> Color32 {
+    if pct >= CONTEXT_DANGER_PCT {
+        p.danger
+    } else if pct >= CONTEXT_WARN_PCT {
+        p.warning
+    } else {
+        calm
+    }
+}
 /// Tamanho máximo da conversa levada para a sessão nova (o fim fica; o começo é cortado).
 const HANDOFF_MAX: usize = 12_000;
 
@@ -15431,9 +17731,53 @@ fn handoff_files(s: &store::Session) -> Vec<(String, bool)> {
 }
 
 /// Monta o pacote estruturado de contexto herdado para abrir uma conversa limpa em outro modo.
+/// Quando a sessão Slim já possui `SpeculativeCompaction` ou `Compaction` persistido, usa o
+/// resumo semântico + uma cauda curta recente em vez de despejar 12 KB de Markdown bruto.
+#[cfg_attr(not(test), allow(dead_code))]
 fn handoff_bundle(s: &store::Session) -> PendingHandoff {
+    handoff_bundle_with_checkpoint(s, None)
+}
+
+fn handoff_bundle_with_checkpoint(
+    s: &store::Session,
+    checkpoint: Option<&crate::slim::SessionHandoffSummary>,
+) -> PendingHandoff {
+    const HANDOFF_TAIL_WITH_CHECKPOINT: usize = 3_200;
     let md = conversation_markdown(s);
-    let summary = if md.len() > HANDOFF_MAX {
+    let mut files = handoff_files(s);
+    let summary = if let Some(cp) = checkpoint {
+        for f in &cp.modified_files {
+            if let Some(existing) = files.iter_mut().find(|(p, _)| p == f) {
+                existing.1 = true;
+            } else {
+                files.insert(0, (f.clone(), true));
+            }
+        }
+        for f in &cp.read_files {
+            if !files.iter().any(|(p, _)| p == f) {
+                files.push((f.clone(), false));
+            }
+        }
+        files.truncate(12);
+        let tail = if md.len() > HANDOFF_TAIL_WITH_CHECKPOINT {
+            let mut start = md.len() - HANDOFF_TAIL_WITH_CHECKPOINT;
+            while !md.is_char_boundary(start) {
+                start += 1;
+            }
+            format!("…{}", &md[start..])
+        } else {
+            md
+        };
+        if tail.trim().is_empty() {
+            cp.summary.trim().to_string()
+        } else {
+            format!(
+                "[Resumo estruturado da sessão anterior]\n{}\n\n[Interações mais recentes]\n{}",
+                cp.summary.trim(),
+                tail.trim()
+            )
+        }
+    } else if md.len() > HANDOFF_MAX {
         let mut start = md.len() - HANDOFF_MAX;
         while !md.is_char_boundary(start) {
             start += 1;
@@ -15446,7 +17790,7 @@ fn handoff_bundle(s: &store::Session) -> PendingHandoff {
         from_sid: s.id,
         from_title: s.title.trim().to_string(),
         summary,
-        files: handoff_files(s),
+        files,
         expanded: false,
     }
 }
@@ -15514,12 +17858,67 @@ fn add_turn_files(out: &mut Vec<TurnFile>, files: &[String], stats: Option<(usiz
 
 /// Quantos arquivos o cartão de mudanças lista antes do "e mais N".
 const CARD_FILES: usize = 5;
+/// Altura do cabeçalho e de cada linha do cartão de mudanças.
+const CARD_ROW_H: f32 = 24.0;
+/// Quantos turnos do fim da conversa ficam sempre abertos; os anteriores recolhem para uma linha.
+const TURNS_OPEN: usize = 3;
+
+/// O que um turno recolhido conta de si: quantos passos e quantos arquivos editados.
+fn turn_fold_meta(msgs: &[Msg]) -> (u16, u16) {
+    let mut steps = 0u16;
+    let mut files: Vec<String> = Vec::new();
+    for m in msgs {
+        if let Msg::Tool { name, input, is_error, .. } = m {
+            steps = steps.saturating_add(1);
+            if !*is_error {
+                for f in edited_files(name, input) {
+                    if !files.contains(&f) {
+                        files.push(f);
+                    }
+                }
+            }
+        }
+    }
+    (steps, files.len().min(usize::from(u16::MAX)) as u16)
+}
+
+/// Um turno antigo recolhido: o pedido numa linha e, à direita, o que o turno fez. O clique abre.
+fn folded_turn(ui: &mut Ui, p: &Palette, id: Id, ask: &str, steps: u16, files: u16) -> egui::Response {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), theme::ROW_H), Sense::hover());
+    let resp = ui.interact(r, id, Sense::click());
+    let ask = ask.lines().next().unwrap_or("");
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, false, format!("Turno recolhido: {ask}")));
+    if ui.is_rect_visible(r) {
+        let h = anim(ui, id.with("hover"), resp.hovered());
+        if h > 0.0 {
+            ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
+        }
+        paint_chevron(ui.painter(), egui::pos2(r.left() + theme::SPACE_L, r.center().y), 0.0, p.text3.lerp_to_gamma(p.ink, h));
+        let meta = match (steps, files) {
+            (0, _) => "só resposta".to_string(),
+            (s, 0) => plural(usize::from(s), "passo", "passos"),
+            (s, f) => format!("{} · {}", plural(usize::from(s), "passo", "passos"), plural(usize::from(f), "arquivo", "arquivos")),
+        };
+        let right = ui.painter().text(egui::pos2(r.right() - theme::SPACE_M, r.center().y), egui::Align2::RIGHT_CENTER, meta, FontId::proportional(theme::FS_SMALL), p.text3);
+        let text_x = r.left() + theme::SPACE_XXL;
+        paint_elided(ui.painter(), egui::pos2(text_x, r.center().y), ask, FontId::proportional(theme::FS_UI), p.text2.lerp_to_gamma(p.ink, h), right.left() - text_x - theme::SPACE_L);
+        focus_ring(ui, &resp, r, theme::ROW_RADIUS, p);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Abrir o turno")
+}
+
+/// Onde começa o texto de uma linha do cartão (depois da letra do git); o "e mais" alinha aqui.
+const CARD_TEXT_X: f32 = 32.0;
+/// Raio das linhas do cartão: o do cartão menos a margem dele (peça dentro de peça).
+const CARD_ROW_RADIUS: u8 = theme::BLOCK_RADIUS - theme::SPACE_XS as u8;
 
 enum CardPick {
     File(String),
     All,
     /// O "Concluído" do cabeçalho: abre (ou fecha) os passos do turno.
     Lead,
+    /// Pede revisão em modo somente leitura deste turno.
+    Review,
 }
 
 /// O fim do turno no cabeçalho do cartão, antes da contagem de arquivos.
@@ -15532,18 +17931,19 @@ struct CardLead<'a> {
 }
 
 /// Cartão no fim do turno com os arquivos que ele mudou: cada linha abre o diff do arquivo no
-/// painel; "Ver todas" abre a aba Mudanças.
+/// painel; "Ver todas" abre a aba Mudanças. `foot` desenha o pé do cartão, na mesma moldura.
 /// Devolve também o trecho livre do cabeçalho (antes de "Ver todas"), onde entram as ações da resposta.
 /// `marks` traz o estado do git de cada arquivo (na mesma ordem), quando já se sabe.
-fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], marks: &[Option<GitMark>], lead: Option<CardLead>) -> (Option<CardPick>, egui::Rect) {
+fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], marks: &[Option<GitMark>], lead: Option<CardLead>, foot: impl FnOnce(&mut Ui)) -> (Option<CardPick>, egui::Rect) {
     let mut pick = None;
     let mut free = egui::Rect::NOTHING;
-    egui::Frame::new().fill(p.raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::CARD_RADIUS)).inner_margin(Margin::same(4)).show(ui, |ui| {
+    // Cartão plano, como o bloco de código ao lado dele: borda e o fundo da página um tom abaixo.
+    egui::Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::BLOCK_RADIUS)).inner_margin(Margin::same(theme::SPACE_XS as i8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         let font = FontId::proportional(theme::FS_SMALL);
         // Cabeçalho: quantos arquivos, o total de linhas (quando se sabe) e "Ver todas".
-        let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
+        let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CARD_ROW_H), Sense::hover());
         let title = plural(files.len(), "arquivo alterado", "arquivos alterados");
         let mut x = head.left() + 10.0;
         if let Some(lead) = &lead {
@@ -15567,6 +17967,8 @@ fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], marks: &[O
             x = dot.right() + 6.0;
         }
         let t = ui.painter().text(egui::pos2(x, head.center().y), egui::Align2::LEFT_CENTER, &title, theme::medium(theme::FS_SMALL), p.text2);
+        // Onde termina o que o cabeçalho mostra à esquerda (o resto é livre para quem chama).
+        let mut used = t.right();
         if files.iter().all(|f| f.counted) {
             // O total em números só com mais de um arquivo (com um, a linha dele já diz); a
             // minibarra mostra de relance quanto foi acrescentado e quanto foi tirado.
@@ -15576,21 +17978,28 @@ fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], marks: &[O
                 sx += paint_line_stats(ui.painter(), egui::pos2(sx, head.center().y), a, d, &font, p) + 8.0;
             }
             let bar = paint_diffstat(ui.painter(), egui::pos2(sx, head.center().y), a, d, p);
+            used = bar.right();
             ui.interact(bar, id.with("minibarra"), Sense::hover()).on_hover_text(format!("+{a} −{d} linhas"));
         }
         let mut link = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(Vec2::new(6.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
+        link.spacing_mut().item_spacing.x = 8.0;
         let all = text_link(&mut link, "Ver todas", theme::FS_SMALL, p);
-        free = egui::Rect::from_min_max(head.min, egui::pos2(all.rect.left() - 6.0, head.max.y));
+        let rev = text_link(&mut link, "Revisar", theme::FS_SMALL, p);
+        let free_right = rev.rect.left() - 6.0;
+        free = egui::Rect::from_min_max(egui::pos2((used + ACTIONS_GAP).min(free_right), head.min.y), egui::pos2(free_right, head.max.y));
         if all.on_hover_text("Abre a aba Mudanças do painel do projeto").clicked() {
             pick = Some(CardPick::All);
         }
+        if rev.on_hover_text("Revisar alterações deste turno em modo somente leitura").clicked() {
+            pick = Some(CardPick::Review);
+        }
         for (k, f) in files.iter().take(CARD_FILES).enumerate() {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CARD_ROW_H), Sense::click());
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Ver o diff de {}", f.path)));
             let h = anim(ui, id.with(("arquivo", k)), resp.hovered());
             let fill = if resp.is_pointer_button_down_on() { p.border } else { p.hover.gamma_multiply(h) };
             if fill.a() > 0 {
-                ui.painter().rect_filled(r, CornerRadius::same(theme::ROW_RADIUS), fill);
+                ui.painter().rect_filled(r, CornerRadius::same(CARD_ROW_RADIUS), fill);
             }
             // A letra do git (como na árvore do painel) quando já se sabe; antes disso, o ícone.
             let mark = marks.get(k).copied().flatten();
@@ -15606,11 +18015,11 @@ fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], marks: &[O
             if f.counted {
                 paint_line_stats(ui.painter(), egui::pos2(right - stats_w + 12.0, r.center().y), f.added, f.removed, &font, p);
             }
-            let max_w = (right - stats_w - (r.left() + 32.0)).max(40.0);
+            let max_w = (right - stats_w - (r.left() + CARD_TEXT_X)).max(40.0);
             let shown = fit_middle(ui.painter(), &f.path, &font, max_w);
-            ui.painter().text(r.left_center() + Vec2::new(32.0, 0.0), egui::Align2::LEFT_CENTER, shown, font.clone(), p.text2.lerp_to_gamma(p.ink, h));
+            ui.painter().text(r.left_center() + Vec2::new(CARD_TEXT_X, 0.0), egui::Align2::LEFT_CENTER, shown, font.clone(), p.text2.lerp_to_gamma(p.ink, h));
             paint_chevron(ui.painter(), egui::pos2(r.right() - 14.0, r.center().y), 0.0, p.text3.gamma_multiply(0.4 + 0.6 * h));
-            focus_ring(ui, &resp, r, theme::ROW_RADIUS, p);
+            focus_ring(ui, &resp, r, CARD_ROW_RADIUS, p);
             let tip = match mark {
                 Some((_, _, what)) => format!("{what}. Ver o diff no painel do projeto"),
                 None => "Ver o diff no painel do projeto".to_string(),
@@ -15621,13 +18030,15 @@ fn changes_card(ui: &mut Ui, p: &Palette, id: Id, files: &[TurnFile], marks: &[O
         }
         if files.len() > CARD_FILES {
             ui.horizontal(|ui| {
-                ui.set_height(26.0);
-                ui.add_space(10.0);
+                ui.set_height(CARD_ROW_H);
+                ui.add_space(CARD_TEXT_X);
                 if text_link(ui, &format!("e mais {}", plural(files.len() - CARD_FILES, "arquivo", "arquivos")), theme::FS_SMALL, p).clicked() {
                     pick = Some(CardPick::All);
                 }
             });
         }
+        // O pé do cartão (a revisão do turno, quando existe) entra na mesma moldura.
+        foot(ui);
     });
     (pick, free)
 }
@@ -15659,7 +18070,7 @@ fn paint_diffstat(painter: &egui::Painter, left_center: egui::Pos2, added: usize
     for k in 0..DIFFSTAT_BLOCKS {
         let c = if k < green { p.success } else if k < green + red { p.danger } else { p.border_strong };
         let r = egui::Rect::from_min_size(egui::pos2(left_center.x + k as f32 * (SIDE + GAP), left_center.y - SIDE / 2.0), Vec2::splat(SIDE));
-        painter.rect_filled(r, CornerRadius::same(2), c);
+        painter.rect_filled(r, CornerRadius::same(theme::RADIUS_XXS), c);
     }
     egui::Rect::from_min_size(egui::pos2(left_center.x, left_center.y - SIDE / 2.0), Vec2::new(DIFFSTAT_BLOCKS as f32 * (SIDE + GAP) - GAP, SIDE))
 }
@@ -15687,7 +18098,7 @@ fn turn_break(prev: Option<u64>, at: u64) -> bool {
     prev.is_some_and(|p| p > 0 && at.saturating_sub(p) >= TURN_BREAK_MS)
 }
 
-/// Dia no meio da conversa: o nome centrado entre duas linhas finas.
+/// Dia no meio da conversa: o nome centrado entre duas linhas finas, com o respiro até o pedido.
 fn day_separator(ui: &mut Ui, label: &str, p: &Palette) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
     let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(theme::FS_CAPTION), p.text3);
@@ -15696,6 +18107,7 @@ fn day_separator(ui: &mut Ui, label: &str, p: &Palette) {
     ui.painter().hline(r.left()..=r.center().x - half, y, Stroke::new(1.0, p.border));
     ui.painter().hline(r.center().x + half..=r.right(), y, Stroke::new(1.0, p.border));
     ui.painter().galley(r.center() - g.size() / 2.0, g, p.text3);
+    ui.add_space(theme::SPACE_S);
 }
 
 /// Custo somado da sessão, lido das linhas "Concluído: …, US$ 0,0615".
@@ -15734,15 +18146,24 @@ fn session_tokens(msgs: &[Msg]) -> u64 {
 
 /// Texto do cabeçalho à direita do título: o que a sessão já gastou (tokens e, nas conversas
 /// dos CLIs antigos, o custo em US$); vazio antes do primeiro gasto.
-/// Com o anel de contexto à vista (`with_tokens` falso), os tokens vão para a dica dele.
 #[cfg(test)]
-fn header_info(msgs: &[Msg], with_tokens: bool) -> String {
-    spend_label(session_tokens(msgs), session_cost(msgs), with_tokens)
+fn header_info(msgs: &[Msg]) -> String {
+    spend_label(session_tokens(msgs), session_cost(msgs))
 }
 
-fn spend_label(tokens: u64, cost: f64, with_tokens: bool) -> String {
+/// A partir de quanto da janela de contexto (%) o anel aparece no cabeçalho, e a largura dele.
+const CTX_RING_FROM: u64 = 50;
+const CTX_RING_W: f32 = 42.0;
+
+/// Quanto da janela de contexto está em uso, em % inteiro.
+fn context_pct(used: u64, window: u64) -> u32 {
+    ((used as f64 / window as f64) * 100.0).clamp(0.0, 999.0).round() as u32
+}
+
+/// O gasto da sessão para o menu "⋯": tokens e custo, o que houver.
+fn spend_label(tokens: u64, cost: f64) -> String {
     let parts = [
-        (with_tokens && tokens > 0).then(|| fmt_tokens(tokens)),
+        (tokens > 0).then(|| fmt_tokens(tokens)),
         (cost > 0.0).then(|| format!("US$ {}", agent::decimal_br(cost, 2))),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join("  ·  ")
@@ -15790,7 +18211,7 @@ fn edit_diff(name: &str, input: &str) -> Option<Vec<workspace::DiffLine>> {
 }
 
 fn diff_line(kind: workspace::DiffKind, text: &str) -> workspace::DiffLine {
-    workspace::DiffLine { kind, old: None, new: None, text: text.to_string() }
+    workspace::DiffLine { kind, old: None, new: None, text: text.to_string(), raw_hunk: None, highlights: Vec::new() }
 }
 
 /// Linhas de contexto mantidas em volta da mudança de um Edit.
@@ -15807,13 +18228,15 @@ fn pair_diff(old: &str, new: &str) -> Vec<workspace::DiffLine> {
     out.extend(a[head..a.len() - tail].iter().map(|l| diff_line(DiffKind::Del, l)));
     out.extend(b[head..b.len() - tail].iter().map(|l| diff_line(DiffKind::Add, l)));
     out.extend(a[a.len() - tail..].iter().take(EDIT_CONTEXT).map(|l| diff_line(DiffKind::Same, l)));
+    workspace::apply_word_diffs(&mut out);
     out
 }
 
 /// Linhas de um patch (formato unificado ou o do Codex, "*** Update File: …").
 fn patch_lines(t: &str) -> Vec<workspace::DiffLine> {
     use workspace::DiffKind;
-    t.lines()
+    let mut out: Vec<workspace::DiffLine> = t
+        .lines()
         .filter_map(|l| {
             if let Some(f) = ["*** Update File: ", "*** Add File: ", "*** Delete File: "].iter().find_map(|k| l.strip_prefix(k)) {
                 Some(diff_line(DiffKind::Hunk, f.trim()))
@@ -15829,22 +18252,37 @@ fn patch_lines(t: &str) -> Vec<workspace::DiffLine> {
                 l.strip_prefix(' ').map(|r| diff_line(DiffKind::Same, r))
             }
         })
-        .collect()
+        .collect();
+    workspace::apply_word_diffs(&mut out);
+    out
 }
 
 /// Diff curto dentro da conversa: borda limpa, cabeçalho discreto com arquivo e ação de abrir no
 /// painel, realce de sintaxe por extensão e altura natural sem colapsar dentro do `ScrollArea` pai.
-fn inline_diff(ui: &mut Ui, p: &Palette, id: Id, lines: &[workspace::DiffLine], file: Option<&str>, stats: Option<(usize, usize)>) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn inline_diff(
+    ui: &mut Ui,
+    p: &Palette,
+    id: Id,
+    lines: &[workspace::DiffLine],
+    file: Option<&str>,
+    stats: Option<(usize, usize)>,
+    mut review: Option<(&mut review::ReviewState, u64, &str)>,
+) -> bool {
     use workspace::DiffKind;
     const ROW_H: f32 = 19.0;
     const MAX_H: f32 = 260.0;
     let font = FontId::monospace(theme::MONO_SMALL);
     let lang = file.map(|f| path_lang(Path::new(f))).unwrap_or("");
     let mut open_panel = false;
+    let has_widgets = match (&review, file) {
+        (Some((rev, sid, scope)), Some(f)) => rev.has_inline_widgets(*sid, scope, f),
+        _ => false,
+    };
     egui::Frame::new()
         .fill(p.code_bg)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(theme::ROW_RADIUS))
+        .corner_radius(CornerRadius::same(theme::BLOCK_RADIUS))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -15853,7 +18291,7 @@ fn inline_diff(ui: &mut Ui, p: &Palette, id: Id, lines: &[workspace::DiffLine], 
                 ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
                 let cap = FontId::proportional(theme::FS_CAPTION);
                 let mono = FontId::monospace(theme::MONO_SMALL);
-                let right_w = 104.0;
+                let right_w = 32.0;
                 let max_name = (bar.width() - right_w - 84.0).max(60.0);
                 let shown = fit_middle(ui.painter(), f, &mono, max_name);
                 let fr = paint_elided(ui.painter(), bar.left_center() + Vec2::new(10.0, 0.0), &shown, mono, p.text2, max_name);
@@ -15861,64 +18299,54 @@ fn inline_diff(ui: &mut Ui, p: &Palette, id: Id, lines: &[workspace::DiffLine], 
                     paint_line_stats(ui.painter(), egui::pos2(fr.right() + 8.0, bar.center().y), a, d, &cap, p);
                 }
                 let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(6.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
-                if icon_link(&mut slot, "↗", "Ver no painel", p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if bar_icon(&mut slot, "↗", "Ver no painel", p).clicked() {
                     open_panel = true;
                 }
             }
             let paint_lines = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
                 let width = ui.available_width();
-                for l in lines {
+                for (idx, l) in lines.iter().enumerate() {
                     let (bg, mark, ink) = match l.kind {
                         DiffKind::Add => (p.success.gamma_multiply(0.12), "+", p.ink),
                         DiffKind::Del => (p.danger.gamma_multiply(0.12), "−", p.ink),
                         DiffKind::Hunk => (Color32::TRANSPARENT, "", p.text3),
                         DiffKind::Same => (Color32::TRANSPARENT, "", p.text2),
                     };
-                    let text = if l.kind == DiffKind::Hunk {
-                        if l.text.is_empty() { "⋯".to_string() } else { format!("⋯  {}", l.text) }
-                    } else {
-                        l.text.replace('\t', "    ")
-                    };
-                    let galley = if l.kind != DiffKind::Hunk && !lang.is_empty() {
-                        let mut job = egui::text::LayoutJob::default();
-                        let mut pos = 0;
-                        let base = if l.kind == DiffKind::Same { p.text2 } else { ink };
-                        for (range, tok) in code_tokens(lang, &text) {
-                            if range.start > pos {
-                                job.append(&text[pos..range.start], 0.0, egui::TextFormat::simple(font.clone(), base));
-                            }
-                            let c = if l.kind == DiffKind::Same { tok_color(tok, p).lerp_to_gamma(p.text2, 0.35) } else { tok_color(tok, p) };
-                            job.append(&text[range.clone()], 0.0, egui::TextFormat::simple(font.clone(), c));
-                            pos = range.end;
-                        }
-                        if pos < text.len() {
-                            job.append(&text[pos..], 0.0, egui::TextFormat::simple(font.clone(), base));
-                        }
-                        ui.painter().layout_job(job)
-                    } else {
-                        ui.painter().layout_no_wrap(text, font.clone(), ink)
-                    };
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(width.max(28.0 + galley.size().x + 12.0), ROW_H), Sense::hover());
+                    let job = review::diff_line_job(l, lang, p, theme::MONO_SMALL, ink, f32::INFINITY);
+                    let galley = ui.painter().layout_job(job);
+                    let (r, row_resp) = ui.allocate_exact_size(Vec2::new(width.max(32.0 + galley.size().x + 12.0), ROW_H), Sense::hover());
                     if bg.a() > 0 {
                         ui.painter().rect_filled(r, CornerRadius::ZERO, bg);
                     }
+                    if let (Some((rev, sid, scope)), Some(f)) = (review.as_mut(), file) {
+                        let rctx = review::DiffReviewCtx { sid: *sid, scope, file: f, lines };
+                        if rev.is_line_selected(&rctx, idx) {
+                            ui.painter().rect_filled(r, CornerRadius::ZERO, p.info.gamma_multiply(0.14));
+                        }
+                    }
                     let mark_c = if l.kind == DiffKind::Add { p.success } else { p.danger };
-                    ui.painter().text(egui::pos2(r.left() + 14.0, r.center().y), egui::Align2::CENTER_CENTER, mark, font.clone(), mark_c);
-                    ui.painter().galley(egui::pos2(r.left() + 28.0, r.center().y - galley.size().y / 2.0), galley, ink);
+                    ui.painter().text(egui::pos2(r.left() + 20.0, r.center().y), egui::Align2::CENTER_CENTER, mark, font.clone(), mark_c);
+                    ui.painter().galley(egui::pos2(r.left() + 32.0, r.center().y - galley.size().y / 2.0), galley, ink);
+                    if let (Some((rev, sid, scope)), Some(f)) = (review.as_mut(), file) {
+                        let rctx = review::DiffReviewCtx { sid: *sid, scope, file: f, lines };
+                        rev.paint_gutter_plus(ui, p, &rctx, idx, r, row_resp.hovered());
+                        rev.show_after_line(ui, p, &rctx, idx, width);
+                    }
                 }
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
             };
             let natural_h = lines.len() as f32 * ROW_H + 8.0;
             if natural_h <= MAX_H {
                 // Sem `ScrollArea` vertical quando o diff cabe inteiro: evita o colapso para 64 px no egui.
                 egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, paint_lines);
             } else {
+                let max_h = if has_widgets { 360.0 } else { MAX_H };
                 let out = egui::ScrollArea::both()
                     .id_salt(id)
                     .min_scrolled_height(MAX_H)
-                    .max_height(MAX_H)
+                    .max_height(max_h)
                     .auto_shrink([false, false])
                     .show(ui, paint_lines);
                 scroll_fades(ui, &out, p.code_bg);
@@ -15929,72 +18357,135 @@ fn inline_diff(ui: &mut Ui, p: &Palette, id: Id, lines: &[workspace::DiffLine], 
 
 /// Bloco de saída de ferramenta com barra superior fina (zero sobreposição do botão Copiar).
 fn tool_output_box(ui: &mut Ui, p: &Palette, id: Id, label: &str, text: &str, lang: Option<&str>, copy_text: &str, action: Option<(&str, &str)>) -> (bool, bool) {
+    // Saída curta e sem ação própria: só o texto, com o copiar flutuando no canto.
+    let bare = action.is_none() && text.lines().nth(OUTPUT_BARE_LINES).is_none();
+    let mut out = (false, false);
+    let block = block_frame(ui, p, |ui| out = output_section(ui, p, id, (!bare).then_some(label), text, lang, copy_text, action));
+    if bare {
+        floating_actions(ui, block, id.with("ações"), p.code_bg, |slot| {
+            if bar_icon(slot, "⧉", "Copiar", p).clicked() {
+                slot.ctx().copy_text(copy_text.to_owned());
+                out.0 = true;
+            }
+        });
+    }
+    out
+}
+
+/// Até quantas linhas a saída de uma ferramenta fica sem barra.
+const OUTPUT_BARE_LINES: usize = 3;
+
+/// Programa e retorno do Code Mode numa caixa só, com um fio entre os dois. `result` traz o
+/// rótulo ("Retorno" ou "Erro"), o texto mostrado e o que o copiar leva. Diz se algo foi copiado.
+fn codemode_box(ui: &mut Ui, p: &Palette, ids: (Id, Id), program: &str, result: Option<(&str, &str, &str)>) -> bool {
+    let mut copied = false;
+    block_frame(ui, p, |ui| {
+        copied |= output_section(ui, p, ids.0, Some("Programa · JS"), program, Some("js"), program, None).0;
+        if let Some((label, shown, raw)) = result {
+            let (rule, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().rect_filled(rule, CornerRadius::ZERO, p.border);
+            copied |= output_section(ui, p, ids.1, Some(label), shown, None, raw, None).0;
+        }
+    });
+    copied
+}
+
+/// A moldura dos blocos da conversa (código, saída): fundo de código, borda e o raio dos blocos.
+/// Devolve onde o bloco ficou.
+fn block_frame(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) -> egui::Rect {
+    egui::Frame::new()
+        .fill(p.code_bg)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(theme::BLOCK_RADIUS))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui);
+        })
+        .response
+        .rect
+}
+
+/// Botões de um bloco sem barra: flutuam no canto de cima, à direita, enquanto o mouse está no
+/// bloco ou o teclado num deles (existem sempre, para o teclado chegar). `add` os desenha da
+/// direita para a esquerda; `fill` é o fundo do bloco, que cobre o texto atrás deles.
+fn floating_actions(ui: &mut Ui, block: egui::Rect, id: Id, fill: Color32, add: impl FnOnce(&mut Ui)) {
+    let strip = egui::Rect::from_min_max(block.left_top() + Vec2::splat(theme::SPACE_XS), egui::pos2(block.right() - theme::SPACE_XS, block.top() + theme::SPACE_XS + CODE_BAR_H));
+    let focus_inside = ui.memory(|m| m.focused()).and_then(|f| ui.ctx().read_response(f)).is_some_and(|r| strip.contains(r.rect.center()));
+    let t = anim(ui, id, ui.rect_contains_pointer(block) || focus_inside);
+    let back = ui.painter().add(egui::Shape::Noop);
+    let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(strip).layout(Layout::right_to_left(Align::Center)));
+    slot.multiply_opacity(t);
+    slot.spacing_mut().item_spacing.x = theme::SPACE_XXS;
+    add(&mut slot);
+    if t > 0.0 {
+        ui.painter().set(back, egui::Shape::rect_filled(slot.min_rect(), CornerRadius::same(theme::RADIUS_S), fill.gamma_multiply(t)));
+    }
+}
+
+/// Uma seção de saída: a barra (rótulo e botões), quando `label` vem, e o texto. A moldura é de
+/// quem chama. Devolve se copiou e se a ação própria (`action`) foi pedida.
+fn output_section(ui: &mut Ui, p: &Palette, id: Id, label: Option<&str>, text: &str, lang: Option<&str>, copy_text: &str, action: Option<(&str, &str)>) -> (bool, bool) {
     let mut copied = false;
     let mut acted = false;
     let wrap_id = id.with("wrap");
     let mut wrap = ui.data(|d| d.get_temp::<bool>(wrap_id)).unwrap_or(false);
     let total_lines = text.lines().count().max(1);
-    let title = if total_lines > 1 { format!("{label} · {total_lines} linhas") } else { label.to_string() };
-    egui::Frame::new()
-        .fill(p.code_bg)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(theme::ROW_RADIUS))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
-            ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
-            ui.painter().text(bar.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, &title, FontId::proportional(theme::FS_CAPTION), p.text3);
-            let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(4.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
-            slot.spacing_mut().item_spacing.x = 2.0;
-            if icon_link(&mut slot, "⧉", "Copiar", p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                ui.ctx().copy_text(copy_text.to_owned());
-                copied = true;
-            }
-            let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
-            let cell = cached_mono_cell(slot.painter(), FontId::monospace(theme::MONO_SMALL), ui.ctx().pixels_per_point().to_bits(), ui.ctx().zoom_factor().to_bits());
-            if (wrap || longest as f32 * cell + 24.0 > bar.width())
-                && icon_link(&mut slot, "☰", if wrap { "Rolar" } else { "Quebrar" }, p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-            {
-                wrap = !wrap;
-                ui.data_mut(|d| d.insert_temp(wrap_id, wrap));
-            }
-            if let Some((glyph, act_label)) = action
-                && icon_link(&mut slot, glyph, act_label, p).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-            {
-                acted = true;
-            }
-            let job = match lang.filter(|l| !l.is_empty()) {
-                Some(l) => code_job(text, l, p),
-                None => egui::text::LayoutJob::simple(text.to_owned(), FontId::monospace(theme::MONO_SMALL), p.ink, f32::INFINITY),
-            };
-            let paint_body = |ui: &mut Ui, mut job: egui::text::LayoutJob| {
-                egui::Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                    if wrap {
-                        job.wrap.max_width = ui.available_width();
-                        ui.add(egui::Label::new(job).wrap().selectable(true));
-                    } else {
-                        ui.add(egui::Label::new(job).extend().selectable(true));
-                    }
-                });
-            };
-            let est_h = total_lines as f32 * 18.0 + 18.0;
-            if est_h <= 220.0 {
-                if wrap {
-                    paint_body(ui, job);
-                } else {
-                    egui::ScrollArea::horizontal().id_salt(id.with("h")).auto_shrink([false, true]).show(ui, |ui| paint_body(ui, job));
-                }
+    if let Some(label) = label {
+        let title = if total_lines > 1 { format!("{label} · {total_lines} linhas") } else { label.to_string() };
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CODE_BAR_H), Sense::hover());
+        ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.border));
+        ui.painter().text(bar.left_center() + Vec2::new(BLOCK_PAD, 0.0), egui::Align2::LEFT_CENTER, &title, FontId::proportional(theme::FS_CAPTION), p.text3);
+        let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(theme::SPACE_XS, 0.0))).layout(Layout::right_to_left(Align::Center)));
+        slot.spacing_mut().item_spacing.x = theme::SPACE_XXS;
+        if bar_icon(&mut slot, "⧉", "Copiar", p).clicked() {
+            ui.ctx().copy_text(copy_text.to_owned());
+            copied = true;
+        }
+        let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+        let cell = cached_mono_cell(slot.painter(), FontId::monospace(theme::MONO_SMALL), ui.ctx().pixels_per_point().to_bits(), ui.ctx().zoom_factor().to_bits());
+        if (wrap || longest as f32 * cell + 24.0 > bar.width())
+            && bar_icon(&mut slot, "☰", if wrap { "Rolar linhas longas de lado" } else { "Quebrar linhas longas" }, p).clicked()
+        {
+            wrap = !wrap;
+            ui.data_mut(|d| d.insert_temp(wrap_id, wrap));
+        }
+        if let Some((glyph, act_label)) = action
+            && bar_icon(&mut slot, glyph, act_label, p).clicked()
+        {
+            acted = true;
+        }
+    }
+    let job = match lang.filter(|l| !l.is_empty()) {
+        Some(l) => code_job(text, l, p),
+        None => egui::text::LayoutJob::simple(text.to_owned(), FontId::monospace(theme::MONO_SMALL), p.ink, f32::INFINITY),
+    };
+    let paint_body = |ui: &mut Ui, mut job: egui::text::LayoutJob| {
+        egui::Frame::new().inner_margin(BLOCK_MARGIN).show(ui, |ui| {
+            if wrap {
+                job.wrap.max_width = ui.available_width();
+                ui.add(egui::Label::new(job).wrap().selectable(true));
             } else {
-                let out = egui::ScrollArea::both()
-                    .id_salt(id.with("vh"))
-                    .min_scrolled_height(220.0)
-                    .max_height(220.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| paint_body(ui, job));
-                scroll_fades(ui, &out, p.code_bg);
+                ui.add(egui::Label::new(job).extend().selectable(true));
             }
         });
+    };
+    let est_h = total_lines as f32 * 18.0 + 18.0;
+    if est_h <= 220.0 {
+        if wrap {
+            paint_body(ui, job);
+        } else {
+            egui::ScrollArea::horizontal().id_salt(id.with("h")).auto_shrink([false, true]).show(ui, |ui| paint_body(ui, job));
+        }
+    } else {
+        let out = egui::ScrollArea::both()
+            .id_salt(id.with("vh"))
+            .min_scrolled_height(220.0)
+            .max_height(220.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| paint_body(ui, job));
+        scroll_fades(ui, &out, p.code_bg);
+    }
     (copied, acted)
 }
 
@@ -16010,6 +18501,13 @@ fn is_trivial_edit_output(output: &str) -> bool {
         || low.starts_with("edited ")
         || low.starts_with("wrote ")
         || low.starts_with("successfully ")
+}
+
+/// O retorno de uma célula do Code Mode como a caixa mostra: rótulo, texto (a falha sem o
+/// recado interno) e o texto cru, que o copiar leva. `None` enquanto roda ou sem retorno.
+fn codemode_result(output: Option<&str>, is_error: bool) -> Option<(&'static str, &str, &str)> {
+    let raw = output.filter(|o| !o.trim().is_empty())?;
+    Some(if is_error { ("Erro", codemode_clean_failure(raw), raw) } else { ("Retorno", raw, raw) })
 }
 
 /// Remove o recado interno ao modelo no topo de falhas do `codemode` para mostrar direto a causa real.
@@ -16056,17 +18554,131 @@ fn read_input_parts(input: &str) -> Option<(String, Option<String>)> {
     Some((path, range))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HunkAct {
+    Stage,
+    Unstage,
+    Revert,
+}
+
+fn file_stamp_of(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+fn diff_changed_lines(old: &[String], new: &[String]) -> HashSet<usize> {
+    let mut prefix = 0usize;
+    let max_pre = old.len().min(new.len());
+    while prefix < max_pre && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix + prefix < old.len() && suffix + prefix < new.len() && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let end = new.len().saturating_sub(suffix);
+    (prefix..end).collect()
+}
+
+/// As pílulas de ação do cabeçalho de hunk, da direita para a esquerda.
+fn hunk_action_labels(staged: bool) -> &'static [&'static str] {
+    if staged { &["− Tirar"] } else { &["↩ Reverter", "+ Preparar"] }
+}
+
+/// O pintor do texto de uma linha do diff. No cabeçalho de hunk ele corta antes das pílulas de ação:
+/// sem isso elas são pintadas por cima do texto e os dois ficam ilegíveis.
+fn diff_text_painter(ui: &Ui, r: egui::Rect, l: &workspace::DiffLine, idx: usize, staged: bool) -> egui::Painter {
+    let painter = ui.painter().clone();
+    if l.kind != workspace::DiffKind::Hunk || l.raw_hunk.is_none() || !hunk_actions_shown(ui, r, idx) {
+        return painter;
+    }
+    let font = FontId::proportional(theme::FS_CAPTION);
+    let pills: f32 = hunk_action_labels(staged).iter().map(|label| painter.layout_no_wrap((*label).to_owned(), font.clone(), Color32::PLACEHOLDER).size().x + HUNK_PILL_PAD + HUNK_PILL_GAP).sum();
+    let mut clip = painter.clip_rect();
+    clip.max.x = clip.max.x.min(r.right()) - HUNK_PILL_EDGE - pills - HUNK_PILL_GAP;
+    painter.with_clip_rect(clip)
+}
+
+fn hunk_action_id(hunk_idx: usize, tag: u8) -> Id {
+    Id::unique(("diff-hunk-act", hunk_idx, tag))
+}
+
+/// As ações de um hunk só aparecem no cabeçalho em uso: sob o mouse ou com o foco do teclado numa delas.
+fn hunk_actions_shown(ui: &Ui, row_rect: egui::Rect, hunk_idx: usize) -> bool {
+    ui.rect_contains_pointer(row_rect) || ui.memory(|m| m.focused()).is_some_and(|f| (0..3).any(|tag| f == hunk_action_id(hunk_idx, tag)))
+}
+
+/// Folga das pílulas de hunk: até a borda direita, dentro de cada uma (soma dos dois lados) e entre elas.
+const HUNK_PILL_EDGE: f32 = 6.0;
+const HUNK_PILL_PAD: f32 = 10.0;
+const HUNK_PILL_GAP: f32 = 4.0;
+
+fn paint_hunk_actions(ui: &mut Ui, p: &Palette, row_rect: egui::Rect, hunk_idx: usize, staged: bool, has_raw: bool) -> Option<(usize, HunkAct)> {
+    if !has_raw {
+        return None;
+    }
+    let shown = hunk_actions_shown(ui, row_rect, hunk_idx);
+    let font = FontId::proportional(theme::FS_CAPTION);
+    let labels = hunk_action_labels(staged);
+    let visible_right = ui.clip_rect().right().min(row_rect.right()) - HUNK_PILL_EDGE;
+    let btn_h = 16.0;
+    let y = row_rect.center().y;
+    let click_pill = |right_x: f32, label: &str, color: Color32, tag: u8| -> (f32, bool) {
+        let g = ui.painter().layout_no_wrap(label.to_string(), font.clone(), color);
+        let w = g.size().x + HUNK_PILL_PAD;
+        let rect = egui::Rect::from_min_size(egui::pos2(right_x - w, y - btn_h / 2.0), Vec2::new(w, btn_h));
+        // Existe sempre, para o teclado chegar nela; só é pintada no cabeçalho em uso.
+        let resp = ui.interact(rect, hunk_action_id(hunk_idx, tag), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        if shown {
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_S), color.gamma_multiply(0.18));
+            }
+            ui.painter().rect_stroke(rect, CornerRadius::same(theme::RADIUS_S), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+            ui.painter().galley(egui::pos2(rect.left() + HUNK_PILL_PAD / 2.0, rect.center().y - g.size().y / 2.0), g, color);
+            focus_ring(ui, &resp, rect, theme::RADIUS_S, p);
+        }
+        let clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        (rect.left() - HUNK_PILL_GAP, clicked)
+    };
+    if staged {
+        let (_, clicked) = click_pill(visible_right, labels[0], p.text2, 0);
+        return clicked.then_some((hunk_idx, HunkAct::Unstage));
+    }
+    let (next_x, rev_clicked) = click_pill(visible_right, labels[0], p.danger, 1);
+    let (_, stg_clicked) = click_pill(next_x, labels[1], p.success, 2);
+    if rev_clicked {
+        Some((hunk_idx, HunkAct::Revert))
+    } else if stg_clicked {
+        Some((hunk_idx, HunkAct::Stage))
+    } else {
+        None
+    }
+}
+
 /// Diff com calha de números (versão antiga e nova) e "+"/"−" na calha. Só as linhas à vista
 /// são desenhadas: um diff grande não pesa.
-fn diff_view(ui: &mut Ui, p: &Palette, lines: &[workspace::DiffLine], lang: &str, wrap: bool) {
+#[allow(clippy::too_many_arguments)]
+fn diff_view(
+    ui: &mut Ui,
+    p: &Palette,
+    lines: &[workspace::DiffLine],
+    lang: &str,
+    wrap: bool,
+    staged: bool,
+    scroll_to_line: Option<usize>,
+    mut review: Option<(&mut review::ReviewState, u64, &str, &str)>,
+) -> Option<(usize, HunkAct)> {
     use workspace::DiffKind;
     let font = FontId::monospace(theme::MONO);
     let digit = ui.painter().layout_no_wrap("0".into(), font.clone(), Color32::PLACEHOLDER).size().x;
     let top = lines.iter().filter_map(|l| l.old.max(l.new)).max().unwrap_or(1);
-    let num_w = digit * top.to_string().len() as f32 + 12.0;
+    // Cabe o "+" de comentar (16), que no hover fica por cima do número.
+    let num_w = (digit * top.to_string().len() as f32 + theme::SPACE_M).max(20.0);
     // Coluna estreita: um número só (o novo; o antigo nas linhas apagadas), e o código fica com o resto.
     let cols = if ui.available_width() < 520.0 { num_w } else { num_w * 2.0 };
-    let gutter = cols + 16.0;
+    let gutter = cols + DIFF_MARK_W;
+    let has_widgets = review.as_ref().is_some_and(|(rev, sid, scope, file)| rev.has_inline_widgets(*sid, scope, file));
     let paint_numbers = |painter: &egui::Painter, r: egui::Rect, l: &workspace::DiffLine, bg: Color32| {
         if bg.a() > 0 && l.kind != DiffKind::Hunk {
             painter.rect_filled(egui::Rect::from_min_size(r.min, Vec2::new(gutter, r.height())), CornerRadius::ZERO, bg);
@@ -16088,11 +18700,68 @@ fn diff_view(ui: &mut Ui, p: &Palette, lines: &[workspace::DiffLine], lang: &str
             _ => "",
         };
         let mark_c = if l.kind == DiffKind::Add { p.success } else { p.danger };
-        painter.text(egui::pos2(r.left() + cols + 8.0, r.top() + CODE_ROW_H / 2.0), egui::Align2::CENTER_CENTER, mark, font.clone(), mark_c);
+        painter.text(egui::pos2(r.left() + cols + DIFF_MARK_W / 2.0, r.top() + CODE_ROW_H / 2.0), egui::Align2::CENTER_CENTER, mark, font.clone(), mark_c);
     };
+    let mut act: Option<(usize, HunkAct)> = None;
     if wrap {
+        if has_widgets {
+            let sa = egui::ScrollArea::vertical().id_salt("diff-wrap").auto_shrink([false, false]);
+            let out = sa.show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let width = ui.available_width();
+                let text_w = (width - gutter - 16.0).max(60.0);
+                for (i, l) in lines.iter().enumerate() {
+                    let (bg, ink) = match l.kind {
+                        DiffKind::Add => (p.success.gamma_multiply(0.12), p.ink),
+                        DiffKind::Del => (p.danger.gamma_multiply(0.12), p.ink),
+                        DiffKind::Hunk => (p.hover, p.text3),
+                        DiffKind::Same => (Color32::TRANSPARENT, p.text2),
+                    };
+                    let job = review::diff_line_job(l, lang, p, theme::MONO, ink, text_w);
+                    let galley = ui.painter().layout_job(job);
+                    let row_h = (galley.size().y + 4.0).max(CODE_ROW_H);
+                    let (r, row_resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+                    if scroll_to_line == Some(i) {
+                        ui.scroll_to_rect(r, Some(Align::Center));
+                    }
+                    if bg.a() > 0 {
+                        ui.painter().rect_filled(r, CornerRadius::ZERO, bg);
+                    }
+                    if let Some((rev, sid, scope, file)) = review.as_mut() {
+                        let rctx = review::DiffReviewCtx { sid: *sid, scope, file, lines };
+                        if rev.is_line_selected(&rctx, i) {
+                            ui.painter().rect_filled(r, CornerRadius::ZERO, p.info.gamma_multiply(0.14));
+                        }
+                    }
+                    paint_numbers(ui.painter(), r, l, bg);
+                    diff_text_painter(ui, r, l, i, staged).galley(egui::pos2(r.left() + gutter + 8.0, r.top() + 2.0), galley, ink);
+                    if l.kind == DiffKind::Hunk
+                        && let Some(a) = paint_hunk_actions(ui, p, r, i, staged, l.raw_hunk.is_some())
+                    {
+                        act = Some(a);
+                    }
+                    if let Some((rev, sid, scope, file)) = review.as_mut() {
+                        let rctx = review::DiffReviewCtx { sid: *sid, scope, file, lines };
+                        rev.paint_gutter_plus(ui, p, &rctx, i, r, row_resp.hovered());
+                        rev.show_after_line(ui, p, &rctx, i, width);
+                    }
+                }
+            });
+            scroll_fades(ui, &out, p.sidebar);
+            return act;
+        }
         let sig = lines.iter().fold(lines.len() as u64, |acc, l| acc.wrapping_mul(0x100000001b3) ^ text_sig(&l.text) ^ (l.kind as u64));
-        let out = egui::ScrollArea::vertical().id_salt("diff-wrap").auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+        let mut sa = egui::ScrollArea::vertical().id_salt("diff-wrap").auto_shrink([false, false]);
+        if let Some(target_idx) = scroll_to_line {
+            let text_w = (ui.available_width() - gutter - 16.0).max(60.0);
+            let cache_id = Id::unique(("diff-wrap-rows", lang));
+            let mut cache = ui.data(|d| d.get_temp::<WrapRows>(cache_id)).unwrap_or_default();
+            cache.prepare(lines.len(), sig, text_w, digit, |i| lines[i].text.len());
+            if let Some(&y) = cache.offsets.get(target_idx) {
+                sa = sa.vertical_scroll_offset(y);
+            }
+        }
+        let out = sa.show_viewport(ui, |ui, vp| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let width = ui.available_width();
             let text_w = (width - gutter - 16.0).max(60.0);
@@ -16112,22 +18781,25 @@ fn diff_view(ui: &mut Ui, p: &Palette, lines: &[workspace::DiffLine], lang: &str
                     DiffKind::Hunk => (p.hover, p.text3),
                     DiffKind::Same => (Color32::TRANSPARENT, p.text2),
                 };
-                let text = if l.kind == DiffKind::Hunk { if l.text.is_empty() { "⋯".to_string() } else { format!("⋯  {}", l.text) } } else { l.text.replace('\t', "    ") };
-                let mut job = if l.kind != DiffKind::Hunk && !lang.is_empty() {
-                    code_job_sized(&text, lang, p, theme::MONO, ink)
-                } else {
-                    egui::text::LayoutJob::simple(text, font.clone(), ink, text_w)
-                };
-                job.wrap.max_width = text_w;
+                let job = review::diff_line_job(l, lang, p, theme::MONO, ink, text_w);
                 let galley = ui.painter().layout_job(job);
                 let row_h = (galley.size().y + 4.0).max(CODE_ROW_H);
-                let (r, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+                let (r, row_resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
                 let painter = ui.painter();
                 if bg.a() > 0 {
                     painter.rect_filled(r, CornerRadius::ZERO, bg);
                 }
                 paint_numbers(painter, r, l, bg);
-                painter.galley(egui::pos2(r.left() + gutter + 8.0, r.top() + 2.0), galley, ink);
+                diff_text_painter(ui, r, l, i, staged).galley(egui::pos2(r.left() + gutter + 8.0, r.top() + 2.0), galley, ink);
+                if l.kind == DiffKind::Hunk
+                    && let Some(a) = paint_hunk_actions(ui, p, r, i, staged, l.raw_hunk.is_some())
+                {
+                    act = Some(a);
+                }
+                if let Some((rev, sid, scope, file)) = review.as_mut() {
+                    let rctx = review::DiffReviewCtx { sid: *sid, scope, file, lines };
+                    rev.paint_gutter_plus(ui, p, &rctx, i, r, row_resp.hovered());
+                }
                 if (row_h - (cache.offsets[i + 1] - cache.offsets[i])).abs() > 0.5 {
                     fixes.push((i, row_h));
                 }
@@ -16140,54 +18812,136 @@ fn diff_view(ui: &mut Ui, p: &Palette, lines: &[workspace::DiffLine], lang: &str
             ui.data_mut(|d| d.insert_temp(cache_id, cache));
         });
         scroll_fades(ui, &out, p.sidebar);
-        return;
+        return act;
     }
-    let out = egui::ScrollArea::both().id_salt("diff").auto_shrink([false, false]).show_rows(ui, CODE_ROW_H, lines.len(), |ui, range| {
+    let mut sa = egui::ScrollArea::both().id_salt("diff").auto_shrink([false, false]);
+    if let Some(target_idx) = scroll_to_line {
+        sa = sa.vertical_scroll_offset(target_idx as f32 * CODE_ROW_H);
+    }
+    if has_widgets {
+        let out = sa.show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let width = ui.available_width();
+            for (i, l) in lines.iter().enumerate() {
+                let (bg, ink) = match l.kind {
+                    DiffKind::Add => (p.success.gamma_multiply(0.12), p.ink),
+                    DiffKind::Del => (p.danger.gamma_multiply(0.12), p.ink),
+                    DiffKind::Hunk => (p.hover, p.text3),
+                    DiffKind::Same => (Color32::TRANSPARENT, p.text2),
+                };
+                let job = review::diff_line_job(l, lang, p, theme::MONO, ink, f32::INFINITY);
+                let galley = ui.painter().layout_job(job);
+                let (r, row_resp) = ui.allocate_exact_size(Vec2::new(width.max(gutter + 8.0 + galley.size().x + 12.0), CODE_ROW_H), Sense::hover());
+                if scroll_to_line == Some(i) {
+                    ui.scroll_to_rect(r, Some(Align::Center));
+                }
+                if bg.a() > 0 {
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, bg);
+                }
+                if let Some((rev, sid, scope, file)) = review.as_mut() {
+                    let rctx = review::DiffReviewCtx { sid: *sid, scope, file, lines };
+                    if rev.is_line_selected(&rctx, i) {
+                        ui.painter().rect_filled(r, CornerRadius::ZERO, p.info.gamma_multiply(0.14));
+                    }
+                }
+                paint_numbers(ui.painter(), r, l, bg);
+                diff_text_painter(ui, r, l, i, staged).galley(egui::pos2(r.left() + gutter + 8.0, r.center().y - galley.size().y / 2.0), galley, ink);
+                if l.kind == DiffKind::Hunk
+                    && let Some(a) = paint_hunk_actions(ui, p, r, i, staged, l.raw_hunk.is_some())
+                {
+                    act = Some(a);
+                }
+                if let Some((rev, sid, scope, file)) = review.as_mut() {
+                    let rctx = review::DiffReviewCtx { sid: *sid, scope, file, lines };
+                    rev.paint_gutter_plus(ui, p, &rctx, i, r, row_resp.hovered());
+                    rev.show_after_line(ui, p, &rctx, i, width);
+                }
+            }
+        });
+        scroll_fades(ui, &out, p.sidebar);
+        scroll_fades_x(ui, &out, p.sidebar);
+        return act;
+    }
+    let out = sa.show_rows(ui, CODE_ROW_H, lines.len(), |ui, range| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let width = ui.available_width();
-        for l in &lines[range] {
+        for (off, l) in lines[range.clone()].iter().enumerate() {
+            let i = range.start + off;
             let (bg, ink) = match l.kind {
                 DiffKind::Add => (p.success.gamma_multiply(0.12), p.ink),
                 DiffKind::Del => (p.danger.gamma_multiply(0.12), p.ink),
                 DiffKind::Hunk => (p.hover, p.text3),
                 DiffKind::Same => (Color32::TRANSPARENT, p.text2),
             };
-            let text = if l.kind == DiffKind::Hunk { if l.text.is_empty() { "⋯".to_string() } else { format!("⋯  {}", l.text) } } else { l.text.replace('\t', "    ") };
-            let galley = if l.kind != DiffKind::Hunk && !lang.is_empty() {
-                ui.painter().layout_job(code_job_sized(&text, lang, p, theme::MONO, ink))
-            } else {
-                ui.painter().layout_no_wrap(text, font.clone(), ink)
-            };
-            let (r, _) = ui.allocate_exact_size(Vec2::new(width.max(gutter + 8.0 + galley.size().x + 12.0), CODE_ROW_H), Sense::hover());
+            let job = review::diff_line_job(l, lang, p, theme::MONO, ink, f32::INFINITY);
+            let galley = ui.painter().layout_job(job);
+            let (r, row_resp) = ui.allocate_exact_size(Vec2::new(width.max(gutter + 8.0 + galley.size().x + 12.0), CODE_ROW_H), Sense::hover());
             let painter = ui.painter();
             if bg.a() > 0 {
                 painter.rect_filled(r, CornerRadius::ZERO, bg);
             }
             paint_numbers(painter, r, l, bg);
-            painter.galley(egui::pos2(r.left() + gutter + 8.0, r.center().y - galley.size().y / 2.0), galley, ink);
+            diff_text_painter(ui, r, l, i, staged).galley(egui::pos2(r.left() + gutter + 8.0, r.center().y - galley.size().y / 2.0), galley, ink);
+            if l.kind == DiffKind::Hunk
+                && let Some(a) = paint_hunk_actions(ui, p, r, i, staged, l.raw_hunk.is_some())
+            {
+                act = Some(a);
+            }
+            if let Some((rev, sid, scope, file)) = review.as_mut() {
+                let rctx = review::DiffReviewCtx { sid: *sid, scope, file, lines };
+                rev.paint_gutter_plus(ui, p, &rctx, i, r, row_resp.hovered());
+            }
         }
     });
     scroll_fades(ui, &out, p.sidebar);
     scroll_fades_x(ui, &out, p.sidebar);
+    act
 }
 
 /// Altura das linhas de código no painel (prévia e diff).
 const CODE_ROW_H: f32 = 20.0;
+/// A coluna do "+"/"−" na calha do diff.
+const DIFF_MARK_W: f32 = 12.0;
 /// Largura do conteúdo do painel a partir da qual a lista e o arquivo ficam lado a lado; abaixo
 /// disso aparece um de cada vez, e o código ganha a largura toda.
-const WS_SPLIT_MIN: f32 = 640.0;
+const WS_SPLIT_MIN: f32 = 560.0;
 
 /// Arquivo com números de linha numa calha apagada e realce de sintaxe. Só as linhas à vista são
 /// desenhadas; o texto continua selecionável.
-fn numbered_view(ui: &mut Ui, p: &Palette, id: &str, lines: &[String], lang: &str, wrap: bool) {
+#[allow(clippy::too_many_arguments)]
+fn numbered_view(
+    ui: &mut Ui,
+    p: &Palette,
+    id: &str,
+    lines: &[String],
+    lang: &str,
+    wrap: bool,
+    changed: Option<(&HashSet<usize>, f32)>,
+    sel_range: Option<(usize, usize)>,
+) -> Option<(usize, bool)> {
     let font = FontId::monospace(theme::MONO);
     let digit = ui.painter().layout_no_wrap("0".into(), font.clone(), Color32::PLACEHOLDER).size().x;
     let gutter = digit * lines.len().max(1).to_string().len() as f32 + 16.0;
+    let row_tint = |idx: usize| -> Option<Color32> {
+        if sel_range.is_some_and(|(lo, hi)| idx >= lo && idx <= hi) {
+            Some(p.accent.gamma_multiply(0.16))
+        } else if let Some((set, alpha)) = changed
+            && alpha > 0.0
+            && set.contains(&idx)
+        {
+            Some(p.warning.gamma_multiply(0.20 * alpha))
+        } else {
+            None
+        }
+    };
+    let mut clicked: Option<(usize, bool)> = None;
+    let shift_held = ui.input(|i| i.modifiers.shift);
     if wrap {
         let sig = lines.iter().fold(lines.len() as u64, |acc, s| acc.wrapping_mul(0x100000001b3) ^ text_sig(s));
         let out = egui::ScrollArea::vertical().id_salt((id, "wrap")).auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
             ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
-            let text_w = (ui.available_width() - gutter - 18.0).max(60.0);
+            let row_w = ui.available_width();
+            let text_w = (row_w - gutter - 18.0).max(60.0);
             let cache_id = Id::unique((id, "wrap-rows"));
             let mut cache = ui.data(|d| d.get_temp::<WrapRows>(cache_id)).unwrap_or_default();
             cache.prepare(lines.len(), sig, text_w, digit, |i| lines[i].len());
@@ -16198,10 +18952,17 @@ fn numbered_view(ui: &mut Ui, p: &Palette, id: &str, lines: &[String], lang: &st
             let mut fixes: Vec<(usize, f32)> = Vec::new();
             for i in range.clone() {
                 let line = &lines[i];
-                let row_h = ui
+                let tint = row_tint(i);
+                let bg_idx = tint.map(|_| ui.painter().add(egui::Shape::Noop));
+                let row_rect = ui
                     .horizontal_top(|ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(gutter, CODE_ROW_H), Sense::hover());
-                        ui.painter().text(egui::pos2(r.right() - 6.0, r.center().y), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), p.text3.gamma_multiply(0.7));
+                        let (r, g_resp) = ui.allocate_exact_size(Vec2::new(gutter, CODE_ROW_H), Sense::click());
+                        let is_sel = sel_range.is_some_and(|(lo, hi)| i >= lo && i <= hi);
+                        let num_c = if is_sel { p.accent } else { p.text3.gamma_multiply(0.7) };
+                        ui.painter().text(egui::pos2(r.right() - 6.0, r.center().y), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), num_c);
+                        if g_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            clicked = Some((i, shift_held));
+                        }
                         let mut job = if line.is_empty() || lang.is_empty() {
                             egui::text::LayoutJob::simple(if line.is_empty() { " ".into() } else { line.clone() }, font.clone(), p.ink, text_w)
                         } else {
@@ -16211,9 +18972,12 @@ fn numbered_view(ui: &mut Ui, p: &Palette, id: &str, lines: &[String], lang: &st
                         ui.add(egui::Label::new(job).wrap());
                     })
                     .response
-                    .rect
-                    .height()
-                    .max(CODE_ROW_H);
+                    .rect;
+                if let (Some(shape_i), Some(bg_c)) = (bg_idx, tint) {
+                    let full_r = egui::Rect::from_min_size(row_rect.min, Vec2::new(row_w.max(row_rect.width()), row_rect.height().max(CODE_ROW_H)));
+                    ui.painter().set(shape_i, egui::Shape::rect_filled(full_r, CornerRadius::ZERO, bg_c));
+                }
+                let row_h = row_rect.height().max(CODE_ROW_H);
                 if (row_h - (cache.offsets[i + 1] - cache.offsets[i])).abs() > 0.5 {
                     fixes.push((i, row_h));
                 }
@@ -16226,25 +18990,42 @@ fn numbered_view(ui: &mut Ui, p: &Palette, id: &str, lines: &[String], lang: &st
             ui.data_mut(|d| d.insert_temp(cache_id, cache));
         });
         scroll_fades(ui, &out, p.sidebar);
-        return;
+        return clicked;
     }
     let out = egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).show_rows(ui, CODE_ROW_H, lines.len(), |ui, range| {
         ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
+        let avail_w = ui.available_width();
         for (i, line) in lines[range.clone()].iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.set_height(CODE_ROW_H);
-                let (r, _) = ui.allocate_exact_size(Vec2::new(gutter, CODE_ROW_H), Sense::hover());
-                ui.painter().text(egui::pos2(r.right() - 6.0, r.center().y), egui::Align2::RIGHT_CENTER, (range.start + i + 1).to_string(), font.clone(), p.text3.gamma_multiply(0.7));
-                if line.is_empty() || lang.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(if line.is_empty() { " " } else { line }).font(font.clone()).color(p.ink)).extend());
-                } else {
-                    ui.add(egui::Label::new(code_job_sized(line, lang, p, theme::MONO, p.ink)).extend());
-                }
-            });
+            let line_idx = range.start + i;
+            let tint = row_tint(line_idx);
+            let bg_idx = tint.map(|_| ui.painter().add(egui::Shape::Noop));
+            let row_rect = ui
+                .horizontal(|ui| {
+                    ui.set_height(CODE_ROW_H);
+                    let (r, g_resp) = ui.allocate_exact_size(Vec2::new(gutter, CODE_ROW_H), Sense::click());
+                    let is_sel = sel_range.is_some_and(|(lo, hi)| line_idx >= lo && line_idx <= hi);
+                    let num_c = if is_sel { p.accent } else { p.text3.gamma_multiply(0.7) };
+                    ui.painter().text(egui::pos2(r.right() - 6.0, r.center().y), egui::Align2::RIGHT_CENTER, (line_idx + 1).to_string(), font.clone(), num_c);
+                    if g_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        clicked = Some((line_idx, shift_held));
+                    }
+                    if line.is_empty() || lang.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(if line.is_empty() { " " } else { line }).font(font.clone()).color(p.ink)).extend());
+                    } else {
+                        ui.add(egui::Label::new(code_job_sized(line, lang, p, theme::MONO, p.ink)).extend());
+                    }
+                })
+                .response
+                .rect;
+            if let (Some(shape_i), Some(bg_c)) = (bg_idx, tint) {
+                let full_r = egui::Rect::from_min_size(row_rect.min, Vec2::new(avail_w.max(row_rect.width()), CODE_ROW_H));
+                ui.painter().set(shape_i, egui::Shape::rect_filled(full_r, CornerRadius::ZERO, bg_c));
+            }
         }
     });
     scroll_fades(ui, &out, p.sidebar);
     scroll_fades_x(ui, &out, p.sidebar);
+    clicked
 }
 
 fn code_job_sized(text: &str, lang: &str, p: &Palette, size: f32, default_ink: Color32) -> egui::text::LayoutJob {
@@ -16597,23 +19378,39 @@ fn block_sig(b: &MdBlock) -> u64 {
 
 /// Texto do agente com o básico de Markdown: títulos, listas (com recuo nas linhas que quebram),
 /// checkboxes, citações, tabelas, divisores, blocos de código, `código`, **negrito**, *itálico* e links.
-fn markdown_lite_cached_styled(ui: &mut Ui, text: &str, p: &Palette, cache: &mut HashMap<u64, (String, std::sync::Arc<[MdBlock]>)>, size: f32, line_h: f32) {
+fn markdown_lite_cached_styled(ui: &mut Ui, text: &str, p: &Palette, cache: &mut HashMap<u64, (String, std::sync::Arc<[MdBlock]>)>, style: MdStyle) {
     let blocks = md_blocks_cached(cache, text);
-    markdown_lite_blocks_styled(ui, &blocks, p, 0, None, size, line_h);
+    markdown_lite_blocks_styled(ui, &blocks, p, 0, None, style);
 }
 
 #[cfg(test)]
 fn markdown_lite_blocks(ui: &mut Ui, blocks: &[MdBlock], p: &Palette) {
-    markdown_lite_blocks_styled(ui, blocks, p, 0, None, theme::FS_READ, 1.5);
+    markdown_lite_blocks_styled(ui, blocks, p, 0, None, MdStyle::of(&theme::CHAT_COMFY, theme::FS_READ, theme::CHAT_COMFY.line_height));
 }
 
-fn markdown_lite_blocks_styled(ui: &mut Ui, blocks: &[MdBlock], p: &Palette, k_offset: usize, next_block: Option<&MdBlock>, size: f32, line_h: f32) {
-    // Ritmo do texto (somado ao `item_spacing.y` do egui): 14 entre blocos distintos, 6 entre um
-    // parágrafo que introduz lista e seus itens, 3 entre itens de lista (eles leem como um bloco
-    // só, mais perto da entrelinha que do vão entre parágrafos) e 18 antes de um título.
+/// Corpo, entrelinha e ritmo vertical de um texto em Markdown. O ritmo vem da densidade do chat
+/// e se soma ao `item_spacing.y` do egui: no confortável, 14 entre blocos distintos, 6 entre um
+/// parágrafo que introduz lista e seus itens, 3 entre itens de lista (eles leem como um bloco
+/// só, mais perto da entrelinha que do vão entre parágrafos) e 18 antes de um título.
+#[derive(Clone, Copy)]
+struct MdStyle {
+    size: f32,
+    line_h: f32,
+    block_gap: f32,
+    intro_list_gap: f32,
+    list_gap: f32,
+    heading_before: f32,
+}
+
+impl MdStyle {
+    fn of(den: &theme::ChatDensity, size: f32, line_h: f32) -> Self {
+        MdStyle { size, line_h, block_gap: den.md_block_gap, intro_list_gap: den.md_intro_list_gap, list_gap: den.md_list_gap, heading_before: den.md_heading_before }
+    }
+}
+
+fn markdown_lite_blocks_styled(ui: &mut Ui, blocks: &[MdBlock], p: &Palette, k_offset: usize, next_block: Option<&MdBlock>, style: MdStyle) {
     // Depois do último bloco, nada: quem desenha a mensagem decide o que vem embaixo.
-    const BLOCK: f32 = 8.0;
-    const ITEM_GAP: f32 = 3.0;
+    let MdStyle { size, line_h, .. } = style;
     std::thread_local! {
         static BLOCK_HEIGHTS: std::cell::RefCell<HashMap<(u64, u32, u32, u32, u32, u32, u32), f32>> = std::cell::RefCell::new(HashMap::new());
     }
@@ -16630,12 +19427,12 @@ fn markdown_lite_blocks_styled(ui: &mut Ui, blocks: &[MdBlock], p: &Palette, k_o
         let next = blocks.get(k + 1).or(if k + 1 == blocks.len() { next_block } else { None });
         let next_is_item = matches!(next, Some(MdBlock::Item { .. } | MdBlock::Check { .. }));
         let is_last = k + 1 == blocks.len() && next_block.is_none();
-        let gap = if is_last { 0.0 } else { BLOCK };
+        let gap = if is_last { 0.0 } else { style.block_gap };
         let trailing_space = match b {
             MdBlock::Heading(_) => 0.0,
-            MdBlock::Check { .. } | MdBlock::Item { .. } => if next_is_item { ITEM_GAP - spacing_y } else { gap },
+            MdBlock::Check { .. } | MdBlock::Item { .. } => if next_is_item { style.list_gap - spacing_y } else { gap },
             // Parágrafo logo antes de lista: aproxima a lista que ele introduz (evita vão invertido).
-            MdBlock::Para(_) if next_is_item => 0.0,
+            MdBlock::Para(_) if next_is_item => style.intro_list_gap,
             _ => gap,
         };
         let avail_w = ui.available_width();
@@ -16667,7 +19464,7 @@ fn markdown_lite_blocks_styled(ui: &mut Ui, blocks: &[MdBlock], p: &Palette, k_o
             }
             MdBlock::Heading(h) => {
                 if k_global > 0 {
-                    ui.add_space(4.0);
+                    ui.add_space(style.heading_before);
                 }
                 let r = ui.label(RichText::new(h).font(theme::semibold(theme::FS_TITLE))).rect;
                 // Quem desenha uma resposta longa recolhe onde fica cada título (o índice no alto).
@@ -16682,7 +19479,7 @@ fn markdown_lite_blocks_styled(ui: &mut Ui, blocks: &[MdBlock], p: &Palette, k_o
                 code_block(ui, text, Some(lang), p);
             }
             MdBlock::Rule => {
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, p.border));
             }
@@ -16693,10 +19490,10 @@ fn markdown_lite_blocks_styled(ui: &mut Ui, blocks: &[MdBlock], p: &Palette, k_o
                     let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, size * line_h), Sense::hover());
                     let box_r = egui::Rect::from_center_size(r.left_center() + Vec2::new(7.0, 0.0), Vec2::splat(13.0));
                     if *done {
-                        ui.painter().rect_filled(box_r, CornerRadius::same(3), p.accent);
+                        ui.painter().rect_filled(box_r, CornerRadius::same(theme::RADIUS_XS), p.accent);
                         paint_icon(ui.painter(), box_r.center(), "✓", 10.0, if p.dark { p.page } else { Color32::WHITE });
                     } else {
-                        ui.painter().rect_stroke(box_r, CornerRadius::same(3), Stroke::new(1.2, p.border_strong), egui::StrokeKind::Inside);
+                        ui.painter().rect_stroke(box_r, CornerRadius::same(theme::RADIUS_XS), Stroke::new(1.2, p.border_strong), egui::StrokeKind::Inside);
                     }
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width());
@@ -16722,7 +19519,7 @@ fn markdown_lite_blocks_styled(ui: &mut Ui, blocks: &[MdBlock], p: &Palette, k_o
             MdBlock::Quote(t) => {
                 let r = ui
                     .horizontal_top(|ui| {
-                        ui.add_space(16.0);
+                        ui.add_space(theme::SPACE_XL);
                         ui.vertical(|ui| {
                             ui.set_width(ui.available_width());
                             md_text_sized(ui, t, p, p.text2, size, line_h);
@@ -16730,12 +19527,12 @@ fn markdown_lite_blocks_styled(ui: &mut Ui, blocks: &[MdBlock], p: &Palette, k_o
                     })
                     .response
                     .rect;
-                ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left() + 2.0, r.top() + 3.0), egui::pos2(r.left() + 5.0, r.bottom() - 3.0)), CornerRadius::same(2), p.border_strong);
+                ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left() + 2.0, r.top() + 3.0), egui::pos2(r.left() + 5.0, r.bottom() - 3.0)), CornerRadius::same(theme::RADIUS_XXS), p.border_strong);
             }
             MdBlock::Table { rows, header } => {
                 let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
                 if cols > 0 {
-                    egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::ROW_RADIUS)).show(ui, |ui| {
+                    egui::Frame::new().fill(p.code_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(theme::BLOCK_RADIUS)).show(ui, |ui| {
                         egui::ScrollArea::horizontal().id_salt(("md-table", k_global)).auto_shrink([false, true]).show(ui, |ui| {
                             egui::Grid::new(("md-grid", k_global)).num_columns(cols).spacing(Vec2::new(16.0, 6.0)).show(ui, |ui| {
                                 for (ri, row) in rows.iter().enumerate() {
@@ -17285,6 +20082,67 @@ mod tests {
     }
 
     #[test]
+    fn context_notice_renders_resumir_button_and_dispatches_compact_on_click() {
+        let ctx = headless();
+        ctx.enable_accesskit();
+
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        {
+            let s = st.session_mut(sid).unwrap();
+            s.agent_session = Some("slim-live-1".into());
+            s.agent_session_kind = Some(AgentKind::Slim);
+            s.context = (170_000, 200_000);
+        }
+        let mut app = App::new(st, None, None);
+
+        // Warm up animation to t = 1.0 and locate the "Resumir" button bounds via AccessKit.
+        let mut out0 = ctx.run_ui(input(0.0, vec![]), |ui| app.context_notice(ui, sid));
+        out0.textures_delta.clear();
+        let mut out = ctx.run_ui(input(0.5, vec![]), |ui| app.context_notice(ui, sid));
+        out.textures_delta.clear();
+        let update = out.platform_output.accesskit_update.expect("accesskit update");
+        let find_btn = |name: &str| {
+            update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name) && node.role() == egui::accesskit::Role::Button)
+                .and_then(|(_, node)| node.bounds())
+        };
+        assert!(find_btn("Continuar em sessão nova").is_some(), "expected fresh session button");
+        let bounds = find_btn("Resumir").expect("expected Resumir button when session is open");
+        let center = egui::pos2(((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32);
+
+        let press = vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let release = vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        ctx.run_ui(input(0.6, press), |ui| app.context_notice(ui, sid)).textures_delta.clear();
+        ctx.run_ui(input(0.65, release), |ui| app.context_notice(ui, sid)).textures_delta.clear();
+
+        let msgs = &app.store.session(sid).unwrap().messages;
+        assert!(
+            matches!(msgs.first(), Some(Msg::User { text, .. }) if text == "/compact"),
+            "clicking Resumir must dispatch /compact: {msgs:?}"
+        );
+    }
+
+    #[test]
     fn bang_and_native_slash_commands_stay_out_of_the_agent() {
         assert_eq!(bang_command("!ls -la"), Some((false, "ls -la")));
         assert_eq!(bang_command("!& npm run build "), Some((true, "npm run build")));
@@ -17761,6 +20619,32 @@ mod tests {
     }
 
     #[test]
+    fn codemode_children_groups_both_slim_core_batch_prefixed_and_direct_ids() {
+        let tool = |id: &str, name: &str| Msg::Tool {
+            id: id.into(),
+            name: name.into(),
+            input: String::new(),
+            output: Some("ok".into()),
+            is_error: false,
+            started_ms: 0,
+            ended_ms: 1,
+        };
+        let steps = vec![
+            tool("call_abc", "codemode"),
+            tool("slim-batch-0-1:call_abc:1", "read"),
+            tool("slim-batch-0-1:call_abc:2", "patch"),
+            // Não deve casar com sufixo parcial nem outro call_id.
+            tool("slim-batch-0-1:other_call_abc:3", "read"),
+            tool("code-1", "codemode"),
+            tool("code-1:1", "glob"),
+        ];
+        assert_eq!(codemode_children(&steps, 0), 2);
+        assert_eq!(codemode_children(&steps, 4), 1);
+        assert!(!is_codemode_child_id("call_abc", "slim-batch-0-1:other_call_abc:3"));
+        assert!(!is_codemode_child_id("call_abc", "call_abc"));
+    }
+
+    #[test]
     fn job_notices_read_as_background_steps() {
         let j = job_notice("shell-183 · falhou · exit 1 · 4s").expect("aviso de job");
         assert_eq!((j.id, j.outcome.as_str(), j.secs, j.failed), ("shell-183", "falhou · exit 1", Some(4), true));
@@ -17859,8 +20743,9 @@ mod tests {
         let tool = |name: &str, err: bool, out: Option<&str>| Msg::Tool { id: "1".into(), name: name.into(), input: "{}".into(), output: out.map(String::from), is_error: err, started_ms: 1, ended_ms: 2 };
         let ok = |name: &str| tool(name, false, Some("ok"));
         let thought = Msg::Thinking { text: "hm".into(), at_ms: 1 };
-        let steps = vec![ok("Read"), ok("read"), ok("Read"), ok("Bash"), ok("Read"), ok("Read"), thought, ok("Read"), ok("Grep"), ok("Glob"), ok("grep"), tool("Read", true, Some("x")), ok("TodoWrite"), ok("TodoWrite"), ok("TodoWrite"), tool("Read", false, None)];
-        assert_eq!(step_runs(&steps), vec![(0, 3), (8, 3)], "só 3 ou mais; erro, raciocínio e passo rodando quebram; tarefas ficam de fora");
+        // Dois passos iguais já agrupam; erro, raciocínio e tarefas ficam de fora.
+        let runs = vec![ok("Bash"), ok("Bash"), thought, ok("Bash"), tool("Bash", true, Some("x")), ok("TodoWrite"), ok("TodoWrite")];
+        assert_eq!(smart_step_groups(&runs, &[false; 7], |_, _, _| None), vec![(0, SmartGroup::Homogeneous { len: 2 })]);
         assert_eq!(run_noun("Leu", 6), "6 arquivos");
         assert_eq!(run_noun("Rodou", 1), "1 comando");
         assert_eq!(run_noun("Web", 3), "3 vezes");
@@ -17967,6 +20852,15 @@ mod tests {
     }
 
     #[test]
+    fn every_icon_button_glyph_has_a_drawing() {
+        // Sem desenho, o botão vira um ponto (a reserva do `paint_glyph`): stage, unstage, descartar,
+        // hunk seguinte/anterior e novo terminal.
+        for g in ["+", "−", "↩", "↓", "↑"] {
+            assert!(is_vector_icon(g) || lucide(g).is_some(), "{g}");
+        }
+    }
+
+    #[test]
     fn chevron_turns_from_right_to_down() {
         let c = egui::pos2(10.0, 10.0);
         let near = |a: egui::Pos2, b: egui::Pos2| (a - b).length() < 1e-4;
@@ -18043,6 +20937,19 @@ mod tests {
         assert_eq!(running_verb("Subagente"), "Subagente");
         assert_eq!(lower_first("Editando app.rs"), "editando app.rs");
         assert_eq!(lower_first(""), "");
+    }
+
+    #[test]
+    fn reply_actions_shrink_before_they_cover_the_status() {
+        assert_eq!(ActionsFit::of(600.0), ActionsFit::Timed);
+        assert_eq!(ActionsFit::of(400.0), ActionsFit::Timed);
+        assert_eq!(ActionsFit::of(399.0), ActionsFit::Labeled, "sem lugar para a hora");
+        assert_eq!(ActionsFit::of(250.0), ActionsFit::Labeled);
+        assert_eq!(ActionsFit::of(249.0), ActionsFit::Icons, "sem lugar para os rótulos");
+        assert_eq!(ActionsFit::of(52.0), ActionsFit::Icons);
+        assert_eq!(ActionsFit::of(51.0), ActionsFit::None, "linha própria");
+        assert_eq!(ActionsFit::of(0.0), ActionsFit::None);
+        assert!(ActionsFit::Icons < ActionsFit::Labeled && ActionsFit::Labeled < ActionsFit::Timed);
     }
 
     #[test]
@@ -18219,11 +21126,11 @@ mod tests {
                 app.settings_ui(ui);
             }).textures_delta.clear();
         };
-        frame(&mut app, 0.0, vec![key(Key::Num2, egui::Modifiers::COMMAND)]);
+        frame(&mut app, 0.0, vec![key(Key::Num3, egui::Modifiers::COMMAND)]);
         assert!(app.settings_tab == SettingsTab::Providers);
-        frame(&mut app, 0.05, vec![key(Key::Num3, egui::Modifiers::COMMAND)]);
+        frame(&mut app, 0.05, vec![key(Key::Num4, egui::Modifiers::COMMAND)]);
         assert!(app.settings_tab == SettingsTab::Mcp);
-        frame(&mut app, 0.1, vec![key(Key::Num5, egui::Modifiers::COMMAND)]);
+        frame(&mut app, 0.1, vec![key(Key::Num7, egui::Modifiers::COMMAND)]);
         assert!(app.settings_tab == SettingsTab::About);
         frame(&mut app, 0.2, vec![key(Key::Num1, egui::Modifiers::COMMAND)]);
         assert!(app.settings_tab == SettingsTab::General);
@@ -18231,7 +21138,7 @@ mod tests {
         frame(&mut app, 0.3, vec![key(Key::Tab, egui::Modifiers::NONE)]);
         frame(&mut app, 0.4, vec![]);
         frame(&mut app, 0.5, vec![key(Key::ArrowDown, egui::Modifiers::NONE)]);
-        assert!(app.settings_tab == SettingsTab::Providers);
+        assert!(app.settings_tab == SettingsTab::Backdrop);
         frame(&mut app, 0.6, vec![key(Key::ArrowUp, egui::Modifiers::NONE)]);
         frame(&mut app, 0.7, vec![key(Key::ArrowUp, egui::Modifiers::NONE)]);
         assert!(app.settings_tab == SettingsTab::General, "não passa da primeira");
@@ -18340,6 +21247,14 @@ mod tests {
     }
 
     #[test]
+    fn mode_hints_fit_the_menu() {
+        let modes = [Autonomy::ReadOnly, Autonomy::Edit, Autonomy::Full, Autonomy::Plan, Autonomy::Code].map(Autonomy::hint);
+        for desc in modes.into_iter().chain([SWARM_HERE, SWARM_NEW]) {
+            assert!(desc.chars().count() <= MENU_DESC_MAX, "não cabe numa linha do menu: {desc}");
+        }
+    }
+
+    #[test]
     fn model_chip_shows_full_names() {
         let mut st = Store::default();
         let pid = st.add_project("p", PathBuf::from("/tmp/proj"), AgentKind::Slim, Autonomy::Edit);
@@ -18445,7 +21360,7 @@ mod tests {
         assert!(app.drawn.sidebar && app.drawn.header && app.drawn.composer);
         assert_eq!((app.drawn.project_rows, app.drawn.session_rows), (2, 1), "o projeto recolhido esconde a sessão dele");
         app.store.settings.show_workspace = true;
-        for tab in [WsTab::Files, WsTab::Changes, WsTab::Terminal] {
+        for tab in [WsTab::Files, WsTab::Changes, WsTab::Terminal, WsTab::Context] {
             app.ws.tab = Some(tab);
             sweep(&mut app);
             assert!(app.drawn.workspace);
@@ -18453,7 +21368,7 @@ mod tests {
         app.store.selected_session = None;
         sweep(&mut app);
         app.open_settings();
-        for tab in [SettingsTab::General, SettingsTab::Providers, SettingsTab::Mcp, SettingsTab::Projects, SettingsTab::About] {
+        for (tab, ..) in SETTINGS_TABS {
             app.settings_tab = tab;
             sweep(&mut app);
         }
@@ -18523,6 +21438,14 @@ mod tests {
     }
 
     #[test]
+    fn jobs_chip_says_what_runs_and_only_then_what_ended() {
+        assert_eq!(jobs_summary(2, 3, 1), "2 comandos rodando", "rodando, os terminados ficam na lista");
+        assert_eq!(jobs_summary(1, 1, 0), "1 comando rodando");
+        assert_eq!(jobs_summary(0, 1, 0), "1 comando terminado");
+        assert_eq!(jobs_summary(0, 3, 2), "3 comandos terminados · 2 falharam");
+    }
+
+    #[test]
     fn finished_jobs_pill_close_button_dismisses_all_done_jobs() {
         let cwd = std::env::temp_dir().join("slim-test-jobs-pill-close");
         let agent_sid = "sess-jobs-pill-close";
@@ -18548,20 +21471,20 @@ mod tests {
         let mut pill = egui::Rect::NOTHING;
         ctx.run_ui(input(0.0, Vec::new()), |ui| {
             let before = ui.cursor().top();
-            app.jobs_line(ui, sid);
+            app.work_strip(ui, sid);
             pill = egui::Rect::from_min_max(egui::pos2(0.0, before), egui::pos2(ui.min_rect().right(), before + 24.0));
         }).textures_delta.clear();
         assert!(pill.width() > 60.0, "pílula de comandos terminados deve aparecer");
         let close_pos = egui::pos2(pill.right() - 14.0, pill.center().y);
         let press = |pressed| egui::Event::PointerButton { pos: close_pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         for (k, evs) in [vec![egui::Event::PointerMoved(close_pos)], vec![press(true)], vec![press(false)], vec![]].into_iter().enumerate() {
-            ctx.run_ui(input((k + 1) as f64 * 0.03, evs), |ui| app.jobs_line(ui, sid)).textures_delta.clear();
+            ctx.run_ui(input((k + 1) as f64 * 0.03, evs), |ui| app.work_strip(ui, sid)).textures_delta.clear();
         }
         assert_eq!(app.jobs_dismissed.get(&sid).map_or(0, |s| s.len()), 6, "um clique no X deve dispensar todos os comandos terminados, não só os 3 visíveis");
         let mut drawn_h = 0.0;
         ctx.run_ui(input(0.2, Vec::new()), |ui| {
             let before = ui.cursor().top();
-            app.jobs_line(ui, sid);
+            app.work_strip(ui, sid);
             drawn_h = ui.cursor().top() - before;
         }).textures_delta.clear();
         assert_eq!(drawn_h, 0.0, "pílula deve sumir completamente após clicar no X");
@@ -18704,7 +21627,7 @@ mod tests {
             let avg = v.iter().sum::<f64>() / v.len() as f64;
             format!("1º {first:6.2} ms · médio {avg:6.2} · p90 {:6.2} · máx {:6.2}", v[v.len() * 9 / 10], v[v.len() - 1])
         };
-        for tab in [WsTab::Files, WsTab::Changes, WsTab::Terminal, WsTab::Subagents] {
+        for tab in [WsTab::Files, WsTab::Changes, WsTab::Terminal, WsTab::Context, WsTab::Subagents] {
             for (label, open) in [("abrir ", true), ("fechar", false)] {
                 app.ws.tab = Some(tab);
                 app.store.settings.show_workspace = open;
@@ -19121,7 +22044,10 @@ mod tests {
     #[test]
     fn git_marks_reach_files_and_parent_folders() {
         let root = Path::new("/p");
-        let changes = vec![Change { code: "M".into(), path: "src/app/x.rs".into() }, Change { code: "??".into(), path: "novo.txt".into() }];
+        let changes = vec![
+            Change { code: "M".into(), path: "src/app/x.rs".into(), lines: None, staged: false, unstaged: true, untracked: false },
+            Change { code: "??".into(), path: "novo.txt".into(), lines: None, staged: false, unstaged: true, untracked: true },
+        ];
         let (files, dirs) = changed_paths(root, &changes);
         assert_eq!(files.get(Path::new("/p/src/app/x.rs")).map(String::as_str), Some("M"));
         assert!(dirs.contains(Path::new("/p/src")) && dirs.contains(Path::new("/p/src/app")));
@@ -19169,8 +22095,8 @@ mod tests {
         assert_eq!(ws_file_tone("main.rs", &p), Some(theme::hue(1, &p)));
         assert_eq!(ws_file_tone("README.MD", &p), Some(theme::hue(5, &p)), "a extensão vale em maiúscula");
         assert_eq!(ws_file_tone("Makefile", &p), None);
-        assert!(matches!(ws_file_lead("src", true, false, &p), Lead::Icon("📁")), "pasta fica neutra");
-        assert!(matches!(ws_file_lead("a.ts", false, false, &p), Lead::Tinted(_, _)));
+        assert!(matches!(ws_file_lead("Makefile", &p), Lead::Icon("📄")), "tipo sem tom fica neutro");
+        assert!(matches!(ws_file_lead("a.ts", &p), Lead::Tinted(_, _)));
         assert_eq!(line_numbers(3), "1\n2\n3");
         assert_eq!(line_numbers(10).lines().next(), Some(" 1"), "alinhados pela direita");
         assert_eq!(line_numbers(10).lines().last(), Some("10"));
@@ -19322,6 +22248,23 @@ mod tests {
         assert_eq!(match_range("abc", "x"), None);
         // "İ" vira dois caracteres em minúsculas: as posições deixariam de bater, então não marca.
         assert_eq!(match_range("İstanbul", "stan"), None);
+    }
+
+    #[test]
+    fn a_painted_line_says_when_it_was_cut_and_the_sidebar_actions_share_columns() {
+        let _ = headless().run_ui(input(0.0, vec![]), |ui| {
+            let paint = |text: &str, q: &str, max_w: f32| paint_match(ui.painter(), egui::Pos2::ZERO, text, q, FontId::proportional(theme::FS_UI), Color32::WHITE, Color32::GRAY, max_w);
+            assert!(!paint("Curto", "", 400.0));
+            assert!(!paint("Curto", "cur", 400.0), "com o trecho marcado, cabe do mesmo jeito");
+            assert!(paint("Adicionar modo escuro nas configurações", "", 80.0));
+            assert!(paint("Adicionar modo escuro nas configurações", "modo", 80.0));
+        });
+        // A borda é do menu e a coluna ao lado, da ação direta, em qualquer linha da sidebar.
+        let [edge, beside] = edge_actions(egui::pos2(200.0, 50.0));
+        assert_eq!((edge.center(), beside.center()), (egui::pos2(186.0, 50.0), egui::pos2(162.0, 50.0)));
+        for order in [SortOrder::Recent, SortOrder::Alphabetical, SortOrder::Manual] {
+            assert!(SORT_CHOICES.iter().any(|c| c.0 == order), "{order:?} sem linha no menu de ordem");
+        }
     }
 
     #[test]
@@ -19536,6 +22479,55 @@ mod tests {
         assert_eq!(blocks, ["vou editar o arquivo", "Preciso corrigir o JSON"]);
     }
 
+    #[test]
+    fn doing_tells_waiting_from_working_and_names_who_is_silent() {
+        use crate::slim::SubagentPulse;
+        let tool = |name: &str, input: &str, output: Option<&str>| Msg::Tool { id: "t".into(), name: name.into(), input: input.into(), output: output.map(str::to_string), is_error: false, started_ms: 0, ended_ms: 0 };
+        let subs = |live, paused| SubagentPulse { live, paused, mark: 0 };
+        let cmd = tool("Bash", r#"{"command":"cargo test"}"#, None);
+
+        // Preso na chamada: espera, mesmo com outra chamada do mesmo lote já respondida.
+        let waiting = [tool("subagent", "{}", Some("ok")), tool("subagent", "{}", None), tool("subagent", "{}", Some("ok"))];
+        let d = Doing::of(&waiting, Some("Pensando"), subs(2, 1));
+        assert_eq!(d, Doing::Delegating { live: 2, paused: 1 });
+        assert_eq!(d.label().as_deref(), Some("Esperando 3 subagentes"));
+        assert!(!d.waits_on_person());
+        assert_eq!(d.stall_copy("42 s").0, "Os subagentes não dão sinal há 42 s");
+        let one = Doing::of(&[tool("subagent_control", "{}", None)], None, subs(1, 0));
+        assert_eq!(one.label().as_deref(), Some("Esperando 1 subagente"));
+        assert_eq!(one.stall_copy("30 s").0, "O subagente não dá sinal há 30 s");
+        // Todos pausados: a vez é da pessoa.
+        let held = Doing::of(&waiting, None, subs(0, 2));
+        assert!(held.waits_on_person());
+        assert_eq!(held.label().as_deref(), Some("Esperando você retomar 2 subagentes"));
+        // Outro motor (o app não enxerga os subagentes): ainda assim é espera.
+        assert_eq!(Doing::of(&[tool("Task", "{}", None)], None, subs(0, 0)).label().as_deref(), Some("Esperando o subagente"));
+
+        // Chamada de subagente já respondida (segundo plano): o agente segue por conta própria.
+        let side = [tool("subagent", "{}", Some("id s1")), cmd.clone()];
+        let d = Doing::of(&side, None, subs(2, 0));
+        assert_eq!(d, Doing::Step { label: "Rodando cargo test".into(), parallel: 2 });
+        assert_eq!(d.label().as_deref(), Some("Rodando cargo test · 2 subagentes em paralelo"));
+        assert_eq!(d.stall_copy("31 s").0, "Rodando cargo test: sem saída há 31 s");
+        // Com os passos abertos, o cabeçalho só acrescenta o que a lista não mostra.
+        assert_eq!(d.beyond_steps().as_deref(), Some("2 subagentes em paralelo"));
+        assert_eq!(one.beyond_steps().as_deref(), Some("Esperando 1 subagente"));
+        assert!(!d.waits_on_person());
+        assert_eq!(Doing::of(&[cmd], None, subs(0, 0)).label().as_deref(), Some("Rodando cargo test"));
+        // Passo antigo fechado antes do lote: não conta como espera.
+        assert!(!awaits_subagents(&[tool("subagent", "{}", None), Msg::Assistant { text: "ok".into() }, tool("Read", "{}", None)]));
+
+        // Entre passos: vale a fase do provedor; sem notícia, só os subagentes ao lado.
+        let done = [tool("Read", "{}", Some("ok"))];
+        assert_eq!(Doing::of(&done, Some("Preparando ferramenta · write · 4,2 KB"), subs(0, 0)).stall_copy("35 s").0, "Escrevendo arquivo · 4,2 KB há 35 s (sem novos bytes)");
+        assert_eq!(Doing::of(&done, Some("  "), subs(1, 0)).label().as_deref(), Some("1 subagente em paralelo"));
+        let quiet = Doing::of(&done, None, subs(0, 0));
+        assert_eq!(quiet, Doing::Model { label: None, parallel: 0 });
+        assert_eq!(quiet.label(), None);
+        assert_eq!(quiet.stall_copy("30 s").0, "O agente não manda nada há 30 s");
+        assert_eq!(Doing::of(&[Msg::Thinking { text: "hm".into(), at_ms: 0 }], None, subs(1, 0)).label().as_deref(), Some("Pensando · 1 subagente em paralelo"));
+    }
+
     fn mock_app(tag: &str) -> (App, u64, PathBuf) {
         let dir = std::env::temp_dir().join(format!("slim-desktop-{tag}-{}", store::now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -19668,7 +22660,7 @@ mod tests {
         hidden_tick(&ctx, &mut app, false);
         assert!(!app.dirty);
         app.save_now();
-        let saved: Store = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let (saved, _) = store::load(&path);
         assert_eq!(saved.sessions.len(), 1);
         // Depois de uma falha a nova tentativa espera bem mais (o aviso não se repete sem parar),
         // mas acontece sozinha.
@@ -20162,12 +23154,16 @@ mod tests {
         assert_eq!(session_tokens(&[status("Concluído: x.1 tokens de entrada, .. de saída")]), 0, "lixo não conta");
         assert_eq!(session_tokens(&[status("Concluído: 4 s, 2 passos, US$ 0,06")]), 0);
         assert_eq!(session_tokens(&[status("Erro: 5 tokens de entrada")]), 0, "só as linhas de fim de turno");
-        assert_eq!(header_info(&msgs, true), "US$ 1,56", "o modelo fica no seletor do campo");
-        assert_eq!(header_info(&[], true), "", "sem gasto, nada");
-        assert_eq!(header_info(&codex, true), "1,2 mi tokens");
-        assert_eq!(header_info(&codex, false), "", "com o anel de contexto, os tokens vão para a dica dele");
+        assert_eq!(header_info(&msgs), "US$ 1,56", "o modelo fica no seletor do campo");
+        assert_eq!(header_info(&[]), "", "sem gasto, nada");
+        assert_eq!(header_info(&codex), "1,2 mi tokens");
+        assert_eq!(context_pct(86, 100), 86);
+        assert_eq!(context_pct(1, 3), 33);
+        // A cor muda nos mesmos números no anel e na barra: 80 avisa, 95 é perigo.
+        let (p, calm) = (theme::DARK, Color32::WHITE);
+        assert_eq!([79, 80, 94, 95].map(|pct| context_color(pct, calm, &p)), [calm, p.warning, p.warning, p.danger]);
         let both: Vec<Msg> = codex.iter().cloned().chain(msgs.iter().cloned()).collect();
-        assert_eq!(header_info(&both, true), "1,2 mi tokens  ·  US$ 1,56");
+        assert_eq!(header_info(&both), "1,2 mi tokens  ·  US$ 1,56");
         assert_eq!(fmt_tokens(0), "0 tokens");
         assert_eq!(fmt_tokens(999), "999 tokens");
         assert_eq!(fmt_tokens(1_000), "1 mil tokens");
@@ -20250,6 +23246,22 @@ mod tests {
         assert!(!turn_break(Some(10), 10 + TURN_BREAK_MS - 1));
         assert!(turn_break(Some(10), 10 + TURN_BREAK_MS));
         assert!(!turn_break(Some(500), 100), "relógio que volta não");
+    }
+
+    #[test]
+    fn a_folded_turn_counts_steps_and_distinct_edited_files() {
+        let tool = |name: &str, input: &str, is_error: bool| Msg::Tool { id: "t".into(), name: name.into(), input: input.into(), output: Some(String::new()), is_error, started_ms: 1, ended_ms: 2 };
+        let edit = |path: &str| serde_json::json!({ "file_path": path }).to_string();
+        let msgs = vec![
+            Msg::User { text: "ajuste".into(), at_ms: 1, model: String::new() },
+            tool("Bash", "{}", false),
+            tool("Edit", &edit("a.rs"), false),
+            tool("Edit", &edit("a.rs"), false),
+            tool("Edit", &edit("b.rs"), true),
+            Msg::Assistant { text: "pronto".into() },
+        ];
+        assert_eq!(turn_fold_meta(&msgs), (4, 1), "quatro passos; a.rs conta uma vez e a edição que falhou não conta");
+        assert_eq!(turn_fold_meta(&msgs[..1]), (0, 0), "só o pedido: nenhum passo");
     }
 
     #[test]
@@ -20472,12 +23484,10 @@ mod tests {
 
     #[test]
     fn workspace_helpers_handle_icons_terminal_clear_and_inline_find() {
-        assert_eq!(ws_file_icon("app", true, false), "📁");
-        assert_eq!(ws_file_icon("app", true, true), "📂");
-        assert_eq!(ws_file_icon("Cargo.toml", false, false), "⚙");
-        assert_eq!(ws_file_icon("run.sh", false, false), ">_");
-        assert_eq!(ws_file_icon("index.html", false, false), "🌐");
-        assert_eq!(ws_file_icon("main.rs", false, false), "📄");
+        assert_eq!(ws_file_icon("Cargo.toml"), "⚙");
+        assert_eq!(ws_file_icon("run.sh"), ">_");
+        assert_eq!(ws_file_icon("index.html"), "🌐");
+        assert_eq!(ws_file_icon("main.rs"), "📄");
 
         let mut st = Store::default();
         let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
@@ -20693,5 +23703,20 @@ mod tests {
 
         assert!(app.composer.contains('\n'), "Shift+Enter deve inserir quebra de linha, não enviar (composer={:?})", app.composer);
         assert!(app.store.session(sid).unwrap().messages.is_empty(), "Shift+Enter não pode enviar a mensagem");
+    }
+
+    #[test]
+    fn tool_may_mutate_workspace_skips_readonly_tools() {
+        let msgs = vec![
+            Msg::Tool { id: "c1".into(), name: "read".into(), input: "{}".into(), output: None, is_error: false, started_ms: 0, ended_ms: 0 },
+            Msg::Tool { id: "c2".into(), name: "search".into(), input: "{}".into(), output: None, is_error: false, started_ms: 0, ended_ms: 0 },
+            Msg::Tool { id: "c3".into(), name: "patch".into(), input: "{}".into(), output: None, is_error: false, started_ms: 0, ended_ms: 0 },
+            Msg::Tool { id: "c4".into(), name: "shell".into(), input: "{}".into(), output: None, is_error: false, started_ms: 0, ended_ms: 0 },
+        ];
+        assert!(!tool_may_mutate_workspace(&msgs, "c1"));
+        assert!(!tool_may_mutate_workspace(&msgs, "c2"));
+        assert!(tool_may_mutate_workspace(&msgs, "c3"));
+        assert!(tool_may_mutate_workspace(&msgs, "c4"));
+        assert!(tool_may_mutate_workspace(&msgs, "desconhecido"));
     }
 }

@@ -2,7 +2,7 @@
 //! um diff); as camadas da interface se separam por profundidade (fundo, superfície, peça
 //! elevada) e a importância do texto por tons de cinza.
 
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Stroke, Visuals};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,7 +11,9 @@ pub struct Palette {
     pub page: Color32,
     pub sidebar: Color32,
     pub ink: Color32,
+    /// Texto de leitura secundário: descrições, frases de apoio, rótulos.
     pub text2: Color32,
+    /// Só tempo e metadado (horas, contagens, títulos de seção, dicas de campo).
     pub text3: Color32,
     pub border: Color32,
     pub border_strong: Color32,
@@ -131,7 +133,7 @@ pub const LIGHT: Palette = Palette {
     page: Color32::from_rgb(0xfa, 0xfa, 0xfb),
     sidebar: Color32::from_rgb(0xf3, 0xf3, 0xf6),
     ink: Color32::from_rgb(0x0e, 0x0e, 0x10),
-    text2: rgba(0x0e, 0x0e, 0x10, 0xad),
+    text2: rgba(0x0e, 0x0e, 0x10, 0xb8),
     text3: rgba(0x0e, 0x0e, 0x10, 0x94),
     border: rgba(0x0e, 0x0e, 0x10, 0x17),
     border_strong: rgba(0x0e, 0x0e, 0x10, 0x33),
@@ -155,7 +157,7 @@ pub const DARK: Palette = Palette {
     page: Color32::from_rgb(0x14, 0x14, 0x16),
     sidebar: Color32::from_rgb(0x10, 0x10, 0x12),
     ink: Color32::from_rgb(0xf2, 0xf2, 0xf5),
-    text2: rgba(0xf2, 0xf2, 0xf5, 0xa8),
+    text2: rgba(0xf2, 0xf2, 0xf5, 0xb8),
     text3: rgba(0xf2, 0xf2, 0xf5, 0x8a),
     border: rgba(0xf2, 0xf2, 0xf5, 0x16),
     border_strong: rgba(0xf2, 0xf2, 0xf5, 0x30),
@@ -185,35 +187,57 @@ pub const PANEL_WIDTH: f32 = 520.0;
 pub const PANEL_MIN: f32 = 320.0;
 pub const CHAT_MIN: f32 = 420.0;
 pub const TRANSCRIPT_MAX: f32 = 760.0;
-/// Escala de raios (só estes quatro): S para peças miúdas (teclas, ícones, etiquetas), M para
-/// linhas, botões e campos, L para cartões, menus e avisos, XL para o campo de mensagem e as
-/// janelas. Peça dentro de peça usa o raio de fora menos o vão entre elas.
-/// Teclas e código no meio do texto: o raio pequeno de "objeto de texto".
+/// Escala de raios: XXS para fios e barras finas, XS para teclas, caixas de marcar e código no
+/// meio do texto, S para peças miúdas (ícones, etiquetas), M para linhas, botões e campos, L para
+/// cartões, menus e avisos, XL para o campo de mensagem e as janelas. Peça dentro de peça usa o
+/// raio de fora menos o vão entre elas.
+pub const RADIUS_XXS: u8 = 2;
 pub const RADIUS_XS: u8 = 4;
 pub const RADIUS_S: u8 = 6;
 pub const RADIUS_M: u8 = 10;
 pub const RADIUS_L: u8 = 14;
 pub const RADIUS_XL: u8 = 18;
+/// Pílulas e selos redondos: o raio é cortado na metade da altura da peça.
+pub const RADIUS_FULL: u8 = u8::MAX;
 pub const BUTTON_RADIUS: u8 = RADIUS_M;
 pub const BUTTON_HEIGHT: f32 = 36.0;
 pub const BUTTON_HEIGHT_SM: f32 = 28.0;
 /// Cartões e avisos na página (nível plano: só a borda).
 pub const CARD_RADIUS: u8 = RADIUS_L;
+/// O respiro interno de todo cartão.
+pub const CARD_PAD: Margin = Margin::symmetric(12, 10);
 pub const ROW_RADIUS: u8 = RADIUS_M;
+/// Caixas dentro da conversa (código, saída de ferramenta, diff, cartão de mudanças): um raio só.
+pub const BLOCK_RADIUS: u8 = RADIUS_M;
 /// Raios em cascata: menus 14 (com 4 px de margem) → linhas 10.
 pub const COMPOSER_RADIUS: u8 = RADIUS_XL;
 pub const MENU_RADIUS: u8 = RADIUS_L;
 pub const MENU_MARGIN: i8 = 4;
 /// Largura comum dos menus do campo de mensagem (modo e modelo).
 pub const MENU_WIDTH: f32 = 360.0;
-/// Alturas fixas das linhas de menu: simples e com descrição.
-pub const ROW_H: f32 = 32.0;
+/// Três alturas de linha por papel: densa (árvore de arquivos, passos da conversa, mudanças,
+/// títulos de seção), lista (sessões e linhas de menu) e controle (`BUTTON_HEIGHT`: campo, botão
+/// e seletor segmentado).
+pub const ROW_DENSE: f32 = 22.0;
+/// Linha de menu simples (a altura de lista) e com descrição.
+pub const ROW_H: f32 = LIST_STEP;
 pub const ROW_H_DESC: f32 = 48.0;
-/// Três alturas de controle: 28 (botão pequeno e de ícone), 32 (barra do campo de mensagem e
-/// linhas de menu) e 36 (campo, botão e seletor segmentado).
+/// Controles miúdos: 28 (botão pequeno e de ícone) e 32 (barra do campo de mensagem).
 pub const ICON_BUTTON: f32 = 28.0;
 /// Altura dos controles da barra do campo de mensagem (anexar, chips, enviar).
 pub const CONTROL_H: f32 = 32.0;
+/// Escala de espaçamento: 2, 4, 6, 8, 12, 16 e 24. Vãos e margens saem daqui, não de literais.
+pub const SPACE_XXS: f32 = 2.0;
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_S: f32 = 6.0;
+pub const SPACE_M: f32 = 8.0;
+pub const SPACE_L: f32 = 12.0;
+pub const SPACE_XL: f32 = 16.0;
+pub const SPACE_XXL: f32 = 24.0;
+/// Passo de uma linha de lista (sessões): a altura da linha mais o vão até a próxima.
+pub const LIST_STEP: f32 = 28.0;
+pub const LIST_GAP: f32 = SPACE_XXS;
+pub const LIST_ROW: f32 = LIST_STEP - LIST_GAP;
 
 /// Elevação em três níveis. Plano (cartões, blocos): só a borda. Flutuante (menus, avisos,
 /// campo de mensagem): borda leve e esta sombra. Janela (diálogos): só a sombra maior.
@@ -316,11 +340,12 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     style.spacing.tooltip_width = 280.0;
     style.interaction.tooltip_delay = 0.35;
     style.interaction.tooltip_grace_time = 0.4;
-    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
-    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(13.5));
-    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
-    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
-    style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
+    // Texto sem tamanho explícito cai na escala do app (`FS_*`), não nos padrões do egui.
+    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(FS_UI));
+    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(FS_UI));
+    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(FS_SMALL));
+    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(FS_PAGE));
+    style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(MONO));
     style.animation_time = MOTION_MOVE;
     ctx.set_global_style(style);
 }
@@ -438,6 +463,8 @@ pub const MONO_SMALL: f32 = 11.5;
 /// Espaço entre letras: textos pequenos abrem um pouco, títulos grandes fecham um pouco.
 pub const TRACK_SMALL: f32 = 0.2;
 pub const TRACK_PAGE: f32 = -0.2;
+/// Entrelinha do texto secundário que quebra em linhas (descrições, detalhes de aviso).
+pub const PROSE_LINE: f32 = 1.4;
 /// Três durações (s) para o app inteiro: resposta ao mouse, algo que se move ou abre, e a
 /// entrada de uma página (ou a troca de tema).
 pub const MOTION_FAST: f32 = 0.12;
@@ -457,6 +484,8 @@ pub struct ChatDensity {
     pub after_status: f32,
     pub after_card: f32,
     pub tool_row_h: f32,
+    /// Ritmo do Markdown, somado ao `item_spacing_y`: entre blocos, entre o parágrafo que
+    /// introduz uma lista e ela, entre itens de lista e a mais antes de um título.
     pub md_block_gap: f32,
     pub md_intro_list_gap: f32,
     pub md_list_gap: f32,
@@ -474,11 +503,11 @@ pub const CHAT_COMFY: ChatDensity = ChatDensity {
     before_changes: 12.0,
     after_status: 4.0,
     after_card: 12.0,
-    tool_row_h: 24.0,
-    md_block_gap: 6.0,
+    tool_row_h: ROW_DENSE,
+    md_block_gap: 8.0,
     md_intro_list_gap: 0.0,
-    md_list_gap: 0.0,
-    md_heading_before: 8.0,
+    md_list_gap: 3.0,
+    md_heading_before: 4.0,
     line_height: 1.5,
 };
 
@@ -492,11 +521,11 @@ pub const CHAT_COMPACT: ChatDensity = ChatDensity {
     before_changes: 8.0,
     after_status: 2.0,
     after_card: 8.0,
-    tool_row_h: 22.0,
-    md_block_gap: 4.0,
+    tool_row_h: ROW_DENSE - SPACE_XXS,
+    md_block_gap: 6.0,
     md_intro_list_gap: 0.0,
-    md_list_gap: 0.0,
-    md_heading_before: 5.0,
+    md_list_gap: 2.0,
+    md_heading_before: 2.0,
     line_height: 1.4,
 };
 

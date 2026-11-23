@@ -9,6 +9,7 @@
 //! - o aviso some sozinho quando o sinal volta (abortModal no timer, 0x100005880).
 //!
 //! Aqui o "sinal" é qualquer saída do agente, em vez das batidas do processo da interface.
+//! Quando quem trabalha é outro (o agente espera subagentes), o sinal é o avanço deles: `observe`.
 
 pub const TICK_S: f64 = 1.0;
 pub const PROMPT_S: f64 = 30.0;
@@ -22,17 +23,33 @@ pub struct Watch {
     last_tick: f64,
     postpone_until: f64,
     prompt: bool,
+    /// Última marca de avanço vista em `observe`.
+    mark: Option<u64>,
 }
 
 impl Watch {
     pub fn new(now: f64) -> Self {
-        Self { started: now, last_beat: now, last_tick: now, postpone_until: f64::NEG_INFINITY, prompt: false }
+        Self { started: now, last_beat: now, last_tick: now, postpone_until: f64::NEG_INFINITY, prompt: false, mark: None }
     }
 
     /// O agente mandou algo: está vivo.
     pub fn beat(&mut self, now: f64) {
         self.last_beat = now;
         self.prompt = false;
+    }
+
+    /// Sinal indireto: o agente está calado porque espera o trabalho de outros. `mark` resume o
+    /// estado deles e só conta como vida quando muda (parados, o silêncio segue contando).
+    pub fn observe(&mut self, now: f64, mark: u64) {
+        if self.mark != Some(mark) {
+            self.mark = Some(mark);
+            self.beat(now);
+        }
+    }
+
+    /// A próxima chamada de `tick` vai agir (passou `TICK_S` desde a última conferência).
+    pub fn due(&self, now: f64) -> bool {
+        now - self.last_tick >= TICK_S
     }
 
     /// Segundos desde o início do turno atual (nunca negativo).
@@ -101,6 +118,36 @@ mod tests {
         assert!(!w.prompt_open(), "sem a pessoa olhando não avisa");
         assert!(w.tick(41.0, true));
         assert!(w.prompt_open());
+    }
+
+    #[test]
+    fn progress_of_others_counts_only_when_the_mark_changes() {
+        let mut w = Watch::new(0.0);
+        // Avançando a cada segundo: nunca avisa, por mais que o agente esteja calado.
+        for t in 1..=60 {
+            w.observe(t as f64, t);
+            w.tick(t as f64, true);
+        }
+        assert!(!w.prompt_open() && w.stall(60.0) == 0.0);
+        // A marca parou de mudar: 30 s depois, avisa.
+        for t in 61..=89 {
+            w.observe(t as f64, 60);
+            w.tick(t as f64, true);
+        }
+        assert!(!w.prompt_open());
+        w.observe(90.0, 60);
+        assert!(w.tick(90.0, true) && w.prompt_open());
+        // Voltou a avançar: o aviso some.
+        w.observe(90.5, 61);
+        assert!(!w.prompt_open());
+    }
+
+    #[test]
+    fn due_follows_the_one_second_tick() {
+        let mut w = Watch::new(0.0);
+        assert!(!w.due(0.5) && w.due(1.0));
+        w.tick(1.0, true);
+        assert!(!w.due(1.9) && w.due(2.0));
     }
 
     #[test]

@@ -227,10 +227,16 @@ pub fn prompt_text(req: &RunRequest) -> String {
         out.push_str(&sw.system_prompt);
         out.push_str("\n\n---\n\n");
     }
-    let rule = match req.autonomy {
-        Autonomy::ReadOnly => Some(SWARM_READ_ONLY),
-        Autonomy::Plan => Some(SWARM_PLAN),
-        Autonomy::Edit | Autonomy::Full | Autonomy::Code => None,
+    // No motor nativo Slim, `ReadOnly`/`Plan` usam os modos reais do runtime com `slim_swarm`
+    // na allowlist (`mcp_readonly_allowlist`); os CLIs legados continuam recebendo a regra no texto.
+    let rule = if req.kind == AgentKind::Slim {
+        None
+    } else {
+        match req.autonomy {
+            Autonomy::ReadOnly => Some(SWARM_READ_ONLY),
+            Autonomy::Plan => Some(SWARM_PLAN),
+            Autonomy::Edit | Autonomy::Full | Autonomy::Code => None,
+        }
     };
     if let Some(rule) = rule {
         out.push_str(rule);
@@ -241,8 +247,8 @@ pub fn prompt_text(req: &RunRequest) -> String {
 }
 
 /// O modo do Slim para a mensagem: só leitura, plano, código (acesso total por programas) ou
-/// automático (edita e roda comandos).
-/// Agente de swarm fica no automático (ver `SWARM_READ_ONLY`).
+/// automático (edita e roda comandos). No swarm, `ReadOnly`/`Plan` rodam nativamente com
+/// `slim_swarm` liberado na allowlist.
 fn mode_of(req: &RunRequest) -> OperatingMode {
     engine_mode(req.autonomy, req.swarm.is_some())
 }
@@ -250,12 +256,28 @@ fn mode_of(req: &RunRequest) -> OperatingMode {
 /// O modo do Slim para uma conversa com esta autonomia (`swarm`: é agente de um swarm).
 pub fn engine_mode(autonomy: Autonomy, swarm: bool) -> OperatingMode {
     match autonomy {
-        _ if swarm => OperatingMode::Auto,
         Autonomy::ReadOnly => OperatingMode::ReadOnly,
         Autonomy::Plan => OperatingMode::Plan,
+        Autonomy::Code if swarm => OperatingMode::Auto,
         Autonomy::Code => OperatingMode::Code,
         Autonomy::Edit | Autonomy::Full => OperatingMode::Auto,
     }
+}
+
+fn swarm_dir_member(sw: &SwarmRun) -> Option<(PathBuf, &str)> {
+    if let Some(pos) = sw.args.iter().position(|a| a == "--swarm-mcp")
+        && let (Some(dir), Some(member)) = (sw.args.get(pos + 1), sw.args.get(pos + 2))
+    {
+        return Some((PathBuf::from(dir), member.as_str()));
+    }
+    if sw.args.len() >= 2 {
+        let dir = &sw.args[sw.args.len() - 2];
+        let member = &sw.args[sw.args.len() - 1];
+        if !dir.starts_with('-') && !member.is_empty() && !member.starts_with('-') {
+            return Some((PathBuf::from(dir), member.as_str()));
+        }
+    }
+    None
 }
 
 /// O que a mensagem leva além do texto: as imagens (`@caminho` de png, jpg, jpeg, gif ou webp
@@ -343,7 +365,60 @@ fn split_attachments(cwd: &Path, prompt: &str) -> Attachments {
 /// que existe) ou um `@arquivo` do projeto. Mandada no meio de uma execução, o modelo receberia
 /// só o caminho. Lê o disco.
 pub fn carries_attachments(cwd: &Path, text: &str) -> bool {
-    text.contains('@') && (!split_attachments(cwd, text).images.is_empty() || !slim_core::mention_paths_in_prompt(cwd, text).is_empty())
+    text.contains('@') && (!split_attachments(cwd, text).images.is_empty() || !slim_core::mention_specs_in_prompt(cwd, text).is_empty())
+}
+
+/// Resumo estruturado recuperado de um checkpoint `SpeculativeCompaction` ou
+/// `DurableRecord::Compaction` persistido no JSONL da sessão Slim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionHandoffSummary {
+    pub summary: String,
+    pub read_files: Vec<String>,
+    pub modified_files: Vec<String>,
+    pub is_speculative: bool,
+}
+
+/// Lê o JSONL da sessão Slim e retorna o checkpoint de compactação mais recente
+/// (preferindo o `SpeculativeCompaction` em `compaction.speculative.v1/latest`
+/// quando mais novo que qualquer compactação aplicada).
+pub fn session_handoff_summary(cwd: &Path, session_id: &str) -> Option<SessionHandoffSummary> {
+    if session_id.trim().is_empty() {
+        return None;
+    }
+    let path = session_path(cwd, session_id)?;
+    let preflight = slim_core::session::preflight_session(&path).ok()?;
+    for record in preflight.records.iter().rev() {
+        match record {
+            slim_core::session::DurableRecord::Fact { fact, .. }
+                if fact.namespace == "compaction.speculative.v1" && fact.key == "latest" =>
+            {
+                if let Ok(spec) =
+                    serde_json::from_value::<slim_core::context::SpeculativeCompaction>(fact.value.clone())
+                {
+                    if !spec.summary.trim().is_empty() {
+                        return Some(SessionHandoffSummary {
+                            summary: spec.summary,
+                            read_files: spec.read_files,
+                            modified_files: spec.modified_files,
+                            is_speculative: true,
+                        });
+                    }
+                }
+            }
+            slim_core::session::DurableRecord::Compaction { checkpoint, .. } => {
+                if !checkpoint.summary.trim().is_empty() {
+                    return Some(SessionHandoffSummary {
+                        summary: checkpoint.summary.clone(),
+                        read_files: checkpoint.read_files.clone(),
+                        modified_files: checkpoint.modified_files.clone(),
+                        is_speculative: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Confere as imagens da mensagem antes de mandar (o Slim só avisaria e mandaria sem elas).
@@ -389,9 +464,11 @@ fn mcp_toml(sw: &SwarmRun) -> String {
     format!("[mcp.servers.{}]\ncommand = {}\nargs = [{args}]\nexposure = \"direct\"\ndescription = \"The shared board of this Slim Desktop swarm\"\n", q(&sw.server), q(&sw.command))
 }
 
-/// Arquivo do `--mcp-config` de um motor; apagado quando o motor fecha.
+/// Arquivo do `--mcp-config` usado apenas em testes legados; motores ao vivo rodam MCP in-process.
+#[cfg(test)]
 struct McpFile(PathBuf);
 
+#[cfg(test)]
 impl McpFile {
     fn write(sw: &SwarmRun) -> std::io::Result<McpFile> {
         use std::io::Write;
@@ -415,6 +492,7 @@ impl McpFile {
     }
 }
 
+#[cfg(test)]
 impl Drop for McpFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -494,7 +572,6 @@ impl EngineKey {
 struct Engine {
     channels: UiChannels,
     _runtime: slim_cli::TuiRuntimeHandle,
-    _mcp: Option<McpFile>,
 }
 
 /// O que se manda para o motor de uma conversa. `base`: o pedido com o modelo, o provedor e a
@@ -569,6 +646,15 @@ struct HostEntry {
     session: Option<String>,
     /// Parado desde quando (`None`: trabalhando).
     idle_since: Option<Instant>,
+    /// Último contato com o provedor (fim de turno ou ping de keep-alive).
+    last_provider_activity: Option<Instant>,
+    /// Último `UiCommand::CacheKeepAlive` enviado a este motor.
+    last_keep_alive: Option<Instant>,
+    /// Espelho escalar do tamanho do prefixo em KV-cache para pontuar evicção no `POOL`
+    /// sem travar `LIVE_CONTEXT` dentro de `POOL`.
+    cached_prefix_tokens: u64,
+    /// Sessão promovida para proteção após `provider_eviction_or_ttl_expired`.
+    keep_alive_promoted: bool,
     /// Comandos em segundo plano rodando.
     jobs: usize,
     /// Os mesmos, com o que cada um roda, e quando a lista chegou.
@@ -720,10 +806,168 @@ static LIVE_SUBAGENTS: Mutex<Option<HashMap<(PathBuf, String), Vec<SubagentInfo>
 /// Contagem total de subagentes presentes (fast path zero-lock quando nenhum subagente existe).
 static SUBAGENTS_PRESENT: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheDriftInfo {
+    pub hit_ratio_pct: u8,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cause: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextTelemetry {
+    pub provider: String,
+    pub model: String,
+    pub system_bytes: u64,
+    pub tool_schema_bytes: u64,
+    pub history_bytes: u64,
+    pub tool_result_bytes: u64,
+    pub estimated_tokens: u64,
+    pub context_window_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub uncached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub last_compaction: Option<(u64, u64, u64)>,
+    pub drift: Option<CacheDriftInfo>,
+    pub drift_count: u64,
+}
+
+impl ContextTelemetry {
+    /// Tokens efetivos ponderados por economia de KV-cache: `cache_read` pesa 0,1×,
+    /// `cache_write` 1,25×, `uncached` 1× e `output` 4×.
+    pub fn weighted_tokens(&self) -> u64 {
+        self.uncached_input_tokens
+            .saturating_add(self.cache_write_tokens.saturating_mul(5) / 4)
+            .saturating_add(self.cache_read_tokens / 10)
+            .saturating_add(self.output_tokens.saturating_mul(4))
+    }
+
+    pub fn cache_hit_pct(&self) -> Option<u8> {
+        let denom = self
+            .uncached_input_tokens
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.cache_read_tokens);
+        (denom > 0).then(|| ((u128::from(self.cache_read_tokens) * 100) / u128::from(denom)).min(100) as u8)
+    }
+}
+
+enum ContextUpdate {
+    Snapshot {
+        provider: String,
+        model: String,
+        system_bytes: u64,
+        tool_schema_bytes: u64,
+        history_bytes: u64,
+        tool_result_bytes: u64,
+        estimated_tokens: u64,
+        context_window_tokens: u64,
+    },
+    Usage {
+        uncached_input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        output_tokens: u64,
+    },
+    Drift(CacheDriftInfo),
+    Compacted(u64, u64, u64),
+}
+
+static LIVE_CONTEXT: Mutex<Option<HashMap<(PathBuf, String), ContextTelemetry>>> = Mutex::new(None);
+/// Sessões onde `CacheDriftDetected` (`provider_eviction_or_ttl_expired`) disparou auto-proteção de TTL.
+static KEEP_ALIVE_PROMOTED: Mutex<Option<HashSet<(PathBuf, String)>>> = Mutex::new(None);
+
+fn apply_context_update(t: &mut ContextTelemetry, upd: ContextUpdate) {
+    match upd {
+        ContextUpdate::Snapshot { provider, model, system_bytes, tool_schema_bytes, history_bytes, tool_result_bytes, estimated_tokens, context_window_tokens } => {
+            if !provider.is_empty() {
+                t.provider = provider;
+            }
+            if !model.is_empty() {
+                t.model = model;
+            }
+            t.system_bytes = system_bytes;
+            t.tool_schema_bytes = tool_schema_bytes;
+            t.history_bytes = history_bytes;
+            t.tool_result_bytes = tool_result_bytes;
+            t.estimated_tokens = estimated_tokens;
+            t.context_window_tokens = context_window_tokens;
+        }
+        ContextUpdate::Usage { uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens } => {
+            t.uncached_input_tokens = t.uncached_input_tokens.saturating_add(uncached_input_tokens);
+            t.cache_read_tokens = t.cache_read_tokens.saturating_add(cache_read_tokens);
+            t.cache_write_tokens = t.cache_write_tokens.saturating_add(cache_write_tokens);
+            t.output_tokens = t.output_tokens.saturating_add(output_tokens);
+        }
+        ContextUpdate::Drift(info) => {
+            t.drift_count = t.drift_count.saturating_add(1);
+            t.drift = Some(info);
+        }
+        ContextUpdate::Compacted(before, after, duration_ms) => {
+            t.last_compaction = Some((before, after, duration_ms));
+            t.drift = None;
+        }
+    }
+}
+
+fn update_live_context(cwd: &Path, session: Option<&str>, updates: Vec<ContextUpdate>) {
+    if updates.is_empty() {
+        return;
+    }
+    let session_str = session.unwrap_or("");
+    let key = (cwd.to_path_buf(), session_str.to_string());
+    let evicted = updates.iter().any(|u| {
+        matches!(u, ContextUpdate::Drift(info) if info.cause == "provider_eviction_or_ttl_expired")
+    });
+    if evicted && !session_str.is_empty() {
+        lock(&KEEP_ALIVE_PROMOTED)
+            .get_or_insert_with(HashSet::new)
+            .insert(key.clone());
+    }
+    let mut guard = lock(&LIVE_CONTEXT);
+    let map = guard.get_or_insert_with(HashMap::new);
+    if !session_str.is_empty()
+        && let Some(prev) = map.remove(&(cwd.to_path_buf(), String::new()))
+    {
+        map.entry(key.clone()).or_insert(prev);
+    }
+    let entry = map.entry(key).or_default();
+    for upd in updates {
+        apply_context_update(entry, upd);
+    }
+    let prefix_tokens = entry
+        .cache_read_tokens
+        .max(entry.cache_write_tokens)
+        .max(entry.estimated_tokens);
+    drop(guard);
+    if !session_str.is_empty() {
+        let mut pool = lock(&POOL);
+        for host in pool.values_mut() {
+            if host.cwd == cwd && host.session.as_deref() == Some(session_str) {
+                host.cached_prefix_tokens = prefix_tokens;
+                if evicted {
+                    host.keep_alive_promoted = true;
+                }
+            }
+        }
+    }
+    crate::agent::wake();
+}
+
+pub fn context_telemetry_snapshot(cwd: &Path, session_id: &str) -> Option<ContextTelemetry> {
+    let guard = lock(&LIVE_CONTEXT);
+    let map = guard.as_ref()?;
+    map.get(&(cwd.to_path_buf(), session_id.to_string())).or_else(|| map.get(&(cwd.to_path_buf(), String::new()))).cloned()
+}
+
 fn record_live_subagents(cwd: &Path, session: Option<&str>, list: Vec<SubagentInfo>) {
-    let key = (cwd.to_path_buf(), session.unwrap_or("").to_string());
+    let session_str = session.unwrap_or("");
+    let key = (cwd.to_path_buf(), session_str.to_string());
     let mut guard = lock(&LIVE_SUBAGENTS);
     let map = guard.get_or_insert_with(HashMap::new);
+    if !session_str.is_empty() {
+        map.remove(&(cwd.to_path_buf(), String::new()));
+    }
     if list.is_empty() {
         map.remove(&key);
     } else {
@@ -733,6 +977,27 @@ fn record_live_subagents(cwd: &Path, session: Option<&str>, list: Vec<SubagentIn
     SUBAGENTS_PRESENT.store(total, Ordering::Relaxed);
     drop(guard);
     crate::agent::wake();
+}
+
+fn clear_live_subagents(cwd: &Path, session: Option<&str>) {
+    if SUBAGENTS_PRESENT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut guard = lock(&LIVE_SUBAGENTS);
+    let Some(map) = guard.as_mut() else {
+        return;
+    };
+    let mut removed = false;
+    if let Some(id) = session.filter(|s| !s.is_empty()) {
+        removed |= map.remove(&(cwd.to_path_buf(), id.to_string())).is_some();
+    }
+    removed |= map.remove(&(cwd.to_path_buf(), String::new())).is_some();
+    if removed {
+        let total: usize = map.values().map(Vec::len).sum();
+        SUBAGENTS_PRESENT.store(total, Ordering::Relaxed);
+        drop(guard);
+        crate::agent::wake();
+    }
 }
 
 /// Só para a foto de conferência: põe subagentes de exemplo na conversa `session` da pasta `cwd`.
@@ -759,25 +1024,77 @@ pub fn demo_jobs(cwd: &Path, session: &str, list: &[(&str, &str, u64, Option<i32
     recount_jobs(&pool);
 }
 
-/// Fotografia em tempo real dos subagentes avulsos da conversa (zero-lock quando não há nenhum).
-pub fn subagents_snapshot(cwd: &Path, session_id: &str) -> Vec<SubagentInfo> {
+/// Lê os subagentes avulsos da conversa sem copiar a lista (zero-lock quando não há nenhum).
+fn with_live_subagents<R>(cwd: &Path, session_id: &str, read: impl FnOnce(&[SubagentInfo]) -> R) -> Option<R> {
     if SUBAGENTS_PRESENT.load(Ordering::Relaxed) == 0 {
-        return Vec::new();
+        return None;
     }
     let guard = lock(&LIVE_SUBAGENTS);
-    guard
-        .as_ref()
-        .and_then(|m| m.get(&(cwd.to_path_buf(), session_id.to_string())).or_else(|| m.get(&(cwd.to_path_buf(), String::new()))))
-        .cloned()
-        .unwrap_or_default()
+    let map = guard.as_ref()?;
+    let list = map.get(&(cwd.to_path_buf(), session_id.to_string())).or_else(|| map.get(&(cwd.to_path_buf(), String::new())))?;
+    Some(read(list))
+}
+
+/// Fotografia em tempo real dos subagentes avulsos da conversa.
+pub fn subagents_snapshot(cwd: &Path, session_id: &str) -> Vec<SubagentInfo> {
+    with_live_subagents(cwd, session_id, <[SubagentInfo]>::to_vec).unwrap_or_default()
+}
+
+/// Pulso dos subagentes de uma conversa: quantos trabalham, quantos esperam a pessoa e uma marca
+/// que muda sempre que algum deles avança.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubagentPulse {
+    /// Na fila ou rodando.
+    pub live: usize,
+    pub paused: usize,
+    pub mark: u64,
+}
+
+impl SubagentPulse {
+    /// Entra na marca tudo o que só muda quando o subagente produz algo: estado, passos, saída,
+    /// texto e tokens. `elapsed_ms` fica de fora (anda sozinho, mesmo com o subagente travado).
+    pub fn of(list: &[SubagentInfo]) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut pulse = Self::default();
+        for s in list {
+            match s.status {
+                SubagentStatus::Paused => pulse.paused += 1,
+                _ if s.status.is_active() => pulse.live += 1,
+                _ => {}
+            }
+            s.id.hash(&mut h);
+            std::mem::discriminant(&s.status).hash(&mut h);
+            s.activity.hash(&mut h);
+            s.steps.len().hash(&mut h);
+            if let Some(last) = s.steps.last() {
+                (last.id.as_str(), last.running, last.preview.len(), last.duration_ms).hash(&mut h);
+            }
+            (s.live_text.len(), s.input_tokens, s.output_tokens, s.pending_steers, s.queued_messages).hash(&mut h);
+        }
+        pulse.mark = h.finish();
+        pulse
+    }
+}
+
+/// Pulso dos subagentes avulsos da conversa (zerado quando não há nenhum).
+pub fn subagents_pulse(cwd: &Path, session_id: &str) -> SubagentPulse {
+    with_live_subagents(cwd, session_id, SubagentPulse::of).unwrap_or_default()
 }
 
 fn send_subagent_cmd(cwd: &Path, session_id: &str, command: UiCommand) -> bool {
     let target = {
         let pool = lock(&POOL);
         pool.values()
-            .find(|e| e.tx.is_some() && e.cwd == cwd && (e.session.as_deref() == Some(session_id) || session_id.is_empty()))
-            .or_else(|| pool.values().find(|e| e.tx.is_some() && e.cwd == cwd))
+            .find(|e| {
+                e.tx.is_some()
+                    && e.cwd == cwd
+                    && if session_id.is_empty() {
+                        e.session.is_none()
+                    } else {
+                        e.session.as_deref() == Some(session_id)
+                    }
+            })
             .and_then(|e| Some((e.commands.clone()?, e.wake.clone())))
     };
     let Some((cmd, wake)) = target else {
@@ -837,7 +1154,15 @@ pub fn has_live_engine(cwd: &Path) -> bool {
 /// Pede recarga imediata do MCP em todos os motores vivos da pasta `cwd` (ou de todas as pastas,
 /// se `cwd` for `None`, como em mudanças globais). Motores que não estavam rodando jobs recebem
 /// o `McpRefresh` na hora para que os agentes passem a enxergar a alteração em tempo real.
+static HUB_TRUST_EPOCH: AtomicU64 = AtomicU64::new(1);
+
 pub fn reload_live_mcp(cwd: Option<&Path>) -> usize {
+    let trust_epoch = HUB_TRUST_EPOCH.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let hub_stamp = cwd
+        .map(config_stamp)
+        .map(config_stamp_u64)
+        .unwrap_or(trust_epoch);
+    let hub_reconciled = crate::project_hub::reconcile_mcp(cwd, hub_stamp);
     let targets: Vec<(Sender<UiCommand>, Option<WakeSignal>)> = {
         let mut pool = lock(&POOL);
         let mut out = Vec::new();
@@ -851,6 +1176,16 @@ pub fn reload_live_mcp(cwd: Option<&Path>) -> usize {
         }
         out
     };
+    if hub_reconciled > 0 {
+        // O hub compartilhado já reconciliou uma única vez; acorda as threads
+        // para refletir o novo revision sem disparar N reconciliações paralelas.
+        for (_, wake) in targets {
+            if let Some(w) = wake {
+                w.notify();
+            }
+        }
+        return hub_reconciled;
+    }
     let mut sent = 0;
     for (cmd, wake) in targets {
         if cmd.send(UiCommand::McpRefresh).is_ok() {
@@ -861,6 +1196,13 @@ pub fn reload_live_mcp(cwd: Option<&Path>) -> usize {
         }
     }
     sent
+}
+
+fn config_stamp_u64(stamp: ConfigStamp) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    stamp.0.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Envia uma ação direta de MCP (`McpReconnect`, `McpTest`, `McpLogin`, `McpLogout`…) ao motor vivo
@@ -915,21 +1257,104 @@ fn close_entry(e: &mut HostEntry) {
     }
 }
 
-/// O motor `id` ficou parado: entra na conta dos ociosos e, passado o limite, fecha o mais antigo
-/// sem job rodando.
+/// Pontuação de valor para evicção do `POOL`: o menor valor é fechado primeiro.
+/// Preserva motores saudáveis, membros de Swarm ativos e sessões com KV-cache
+/// quente (< 295 s e >= 10k tokens ou promovidas), desempatando por `idle_since`.
+fn eviction_rank(e: &HostEntry, now: Instant) -> (u8, u8, u8, u64, Option<Instant>) {
+    let healthy = u8::from(!e.stale && !e.no_login && !e.relogin);
+    let is_swarm = u8::from(e.key.board.is_some());
+    let kv_warm = u8::from(
+        e.last_provider_activity
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(295))
+            && (e.cached_prefix_tokens >= 10_000 || e.keep_alive_promoted),
+    );
+    let prefix_bucket = e.cached_prefix_tokens / 10_000;
+    (healthy, is_swarm, kv_warm, prefix_bucket, e.idle_since)
+}
+
+/// O motor `id` ficou parado: entra na conta dos ociosos e, passado o limite dinâmico
+/// (`MAX_IDLE + swarm_idle`, teto 20), fecha o motor ocioso de menor valor de cache.
 fn mark_idle(id: u64, since: Instant) {
+    const MAX_DYNAMIC_IDLE: usize = 20;
+    let now = Instant::now();
     let mut pool = lock(&POOL);
     if let Some(e) = pool.get_mut(&id) {
         e.idle_since = Some(since);
+        e.last_provider_activity = Some(since);
     }
-    while pool.values().filter(|e| e.tx.is_some() && e.idle_since.is_some()).count() > MAX_IDLE {
-        let oldest = pool.values_mut().filter(|e| e.tx.is_some() && closable(e) && e.idle_since.is_some()).min_by_key(|e| e.idle_since);
-        match oldest {
+    loop {
+        let idle_total = pool.values().filter(|e| e.tx.is_some() && e.idle_since.is_some()).count();
+        let swarm_idle = pool
+            .values()
+            .filter(|e| e.tx.is_some() && e.idle_since.is_some() && e.key.board.is_some())
+            .count();
+        let cap = (MAX_IDLE + swarm_idle).min(MAX_DYNAMIC_IDLE);
+        if idle_total <= cap {
+            break;
+        }
+        let victim = pool
+            .values_mut()
+            .filter(|e| e.tx.is_some() && closable(e) && e.idle_since.is_some())
+            .min_by_key(|e| eviction_rank(e, now));
+        match victim {
             Some(e) => close_entry(e),
             None => break,
         }
     }
     recount_jobs(&pool);
+}
+
+/// Guardião preditivo de TTL de KV-cache: quando a pessoa está ativa (ou com rascunho digitado),
+/// o motor tem prefixo grande (>= 25k tokens) e está prestes a expirar (janela 4m..4m58s),
+/// dispara `UiCommand::CacheKeepAlive` mantendo o teto de 15 minutos de ociosidade.
+pub fn maybe_keep_alive(cwd: &Path, session_id: &str, user_active: bool, has_draft: bool) -> bool {
+    const MIN_CACHED_PREFIX_TOKENS: u64 = 25_000;
+    const RENEW_FROM: Duration = Duration::from_secs(240);
+    const RENEW_BEFORE: Duration = Duration::from_secs(298);
+    const MAX_IDLE_KEEP_ALIVE: Duration = Duration::from_secs(900);
+    const MIN_PING_GAP: Duration = Duration::from_secs(230);
+
+    if session_id.is_empty() || (!user_active && !has_draft) {
+        return false;
+    }
+    let promoted = lock(&KEEP_ALIVE_PROMOTED)
+        .as_ref()
+        .is_some_and(|set| set.contains(&(cwd.to_path_buf(), session_id.to_string())));
+    let Some(tel) = context_telemetry_snapshot(cwd, session_id) else {
+        return false;
+    };
+    let prefix_tokens = tel.cache_read_tokens.max(tel.cache_write_tokens).max(tel.estimated_tokens);
+    let min_tokens = if promoted { 12_000 } else { MIN_CACHED_PREFIX_TOKENS };
+    if prefix_tokens < min_tokens {
+        return false;
+    }
+    let now = Instant::now();
+    let mut pool = lock(&POOL);
+    for e in pool.values_mut() {
+        if e.tx.is_none() || e.jobs > 0 || e.cwd != cwd || e.session.as_deref() != Some(session_id) {
+            continue;
+        }
+        let Some(idle_since) = e.idle_since else { continue };
+        let Some(last_prov) = e.last_provider_activity else { continue };
+        if now.saturating_duration_since(idle_since) > MAX_IDLE_KEEP_ALIVE {
+            continue;
+        }
+        let since_prov = now.saturating_duration_since(last_prov);
+        if since_prov < RENEW_FROM || since_prov > RENEW_BEFORE {
+            continue;
+        }
+        if e.last_keep_alive.is_some_and(|k| now.saturating_duration_since(k) < MIN_PING_GAP) {
+            continue;
+        }
+        if let Some(cmds) = &e.commands
+            && cmds.send(UiCommand::CacheKeepAlive).is_ok()
+        {
+            e.last_keep_alive = Some(now);
+            e.last_provider_activity = Some(now);
+            return true;
+        }
+    }
+    false
 }
 
 fn wait_done(done: &DoneSignal, max: Duration) {
@@ -955,9 +1380,11 @@ pub fn shutdown_engines(deadline: Instant) -> bool {
     for done in &waits {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || !done.wait_timeout(left) {
+            crate::project_hub::shutdown_all();
             return false;
         }
     }
+    crate::project_hub::shutdown_all();
     waits.iter().all(|d| d.is_done())
 }
 
@@ -1350,6 +1777,7 @@ fn prewarm_endpoint_for(provider: &str) -> Option<&'static str> {
     use slim_core::provider::*;
     match provider {
         "anthropic" => Some("https://api.anthropic.com"),
+        "openai" | "openai-compatible" => Some("https://api.openai.com"),
         "openai-codex" => Some(CODEX_BACKEND_ENDPOINT),
         "opencode-go" => Some(OPENCODE_GO_BASE_URL),
         "opencode-zen" => Some(OPENCODE_ZEN_BASE_URL),
@@ -1414,6 +1842,7 @@ fn live_effort_for(provider: &str, model: &str, effort: &str) -> Option<Reasonin
     if !trimmed.is_empty() {
         let eff = ReasoningEffort::parse(trimmed)?;
         let supported = match provider {
+            "anthropic" => matches!(eff, ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::Max),
             "openai-codex" => sp::codex_model(model).map_or(true, |m| m.reasoning_levels.contains(&eff.id())),
             "opencode-go" => sp::resolve_open_code_model(model).is_some_and(|m| m.reasoning_levels.is_empty() || m.reasoning_levels.iter().any(|l| l == eff.id())),
             "opencode-zen" => sp::zen_model(model).is_some_and(|m| m.reasoning_levels.is_empty() || m.reasoning_levels.contains(&eff.id())),
@@ -1449,6 +1878,7 @@ fn live_effort_for(provider: &str, model: &str, effort: &str) -> Option<Reasonin
         }
     };
     match provider {
+        "anthropic" => Some(ReasoningEffort::High),
         "openai-codex" => sp::codex_model(model).map_or(Some(ReasoningEffort::High), |m| pick(m.reasoning_levels)),
         "opencode-go" => sp::resolve_open_code_model(model).and_then(|m| {
             let levels: Vec<&str> = m.reasoning_levels.iter().map(String::as_str).collect();
@@ -1464,15 +1894,31 @@ fn live_effort_for(provider: &str, model: &str, effort: &str) -> Option<Reasonin
     }
 }
 
-/// Comando para trocar modelo/esforço no motor vivo sem reiniciar MCP, LSP ou jobs. `None` quando
-/// o provedor exige novo motor (ex.: Anthropic) ou usa modelo padrão sem id explícito.
+/// Comando para trocar provedor/modelo/esforço no motor vivo sem reiniciar MCP, LSP, jobs nem
+/// perder o prefixo em cache (`messages[0]`, `channel_anchors` e histórico vivo).
 fn live_model_command(provider: &str, model: &str, effort: &str) -> Option<UiCommand> {
     use slim_core::provider as sp;
-    let model = model.trim();
-    if provider.is_empty() || model.is_empty() {
+    let provider = provider.trim();
+    if provider.is_empty() {
         return None;
     }
+    let resolved_default = match provider {
+        "anthropic" | "openai-codex" => Some(""),
+        "opencode-go" => Some(sp::OPENCODE_GO_DEFAULT_MODEL),
+        "opencode-zen" => Some(sp::OPENCODE_ZEN_DEFAULT_MODEL),
+        "clinepass" => Some(sp::CLINEPASS_DEFAULT_MODEL),
+        "command-code" => Some(sp::COMMANDCODE_DEFAULT_MODEL),
+        "xai" => Some(sp::XAI_DEFAULT_MODEL),
+        "open-design" => Some(sp::OPEN_DESIGN_DEFAULT_MODEL),
+        "devin" => Some(sp::DEVIN_DEFAULT_MODEL),
+        _ => None,
+    };
+    let model = match model.trim() {
+        "" => resolved_default?,
+        explicit => explicit,
+    };
     let valid_model = match provider {
+        "anthropic" => true,
         "openai-codex" => true,
         "opencode-go" => sp::resolve_open_code_model(model).is_some(),
         "opencode-zen" => sp::zen_model(model).is_some(),
@@ -1489,6 +1935,7 @@ fn live_model_command(provider: &str, model: &str, effort: &str) -> Option<UiCom
     let eff = live_effort_for(provider, model, effort)?;
     let model = model.to_string();
     Some(match provider {
+        "anthropic" => UiCommand::SetAnthropicModel { model, effort: eff },
         "openai-codex" => UiCommand::SetModel { model, effort: eff, fast: false },
         "opencode-go" => UiCommand::SetOpenCodeModel { model, effort: eff },
         "opencode-zen" => UiCommand::SetZenModel { model, effort: eff },
@@ -1502,14 +1949,15 @@ fn live_model_command(provider: &str, model: &str, effort: &str) -> Option<UiCom
 }
 
 fn can_live_switch_model(e: &HostEntry, key: &EngineKey, config: ConfigStamp) -> bool {
-    e.key.provider == key.provider
-        && e.key.board == key.board
-        && e.key.thinking == key.thinking
-        && (e.key.model != key.model || e.key.effort != key.effort)
+    let target_changed =
+        e.key.provider != key.provider || e.key.model != key.model || e.key.effort != key.effort;
+    let thinking_changed = e.key.thinking != key.thinking;
+    e.key.board == key.board
+        && (target_changed || thinking_changed)
         && !e.no_login
         && !keeps_old_key(e)
         && (e.config == config || e.jobs > 0 || e.shell_notes)
-        && live_model_command(&key.provider, &key.model, &key.effort).is_some()
+        && (!target_changed || live_model_command(&key.provider, &key.model, &key.effort).is_some())
 }
 
 pub fn spawn(req: RunRequest) -> RunHandle {
@@ -1561,8 +2009,10 @@ fn open(mut base: RunRequest, mut msg: HostMsg) {
             let live_model = prompt && !serves_prompt(e, &key, config) && can_live_switch_model(e, &key, config);
             if !prompt || serves_prompt(e, &key, config) || live_model {
                 if live_model {
+                    e.key.provider = key.provider.clone();
                     e.key.model = key.model.clone();
                     e.key.effort = key.effort.clone();
+                    e.key.thinking = key.thinking;
                 }
                 if prompt && changed && e.refreshed != Some(config) {
                     // O motor fica: o MCP relê a configuração já; o resto, quando ele reabrir.
@@ -1639,8 +2089,10 @@ fn host(req: RunRequest, first: HostMsg, key: EngineKey, config: ConfigStamp, co
     let done = DoneSignal::new();
     let (tx, msgs) = channel();
     let session = cold.clone().or_else(|| req.resume.clone());
+    let provider = key.provider.clone();
     let model = key.model.clone();
     let effort = key.effort.clone();
+    let thinking = key.thinking;
     lock(&POOL).insert(id, HostEntry { tx: Some(tx), key, cwd: req.cwd.clone(), session: session.clone(), config, done: done.clone(), ..HostEntry::default() });
     match start_engine(&req) {
         Ok(engine) => {
@@ -1650,7 +2102,7 @@ fn host(req: RunRequest, first: HostMsg, key: EngineKey, config: ConfigStamp, co
                 e.commands = Some(commands);
                 e.wake = Some(wake);
             }
-            let mut h = Host { id, engine, msgs, done, cwd: req.cwd.clone(), session, model, effort, modes: Modes::new(mode_of(&req)), attached: Vec::new(), next_prompt: 0, next_shell: 0, pending: VecDeque::new(), jobs: 0, memory: Memory::default(), mcp_asked: false };
+            let mut h = Host { id, engine, msgs, done, cwd: req.cwd.clone(), session, provider, model, effort, thinking, modes: Modes::new(mode_of(&req)), attached: Vec::new(), next_prompt: 0, next_shell: 0, pending: VecDeque::new(), jobs: 0, memory: Memory::default(), mcp_asked: false };
             h.serve(first, cold);
             h.close();
         }
@@ -1750,13 +2202,181 @@ pub fn recover_session(cwd: &Path, session_id: &str, abandon: bool) -> Result<()
     }
 }
 
+static LAST_UNDO_CHECKPOINT: Mutex<Option<(PathBuf, slim_core::checkpoint::TurnCheckpoint)>> = Mutex::new(None);
+
+fn same_workspace_root(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(ca), Ok(cb)) if ca == cb
+    )
+}
+
+/// Turnos já finalizados desta sessão do Slim, em ordem cronológica, com
+/// informação sobre o checkpoint de disco de cada um.
+pub fn session_turns(cwd: &Path, session_id: &str) -> Vec<slim_core::session::TurnInfo> {
+    let Some(path) = session_path(cwd, session_id) else {
+        return Vec::new();
+    };
+    slim_core::session::list_turns(&path)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|turn| turn.terminal)
+        .collect()
+}
+
+pub fn preview_turn_restore(
+    cwd: &Path,
+    cp: &slim_core::checkpoint::TurnCheckpoint,
+) -> Result<slim_core::checkpoint::RestoreSummary, String> {
+    slim_core::checkpoint::preview_restore(cwd, cp)
+}
+
+/// Cria uma bifurcação da sessão imediatamente antes do turno `first_seq`,
+/// restaura o workspace se `restore_files` estiver ativo e houver checkpoint,
+/// guarda o snapshot anterior para desfazer e devolve `(novo_session_id, prompt, summary)`.
+pub fn rewind_turn(
+    cwd: &Path,
+    session_id: &str,
+    first_seq: u64,
+    restore_files: bool,
+) -> Result<(String, String, Option<slim_core::checkpoint::RestoreSummary>), String> {
+    let path = session_path(cwd, session_id)
+        .ok_or_else(|| format!("id de sessão do Slim inválido: {session_id}"))?;
+    let turns = slim_core::session::list_turns(&path)
+        .map_err(|e| format!("Não foi possível ler os turnos da sessão: {e}"))?;
+    let turn = turns
+        .iter()
+        .find(|t| t.first_seq == first_seq)
+        .ok_or_else(|| "Turno não encontrado no histórico desta sessão.".to_string())?;
+    if !turn.terminal {
+        return Err("Este turno ainda não foi finalizado.".to_string());
+    }
+    let draft = slim_core::session::preflight_session(&path)
+        .ok()
+        .and_then(|preflight| {
+            preflight.records.into_iter().find_map(|rec| match rec {
+                slim_core::session::DurableRecord::Entry { seq, entry } if seq == first_seq => {
+                    Some(entry.content)
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| turn.prompt.clone());
+
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut forked_id: Option<String> = None;
+    let mut forked_path: Option<PathBuf> = None;
+    for attempt in 0..16u32 {
+        let candidate = if attempt == 0 {
+            format!("tui-rewind-{stamp}")
+        } else {
+            format!("tui-rewind-{stamp}-{attempt}")
+        };
+        match slim_core::session::fork_session_before_turn(&path, turn.index, &candidate) {
+            Ok(child) => {
+                forked_id = Some(candidate);
+                forked_path = Some(child);
+                break;
+            }
+            Err(slim_core::session::TurnError::Io(err))
+                if err.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                continue;
+            }
+            Err(err) => return Err(format!("Falha ao voltar sessão: {err}")),
+        }
+    }
+    let child_id = forked_id.ok_or_else(|| "Não foi possível gerar novo ID de sessão.".to_string())?;
+    let child_path = forked_path.expect("forked path present");
+
+    let summary = if restore_files {
+        if let Some(cp) = turn.checkpoint.as_ref() {
+            match slim_core::checkpoint::restore_turn_checkpoint(cwd, &child_id, cp) {
+                Ok(summary) => {
+                    if let Some(undo_cp) = summary.undo_checkpoint.clone() {
+                        *lock(&LAST_UNDO_CHECKPOINT) = Some((cwd.to_path_buf(), undo_cp));
+                    }
+                    slim_core::checkpoint::prune_old_checkpoints(cwd, 40, 14);
+                    Some(summary)
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&child_path);
+                    return Err(format!("Falha ao restaurar arquivos: {err}"));
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    close_engine(cwd, session_id);
+    Ok((child_id, draft, summary))
+}
+
+pub fn has_undo_rewind(cwd: &Path) -> bool {
+    lock(&LAST_UNDO_CHECKPOINT)
+        .as_ref()
+        .is_some_and(|(root, _)| same_workspace_root(root, cwd))
+}
+
+pub fn undo_last_rewind(cwd: &Path) -> Result<slim_core::checkpoint::RestoreSummary, String> {
+    let entry = {
+        let mut guard = lock(&LAST_UNDO_CHECKPOINT);
+        match guard.take() {
+            Some((root, cp)) if same_workspace_root(&root, cwd) => Some((root, cp)),
+            other => {
+                *guard = other;
+                None
+            }
+        }
+    };
+    let Some((root, cp)) = entry else {
+        return Err("Nenhum rewind recente no disco para desfazer neste projeto.".to_string());
+    };
+    match slim_core::checkpoint::restore_turn_checkpoint(cwd, "undo", &cp) {
+        Ok(summary) => {
+            if let Some(next_undo) = summary.undo_checkpoint.clone() {
+                *lock(&LAST_UNDO_CHECKPOINT) = Some((root, next_undo));
+            }
+            Ok(summary)
+        }
+        Err(err) => {
+            *lock(&LAST_UNDO_CHECKPOINT) = Some((root, cp));
+            Err(err)
+        }
+    }
+}
+
 fn start_engine(req: &RunRequest) -> Result<Engine, String> {
-    let mcp = req.swarm.as_ref().map(McpFile::write).transpose().map_err(|e| format!("Não consegui preparar o quadro do swarm: {e}"))?;
+    let stamp = config_stamp_u64(config_stamp(&req.cwd));
+    let trust_epoch = HUB_TRUST_EPOCH.load(Ordering::Relaxed);
+    let mut extras = slim_cli::EmbeddedRuntimeExtras {
+        stable_tool_envelope: Some(true),
+        cache_keep_alive: Some(true),
+        shared_mcp: crate::project_hub::shared_mcp(&req.cwd, stamp),
+        shared_code_intelligence: crate::project_hub::shared_code_intelligence(&req.cwd, trust_epoch),
+        ..Default::default()
+    };
+    if let Some(sw) = req.swarm.as_ref()
+        && let Some((dir, member)) = swarm_dir_member(sw)
+    {
+        extras.in_process_mcp.push(crate::swarm::inprocess::mcp_server(dir, member));
+        extras.readonly_mcp_allowlist.push(sw.server.clone());
+    }
     // O `--prompt` não vai como mensagem: ela segue pelo `PreparePrompt`, como no terminal.
-    let started = build_args(req, mcp.as_ref().map(|f| f.0.as_path())).and_then(|args| slim_cli::spawn_embedded_runtime_deferred(args, req.cwd.clone()).map_err(|e| e.to_string()));
+    let started = build_args(req, None)
+        .and_then(|args| slim_cli::spawn_embedded_runtime_deferred_with_extras(args, req.cwd.clone(), extras).map_err(|e| e.to_string()));
     let (runtime, channels, _) = started.map_err(|e| format!("O Slim não iniciou: {e}"))?;
     ENGINES_STARTED.fetch_add(1, Ordering::Relaxed);
-    Ok(Engine { channels, _runtime: runtime, _mcp: mcp })
+    Ok(Engine { channels, _runtime: runtime })
 }
 
 /// Fim de um motor: ninguém mais acha ele, as filas e o runtime caem, e o que chegou enquanto ele
@@ -1804,8 +2424,10 @@ struct Host {
     done: Arc<DoneSignal>,
     cwd: PathBuf,
     session: Option<String>,
+    provider: String,
     model: String,
     effort: String,
+    thinking: bool,
     /// O modo do motor (o confirmado, o pedido e o que a conversa quer).
     modes: Modes,
     /// Imagens que o Slim tem anexadas para a próxima mensagem (de uma que não chegou a ir).
@@ -1996,7 +2618,8 @@ impl Host {
     }
 
     fn close(self) {
-        let Host { id, engine, msgs, done, pending, .. } = self;
+        let Host { id, cwd, session, engine, msgs, done, pending, .. } = self;
+        clear_live_subagents(&cwd, session.as_deref());
         retire(id, &msgs, done, Some(engine), pending);
     }
 
@@ -2041,6 +2664,36 @@ impl Host {
                     Resume::Other(UiEvent::AttachmentsChanged { labels }) => self.attached = labels,
                     Resume::Other(UiEvent::McpServersChanged { servers }) => record_live_mcp(&self.cwd, &servers),
                     Resume::Other(UiEvent::SubagentsChanged { subagents }) => record_live_subagents(&self.cwd, self.session.as_deref(), subagents),
+                    Resume::Other(UiEvent::ContextTelemetry {
+                        provider,
+                        model,
+                        system_bytes,
+                        tool_schema_bytes,
+                        history_bytes,
+                        tool_result_bytes,
+                        estimated_tokens,
+                        context_window_tokens,
+                    }) => update_live_context(
+                        &self.cwd,
+                        self.session.as_deref(),
+                        vec![ContextUpdate::Snapshot {
+                            provider,
+                            model,
+                            system_bytes,
+                            tool_schema_bytes,
+                            history_bytes,
+                            tool_result_bytes,
+                            estimated_tokens,
+                            context_window_tokens,
+                        }],
+                    ),
+                    Resume::Other(UiEvent::CacheDriftDetected { provider: _, model: _, hit_ratio_pct, input_tokens, cache_read_tokens, cause }) => {
+                        update_live_context(
+                            &self.cwd,
+                            self.session.as_deref(),
+                            vec![ContextUpdate::Drift(CacheDriftInfo { hit_ratio_pct, input_tokens, cache_read_tokens, cause })],
+                        );
+                    }
                     Resume::Other(UiEvent::McpAuthorization { name, url, browser_opened }) => self.notice(Notice::McpLogin { name, url: url.expose().to_string(), opened: browser_opened }),
                     Resume::Other(_) => {}
                 }
@@ -2078,6 +2731,26 @@ impl Host {
     fn register(&mut self, session: String) {
         if self.session.as_deref() != Some(session.as_str()) {
             self.entry(|e| e.session = Some(session.clone()));
+            if SUBAGENTS_PRESENT.load(Ordering::Relaxed) > 0 {
+                let mut guard = lock(&LIVE_SUBAGENTS);
+                if let Some(map) = guard.as_mut()
+                    && let Some(list) = map.remove(&(self.cwd.clone(), String::new()))
+                {
+                    map.insert((self.cwd.clone(), session.clone()), list);
+                    drop(guard);
+                    crate::agent::wake();
+                }
+            }
+            {
+                let mut guard = lock(&LIVE_CONTEXT);
+                if let Some(map) = guard.as_mut()
+                    && let Some(ctx) = map.remove(&(self.cwd.clone(), String::new()))
+                {
+                    map.entry((self.cwd.clone(), session.clone())).or_insert(ctx);
+                    drop(guard);
+                    crate::agent::wake();
+                }
+            }
             self.session = Some(session);
         }
     }
@@ -2174,14 +2847,21 @@ impl Host {
         let commands = &self.engine.channels.commands;
         let want_model = req.model.trim();
         let want_effort = AgentKind::Slim.effort_for(&req.effort);
-        if self.model != want_model || self.effort != want_effort {
+        if self.provider != req.provider || self.model != want_model || self.effort != want_effort {
             if let Some(cmd) = live_model_command(&req.provider, want_model, want_effort) {
                 if commands.send(cmd).is_err() {
                     return false;
                 }
+                self.provider = req.provider.clone();
                 self.model = want_model.to_string();
                 self.effort = want_effort.to_string();
             }
+        }
+        if self.thinking != req.show_thinking {
+            if commands.send(UiCommand::SetThinkingDisplay { show: req.show_thinking }).is_err() {
+                return false;
+            }
+            self.thinking = req.show_thinking;
         }
         let want = mode_of(req);
         if let Some(set) = self.modes.switch_for(want) {
@@ -2421,6 +3101,39 @@ impl Host {
                 UiEvent::SubagentsChanged { subagents } => {
                     record_live_subagents(&self.cwd, self.session.as_deref(), subagents);
                 }
+                UiEvent::ContextTelemetry {
+                    provider,
+                    model,
+                    system_bytes,
+                    tool_schema_bytes,
+                    history_bytes,
+                    tool_result_bytes,
+                    estimated_tokens,
+                    context_window_tokens,
+                } => update_live_context(
+                    &self.cwd,
+                    self.session.as_deref(),
+                    vec![ContextUpdate::Snapshot {
+                        provider,
+                        model,
+                        system_bytes,
+                        tool_schema_bytes,
+                        history_bytes,
+                        tool_result_bytes,
+                        estimated_tokens,
+                        context_window_tokens,
+                    }],
+                ),
+                UiEvent::CacheDriftDetected { hit_ratio_pct, input_tokens, cache_read_tokens, cause, .. } => update_live_context(
+                    &self.cwd,
+                    self.session.as_deref(),
+                    vec![ContextUpdate::Drift(CacheDriftInfo { hit_ratio_pct, input_tokens, cache_read_tokens, cause })],
+                ),
+                UiEvent::UsageBreakdown { uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, .. } => update_live_context(
+                    &self.cwd,
+                    self.session.as_deref(),
+                    vec![ContextUpdate::Usage { uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens }],
+                ),
                 UiEvent::McpAuthorization { name, url, browser_opened } => self.notice(Notice::McpLogin { name, url: url.expose().to_string(), opened: browser_opened }),
                 ev @ (UiEvent::RunStarted { .. } | UiEvent::PromptRunStarted { .. }) => start = Some(ev),
                 _ => {}
@@ -2646,6 +3359,9 @@ impl Host {
             if let Some(subagents) = run.st.subagents.take() {
                 record_live_subagents(&self.cwd, self.session.as_deref(), subagents);
             }
+            if !run.st.context_updates.is_empty() {
+                update_live_context(&self.cwd, self.session.as_deref(), std::mem::take(&mut run.st.context_updates));
+            }
             if let Some(text) = run.st.mcp.take() {
                 self.mcp_notice(text);
             }
@@ -2820,6 +3536,9 @@ fn reset_for_prompt(st: &mut State) {
     st.gate = None;
     st.admission = None;
     st.shell = None;
+    st.cache_read = 0;
+    st.cache_write = 0;
+    st.last_compaction = None;
 }
 
 fn image_label(p: &Path) -> String {
@@ -2912,6 +3631,7 @@ struct Page {
     head: String,
     tail: String,
     total: usize,
+    head_tail_direct: Option<String>,
 }
 
 fn floor_boundary(s: &str, mut i: usize) -> usize {
@@ -2945,6 +3665,9 @@ impl Page {
     }
 
     fn text(mut self) -> String {
+        if let Some(direct) = self.head_tail_direct.take() {
+            return direct;
+        }
         let half = MAX_TOOL_OUTPUT / 2;
         let kept = self.head.len() + self.tail.len();
         if kept == self.total && kept <= MAX_TOOL_OUTPUT {
@@ -3052,6 +3775,12 @@ struct State {
     thinking_ended: bool,
     /// A mensagem falhou porque o Slim abriu sem login do provedor (o motor guarda).
     no_provider: bool,
+    /// Tokens lidos e escritos em prompt cache nesta execução.
+    cache_read: u64,
+    cache_write: u64,
+    /// Última compactação aplicada nesta execução: `(tokens_before, tokens_after, duration_ms)`.
+    last_compaction: Option<(u64, u64, u64)>,
+    context_updates: Vec<ContextUpdate>,
 }
 
 /// A mensagem só vai ao Slim depois que ele confirma o modo pedido (`ModeChanged`) e responde a
@@ -3086,7 +3815,14 @@ fn image_refused(message: &str) -> bool {
 fn done_summary(st: &State) -> String {
     match st.tokens {
         (0, 0) => String::new(),
-        (i, o) => format!("{} tokens de entrada, {} de saída", int_br(i), int_br(o)),
+        (i, o) => {
+            let mut base = format!("{} tokens de entrada, {} de saída", int_br(i), int_br(o));
+            if st.cache_read > 0 && i > 0 {
+                let pct = ((u128::from(st.cache_read) * 100) / u128::from(i)).min(100);
+                base.push_str(&format!(" · {pct}% cache"));
+            }
+            base
+        }
     }
 }
 
@@ -3226,14 +3962,27 @@ fn diff_input(diff: &slim_core::ToolEditDiff, stats: Option<(usize, usize)>) -> 
 fn request_page(st: &mut State, page: Page, handle: ContentHandle, cursor: Option<PageCursor>) {
     st.next_page += 1;
     let n = st.next_page;
-    st.cmds.push(UiCommand::RequestContentPage { handle, request_id: ContentRequestId(n), cursor });
+    let cmd = if cursor.is_none() {
+        UiCommand::RequestContentHeadTail {
+            handle,
+            request_id: ContentRequestId(n),
+            max_bytes: MAX_TOOL_OUTPUT,
+        }
+    } else {
+        UiCommand::RequestContentPage {
+            handle,
+            request_id: ContentRequestId(n),
+            cursor,
+        }
+    };
+    st.cmds.push(cmd);
     st.pages.insert(n, page);
 }
 
 /// A saída completa chegou (ou não vai chegar): o fim da ferramenta, se esperava, sai agora.
 fn page_done(st: &mut State, out: &mut Vec<AgentEvent>, page: Page, complete: bool) {
     let call = page.call.clone();
-    if complete && page.total > 0 {
+    if complete && (page.total > 0 || page.head_tail_direct.is_some()) {
         st.outputs.insert(call.clone(), page.text());
     }
     if !st.pages.values().any(|p| p.call == call)
@@ -3399,12 +4148,17 @@ fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
                 end_tool(st, out, id, name, success);
             }
         }
-        UiEvent::ContentPageLoaded { handle, request_id, text, next_cursor, .. } => {
+        UiEvent::ContentPageLoaded { handle, request_id, cursor, text, next_cursor } => {
             if let Some(mut page) = st.pages.remove(&request_id.0) {
-                page.push(&text);
-                match next_cursor {
-                    Some(cursor) if page.total < PAGE_CAP => request_page(st, page, handle, Some(cursor)),
-                    _ => page_done(st, out, page, true),
+                if page.total == 0 && cursor.is_none() && next_cursor.is_none() {
+                    page.head_tail_direct = Some(text);
+                    page_done(st, out, page, true);
+                } else {
+                    page.push(&text);
+                    match next_cursor {
+                        Some(cursor) if page.total < PAGE_CAP => request_page(st, page, handle, Some(cursor)),
+                        _ => page_done(st, out, page, true),
+                    }
                 }
             }
         }
@@ -3424,7 +4178,17 @@ fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             st.end = Some(End::Completed);
         }
         UiEvent::RunStopped { message, .. } | UiEvent::PromptRunStopped { message, .. } => {
-            fail(st, out, format!("O Slim parou antes de concluir: {message}"));
+            if message.contains("Provider safety filter refused")
+                || message.contains("Provider response was filtered")
+            {
+                fail(
+                    st,
+                    out,
+                    "O filtro de segurança deste modelo bloqueou a resposta com base no contexto da conversa. Troque para outro modelo ou compacte/inicie uma nova sessão — tentar de novo no mesmo modelo costuma bater no mesmo filtro e reescrever o cache à toa.".into(),
+                );
+            } else {
+                fail(st, out, format!("O Slim parou antes de concluir: {message}"));
+            }
         }
         UiEvent::RunCancelled { .. } | UiEvent::PromptRunCancelled { .. } => {
             flush_pages(st, out);
@@ -3573,7 +4337,32 @@ fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             let why = reason.map(|r| format!(" ({r})")).unwrap_or_default();
             out.push(AgentEvent::Raw(format!("O provedor falhou{why}; tentativa {attempt} de {limit} em {} s.", wait_ms.div_ceil(1000))));
         }
-        UiEvent::CompactionCompleted => out.push(AgentEvent::Raw("O Slim resumiu a conversa para caber no contexto.".into())),
+        UiEvent::CompactionState { tokens_before, tokens_after, duration_ms, .. } => {
+            st.last_compaction = Some((tokens_before, tokens_after, duration_ms));
+            st.context_updates.push(ContextUpdate::Compacted(tokens_before, tokens_after, duration_ms));
+        }
+        UiEvent::CompactionCompleted => {
+            let notice = match st.last_compaction.take() {
+                Some((before, after, duration_ms)) if before > 0 && duration_ms < 50 => {
+                    format!(
+                        "O Slim resumiu a conversa instantaneamente ({} → {} tokens).",
+                        int_br(before),
+                        int_br(after)
+                    )
+                }
+                Some((before, after, duration_ms)) if before > 0 => {
+                    let secs = duration_ms as f64 / 1000.0;
+                    format!(
+                        "O Slim resumiu a conversa para caber no contexto ({} → {} tokens · {:.1}s).",
+                        int_br(before),
+                        int_br(after),
+                        secs
+                    )
+                }
+                _ => "O Slim resumiu a conversa para caber no contexto.".into(),
+            };
+            out.push(AgentEvent::Raw(notice));
+        }
         // Pedidos à pessoa: vão para a tela e esperam a resposta (ver `answer`).
         UiEvent::QuestionRequired { request_id, question, options, .. } => {
             let options: Vec<String> = options.into_iter().map(|o| if o.description.is_empty() { o.label } else { format!("{}\n{}", o.label, o.description) }).collect();
@@ -3585,6 +4374,35 @@ fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
         UiEvent::UsagePartial { input_tokens, output_tokens } | UiEvent::Usage { input_tokens, output_tokens } => {
             st.tokens = (st.tokens.0.saturating_add(input_tokens), st.tokens.1.saturating_add(output_tokens));
             out.push(AgentEvent::Beat);
+        }
+        UiEvent::UsageBreakdown { uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, .. } => {
+            st.cache_read = st.cache_read.saturating_add(cache_read_tokens);
+            st.cache_write = st.cache_write.saturating_add(cache_write_tokens);
+            st.context_updates.push(ContextUpdate::Usage { uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens });
+        }
+        UiEvent::ContextTelemetry {
+            provider,
+            model,
+            system_bytes,
+            tool_schema_bytes,
+            history_bytes,
+            tool_result_bytes,
+            estimated_tokens,
+            context_window_tokens,
+        } => {
+            st.context_updates.push(ContextUpdate::Snapshot {
+                provider,
+                model,
+                system_bytes,
+                tool_schema_bytes,
+                history_bytes,
+                tool_result_bytes,
+                estimated_tokens,
+                context_window_tokens,
+            });
+        }
+        UiEvent::CacheDriftDetected { hit_ratio_pct, input_tokens, cache_read_tokens, cause, .. } => {
+            st.context_updates.push(ContextUpdate::Drift(CacheDriftInfo { hit_ratio_pct, input_tokens, cache_read_tokens, cause }));
         }
         UiEvent::UsageEstimate { context_tokens, context_window_tokens, .. } | UiEvent::UsageEstimateForRun { context_tokens, context_window_tokens, .. } => {
             let now = (context_tokens, context_window_tokens);
@@ -3746,6 +4564,119 @@ fn answer(st: &mut State, id: &str, r: Reply) -> Option<UiCommand> {
     Some(command)
 }
 
+/// Pedido único e efêmero ao provedor (sem gravar sessão em `.slim/sessions/` nem alterar o
+/// provedor ativo em `~/.slim/auth.json`). Usado para títulos, sugestão de commit e revisão.
+pub struct OneshotRequest {
+    pub provider: slim_core::provider::ProviderKind,
+    pub model: String,
+    pub cwd: PathBuf,
+    pub mode: OperatingMode,
+    pub prompt: String,
+    pub max_output_tokens: Option<u32>,
+    pub max_turns: Option<usize>,
+    pub max_tool_calls: Option<usize>,
+    pub timeout: Duration,
+}
+
+fn default_provider_endpoint(kind: slim_core::provider::ProviderKind) -> &'static str {
+    use slim_core::provider::ProviderKind;
+    match kind {
+        ProviderKind::OpenAiCompatible => "https://api.openai.com/v1/chat/completions",
+        ProviderKind::OpenAiCodex => slim_core::provider::CODEX_BACKEND_ENDPOINT,
+        ProviderKind::Anthropic => "https://api.anthropic.com/v1/messages",
+        ProviderKind::OpenCodeGo => slim_core::provider::OPENCODE_GO_BASE_URL,
+        ProviderKind::OpenCodeZen => slim_core::provider::OPENCODE_ZEN_BASE_URL,
+        ProviderKind::ClinePass => slim_core::provider::CLINEPASS_BASE_URL,
+        ProviderKind::CommandCode => slim_core::provider::COMMANDCODE_BASE_URL,
+        ProviderKind::Xai => slim_core::provider::XAI_BASE_URL,
+        ProviderKind::OpenDesign => slim_core::provider::OPEN_DESIGN_BASE_URL,
+        ProviderKind::Devin => slim_core::provider::DEVIN_DEFAULT_BASE_URL,
+    }
+}
+
+fn format_provider_error(e: slim_core::ProviderError) -> String {
+    use slim_core::ProviderError;
+    match e {
+        ProviderError::Cancelled => "Cancelado.".into(),
+        ProviderError::Transport { message, .. } => format!("Falha de conexão: {message}"),
+        ProviderError::MalformedToolCall => "Resposta inválida de ferramenta do provedor.".into(),
+        ProviderError::Remote { message }
+        | ProviderError::TransientRemote { message }
+        | ProviderError::Api { message, .. }
+        | ProviderError::InvalidResponse { message } => message,
+        ProviderError::Http { status, message, .. } => format!("Erro HTTP {status}: {message}"),
+    }
+}
+
+/// Executa um pedido único sem sessão persistida, usando a credencial do provedor escolhido sem
+/// tocar no provedor ativo global.
+pub fn run_oneshot(req: OneshotRequest, cancel: slim_core::runtime::CancellationToken) -> Result<String, String> {
+    let auth = slim_cli::resolve_fast_provider_auth(req.provider)?;
+    let endpoint = default_provider_endpoint(req.provider).into();
+
+    if req.max_turns == Some(1) && req.max_tool_calls == Some(0) {
+        return slim_cli::run_fast_micro_completion(
+            slim_cli::FastMicroRequest {
+                provider: req.provider,
+                endpoint,
+                model: req.model,
+                api_key: auth.api_key,
+                account_id: auth.account_id,
+                oauth: auth.oauth,
+                system_prompt: None,
+                prompt: req.prompt,
+                max_output_tokens: req.max_output_tokens.unwrap_or(256),
+                timeout: req.timeout,
+            },
+            cancel,
+        )
+        .map_err(format_provider_error);
+    }
+
+    let provider_req = slim_cli::ProviderRequest {
+        prompt: req.prompt,
+        mode: req.mode,
+        kind: req.provider,
+        endpoint,
+        model: req.model,
+        api_key: auth.api_key,
+        account_id: auth.account_id,
+        timeout: req.timeout,
+    };
+
+    let mut options = slim_cli::ProviderRunOptions::default()
+        .with_workspace_root(req.cwd)
+        .with_artifact_root(std::env::temp_dir().join("slim-desktop-oneshot-artifacts"))
+        .with_thinking_display(slim_core::provider::ThinkingDisplay::Omitted)
+        .with_adaptive_reasoning(true);
+    options.cancellation = Some(cancel);
+    if req.timeout.as_secs() > 0 {
+        options = options.with_time_budget_secs(req.timeout.as_secs());
+    }
+    if let Some(tokens) = req.max_output_tokens {
+        options = options.with_max_output_tokens(tokens);
+    }
+    if let Some(turns) = req.max_turns {
+        options = options.with_max_turns(turns);
+    }
+    if let Some(calls) = req.max_tool_calls {
+        options = options
+            .with_max_tool_calls(calls)
+            .with_max_read_tool_calls(calls)
+            .with_max_total_tool_calls(calls);
+    }
+
+    let result = slim_cli::run_provider_headless_with_options(provider_req, options).map_err(format_provider_error)?;
+    if result.stop == "cancelled" {
+        return Err("Cancelado.".into());
+    }
+    if result.stop == "provider_error" {
+        let msg = result.stop_message.filter(|m| !m.trim().is_empty()).unwrap_or(result.text);
+        return Err(if msg.trim().is_empty() { "Falha ao consultar o provedor.".into() } else { msg });
+    }
+    Ok(result.text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3812,12 +4743,14 @@ mod tests {
         assert_eq!(mode_of(&req(None, Autonomy::Code, "", "")), OperatingMode::Code);
         let mut r = req(None, Autonomy::Plan, "", "");
         r.swarm = Some(board("/a", &[]));
-        assert_eq!(mode_of(&r), OperatingMode::Auto);
-        // Agente de swarm fica no automático também quando o projeto está no modo Código.
+        assert_eq!(mode_of(&r), OperatingMode::Plan);
+        // No modo Código em swarm, roda no automático (sem acesso ao shell irrestrito).
         r.autonomy = Autonomy::Code;
         assert_eq!(mode_of(&r), OperatingMode::Auto);
         assert_eq!(engine_mode(Autonomy::Code, false), OperatingMode::Code);
         assert_eq!(engine_mode(Autonomy::Code, true), OperatingMode::Auto);
+        assert_eq!(engine_mode(Autonomy::Plan, true), OperatingMode::Plan);
+        assert_eq!(engine_mode(Autonomy::ReadOnly, true), OperatingMode::ReadOnly);
     }
 
     #[test]
@@ -3899,26 +4832,61 @@ mod tests {
         // Na conversa retomada o papel já está lá.
         r.resume = Some("tui-1".into());
         assert_eq!(prompt_text(&r), "Board: #3 calls you.");
-        // Só leitura: fica no automático (senão o Slim tira as ferramentas do quadro) e leva a regra
-        // em toda mensagem.
+        // No motor nativo Slim, `ReadOnly` e `Plan` preservam o OperatingMode real com allowlist MCP
+        // e sem injetar regra extra que muda o prefixo de prompt; Legacy continua usando a regra em texto.
         r.autonomy = Autonomy::ReadOnly;
         let args = build_args(&r, Some(Path::new("/tmp/q.toml"))).unwrap();
-        assert!(!args.contains(&"--read-only".to_string()), "{args:?}");
-        assert_eq!(mode_of(&r), OperatingMode::Auto);
-        assert_eq!(args[1], format!("{SWARM_READ_ONLY}\n\nBoard: #3 calls you."));
+        assert!(args.contains(&"--read-only".to_string()), "{args:?}");
+        assert_eq!(mode_of(&r), OperatingMode::ReadOnly);
+        assert_eq!(args[1], "Board: #3 calls you.");
+        r.kind = AgentKind::Legacy;
+        assert_eq!(prompt_text(&r), format!("{SWARM_READ_ONLY}\n\nBoard: #3 calls you."));
+        r.kind = AgentKind::Slim;
         r.resume = None;
-        assert!(prompt_text(&r).starts_with("You are the coordinator.\n\n---\n\nYou are a read-only member"));
-        // Planejar: também no automático, com a regra de só planejar; editar não leva regra.
+        assert!(prompt_text(&r).starts_with("You are the coordinator.\n\n---\n\nBoard: #3"));
         r.resume = Some("tui-1".into());
         r.autonomy = Autonomy::Plan;
-        assert_eq!(mode_of(&r), OperatingMode::Auto);
+        assert_eq!(mode_of(&r), OperatingMode::Plan);
+        assert_eq!(prompt_text(&r), "Board: #3 calls you.");
+        r.kind = AgentKind::Legacy;
         assert_eq!(prompt_text(&r), format!("{SWARM_PLAN}\n\nBoard: #3 calls you."));
+        r.kind = AgentKind::Slim;
         r.autonomy = Autonomy::Edit;
         assert_eq!(prompt_text(&r), "Board: #3 calls you.");
         assert_eq!(engine_mode(Autonomy::Plan, false), OperatingMode::Plan);
         assert_eq!(engine_mode(Autonomy::ReadOnly, false), OperatingMode::ReadOnly);
         // Fora do swarm nada muda no texto.
         assert_eq!(prompt_text(&req(None, Autonomy::ReadOnly, "", "oi")), "oi");
+    }
+
+    #[test]
+    fn context_telemetry_computes_weighted_tokens_and_promotes_keep_alive_on_ttl_drift() {
+        let t = ContextTelemetry {
+            uncached_input_tokens: 1_000,
+            cache_write_tokens: 4_000,
+            cache_read_tokens: 100_000,
+            output_tokens: 500,
+            ..ContextTelemetry::default()
+        };
+        assert_eq!(t.weighted_tokens(), 1_000 + 5_000 + 10_000 + 2_000);
+        assert_eq!(t.cache_hit_pct(), Some(95));
+
+        let dir = std::env::temp_dir().join(format!("slim-drift-promo-{}", std::process::id()));
+        update_live_context(
+            &dir,
+            Some("sess-drift"),
+            vec![ContextUpdate::Drift(CacheDriftInfo {
+                hit_ratio_pct: 12,
+                input_tokens: 40_000,
+                cache_read_tokens: 4_800,
+                cause: "provider_eviction_or_ttl_expired".into(),
+            })],
+        );
+        let snap = context_telemetry_snapshot(&dir, "sess-drift").unwrap();
+        assert_eq!(snap.drift_count, 1);
+        assert!(lock(&KEEP_ALIVE_PROMOTED).as_ref().is_some_and(|s| s.contains(&(dir.clone(), "sess-drift".to_string()))));
+        let _ = lock(&LIVE_CONTEXT).as_mut().map(|m| m.remove(&(dir.clone(), "sess-drift".to_string())));
+        let _ = lock(&KEEP_ALIVE_PROMOTED).as_mut().map(|s| s.remove(&(dir, "sess-drift".to_string())));
     }
 
     #[test]
@@ -4000,8 +4968,8 @@ mod tests {
         ] {
             project(ev, &mut st, &mut out);
         }
-        // Pediu a primeira página; o fim da ferramenta e o da execução esperam por ela.
-        assert!(matches!(st.cmds.as_slice(), [UiCommand::RequestContentPage { request_id: ContentRequestId(1), cursor: None, .. }]), "{:?}", st.cmds);
+        // Pediu head/tail direto em uma chamada só; o fim da ferramenta e o da execução esperam por ela.
+        assert!(matches!(st.cmds.as_slice(), [UiCommand::RequestContentHeadTail { request_id: ContentRequestId(1), max_bytes: MAX_TOOL_OUTPUT, .. }]), "{:?}", st.cmds);
         assert!(st.end.is_none() && st.deferred.is_some());
         assert!(!out.iter().any(|e| matches!(e, AgentEvent::ToolEnd { .. } | AgentEvent::Done { .. })));
         assert_eq!(out.iter().find(|e| matches!(e, AgentEvent::ToolStart { .. })), Some(&AgentEvent::ToolStart { id: "t1".into(), name: "shell".into(), input: r#"{"command":"cargo test"}"#.into() }));
@@ -4432,6 +5400,44 @@ mod tests {
         }
         assert!(pool[&(base + 5)].tx.is_none());
         drop(pool);
+        lock(&POOL).retain(|k, _| *k < base);
+    }
+
+    #[test]
+    fn cache_value_aware_eviction_preserves_warm_kv_cache_over_newer_cold_idle() {
+        let base = u64::MAX - 200;
+        let now = Instant::now();
+        let mut rxs = Vec::new();
+        {
+            let mut pool = lock(&POOL);
+            for i in 0..(MAX_IDLE as u64 + 1) {
+                let (tx, rx) = channel();
+                rxs.push(rx);
+                // Entry 0 is oldest by `idle_since`, but holds a warm 80k KV-cache prefix.
+                // Entry 1 is newer by `idle_since`, but cold (0 cached prefix tokens).
+                let idle_at = now.checked_sub(Duration::from_secs(60 - i)).unwrap_or(now);
+                let cached_prefix = if i == 0 { 80_000 } else { 0 };
+                pool.insert(
+                    base + i,
+                    HostEntry {
+                        tx: Some(tx),
+                        key: EngineKey::of(&req(None, Autonomy::Full, "", "")),
+                        cwd: PathBuf::from("/teste-kv-evict"),
+                        session: Some(format!("kv{i}")),
+                        idle_since: Some(idle_at),
+                        last_provider_activity: Some(now.checked_sub(Duration::from_secs(30)).unwrap_or(now)),
+                        cached_prefix_tokens: cached_prefix,
+                        ..HostEntry::default()
+                    },
+                );
+            }
+        }
+        mark_idle(base + MAX_IDLE as u64, now);
+        {
+            let pool = lock(&POOL);
+            assert!(pool[&base].tx.is_some(), "warm 80k KV-cache engine must be preserved");
+            assert!(pool[&(base + 1)].tx.is_none(), "cold idle engine must be evicted first");
+        }
         lock(&POOL).retain(|k, _| *k < base);
     }
 
@@ -5321,15 +6327,10 @@ mod tests {
         let last = std::fs::read_to_string(swarm.join("board.jsonl")).unwrap().lines().last().unwrap().to_string();
         let last: serde_json::Value = serde_json::from_str(&last).unwrap();
         assert_eq!((last["from"].as_str(), last["text"].as_str()), (Some("backend"), Some("@coordinator feito pelo Slim")), "{last}");
-        // O arquivo do --mcp-config vive com o motor e some quando ele fecha.
-        assert_eq!(board_files(), 1, "o motor do agente segue vivo com o quadro");
+        // MCP roda 100% in-process sem escrever arquivos --mcp-config temporários no disco.
+        assert_eq!(board_files(), 0, "MCP do swarm não cria arquivo temporário");
         let member = session_of(&events);
         close_engine(&dir, &member);
-        let until = Instant::now() + Duration::from_secs(10);
-        while board_files() > 0 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(board_files(), 0, "o arquivo do --mcp-config some depois que o motor fecha");
 
         // Parar no meio: o Slim cancela o turno e a conversa registra a interrupção.
         let mut slow = req(None, Autonomy::ReadOnly, "", "demora");
@@ -5463,9 +6464,12 @@ mod tests {
     }
 
     #[test]
-    fn live_model_command_covers_supported_providers_and_rejects_anthropic_or_empty() {
+    fn live_model_command_covers_all_providers_including_anthropic_and_defaults() {
         use slim_core::provider as sp;
+        assert!(matches!(live_model_command("anthropic", "claude-sonnet-4-6", "high"), Some(UiCommand::SetAnthropicModel { .. })));
+        assert!(matches!(live_model_command("anthropic", "", "high"), Some(UiCommand::SetAnthropicModel { .. })));
         assert!(matches!(live_model_command("openai-codex", "gpt-5.6-luna", "high"), Some(UiCommand::SetModel { .. })));
+        assert!(matches!(live_model_command("openai-codex", "", "high"), Some(UiCommand::SetModel { .. })));
         assert!(matches!(live_model_command("opencode-go", sp::OPENCODE_GO_DEFAULT_MODEL, ""), Some(UiCommand::SetOpenCodeModel { .. })));
         assert!(matches!(live_model_command("opencode-zen", sp::OPENCODE_ZEN_DEFAULT_MODEL, ""), Some(UiCommand::SetZenModel { .. })));
         assert!(matches!(live_model_command("clinepass", sp::CLINEPASS_DEFAULT_MODEL, ""), Some(UiCommand::SetClinePassModel { .. })));
@@ -5473,14 +6477,108 @@ mod tests {
         assert!(matches!(live_model_command("xai", sp::XAI_DEFAULT_MODEL, ""), Some(UiCommand::SetXaiModel { .. })));
         assert!(matches!(live_model_command("open-design", sp::OPEN_DESIGN_DEFAULT_MODEL, ""), Some(UiCommand::SetOpenDesignModel { .. })));
         assert!(matches!(live_model_command("devin", sp::DEVIN_DEFAULT_MODEL, ""), Some(UiCommand::SetDevinModel { .. })));
-        assert!(live_model_command("anthropic", "claude-sonnet-4-6", "high").is_none());
         assert!(live_model_command("", "gpt-5.6-luna", "high").is_none());
-        assert!(live_model_command("openai-codex", "", "high").is_none());
+    }
+
+    #[test]
+    fn can_live_switch_model_allows_cross_provider_anthropic_and_thinking_toggle() {
+        let cfg = ConfigStamp::default();
+        let entry = HostEntry {
+            key: EngineKey {
+                provider: "anthropic".into(),
+                model: "claude-opus-4-7".into(),
+                effort: "high".into(),
+                board: None,
+                thinking: true,
+            },
+            config: cfg,
+            ..HostEntry::default()
+        };
+        let to_codex = EngineKey {
+            provider: "openai-codex".into(),
+            model: "gpt-5.6-luna".into(),
+            effort: "high".into(),
+            board: None,
+            thinking: true,
+        };
+        let to_anthropic_low = EngineKey {
+            provider: "anthropic".into(),
+            model: "claude-opus-4-7".into(),
+            effort: "low".into(),
+            board: None,
+            thinking: false,
+        };
+        assert!(can_live_switch_model(&entry, &to_codex, cfg));
+        assert!(can_live_switch_model(&entry, &to_anthropic_low, cfg));
     }
 
     #[test]
     fn jobs_snapshot_returns_empty_fast_when_no_jobs_present() {
         let (running, done) = jobs_snapshot(Path::new("/nao-existe-snapshot"), "sessao-inexistente");
         assert!(running.is_empty() && done.is_empty());
+    }
+
+    #[test]
+    fn done_summary_and_compaction_notice_surface_cache_and_token_deltas() {
+        let mut st = State::default();
+        st.tokens = (100_000, 2_000);
+        st.cache_read = 85_000;
+        assert_eq!(done_summary(&st), "100.000 tokens de entrada, 2.000 de saída · 85% cache");
+        let mut out = Vec::new();
+        project(
+            UiEvent::CompactionState {
+                state: slim_core::context::CompactionStatus::Applied,
+                reason: slim_core::context::CompactionReason::Threshold,
+                tokens_before: 184_000,
+                tokens_after: 22_000,
+                duration_ms: 1_800,
+            },
+            &mut st,
+            &mut out,
+        );
+        project(UiEvent::CompactionCompleted, &mut st, &mut out);
+        assert_eq!(
+            out,
+            vec![AgentEvent::Raw(
+                "O Slim resumiu a conversa para caber no contexto (184.000 → 22.000 tokens · 1.8s).".into()
+            )]
+        );
+        let mut filtered_out = Vec::new();
+        project(
+            UiEvent::RunStopped {
+                run_id: 1,
+                message: "Provider safety filter refused to respond to this conversation context.".into(),
+            },
+            &mut st,
+            &mut filtered_out,
+        );
+        assert!(matches!(
+            filtered_out.as_slice(),
+            [AgentEvent::Error(msg)] if msg.contains("filtro de segurança deste modelo")
+        ));
+    }
+
+    #[test]
+    fn fast_speculative_compaction_reports_instant_notice() {
+        let mut st = State::default();
+        let mut out = Vec::new();
+        project(
+            UiEvent::CompactionState {
+                state: slim_core::context::CompactionStatus::Applied,
+                reason: slim_core::context::CompactionReason::Manual,
+                tokens_before: 184_000,
+                tokens_after: 22_000,
+                duration_ms: 4,
+            },
+            &mut st,
+            &mut out,
+        );
+        project(UiEvent::CompactionCompleted, &mut st, &mut out);
+        assert_eq!(
+            out,
+            vec![AgentEvent::Raw(
+                "O Slim resumiu a conversa instantaneamente (184.000 → 22.000 tokens).".into()
+            )]
+        );
     }
 }

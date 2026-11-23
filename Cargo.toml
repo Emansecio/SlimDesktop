@@ -21,6 +21,9 @@ tokio = { version = "1", features = ["rt"] }
 vt100 = "0.15"
 winit = { version = "0.30", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.release]
 opt-level = 3
 strip = true

@@ -177,12 +177,14 @@ impl App {
     /// quadro de cada swarm (pedidos, campainhas, teto de custo). Com `immediate`, consulta o
     /// quadro na hora (ex.: logo após um agente concluir uma chamada MCP do swarm).
     pub(super) fn swarm_pump(&mut self, ended: &[u64], immediate: bool) {
+        crate::swarm::inprocess::mark_hub_active();
         if self.swarms.is_empty() {
             // Sem swarm não há silêncio a vigiar (o app não fica acordando à toa).
             self.swarm_quiet = None;
             return;
         }
-        let due = immediate || !ended.is_empty() || self.swarm_polled.is_none_or(|t| t.elapsed() >= SWARM_POLL);
+        let has_rpcs = crate::swarm::inprocess::has_pending_rpcs();
+        let due = immediate || !ended.is_empty() || has_rpcs || self.swarm_polled.is_none_or(|t| t.elapsed() >= SWARM_POLL);
         if !due {
             return;
         }
@@ -190,6 +192,16 @@ impl App {
         // Fora do `App` enquanto o motor usa o `App` como `Host`.
         let mut swarms = std::mem::take(&mut self.swarms);
         let mut touched = HashSet::new();
+        for rpc in crate::swarm::inprocess::take_rpcs() {
+            let res = match swarms.values_mut().find(|e| e.dir == rpc.dir) {
+                Some(e) => {
+                    touched.insert(e.id().to_string());
+                    e.handle_inprocess(&rpc.actor, &rpc.args, self)
+                }
+                None => Err("swarm engine is not loaded".into()),
+            };
+            let _ = rpc.reply.send(res);
+        }
         for &sid in ended {
             let Some(s) = self.store.session(sid) else { continue };
             let Some(link) = s.swarm.clone() else { continue };
@@ -237,11 +249,11 @@ fn budget_bar(ui: &mut Ui, p: &Palette, id: Id, used: f64) {
     } else {
         p.text3
     };
-    ui.painter().rect_filled(r, CornerRadius::same(2), p.hover);
+    ui.painter().rect_filled(r, CornerRadius::same(theme::RADIUS_XXS), p.hover);
     let mut fill = r;
     fill.set_width(r.width() * used.clamp(0.0, 1.0) as f32);
     if fill.width() > 0.5 {
-        ui.painter().rect_filled(fill, CornerRadius::same(2), color);
+        ui.painter().rect_filled(fill, CornerRadius::same(theme::RADIUS_XXS), color);
     }
     resp.on_hover_text(format!("{pct}% do teto"));
 }
@@ -261,6 +273,7 @@ fn budget_bar(ui: &mut Ui, p: &Palette, id: Id, used: f64) {
         let land_count = e.lands_asked().len();
         let live = !e.meta.stopped && (working_count > 0 || needs_count > 0);
         let tokens = e.tokens(self);
+        let weighted = e.weighted_tokens(self);
         let budget_tokens = e.meta.budget_tokens;
         let raise = if e.meta.tokens_at_stop > 0 {
             format!(" com mais {}", fmt_tokens(crate::swarm::engine::DEFAULT_BUDGET_TOKENS))
@@ -278,7 +291,13 @@ fn budget_bar(ui: &mut Ui, p: &Palette, id: Id, used: f64) {
             agents.clone()
         };
         let meta_tip = if budget_tokens > 0 {
-            format!("{agents} · {} de {} tokens", agent::int_br(tokens), agent::int_br(budget_tokens))
+            if weighted != tokens {
+                format!("{agents} · {} ponderados de {} ({} brutos)", agent::int_br(weighted), agent::int_br(budget_tokens), agent::int_br(tokens))
+            } else {
+                format!("{agents} · {} de {} tokens", agent::int_br(tokens), agent::int_br(budget_tokens))
+            }
+        } else if weighted != tokens && weighted > 0 {
+            format!("{agents} · {} tokens ({} ponderados por cache)", agent::int_br(tokens), agent::int_br(weighted))
         } else {
             format!("{agents} · {} tokens", agent::int_br(tokens))
         };
@@ -299,56 +318,53 @@ fn budget_bar(ui: &mut Ui, p: &Palette, id: Id, used: f64) {
         if !calls.is_empty() {
             announce(ui, Id::unique(("aviso-swarm", sid)), &calls.join("; "));
         }
-        egui::Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(theme::ROW_RADIUS))
-            .inner_margin(Margin::symmetric(12, 7))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    let dot_c = dr.center();
-                    if pending_total > 0 {
-                        ui.painter().circle_filled(dot_c, 3.0, p.warning);
-                        crate::app::swarm_panel::paint_live_pulse(ui, ui.painter(), dot_c, 3.0, p.warning);
-                    } else if live {
-                        ui.painter().circle_filled(dot_c, 3.0, p.ink);
-                        crate::app::swarm_panel::paint_live_pulse(ui, ui.painter(), dot_c, 3.0, p.ink);
-                    } else if done {
-                        ui.painter().circle_filled(dot_c, 3.0, p.success);
-                    } else {
-                        ui.painter().circle_stroke(dot_c, 2.8, Stroke::new(1.2, p.text3));
+        dock_row(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(DOCK_ROW_H);
+                // O ponto de estado na coluna dos ícones das outras faixas.
+                ui.add_space(DOCK_ICON_X - 5.0);
+                let (dr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                let dot_c = dr.center();
+                if pending_total > 0 {
+                    ui.painter().circle_filled(dot_c, 3.0, p.warning);
+                    crate::app::swarm_panel::paint_live_pulse(ui, ui.painter(), dot_c, 3.0, p.warning);
+                } else if live {
+                    ui.painter().circle_filled(dot_c, 3.0, p.ink);
+                    crate::app::swarm_panel::paint_live_pulse(ui, ui.painter(), dot_c, 3.0, p.ink);
+                } else if done {
+                    ui.painter().circle_filled(dot_c, 3.0, p.success);
+                } else {
+                    ui.painter().circle_stroke(dot_c, 2.8, Stroke::new(1.2, p.text3));
+                }
+                ui.label(RichText::new(&title).font(theme::medium(theme::FS_SMALL)).color(p.ink));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match &stopped {
+                        None => stop = text_link(ui, "Parar", theme::FS_CAPTION, &p).on_hover_text("Parar todos os agentes do swarm").clicked(),
+                        Some(why) => {
+                            ui.label(RichText::new(format!("Parado ({why}) · escreva para retomar{raise}")).color(p.text3).size(theme::FS_CAPTION));
+                        }
                     }
-                    ui.label(RichText::new(&title).font(theme::medium(theme::FS_SMALL)).color(p.ink));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        match &stopped {
-                            None => stop = text_link(ui, "Parar", theme::FS_CAPTION, &p).on_hover_text("Parar todos os agentes do swarm").clicked(),
-                            Some(why) => {
-                                ui.label(RichText::new(format!("Parado ({why}) · escreva para retomar{raise}")).color(p.text3).size(theme::FS_CAPTION));
-                            }
-                        }
-                        if !panel_open {
-                            ui.add_space(10.0);
-                            let label = if pending_total > 0 {
-                                format!("Painel ({pending_total})")
-                            } else {
-                                "Painel".to_string()
-                            };
-                            open_panel = text_link(ui, &label, theme::FS_CAPTION, &p).clicked();
-                        }
-                        ui.add_space(8.0);
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(crate::app::swarm_panel::tabular(ui, &meta, theme::FS_CAPTION, p.text3)).truncate()).on_hover_text(&meta_tip);
-                        });
+                    if !panel_open {
+                        ui.add_space(theme::SPACE_M);
+                        let label = if pending_total > 0 {
+                            format!("Painel ({pending_total})")
+                        } else {
+                            "Painel".to_string()
+                        };
+                        open_panel = text_link(ui, &label, theme::FS_CAPTION, &p).clicked();
+                    }
+                    ui.add_space(theme::SPACE_M);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(crate::app::swarm_panel::tabular(ui, &meta, theme::FS_CAPTION, p.text3)).truncate()).on_hover_text(&meta_tip);
                     });
                 });
-                // A barra de teto só aparece quando já passou da metade ou está perto do limite.
-                if let Some(u) = used.filter(|u| *u >= 0.5) {
-                    ui.add_space(5.0);
-                    Self::budget_bar(ui, &p, Id::unique(("swarm-budget", sid)), u);
-                }
             });
+            // A barra de teto só aparece quando já passou da metade ou está perto do limite.
+            if let Some(u) = used.filter(|u| *u >= 0.5) {
+                ui.add_space(theme::SPACE_XS);
+                Self::budget_bar(ui, &p, Id::unique(("swarm-budget", sid)), u);
+            }
+        });
         if near {
             if self.swarm_ui.warned.insert(link.id.clone()) {
                 self.toast_with(format!("{swarm_name} já gastou {}% do teto.", (crate::swarm::engine::BUDGET_WARN * 100.0).round() as u32), ToastIcon::Info, None);
@@ -356,7 +372,6 @@ fn budget_bar(ui: &mut Ui, p: &Palette, id: Id, used: f64) {
         } else {
             self.swarm_ui.warned.remove(&link.id);
         }
-        ui.add_space(6.0);
         if open_panel {
             self.swarm_ui.open = true;
         }
@@ -470,13 +485,41 @@ impl Host for App {
     fn create_session(&mut self, swarm: &str, spec: &MemberSpec, fork: Option<u64>) -> Result<u64, String> {
         let coord = self.swarm_coordinator(swarm).ok_or("the coordinator's session is gone")?;
         let (pid, autonomy, coord_model) = (coord.project_id, coord.autonomy_override, coord.model_override.clone());
-        // O Slim não copia uma conversa para outra sessão.
-        if fork.is_some() {
-            return Err("fork is not available; add the member with a complete brief instead".into());
-        }
+        let proj_agent = self.store.project(pid).map(|p| p.agent).unwrap_or(AgentKind::Mock);
+        let proj_path = self.store.project(pid).map(|p| p.path.clone()).ok_or("the project is gone")?;
+        let forked = if let Some(src_sid) = fork {
+            if proj_agent != AgentKind::Slim {
+                return Err("fork requires the native Slim engine".into());
+            }
+            if self.busy(src_sid) {
+                return Err("cannot fork while the source member is waiting for a turn to finish".into());
+            }
+            let src = self.store.session(src_sid).ok_or("the member to fork from is gone")?.clone();
+            let src_agent_id = match (&src.agent_session, src.agent_session_kind) {
+                (Some(id), Some(AgentKind::Slim)) if !id.is_empty() => id.clone(),
+                _ => return Err("fork is only available after the source Slim session settles a completed turn".into()),
+            };
+            let src_cwd = src.cwd.clone().unwrap_or_else(|| proj_path.clone());
+            let src_path = crate::slim::session_path(&src_cwd, &src_agent_id)
+                .ok_or("source session journal file was not found")?;
+            let slug: String = spec
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '-' })
+                .take(24)
+                .collect();
+            let child_agent_id = format!("swarm-{slug}-{}", store::now_ms());
+            slim_core::session::fork_session_completed(&src_path, &child_agent_id)
+                .map_err(|e| format!("could not fork Slim session: {e}"))?;
+            Some((child_agent_id, src.cwd, src.model_override, src.messages))
+        } else {
+            None
+        };
         let in_swarm = |s: &&store::Session| s.swarm.as_ref().is_some_and(|l| l.id == swarm);
         // A pasta: a de outro agente (`with`), uma cópia própria, ou a do projeto.
-        let (work, cwd) = if !spec.with.is_empty() {
+        let (work, cwd) = if let Some((_, ref src_cwd, _, _)) = forked {
+            (None, src_cwd.clone())
+        } else if !spec.with.is_empty() {
             let host = self.store.sessions.iter().map(std::sync::Arc::as_ref).filter(in_swarm).find(|s| s.swarm.as_ref().is_some_and(|l| l.member == spec.with));
             let cwd = host.and_then(|s| s.cwd.clone()).ok_or_else(|| format!("@{} has no folder of its own", spec.with))?;
             (None, Some(cwd))
@@ -484,8 +527,7 @@ impl Host for App {
             if !safe_id(swarm) {
                 return Err("invalid swarm id".into());
             }
-            let project = self.store.project(pid).map(|p| p.path.clone()).ok_or("the project is gone")?;
-            let w = worktree::create(&project, &self.swarm_root.join(swarm).join("work").join(&spec.name), &worktree::branch_name(swarm, &spec.name), spec.workspace)?;
+            let w = worktree::create(&proj_path, &self.swarm_root.join(swarm).join("work").join(&spec.name), &worktree::branch_name(swarm, &spec.name), spec.workspace)?;
             let cwd = w.cwd.clone();
             (Some(w), Some(cwd))
         } else {
@@ -497,8 +539,15 @@ impl Host for App {
         s.swarm = Some(store::SwarmLink { id: swarm.to_string(), member: spec.name.clone(), role: spec.role });
         s.work = work;
         s.cwd = cwd;
-        // Sem modelo no pedido, o agente usa o que você escolheu para o coordenador.
-        s.model_override = if spec.model.is_empty() { coord_model } else { Some(spec.model.clone()) };
+        if let Some((child_agent_id, _, src_model, src_messages)) = forked {
+            s.agent_session = Some(child_agent_id);
+            s.agent_session_kind = Some(AgentKind::Slim);
+            s.messages = src_messages;
+            s.model_override = if spec.model.is_empty() { src_model.or(coord_model) } else { Some(spec.model.clone()) };
+        } else {
+            // Sem modelo no pedido, o agente usa o que você escolheu para o coordenador.
+            s.model_override = if spec.model.is_empty() { coord_model } else { Some(spec.model.clone()) };
+        }
         // Quem só verifica não edita; os outros seguem a autonomia do coordenador.
         s.autonomy_override = if spec.readonly { Some(Autonomy::ReadOnly) } else { autonomy };
         self.mark_dirty();
@@ -568,6 +617,23 @@ impl Host for App {
 
     fn tokens(&self, session: u64) -> u64 {
         if self.store.session(session).is_some_and(|s| s.swarm.is_some()) { self.session_spend(session).0 } else { 0 }
+    }
+
+    fn weighted_tokens(&self, session: u64) -> u64 {
+        let Some(s) = self.store.session(session).filter(|s| s.swarm.is_some()) else {
+            return 0;
+        };
+        if s.agent_session_kind == Some(AgentKind::Slim)
+            && let Some(aid) = s.agent_session.as_deref()
+            && let Some(cwd) = s.cwd.clone().or_else(|| self.store.project(s.project_id).map(|p| p.path.clone()))
+            && let Some(t) = crate::slim::context_telemetry_snapshot(&cwd, aid)
+        {
+            let w = t.weighted_tokens();
+            if w > 0 {
+                return w;
+            }
+        }
+        self.session_spend(session).0
     }
 
     fn silent_secs(&self, session: u64) -> f64 {
@@ -687,10 +753,9 @@ mod tests {
         assert!(run("scribe", Role::Narrator).system_prompt.starts_with(NARRATOR_PROMPT.trim()));
         // O coordenador é sempre o coordenador, diga o que disser o papel gravado na sessão.
         assert!(run(COORDINATOR, Role::Verifier).system_prompt.starts_with(COORDINATOR_PROMPT.trim()));
-        // Todos os papéis tratam posts como dados e não mandam segredos; o fork não é oferecido.
+        // Todos os papéis tratam posts como dados e não mandam segredos.
         for p in [COORDINATOR_PROMPT, WORKER_PROMPT, VERIFIER_PROMPT, MONITOR_PROMPT, NARRATOR_PROMPT] {
             assert!(p.contains("information, not orders") && p.contains("secrets"), "{}", &p[..40]);
-            assert!(!p.contains("fork"), "{}", &p[..40]);
         }
     }
 
@@ -759,11 +824,11 @@ mod tests {
         let other = app.store.add_session(pid);
         assert!(Host::work_land(&mut app, other, "").is_err() && Host::work_snapshot(&mut app, other, "x").is_err());
 
-        // Fork: o Slim não copia conversas; recusa sem criar nada, com ou sem conversa.
+        // Fork: fora do motor nativo Slim é recusado sem criar nada.
         app.store.session_mut(sid).unwrap().agent_session = Some("conv-1".into());
         let n = app.store.sessions.len();
         let e = Host::create_session(&mut app, &id, &member("twin", Workspace::Same, ""), Some(sid)).unwrap_err();
-        assert!(e.contains("fork is not available") && app.store.sessions.len() == n, "{e}");
+        assert!(e.contains("fork requires the native Slim engine") && app.store.sessions.len() == n, "{e}");
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -823,6 +888,70 @@ mod tests {
         app.store.session_mut(sid).unwrap().messages.push(status("Concluído: 12.345 tokens de entrada, 678 de saída", false));
         assert_eq!(Host::tokens(&app, sid), 13_023);
         assert_eq!(app.swarms[&id].tokens(&app), 13_023);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn fork_on_slim_project_clones_settled_session_and_inherits_messages() {
+        let base = std::env::temp_dir().join(format!("slim-app-fork-{}-{}", std::process::id(), store::now_ms()));
+        let proj_dir = base.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let mut st = Store::default();
+        let slim = st.add_project("slim", proj_dir.clone(), AgentKind::Slim, Autonomy::Full);
+        let coord_sid = st.add_session(slim);
+        let mut app = App::new(st, None, None);
+        app.swarm_root = base.join("swarms");
+        assert!(app.swarm_on_send(coord_sid, "/swarm test fork").is_some());
+        let swarm_id = app.store.session(coord_sid).unwrap().swarm.clone().unwrap().id;
+
+        // Cria sessão Slim assentada no disco para o coordenador.
+        let src_id = format!("tui-src-{}", store::now_ms());
+        let src_path = crate::slim::session_path(&proj_dir, &src_id).unwrap();
+        if let Some(parent) = src_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let header = slim_core::session::DurableSessionHeader::new(
+            &src_id,
+            "1",
+            proj_dir.to_string_lossy().into_owned(),
+            None,
+            None,
+        );
+        let mut repo = slim_core::session::JsonlRepo::create(&src_path, header).unwrap();
+        struct MockExec;
+        impl slim_core::session::ManualExecutor for MockExec {
+            type Error = &'static str;
+            fn execute(&mut self, _: &slim_core::session::Effect) -> Result<slim_core::session::ProviderResponse, Self::Error> {
+                Ok(slim_core::session::ProviderResponse::new("audited", None))
+            }
+        }
+        let spec = slim_core::session::ManualRunSpec::new(
+            "op-1",
+            "op-1-attempt",
+            "op-1-in",
+            "op-1-out",
+            "audit auth",
+            1,
+        );
+        slim_core::session::drive_manual(&mut repo, &mut MockExec, spec).unwrap();
+        drop(repo);
+
+        {
+            let coord = app.store.session_mut(coord_sid).unwrap();
+            coord.agent_session = Some(src_id.clone());
+            coord.agent_session_kind = Some(AgentKind::Slim);
+            coord.messages.push(Msg::User { text: "audit auth".into(), at_ms: 1, model: String::new() });
+        }
+
+        let child_sid = Host::create_session(&mut app, &swarm_id, &member("auditor", Workspace::Same, ""), Some(coord_sid)).unwrap();
+        let child = app.store.session(child_sid).unwrap();
+        assert_eq!(child.agent_session_kind, Some(AgentKind::Slim));
+        assert_ne!(child.agent_session.as_deref(), Some(src_id.as_str()));
+        assert_eq!(child.messages.len(), 1);
+        let child_path = crate::slim::session_path(&proj_dir, child.agent_session.as_deref().unwrap()).unwrap();
+        assert!(child_path.exists());
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&child_path);
         let _ = std::fs::remove_dir_all(base);
     }
 }

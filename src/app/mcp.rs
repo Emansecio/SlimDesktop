@@ -19,13 +19,7 @@ pub(crate) const CHROME_DEVTOOLS_MCP_DESCRIPTION: &str = "Chrome DevTools browse
 /// Escolhe o comando do Chrome DevTools MCP: usa o binário local `chrome-devtools-mcp` se
 /// instalado no `PATH` (inicia em ~0,5 s), ou cai para `npx -y chrome-devtools-mcp@latest`.
 pub(crate) fn chrome_devtools_command() -> (String, Vec<String>) {
-    let in_path = std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            let candidate = dir.join("chrome-devtools-mcp");
-            candidate.is_file()
-        })
-    });
-    if in_path {
+    if crate::agent::in_path("chrome-devtools-mcp") {
         ("chrome-devtools-mcp".into(), Vec::new())
     } else {
         ("npx".into(), vec!["-y".into(), "chrome-devtools-mcp@latest".into()])
@@ -335,7 +329,6 @@ impl App {
         let engine_alive = workspace.as_deref().is_some_and(crate::slim::has_live_engine);
 
         let mut acts: Vec<McpAct> = Vec::new();
-        let mut manual_refresh = false;
 
         page_header(
             ui,
@@ -356,55 +349,37 @@ impl App {
                         self.mcp_ui.add_global = workspace.is_none();
                     }
                 }
-                if icon_button(ui, "↻", "Recarregar servidores MCP agora", &p).clicked() {
-                    manual_refresh = true;
+                // O escopo ao lado: de qual projeto mostrar os servidores locais junto dos globais.
+                if !projects.is_empty() {
+                    let scope_label = match &active_project {
+                        Some((_, name, _)) => elide_chars(name, 24),
+                        None => "Somente globais".to_string(),
+                    };
+                    let resp = Btn::new(&scope_label, Kind::Ghost).small().icon("📁", p.text2).chevron().show(ui, &p).on_hover_text("Escolhe de qual projeto mostrar os servidores MCP locais junto dos globais");
+                    egui::Popup::menu(&resp).show(|ui| {
+                        ui.set_width(ACTION_MENU_W);
+                        ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
+                        for (pid, name, path) in &projects {
+                            let on = !self.mcp_ui.global_only && self.mcp_ui.project_id == Some(*pid);
+                            let desc = path.display().to_string();
+                            if pick_row(ui, &p, Some(("📁", p.text2)), name, &desc, on).clicked() {
+                                self.mcp_ui.global_only = false;
+                                self.mcp_ui.project_id = Some(*pid);
+                            }
+                        }
+                        menu_rule(ui, &p);
+                        if pick_row(ui, &p, Some(("🌐", p.text2)), "Somente globais", "Mostra apenas servidores do slim.toml global", self.mcp_ui.global_only).clicked() {
+                            self.mcp_ui.global_only = true;
+                        }
+                    });
                 }
             },
         );
 
-        // Barra discreta de escopo (projeto em foco + indicador "Em tempo real").
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if !projects.is_empty() {
-                let scope_label = match &active_project {
-                    Some((_, name, _)) => format!("Projeto: {name}"),
-                    None => "Somente globais".to_string(),
-                };
-                let btn = Btn::new(&scope_label, Kind::Ghost).small().icon("📁", p.text2).chevron();
-                let resp = btn.show(ui, &p).on_hover_text("Escolhe de qual projeto mostrar os servidores MCP locais junto dos globais");
-                egui::Popup::menu(&resp).show(|ui| {
-                    ui.set_width(ACTION_MENU_W);
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    for (pid, name, path) in &projects {
-                        let on = !self.mcp_ui.global_only && self.mcp_ui.project_id == Some(*pid);
-                        let desc = path.display().to_string();
-                        if pick_row(ui, &p, Some(("📁", p.text2)), name, &desc, on).clicked() {
-                            self.mcp_ui.global_only = false;
-                            self.mcp_ui.project_id = Some(*pid);
-                        }
-                    }
-                    ui.add_space(2.0);
-                    menu_rule(ui, &p);
-                    ui.add_space(2.0);
-                    if pick_row(ui, &p, Some(("🌐", p.text2)), "Somente globais", "Mostra apenas servidores do slim.toml global", self.mcp_ui.global_only).clicked() {
-                        self.mcp_ui.global_only = true;
-                    }
-                });
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let live_lbl = if engine_alive { "Sincronizado ao vivo" } else { "Observando em tempo real" };
-                ui.label(RichText::new(live_lbl).size(theme::FS_CAPTION).color(p.text3));
-                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                ui.painter().circle_filled(dot_r.center(), 3.0, p.success);
-            });
-        });
-        ui.add_space(10.0);
-
         // Erro de leitura ou de ação recente.
         let top_error = self.mcp_ui.action_error.clone().or_else(|| self.mcp_ui.snapshot.error.clone());
         if let Some(err) = top_error {
-            card(ui, &p, |ui| {
+            option_group(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::hover());
@@ -412,13 +387,13 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(err).size(theme::FS_SMALL).color(p.text2)).wrap());
                 });
             });
-            ui.add_space(10.0);
+            ui.add_space(theme::SPACE_M);
         }
 
         // Formulário inline "+ Adicionar servidor MCP".
         let add_open = self.mcp_ui.add_open;
         providers::reveal(ui, Id::unique("mcp-add-form"), add_open, |ui| {
-            card(ui, &p, |ui| {
+            option_group(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(RichText::new("Novo servidor MCP").font(theme::medium(theme::FS_UI)));
                 ui.horizontal(|ui| {
@@ -485,13 +460,13 @@ impl App {
                     });
                 });
             });
-            ui.add_space(12.0);
+            ui.add_space(theme::SPACE_L);
         });
 
         // Aviso de confiança quando existem servidores definidos no projeto ainda não confiável.
         let has_untrusted = self.mcp_ui.snapshot.entries.iter().any(|e| e.untrusted && e.enabled);
         if has_untrusted && let Some((_, proj_name, _)) = &active_project {
-            card(ui, &p, |ui| {
+            option_group(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
@@ -508,7 +483,7 @@ impl App {
                     });
                 });
             });
-            ui.add_space(12.0);
+            ui.add_space(theme::SPACE_L);
         }
 
         // Separa servidores locais do projeto e globais.
@@ -517,14 +492,14 @@ impl App {
         let global_entries: Vec<&McpConfigEntry> = entries.iter().filter(|e| e.scope == McpScope::Global).collect();
 
         if entries.is_empty() {
-            card(ui, &p, |ui| {
-                ui.add_space(8.0);
+            option_group(ui, |ui| {
+                ui.add_space(theme::SPACE_M);
                 ui.vertical_centered(|ui| {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                     paint_icon(ui.painter(), ir.center(), "plug", 22.0, p.text3);
-                    ui.add_space(6.0);
+                    ui.add_space(theme::SPACE_S);
                     ui.label(RichText::new("Nenhum servidor MCP configurado").font(theme::medium(theme::FS_UI)));
-                    ui.add_space(4.0);
+                    ui.add_space(theme::SPACE_XS);
                     ui.add(
                         egui::Label::new(
                             RichText::new("Adicione um servidor acima, use /mcp add no chat ou peça ao próprio agente para configurar um MCP — ele aparece aqui na hora.")
@@ -534,7 +509,7 @@ impl App {
                         .wrap(),
                     );
                 });
-                ui.add_space(8.0);
+                ui.add_space(theme::SPACE_M);
             });
         } else {
             let draw_group = |ui: &mut Ui, title: &str, group: &[&McpConfigEntry], cfg_path: Option<&PathBuf>, acts: &mut Vec<McpAct>, mcp_ui: &McpUiState| {
@@ -542,7 +517,7 @@ impl App {
                     return;
                 }
                 settings_group(ui, &p, title);
-                card(ui, &p, |ui| {
+                option_group(ui, |ui| {
                     for (n, entry) in group.iter().enumerate() {
                         if n > 0 {
                             providers::hairline(ui, &p);
@@ -559,48 +534,36 @@ impl App {
 
                         let glow = ui.painter().add(egui::Shape::Noop);
                         let row = ui.horizontal(|ui| {
-                            ui.set_min_height(48.0);
+                            ui.set_min_height(theme::ROW_H_DESC);
                             let (tile, _) = ui.allocate_exact_size(Vec2::splat(TILE), Sense::hover());
                             mcp_tile(ui, tile, &p, entry.enabled && entry.invalid.is_none(), pulse);
-                            ui.add_space(4.0);
+                            ui.add_space(theme::SPACE_XS);
+                            // Duas linhas em toda entrada: nome e etiquetas; estado e o comando (ou o
+                            // erro). A descrição e o erro inteiro ficam na dica.
                             ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
+                                let head = ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                                     ui.label(RichText::new(&entry.name).font(theme::medium(theme::FS_UI)));
                                     providers::pill(ui, entry.transport, p.text2, 1.0);
                                     if entry.exposure == "direct" {
                                         providers::pill(ui, "direto", p.text3, 1.0);
                                     }
                                 });
+                                if let Some(desc) = entry.description.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+                                    head.response.on_hover_text(desc);
+                                }
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
                                     providers::status_mark(ui, ok, color, busy, &p);
                                     ui.label(RichText::new(&status_word).size(theme::FS_SMALL).color(if color == p.danger || color == p.warning { color } else { p.text2 }));
-                                });
-                                if !entry.target.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&entry.target)
-                                                .font(FontId::monospace(theme::MONO_SMALL))
-                                                .color(p.text3),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&entry.target);
-                                }
-                                if let Some(desc) = &entry.description
-                                    && !desc.trim().is_empty()
-                                {
-                                    ui.add(egui::Label::new(RichText::new(desc).size(theme::FS_CAPTION).color(p.text3)).wrap());
-                                }
-                                if let Some(err) = err_detail {
-                                    let line = ui.add(egui::Label::new(RichText::new(err).size(theme::FS_CAPTION).color(p.danger)).wrap());
-                                    // O cartão mostra só a 1ª linha; o erro inteiro fica na dica.
-                                    if let Some(full) = live.and_then(|v| v.error.as_deref()).filter(|f| f.trim().lines().nth(1).is_some()) {
-                                        line.on_hover_text(full.trim());
+                                    if let Some(err) = &err_detail {
+                                        let full = live.and_then(|v| v.error.as_deref()).map_or(err.as_str(), str::trim);
+                                        ui.add(egui::Label::new(RichText::new(err).size(theme::FS_CAPTION).color(p.danger)).truncate()).on_hover_text(full);
+                                    } else if !entry.target.is_empty() {
+                                        ui.add(egui::Label::new(RichText::new(&entry.target).font(FontId::monospace(theme::MONO_SMALL)).color(p.text3)).truncate()).on_hover_text(&entry.target);
                                     }
-                                }
+                                });
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -689,12 +652,6 @@ impl App {
         });
 
         // Aplica ações disparadas neste quadro.
-        if manual_refresh {
-            self.mcp_ui.action_error = None;
-            self.mcp_ui.reload(workspace.as_deref(), true);
-            crate::slim::reload_live_mcp(workspace.as_deref());
-            self.toast("Servidores MCP recarregados.");
-        }
         for act in acts {
             self.mcp_ui.action_error = None;
             match act {

@@ -21,6 +21,8 @@ uniform float u_dark;
 uniform float u_intensity;
 uniform vec3 u_page_color;
 uniform float u_in_session;
+uniform float u_agent_state;
+uniform vec4 u_beat;
 
 float bd_hash21(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
@@ -67,5 +69,61 @@ vec4 bd_finalize(vec3 art_dark, vec3 art_light) {
     float session_scale = mix(1.0, 0.68, u_in_session);
     float amt = clamp(u_intensity * session_scale, 0.0, 1.0);
     vec3 col = mix(u_page_color, art, amt);
+
+    // Estado aguardando aprovação ou entrada: leve deslocamento âmbar quente e calmo.
+    if (u_agent_state > 1.5) {
+        float breathe = 0.88 + 0.12 * sin(u_time * 1.4);
+        float spatial = mix(0.72, 1.12, v_uv.y);
+        vec3 amber = mix(vec3(0.95, 0.74, 0.38), vec3(0.95, 0.68, 0.30), u_dark);
+        float wait_amt = mix(0.034, 0.042, u_dark) * amt * breathe * spatial;
+        col = mix(col, amber, wait_amt);
+    }
+
+    // Pulsos sutis ligados aos marcos da conversa (enviar, concluir e falhar).
+    if (u_beat.x > 0.5) {
+        float aspect = u_resolution.x / max(u_resolution.y, 1.0);
+        vec2 delta = (v_uv - u_beat.zw) * vec2(aspect, 1.0);
+        float dist = length(delta);
+        float age = max(u_beat.y, 0.0);
+
+        if (u_beat.x < 1.5) {
+            // Envio: crista radial fina e suave expandindo a partir da origem.
+            float t = clamp(age / 1.35, 0.0, 1.0);
+            float inv = 1.0 - t;
+            float ease = 1.0 - inv * inv * inv;
+            float radius = mix(0.02, 1.35, ease);
+            float width = mix(0.055, 0.13, t);
+            float d = (dist - radius) / width;
+            float ring = exp(-(d * d));
+            float env = smoothstep(0.0, 0.08, t) * inv * inv;
+            vec3 crest = mix(vec3(0.42, 0.56, 0.82), vec3(0.78, 0.88, 1.0), u_dark);
+            float strength = mix(0.10, 0.14, u_dark) * amt * ring * env;
+            col = mix(col, crest, strength);
+        } else if (u_beat.x < 2.5) {
+            // Conclusão: brilho suave convergindo para o ponto de assentamento.
+            float t = clamp(age / 1.50, 0.0, 1.0);
+            float inv = 1.0 - t;
+            float ease = 1.0 - inv * inv;
+            float radius = mix(0.85, 0.04, ease);
+            float d = (dist - radius) / 0.18;
+            float band = exp(-(d * d));
+            float settle = exp(-dist * dist * 4.5) * smoothstep(0.15, 0.70, t);
+            float shape = clamp(band * 0.72 + settle * 0.55, 0.0, 1.0);
+            float env = smoothstep(0.0, 0.12, t) * inv * inv;
+            vec3 glow = mix(vec3(0.24, 0.66, 0.50), vec3(0.50, 0.90, 0.74), u_dark);
+            float strength = mix(0.085, 0.11, u_dark) * amt * shape * env;
+            col = mix(col, glow, strength);
+        } else {
+            // Falha: breve queda sutil de luminância com toque discreto de alerta.
+            float t = clamp(age / 0.85, 0.0, 1.0);
+            float inv = 1.0 - t;
+            float env = smoothstep(0.0, 0.09, t) * inv * inv;
+            float dip = mix(0.065, 0.14, u_dark) * amt * env;
+            col *= 1.0 - dip;
+            vec3 tint = mix(vec3(0.76, 0.36, 0.38), vec3(0.42, 0.14, 0.16), u_dark);
+            col = mix(col, tint, mix(0.055, 0.075, u_dark) * amt * env);
+        }
+    }
+
     return vec4(bd_dither(col), 1.0);
 }

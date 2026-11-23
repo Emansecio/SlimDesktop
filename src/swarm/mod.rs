@@ -10,6 +10,7 @@
 pub mod board;
 pub mod cursors;
 pub mod engine;
+pub mod inprocess;
 pub mod mcp;
 pub mod mentions;
 pub mod quota;

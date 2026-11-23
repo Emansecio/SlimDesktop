@@ -24,6 +24,8 @@ const REVEAL_S: f32 = theme::MOTION_MOVE;
 /// Quanto tempo o botão "Confirmar" fica no lugar de "Desconectar".
 const CONFIRM_FOR: Duration = Duration::from_secs(4);
 const MODEL_ROW: f32 = 28.0;
+/// Quantos modelos a caixa mostra antes do link "Mostrar os N modelos".
+const MODELS_SHOWN: usize = 6;
 /// Quanto tempo (s) "Conferir logins" mostra "Conferido".
 const CHECKED_FOR: f64 = 1.5;
 
@@ -205,16 +207,11 @@ fn active_provider_bar(
     active: bool,
     loading: bool,
     can_refresh: bool,
-    show_logo: bool,
 ) -> bool {
-    let mut refresh = false;
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
-    let mut x = r.left() + MENU_PAD;
-    if show_logo {
-        let c = egui::pos2(x + 7.0, r.center().y);
-        paint_provider_logo(ui.painter(), egui::Rect::from_center_size(c, Vec2::splat(13.0)), m, logos, p.text2);
-        x += 19.0;
-    }
+    let logo = egui::pos2(r.left() + MENU_PAD + 7.0, r.center().y);
+    paint_provider_logo(ui.painter(), egui::Rect::from_center_size(logo, Vec2::splat(13.0)), m, logos, p.text2);
+    let x = r.left() + MENU_PAD + 19.0;
     let right_reserved = if loading || can_refresh { 28.0 } else { MENU_PAD };
     let name_r = paint_elided(ui.painter(), egui::pos2(x, r.center().y), m.name, theme::medium(theme::FS_CAPTION), p.text2, (r.right() - right_reserved - x - 68.0).max(40.0));
     if active {
@@ -226,22 +223,33 @@ fn active_provider_bar(
             paint_elided(ui.painter(), egui::pos2(note_x, r.center().y), "· troca o provedor do Slim", FontId::proportional(theme::FS_CAPTION), p.text3, note_w);
         }
     }
-    let c = egui::pos2(r.right() - MENU_PAD - 6.0, r.center().y);
+    refresh_control(ui, p, egui::pos2(r.right() - MENU_PAD - 6.0, r.center().y), m, loading, can_refresh)
+}
+
+/// Recarregar os modelos de um provedor, centrado em `c`: o botão ou, enquanto carrega, o
+/// indicador. Devolve se a pessoa pediu para recarregar.
+fn refresh_control(ui: &mut Ui, p: &Palette, c: egui::Pos2, m: &Meta, loading: bool, can_refresh: bool) -> bool {
     if loading {
         spinner(ui, c, 4.0, p.text2);
-    } else if can_refresh {
-        let rr = egui::Rect::from_center_size(c, Vec2::splat(20.0));
-        let resp = ui.interact(rr, Id::unique(("refresh-prov", m.store_key)), Sense::click());
-        let h = anim(ui, resp.id.with("hover"), resp.hovered());
-        if h > 0.0 {
-            ui.painter().rect_filled(rr, CornerRadius::same(theme::RADIUS_S), p.hover.gamma_multiply(h));
-        }
-        paint_icon(ui.painter(), rr.center(), "↻", 12.0, p.text3.lerp_to_gamma(p.ink, h));
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Recarregar modelos deste provedor").clicked() {
-            refresh = true;
-        }
+        return false;
     }
-    refresh
+    if !can_refresh {
+        return false;
+    }
+    let rr = egui::Rect::from_center_size(c, Vec2::splat(20.0));
+    let resp = ui.interact(rr, Id::unique(("refresh-prov", m.store_key)), Sense::click());
+    let h = anim(ui, resp.id.with("hover"), resp.hovered());
+    if h > 0.0 {
+        ui.painter().rect_filled(rr, CornerRadius::same(theme::RADIUS_S), p.hover.gamma_multiply(h));
+    }
+    paint_icon(ui.painter(), rr.center(), "↻", 12.0, p.text3.lerp_to_gamma(p.ink, h));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Recarregar modelos de {}", m.name)).clicked()
+}
+
+/// O padrão do provedor, quando está na lista: aí a linha do próprio modelo leva a etiqueta
+/// "padrão" e dispensa a linha "Modelo padrão".
+fn listed_default<'a>(default: Option<&'a str>, models: &[accounts::Model]) -> Option<&'a str> {
+    default.filter(|d| models.iter().any(|m| m.id == *d))
 }
 
 /// Rótulo do grupo na busca: o provedor de onde vêm os modelos que casaram.
@@ -331,10 +339,10 @@ fn inset(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) {
 }
 
 pub(super) fn hairline(ui: &mut Ui, p: &Palette) {
-    ui.add_space(4.0);
+    ui.add_space(theme::SPACE_XS);
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(r, CornerRadius::ZERO, p.border);
-    ui.add_space(4.0);
+    ui.add_space(theme::SPACE_XS);
 }
 
 /// Ponto de estado (verde conectado, vermelho desconectado) ou o spinner de "em andamento".
@@ -366,7 +374,7 @@ fn provider_row(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
         ui.set_min_height(48.0);
         let (tile, _) = ui.allocate_exact_size(Vec2::splat(TILE), Sense::hover());
         provider_tile(ui, tile, m, cx, pulse);
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.horizontal(|ui| {
@@ -391,7 +399,7 @@ fn provider_row(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
                 };
                 status_mark(ui, connected, color, flow.is_some(), &p);
                 ui.label(RichText::new(word).size(theme::FS_SMALL).color(word_color));
-                ui.add_space(8.0);
+                ui.add_space(theme::SPACE_M);
                 ui.label(RichText::new(m.plan).size(theme::FS_SMALL).color(p.text3));
             });
         });
@@ -438,7 +446,7 @@ fn provider_row(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
             ui.add_space(PANEL_INDENT);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
-                ui.add_space(2.0);
+                ui.add_space(theme::SPACE_XXS);
                 if let Some(f) = flow.filter(|f| f.stage != Stage::Saving) {
                     browser_panel(ui, cx, m, f);
                 }
@@ -450,7 +458,7 @@ fn provider_row(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
                 if models {
                     models_panel(ui, cx, m);
                 }
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_XS);
             });
         });
     });
@@ -465,9 +473,9 @@ fn browser_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta, flow: &accounts::Flow) {
             _ => ("Abrindo o navegador…", "O Slim está preparando o endereço de login.".to_string()),
         };
         ui.label(RichText::new(title).font(theme::medium(theme::FS_UI)));
-        ui.add(egui::Label::new(RichText::new(detail).size(theme::FS_SMALL).color(p.text3)).wrap());
+        ui.add(egui::Label::new(RichText::new(detail).size(theme::FS_SMALL).color(p.text2)).wrap());
         if !flow.note.is_empty() {
-            ui.add(egui::Label::new(RichText::new(&flow.note).size(theme::FS_SMALL).color(p.text3)).wrap());
+            ui.add(egui::Label::new(RichText::new(&flow.note).size(theme::FS_SMALL).color(p.text2)).wrap());
         }
         if let Stage::Browser { url, code } = &flow.stage {
             if let Some(code) = code {
@@ -479,7 +487,7 @@ fn browser_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta, flow: &accounts::Flow) {
                     }
                 });
             }
-            ui.add_space(2.0);
+            ui.add_space(theme::SPACE_XXS);
             ui.horizontal(|ui| {
                 if Btn::new("Abrir de novo", Kind::Secondary).small().show(ui, &p).on_hover_text("Abre a página de login outra vez").clicked() {
                     cx.acts.push(Act::Open(url.clone()));
@@ -550,7 +558,7 @@ fn key_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta, saving: bool, error: Option<
         if let Some(text) = error {
             error_line(ui, &p, text);
         }
-        ui.label(RichText::new("Fica guardada só neste computador, no arquivo de login do Slim.").size(theme::FS_SMALL).color(p.text3));
+        ui.label(RichText::new("Fica guardada só neste computador, no arquivo de login do Slim.").size(theme::FS_SMALL).color(p.text2));
     });
 }
 
@@ -563,7 +571,7 @@ fn models_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
             Some(d) => format!("Aceita qualquer modelo do provedor: escreva o nome no seletor de modelo do projeto. Sem escolha, o Slim usa {d}."),
             None => "Aceita qualquer modelo do provedor: escreva o nome no seletor de modelo do projeto.".to_string(),
         };
-        ui.add(egui::Label::new(RichText::new(text).size(theme::FS_SMALL).color(p.text3)).wrap());
+        ui.add(egui::Label::new(RichText::new(text).size(theme::FS_SMALL).color(p.text2)).wrap());
         return;
     }
     let loading = cx.acc.loading.is_some_and(|(l, _)| l == pr);
@@ -584,15 +592,20 @@ fn models_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
                 if loading {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                     spinner(ui, r.center(), 6.0, p.text2);
-                } else if text_link(ui, "Recarregar a lista", 12.5, &p).on_hover_text("Busca os modelos do provedor de novo").clicked() {
+                } else if text_link(ui, "Recarregar a lista", theme::FS_SMALL, &p).on_hover_text("Busca os modelos do provedor de novo").clicked() {
                     cx.acts.push(Act::Refresh(pr));
                 }
             });
         });
         let Some(catalog) = catalog.filter(|c| !c.models.is_empty()) else { return };
-        let out = egui::ScrollArea::vertical().id_salt(("modelos", m.store_key)).max_height(MODEL_ROW * 6.0).min_scrolled_height(MODEL_ROW * 6.0).auto_shrink([false, true]).show(ui, |ui| {
+        // Sem rolagem própria (quem rola é a página): os primeiros modelos e um link para o resto.
+        let all_id = Id::unique(("modelos-todos", m.store_key));
+        let all = ui.data(|d| d.get_temp::<bool>(all_id)).unwrap_or(false);
+        let total = catalog.models.len();
+        let shown = if all { total } else { total.min(MODELS_SHOWN) };
+        ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for model in &catalog.models {
+            for model in &catalog.models[..shown] {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), MODEL_ROW), Sense::click());
                 if !ui.is_rect_visible(r) {
                     continue;
@@ -620,7 +633,12 @@ fn models_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta) {
                 }
             }
         });
-        scroll_fades(ui, &out, p.raised);
+        if total > MODELS_SHOWN {
+            let label = if all { "Mostrar menos".to_string() } else { format!("Mostrar os {total} modelos") };
+            if text_link(ui, &label, theme::FS_SMALL, &p).clicked() {
+                ui.data_mut(|d| d.insert_temp(all_id, !all));
+            }
+        }
     });
 }
 
@@ -652,6 +670,11 @@ impl App {
         self.open_providers();
     }
 
+    /// Dá para recarregar a lista de modelos deste provedor agora?
+    fn can_refresh(&self, m: &Meta) -> bool {
+        m.catalog && (self.accounts.active == Some(m.login) || m.login != LoginProvider::OpenAiCodex)
+    }
+
     /// Abas horizontais deslizantes dos provedores conectados (quando há 2+ conectados e sem busca).
     /// Trocar de provedor desliza a pastilha suavemente sem fazer o menu inteiro pular de altura.
     pub(super) fn slim_provider_tabs(&mut self, ui: &mut Ui, left: bool, right: bool) {
@@ -675,7 +698,14 @@ impl App {
         const INSET: f32 = 3.0;
         const H: f32 = 30.0;
         const LOGO_S: f32 = 12.5;
-        let avail_w = ui.available_width();
+        /// Lugar do recarregar, no fim da faixa.
+        const REFRESH_W: f32 = 28.0;
+        let open = connected[cur_idx];
+        let loading = self.accounts.loading.is_some_and(|(l, _)| l == open.login);
+        let can_refresh = self.can_refresh(open);
+        // O lugar fica reservado se algum provedor recarrega: trocar de aba não muda a largura das abas.
+        let side = if connected.iter().any(|m| self.can_refresh(m)) { REFRESH_W } else { 0.0 };
+        let avail_w = ui.available_width() - side;
         let font = FontId::proportional(theme::FS_CAPTION);
         let galleys: Vec<_> = connected.iter().map(|m| ui.painter().layout_no_wrap(short_provider_name(m).to_owned(), font.clone(), Color32::PLACEHOLDER)).collect();
         let pad_x = 8.0;
@@ -746,15 +776,27 @@ impl App {
             ui.painter().set(ghosts, egui::Shape::Vec(under));
         };
 
-        if fits {
-            draw_strip(ui, &mut next_idx);
-        } else {
-            egui::ScrollArea::horizontal()
-                .id_salt("provedor-abas-scroll")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| draw_strip(ui, &mut next_idx));
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if fits {
+                draw_strip(ui, &mut next_idx);
+            } else {
+                egui::ScrollArea::horizontal()
+                    .id_salt("provedor-abas-scroll")
+                    .max_width(avail_w)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| draw_strip(ui, &mut next_idx));
+            }
+            if side > 0.0 {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(side, H), Sense::hover());
+                refresh = refresh_control(ui, &p, egui::pos2(r.right() - MENU_PAD - 2.0, r.center().y), open, loading, can_refresh);
+            }
+        });
+        if refresh {
+            self.accounts.refresh_models(open.login);
         }
-        ui.add_space(4.0);
+        ui.add_space(theme::SPACE_XS);
 
         if let Some(ni) = next_idx {
             let dir = if ni > cur_idx { 1.0 } else { -1.0 };
@@ -790,10 +832,12 @@ impl App {
                 let prov = m.login;
                 let active = self.accounts.active == Some(prov);
                 let loading = self.accounts.loading.is_some_and(|(l, _)| l == prov);
-                let can_refresh = m.catalog && (active || prov != LoginProvider::OpenAiCodex);
+                let can_refresh = self.can_refresh(m);
                 let matches: Vec<accounts::Model> = self.accounts.catalog(prov).map(|c| c.models.clone()).unwrap_or_default();
                 let mine = chosen.filter(|(cp, _)| *cp == Some(prov)).map(|(_, id)| id);
-                let default_name = if active { self.accounts.default_model.as_deref().map(|d| self.slim_model_name(Some(prov), d).unwrap_or_else(|| d.to_string())).unwrap_or_default() } else { String::new() };
+                // Só o padrão do provedor em uso é conhecido.
+                let default = self.accounts.default_model.clone().filter(|_| active);
+                let default_id = listed_default(default.as_deref(), &matches);
 
                 // Transição suave ao trocar de aba de provedor.
                 let mut tab_alpha = 1.0f32;
@@ -810,30 +854,41 @@ impl App {
                 }
                 ui.scope(|ui| {
                     ui.multiply_opacity(tab_alpha);
-                    if active_provider_bar(ui, &p, m, &self.logos, active, loading, can_refresh, connected.len() == 1) {
-                        refresh = Some(prov);
+                    // Com abas, elas já dizem o provedor e levam o recarregar: a faixa só vem sem elas.
+                    if connected.len() == 1 {
+                        if active_provider_bar(ui, &p, m, &self.logos, active, loading, can_refresh) {
+                            refresh = Some(prov);
+                        }
+                        ui.add_space(theme::SPACE_XXS);
                     }
-                    ui.add_space(2.0);
-                    let row = MenuRow { title: "Modelo padrão", trailing: &default_name, selected: mine == Some(""), ..MenuRow::default() };
-                    if nav_row(ui, &p, &mut self.model_nav, row).0 {
-                        pick = Some((Some(prov), String::new()));
+                    if default_id.is_none() {
+                        let row = MenuRow { title: "Modelo padrão", trailing: default.as_deref().unwrap_or(""), selected: mine == Some(""), ..MenuRow::default() };
+                        if nav_row(ui, &p, &mut self.model_nav, row).0 {
+                            pick = Some((Some(prov), String::new()));
+                        }
                     }
                     for model in &matches {
                         let shown = if model.name.is_empty() { &model.id } else { &model.name };
-                        let ctx = accounts::context_label(model.context_tokens);
-                        let row = MenuRow { title: shown, trailing: &ctx, selected: mine == Some(model.id.as_str()), ..MenuRow::default() };
+                        // Escolher a linha do padrão é seguir o padrão do provedor (modelo vazio).
+                        let is_default = default_id == Some(model.id.as_str());
+                        let mut note = accounts::context_label(model.context_tokens);
+                        if is_default {
+                            note = if note.is_empty() { "padrão".to_string() } else { format!("padrão · {note}") };
+                        }
+                        let selected = mine == Some(model.id.as_str()) || (is_default && mine == Some(""));
+                        let row = MenuRow { title: shown, trailing: &note, selected, ..MenuRow::default() };
                         let (hit, resp) = nav_row(ui, &p, &mut self.model_nav, row);
                         if shown != &model.id {
                             resp.on_hover_text(&model.id);
                         }
                         if hit {
-                            pick = Some((Some(prov), model.id.clone()));
+                            pick = Some((Some(prov), if is_default { String::new() } else { model.id.clone() }));
                         }
                     }
                     if matches.is_empty() && !loading {
                         ui.horizontal(|ui| {
                             ui.add_space(MENU_PAD);
-                            ui.add(egui::Label::new(RichText::new("Não foi possível carregar os modelos.").size(theme::FS_SMALL).color(p.text3)).wrap());
+                            ui.add(egui::Label::new(RichText::new("Não foi possível carregar os modelos.").size(theme::FS_SMALL).color(p.text2)).wrap());
                         });
                     }
                 });
@@ -876,13 +931,13 @@ impl App {
         if connected.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(MENU_PAD);
-                ui.add(egui::Label::new(RichText::new("Nenhum provedor conectado. Conecte um para o Slim responder.").size(theme::FS_SMALL).color(p.text3)).wrap());
+                ui.add(egui::Label::new(RichText::new("Nenhum provedor conectado. Conecte um para o Slim responder.").size(theme::FS_SMALL).color(p.text2)).wrap());
             });
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
         } else {
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
             menu_rule(ui, &p);
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_XS);
         }
         let more_open = self.model_more || connected.is_empty();
         let (i, hot) = self.model_nav.row();
@@ -895,7 +950,7 @@ impl App {
         let logos = &self.logos;
         reveal(ui, Id::unique("conectar-outro-provedor"), more_open, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add_space(2.0);
+            ui.add_space(theme::SPACE_XXS);
             for m in &others {
                 let (i, hot) = nav.row();
                 let row = connect_row(ui, &p, m, logos, hot);
@@ -941,16 +996,16 @@ impl App {
             cx.acts.push(Act::Recheck);
         }
         if let Some(text) = &cx.acc.trouble {
-            card(ui, &p, |ui| error_line(ui, &p, text));
-            ui.add_space(12.0);
+            option_group(ui, |ui| error_line(ui, &p, text));
+            ui.add_space(theme::SPACE_L);
         } else if cx.acc.active.is_none() && cx.acc.flow.is_none() {
-            card(ui, &p, |ui| {
+            option_group(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(ic("ⓘ").to_string()).size(theme::FS_UI).color(p.text2));
                     ui.add(egui::Label::new(RichText::new("Nenhum provedor em uso. Conecte um abaixo para o Slim poder responder.").size(theme::FS_SMALL).color(p.text2)).wrap());
                 });
             });
-            ui.add_space(12.0);
+            ui.add_space(theme::SPACE_L);
         }
         // Em cima, as contas da pessoa (conectadas ou sendo conectadas agora); os outros
         // provedores ficam num grupo recolhido, abertos de saída só quando não há nenhuma.
@@ -963,7 +1018,7 @@ impl App {
         });
         if !mine.is_empty() {
             settings_group(ui, &p, "Suas contas");
-            card(ui, &p, |ui| {
+            option_group(ui, |ui| {
                 for (n, m) in mine.iter().enumerate() {
                     if n > 0 {
                         hairline(ui, &p);
@@ -981,7 +1036,7 @@ impl App {
                 preview.push('…');
             }
             settings_group(ui, &p, "Outros provedores");
-            card(ui, &p, |ui| {
+            option_group(ui, |ui| {
                 if more_header(ui, &p, others.len(), &preview, open, false).clicked() && !mine.is_empty() {
                     ui.data_mut(|d| d.insert_temp(open_id, !open));
                 }
@@ -992,7 +1047,7 @@ impl App {
                             continue;
                         }
                         hairline(ui, &p);
-                        ui.add_space(6.0);
+                        ui.add_space(theme::SPACE_S);
                         ui.horizontal(|ui| {
                             ui.add_space(MENU_PAD);
                             ui.label(RichText::new(title).size(theme::FS_SMALL).color(p.text3));
@@ -1046,6 +1101,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_row_goes_away_only_when_the_default_is_listed() {
+        let model = |id: &str| accounts::Model { id: id.into(), name: String::new(), context_tokens: 0, efforts: Vec::new() };
+        let models = [model("a"), model("b")];
+        assert_eq!(listed_default(Some("b"), &models), Some("b"));
+        assert_eq!(listed_default(Some("fora-da-lista"), &models), None);
+        assert_eq!(listed_default(None, &models), None, "provedor que não está em uso: padrão desconhecido");
+    }
 
     #[test]
     fn every_embedded_logo_decodes_to_a_square_mask_with_ink() {
