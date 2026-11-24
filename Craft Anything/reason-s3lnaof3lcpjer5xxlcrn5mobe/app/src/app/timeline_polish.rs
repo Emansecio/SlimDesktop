@@ -123,32 +123,9 @@ const SUBSTANTIVE_MARKERS: &[&str] = &[
 
 /// Palavras que, após vírgula num gerúndio ("Looking at X, Y fails"), denunciam uma constatação.
 const GERUND_FINDING_WORDS: &[&str] = &[
-    "fails",
-    "failed",
-    "fail",
-    "broken",
-    "is",
-    "are",
-    "was",
-    "were",
-    "has",
-    "have",
-    "doesn't",
-    "don't",
-    "can't",
-    "won't",
-    "shows",
-    "seems",
-    "looks",
-    "está",
-    "estão",
-    "tem",
-    "não",
-    "falha",
-    "falhou",
-    "parece",
-    "mostra",
-    "há",
+    "fails", "failed", "fail", "broken", "is", "are", "was", "were", "has", "have", "doesn't",
+    "don't", "can't", "won't", "shows", "seems", "looks", "está", "estão", "tem", "não", "falha",
+    "falhou", "parece", "mostra", "há",
 ];
 
 fn normalize_for_match(s: &str) -> String {
@@ -190,18 +167,22 @@ pub(super) fn is_lead_in(text: &str) -> bool {
         return false;
     }
     if let Some(prefix) = STRIP_OPENERS.iter().find(|p| low.starts_with(*p)) {
-        let rest = low[prefix.len()..].trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ':' | '…'));
+        let rest = low[prefix.len()..]
+            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ':' | '…'));
         return !rest.is_empty();
     }
     let gerund_src = low.strip_prefix("estou ").unwrap_or(low.as_str());
     if let Some(prefix) = GERUND_OPENERS.iter().find(|p| gerund_src.starts_with(*p)) {
-        let rest = gerund_src[prefix.len()..].trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ':' | '…'));
+        let rest = gerund_src[prefix.len()..]
+            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ':' | '…'));
         if rest.is_empty() {
             return false;
         }
         // "Looking at X, Y fails" tem uma constatação após a vírgula — não é simples anúncio.
         if let Some((_, after_comma)) = rest.split_once(',')
-            && GERUND_FINDING_WORDS.iter().any(|w| has_word(after_comma, w))
+            && GERUND_FINDING_WORDS
+                .iter()
+                .any(|w| has_word(after_comma, w))
         {
             return false;
         }
@@ -277,7 +258,13 @@ pub(super) fn paint_sticky_work_header(
     open_f: f32,
     id: Id,
 ) -> bool {
-    if !should_stick_work_header(clip_rect.top(), header_rect.top(), header_rect.height(), body_bottom, open_f) {
+    if !should_stick_work_header(
+        clip_rect.top(),
+        header_rect.top(),
+        header_rect.height(),
+        body_bottom,
+        open_f,
+    ) {
         return false;
     }
     let bar_h = (header_rect.height() + 4.0).max(26.0);
@@ -293,18 +280,34 @@ pub(super) fn paint_sticky_work_header(
     // Camada acima do scroll e do degradê de topo, mas abaixo de menus e diálogos (`Order::Foreground`).
     let painter = ui
         .ctx()
-        .layer_painter(egui::LayerId::new(egui::Order::Middle, sticky_id.with("layer")))
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            sticky_id.with("layer"),
+        ))
         .with_clip_rect(clip_rect);
 
     painter.rect_filled(bar_rect, CornerRadius::ZERO, p.page);
     if h > 0.01 {
         let pill = bar_rect.shrink2(Vec2::new(0.0, 2.0));
-        painter.rect_filled(pill, CornerRadius::same(theme::ROW_RADIUS), p.hover.gamma_multiply(h));
+        painter.rect_filled(
+            pill,
+            CornerRadius::same(theme::ROW_RADIUS),
+            p.hover.gamma_multiply(h),
+        );
     }
-    painter.hline(bar_rect.x_range(), bar_rect.bottom(), Stroke::new(1.0, p.border));
+    painter.hline(
+        bar_rect.x_range(),
+        bar_rect.bottom(),
+        Stroke::new(1.0, p.border),
+    );
 
     let cy = bar_rect.center().y;
-    paint_chevron(&painter, egui::pos2(bar_rect.left() + 7.0, cy), open_f, p.text3.lerp_to_gamma(p.ink, h));
+    paint_chevron(
+        &painter,
+        egui::pos2(bar_rect.left() + 7.0, cy),
+        open_f,
+        p.text3.lerp_to_gamma(p.ink, h),
+    );
 
     let font = FontId::proportional(theme::FS_UI);
     let fail_g = fail_label
@@ -317,9 +320,20 @@ pub(super) fn paint_sticky_work_header(
         p.text3.lerp_to_gamma(p.ink, h)
     };
     let max_title_w = (bar_rect.width() - 24.0 - fail_w).max(40.0);
-    let t_rect = paint_elided(&painter, egui::pos2(bar_rect.left() + 18.0, cy), title, font, text_color, max_title_w);
+    let t_rect = paint_elided(
+        &painter,
+        egui::pos2(bar_rect.left() + 18.0, cy),
+        title,
+        font,
+        text_color,
+        max_title_w,
+    );
     if let Some(g) = fail_g {
-        painter.galley(egui::pos2(t_rect.right(), cy - g.size().y / 2.0), g, fail_color);
+        painter.galley(
+            egui::pos2(t_rect.right(), cy - g.size().y / 2.0),
+            g,
+            fail_color,
+        );
     }
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -385,13 +399,28 @@ mod tests {
 
     #[test]
     fn lead_in_title_strips_openers_and_applies_sentence_case() {
-        assert_eq!(lead_in_title("Agora vou verificar os testes."), "Verificar os testes");
+        assert_eq!(
+            lead_in_title("Agora vou verificar os testes."),
+            "Verificar os testes"
+        );
         assert_eq!(lead_in_title("Let me run cargo test."), "Run cargo test");
-        assert_eq!(lead_in_title("Deixa eu ler o Cargo.toml:"), "Ler o Cargo.toml");
-        assert_eq!(lead_in_title("I’m going to inspect app.rs..."), "Inspect app.rs");
+        assert_eq!(
+            lead_in_title("Deixa eu ler o Cargo.toml:"),
+            "Ler o Cargo.toml"
+        );
+        assert_eq!(
+            lead_in_title("I’m going to inspect app.rs..."),
+            "Inspect app.rs"
+        );
         assert_eq!(lead_in_title("Primeiro, vou checar o PTY…"), "Checar o PTY");
-        assert_eq!(lead_in_title("Verificando os testes..."), "Verificando os testes");
-        assert_eq!(lead_in_title("Estou lendo o terminal.rs."), "Lendo o terminal.rs");
+        assert_eq!(
+            lead_in_title("Verificando os testes..."),
+            "Verificando os testes"
+        );
+        assert_eq!(
+            lead_in_title("Estou lendo o terminal.rs."),
+            "Lendo o terminal.rs"
+        );
     }
 
     #[test]

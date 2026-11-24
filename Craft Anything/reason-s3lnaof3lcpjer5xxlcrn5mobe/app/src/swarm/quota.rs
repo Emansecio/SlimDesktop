@@ -33,7 +33,8 @@ fn has_word(t: &str, w: &str) -> bool {
     t.match_indices(w).any(|(i, _)| {
         let before = i.checked_sub(1).map(|j| b[j]);
         let after = b.get(i + w.len()).copied();
-        !before.is_some_and(|c| c.is_ascii_alphanumeric()) && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+        !before.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !after.is_some_and(|c| c.is_ascii_alphanumeric())
     })
 }
 
@@ -44,10 +45,14 @@ fn has_status_429(t: &str) -> bool {
     t.match_indices("429").any(|(i, _)| {
         let before = i.checked_sub(1).map(|j| b[j]);
         let after = b.get(i + 3).copied();
-        if before.is_some_and(|c| c.is_ascii_digit()) || after.is_some_and(|c| c.is_ascii_digit() || c == b':') {
+        if before.is_some_and(|c| c.is_ascii_digit())
+            || after.is_some_and(|c| c.is_ascii_digit() || c == b':')
+        {
             return false;
         }
         let ctx = &t[t[..i].char_indices().rev().nth(15).map_or(0, |(j, _)| j)..i];
-        ["http", "status", "code", "error", "erro"].iter().any(|k| ctx.contains(k))
+        ["http", "status", "code", "error", "erro"]
+            .iter()
+            .any(|k| ctx.contains(k))
     })
 }

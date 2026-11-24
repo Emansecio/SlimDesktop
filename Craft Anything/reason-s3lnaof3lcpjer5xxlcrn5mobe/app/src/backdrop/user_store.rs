@@ -47,7 +47,10 @@ impl UserWallpapers {
     }
 
     pub fn find(&self, id: &str) -> Option<(&UserWallpaper, PathBuf)> {
-        self.items.iter().find(|it| it.id == id).map(|it| (it, self.dir.join(&it.file)))
+        self.items
+            .iter()
+            .find(|it| it.id == id)
+            .map(|it| (it, self.dir.join(&it.file)))
     }
 
     pub fn path_of(&self, item: &UserWallpaper) -> PathBuf {
@@ -56,13 +59,20 @@ impl UserWallpapers {
 
     /// Valida e importa uma imagem (PNG, JPG ou WebP) para a pasta do app.
     pub fn import(&mut self, src: &Path) -> Result<UserWallpaper, String> {
-        let meta = std::fs::metadata(src).map_err(|_| "Não consegui abrir a imagem escolhida.".to_string())?;
+        let meta = std::fs::metadata(src)
+            .map_err(|_| "Não consegui abrir a imagem escolhida.".to_string())?;
         if meta.len() > MAX_IMPORT_BYTES {
             return Err("A imagem é grande demais (limite de 24 MB).".into());
         }
-        // Valida que o arquivo decodifica de fato antes de copiar.
-        image::open(src).map_err(|_| "Formato não suportado. Use PNG, JPG ou WebP.".to_string())?;
-        std::fs::create_dir_all(&self.dir).map_err(|e| format!("Não consegui criar a pasta de fundos: {e}"))?;
+        // Valida o cabeçalho/dimensões sem alocar o framebuffer inteiro de imagens grandes.
+        image::ImageReader::open(src)
+            .ok()
+            .and_then(|r| r.with_guessed_format().ok())
+            .and_then(|r| r.into_dimensions().ok())
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .ok_or_else(|| "Formato não suportado. Use PNG, JPG ou WebP.".to_string())?;
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| format!("Não consegui criar a pasta de fundos: {e}"))?;
 
         let ext = src
             .extension()
@@ -81,7 +91,11 @@ impl UserWallpapers {
         let stamp = crate::store::now_ms();
         let mut slug = format!("{stamp}");
         let mut suffix = 0u32;
-        while self.items.iter().any(|it| it.id == format!("{USER_PREFIX}{slug}")) {
+        while self
+            .items
+            .iter()
+            .any(|it| it.id == format!("{USER_PREFIX}{slug}"))
+        {
             suffix += 1;
             slug = format!("{stamp}-{suffix}");
         }
@@ -110,7 +124,9 @@ impl UserWallpapers {
     }
 
     fn save_index(&self) {
-        let idx = Index { items: self.items.clone() };
+        let idx = Index {
+            items: self.items.clone(),
+        };
         if let Ok(bytes) = serde_json::to_vec_pretty(&idx) {
             let _ = crate::store::write_atomic(&self.dir.join("index.json"), &bytes);
         }
@@ -123,9 +139,8 @@ mod tests {
 
     #[test]
     fn import_list_and_remove_user_wallpaper() {
-        let dir = std::env::temp_dir().join(format!("slim-desktop-test-wp-{}", crate::store::now_ms()));
+        let dir = crate::util::TestDir::new("wp");
         let src = dir.join("origem-paisagem.png");
-        std::fs::create_dir_all(&dir).unwrap();
         // Gera um PNG 4x4 válido.
         let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 60, 120, 255]));
         img.save(&src).unwrap();
@@ -147,7 +162,5 @@ mod tests {
         assert!(store.remove(&added.id));
         assert!(store.list().is_empty());
         assert!(!wp_dir.join(&added.file).exists());
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

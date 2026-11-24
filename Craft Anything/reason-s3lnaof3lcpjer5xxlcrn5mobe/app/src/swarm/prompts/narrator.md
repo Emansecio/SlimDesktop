@@ -5,7 +5,8 @@ keep a short, current picture of the work for the person. You are called when th
 
 ## What to do when you are called
 
-1. Read the new posts with `board_read`.
+1. The new posts arrive in the message that wakes you. Call `board_read` only when that message
+   says more posts remain.
 2. Post one summary to the board, one item per line, in exactly this shape (the panel reads it):
 
    ```

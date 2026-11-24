@@ -25,7 +25,6 @@ impl BackdropCategory {
 
 /// Dica de luminosidade para ajustar o véu de contraste quando o tema (claro/escuro) muda.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum BackdropTone {
     /// Já se adapta nativamente aos temas claro e escuro.
     Adaptive,
@@ -36,7 +35,6 @@ pub enum BackdropTone {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub enum BackdropKind {
     /// Cor sólida `p.page` em todas as telas.
     Solid,

@@ -36,9 +36,7 @@ fn hub() -> &'static ProjectServiceHub {
     })
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use crate::util::lock_unpoisoned as lock;
 
 fn canonical_key(cwd: &Path) -> PathBuf {
     std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
@@ -53,11 +51,19 @@ pub fn shared_code_intelligence(cwd: &Path, trust_epoch: u64) -> Option<CodeInte
     {
         return Some(handle.clone());
     }
-    let fresh = slim_cli::build_project_code_intelligence(cwd, false, DESKTOP_LSP_MAX_SERVERS_FLOOR)?;
+    let fresh =
+        slim_cli::build_project_code_intelligence(cwd, false, DESKTOP_LSP_MAX_SERVERS_FLOOR)?;
     // Se substituirmos um handle antigo por mudança de trust, deixamos os motores
     // já em voo terminarem com a referência anterior e os novos usam o novo pool.
     *slot = Some((trust_epoch, fresh.clone()));
     Some(fresh)
+}
+
+fn set_stamp(dir: &Path, stamp: u64) {
+    let mut map = lock(&hub().mcp_by_cwd);
+    if let Some(entry) = map.get_mut(dir) {
+        entry.stamp = stamp;
+    }
 }
 
 /// Retorna o `McpHandle` compartilhado para o checkout `cwd`, reconciliando
@@ -73,10 +79,7 @@ pub fn shared_mcp(cwd: &Path, config_stamp: u64) -> Option<McpHandle> {
             let handle = entry.handle.clone();
             drop(map);
             let _ = slim_cli::reconcile_project_mcp_handle(&handle, &key, false, None);
-            let mut map = lock(&hub().mcp_by_cwd);
-            if let Some(entry) = map.get_mut(&key) {
-                entry.stamp = config_stamp;
-            }
+            set_stamp(&key, config_stamp);
             return Some(handle);
         }
     }
@@ -104,10 +107,7 @@ pub fn reconcile_mcp(cwd: Option<&Path>, new_stamp: u64) -> usize {
     for (dir, handle) in targets {
         if slim_cli::reconcile_project_mcp_handle(&handle, &dir, false, None).is_ok() {
             count += 1;
-            let mut map = lock(&hub().mcp_by_cwd);
-            if let Some(entry) = map.get_mut(&dir) {
-                entry.stamp = new_stamp;
-            }
+            set_stamp(&dir, new_stamp);
         }
     }
     count

@@ -23,24 +23,33 @@ pub fn shown(e: &Entry) -> bool {
 /// O post abre um grupo novo: muda o autor (ou de post para aviso do app) ou o canal, ou passaram
 /// mais de 10 min desde o anterior.
 pub fn starts_group(prev: Option<&Entry>, e: &Entry) -> bool {
-    prev.is_none_or(|prev| prev.from != e.from || prev.kind != e.kind || prev.channel != e.channel || e.at_ms.saturating_sub(prev.at_ms) > GROUP_GAP_MS)
+    prev.is_none_or(|prev| {
+        prev.from != e.from
+            || prev.kind != e.kind
+            || prev.channel != e.channel
+            || e.at_ms.saturating_sub(prev.at_ms) > GROUP_GAP_MS
+    })
 }
 
 /// Índices (em `posts`) em que começa um grupo (o painel usa `starts_group` post a post).
 #[cfg(test)]
 pub fn group_starts(posts: &[&Entry]) -> Vec<usize> {
-    (0..posts.len()).filter(|&i| starts_group(i.checked_sub(1).map(|k| posts[k]), posts[i])).collect()
+    (0..posts.len())
+        .filter(|&i| starts_group(i.checked_sub(1).map(|k| posts[k]), posts[i]))
+        .collect()
 }
 
 /// O post passa pelo filtro: texto procurado (sem diferenciar maiúsculas) e agente (de ou para).
 pub fn matches(e: &Entry, query: &str, agent: Option<&str>) -> bool {
     let by_agent = agent.is_none_or(|a| e.from == a || e.mentions.iter().any(|m| m.to == a));
-    by_agent && (query.is_empty() || e.text.to_lowercase().contains(query) || e.from.contains(query))
+    by_agent
+        && (query.is_empty() || e.text.to_lowercase().contains(query) || e.from.contains(query))
 }
 
 /// O post é uma chamada entre `a` e `b`, num sentido ou no outro (a seta do grafo).
 pub fn between(e: &Entry, a: &str, b: &str) -> bool {
-    (e.from == a && e.mentions.iter().any(|m| m.to == b)) || (e.from == b && e.mentions.iter().any(|m| m.to == a))
+    (e.from == a && e.mentions.iter().any(|m| m.to == b))
+        || (e.from == b && e.mentions.iter().any(|m| m.to == a))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,7 +84,12 @@ pub struct Graph {
 /// Onde cada agente fica: o coordenador no centro e os outros num círculo, na ordem em que
 /// entraram (inclusive os removidos, para ninguém mudar de lugar quando alguém sai).
 pub fn layout(roster: &Roster) -> Vec<(String, (f32, f32))> {
-    let around: Vec<&str> = roster.members.iter().filter(|m| m.spec.role != Role::Coordinator).map(|m| m.spec.name.as_str()).collect();
+    let around: Vec<&str> = roster
+        .members
+        .iter()
+        .filter(|m| m.spec.role != Role::Coordinator)
+        .map(|m| m.spec.name.as_str())
+        .collect();
     let mut out: Vec<(String, (f32, f32))> = Vec::with_capacity(roster.members.len());
     if roster.get(COORDINATOR).is_some() {
         out.push((COORDINATOR.to_string(), (0.0, 0.0)));
@@ -92,11 +106,25 @@ pub fn layout(roster: &Roster) -> Vec<(String, (f32, f32))> {
 /// O grafo com os posts até `upto` (número da linha, inclusive). Os nós são sempre todos os do
 /// registro: no replay só as contagens e as setas mudam.
 pub fn graph(entries: &[Entry], roster: &Roster, upto: u64) -> Graph {
-    let mut nodes: Vec<Node> = layout(roster).into_iter().map(|(name, pos)| Node { removed: roster.get(&name).is_some_and(|m| m.removed), name, pos, posts: 0, plain_posts: 0 }).collect();
+    let mut nodes: Vec<Node> = layout(roster)
+        .into_iter()
+        .map(|(name, pos)| Node {
+            removed: roster.get(&name).is_some_and(|m| m.removed),
+            name,
+            pos,
+            posts: 0,
+            plain_posts: 0,
+        })
+        .collect();
     let mut edges: BTreeMap<(String, String), (u32, u32)> = BTreeMap::new();
     let (mut first, mut last, mut posts) = (0u64, 0u64, 0usize);
-    for e in entries.iter().filter(|e| e.kind == Kind::Post && e.n <= upto) {
-        let Some(node) = nodes.iter_mut().find(|n| n.name == e.from) else { continue };
+    for e in entries
+        .iter()
+        .filter(|e| e.kind == Kind::Post && e.n <= upto)
+    {
+        let Some(node) = nodes.iter_mut().find(|n| n.name == e.from) else {
+            continue;
+        };
         node.posts += 1;
         if e.mentions.is_empty() {
             node.plain_posts += 1;
@@ -114,24 +142,50 @@ pub fn graph(entries: &[Entry], roster: &Roster, upto: u64) -> Graph {
             }
         }
     }
-    let edges = edges.into_iter().filter(|((_, to), _)| nodes.iter().any(|n| &n.name == to)).map(|((from, to), (count, all))| Edge { from, to, count, broadcast: all == count }).collect();
-    Graph { nodes, edges, posts, span_ms: last.saturating_sub(first) }
+    let edges = edges
+        .into_iter()
+        .filter(|((_, to), _)| nodes.iter().any(|n| &n.name == to))
+        .map(|((from, to), (count, all))| Edge {
+            from,
+            to,
+            count,
+            broadcast: all == count,
+        })
+        .collect();
+    Graph {
+        nodes,
+        edges,
+        posts,
+        span_ms: last.saturating_sub(first),
+    }
 }
 
 /// Os pontos do replay: o número de cada post, em ordem.
 pub fn replay_points(entries: &[Entry]) -> Vec<u64> {
-    entries.iter().filter(|e| e.kind == Kind::Post).map(|e| e.n).collect()
+    entries
+        .iter()
+        .filter(|e| e.kind == Kind::Post)
+        .map(|e| e.n)
+        .collect()
 }
 
 /// Quanto esperar (ms) entre o ponto `i` e o seguinte: ritmo uniforme, ou o tempo real entre os
 /// posts encolhido para caber entre 150 ms e 3 s. A velocidade divide o resultado.
-pub fn replay_delay_ms(entries: &[Entry], points: &[u64], i: usize, uniform: bool, speed: f32) -> u64 {
+pub fn replay_delay_ms(
+    entries: &[Entry],
+    points: &[u64],
+    i: usize,
+    uniform: bool,
+    speed: f32,
+) -> u64 {
     let base = if uniform {
         600.0
     } else {
         let at = |n: u64| entries.iter().find(|e| e.n == n).map_or(0, |e| e.at_ms);
         match (points.get(i), points.get(i + 1)) {
-            (Some(a), Some(b)) => (at(*b).saturating_sub(at(*a)) as f32 / 20.0).clamp(150.0, 3000.0),
+            (Some(a), Some(b)) => {
+                (at(*b).saturating_sub(at(*a)) as f32 / 20.0).clamp(150.0, 3000.0)
+            }
             _ => 600.0,
         }
     };
@@ -139,14 +193,7 @@ pub fn replay_delay_ms(entries: &[Entry], points: &[u64], i: usize, uniform: boo
 }
 
 /// "3 min", "42 s", "1 h 05 min".
-pub fn span_text(ms: u64) -> String {
-    let s = ms / 1000;
-    match s {
-        0..60 => format!("{s} s"),
-        60..3600 => format!("{} min", s / 60),
-        _ => format!("{} h {:02} min", s / 3600, (s % 3600) / 60),
-    }
-}
+pub use crate::fmt::span_text;
 
 // ---------- resumo do narrador ----------
 
@@ -239,7 +286,12 @@ impl View {
         if self.goal.len() > TEXT_MAX || self.phase.len() > TEXT_MAX {
             return Err("objetivo ou fase longos demais".into());
         }
-        let cites = self.fronts.iter().map(|f| (&f.title, &f.cite)).chain(self.attention.iter().chain(&self.risks).map(|i| (&i.text, &i.cite)));
+        let cites = self.fronts.iter().map(|f| (&f.title, &f.cite)).chain(
+            self.attention
+                .iter()
+                .chain(&self.risks)
+                .map(|i| (&i.text, &i.cite)),
+        );
         for (text, cite) in cites {
             if text.trim().is_empty() {
                 return Err("item sem texto".into());
@@ -248,7 +300,9 @@ impl View {
                 return Err("item longo demais".into());
             }
             if !is_cite(cite) {
-                return Err(format!("o item {text:?} não cita um post (#n) nem um agente (@nome)"));
+                return Err(format!(
+                    "o item {text:?} não cita um post (#n) nem um agente (@nome)"
+                ));
             }
         }
         if self.fronts.len() + self.attention.len() + self.risks.len() > 200 {
@@ -261,7 +315,10 @@ impl View {
 /// Lê um `view.json`: no máximo 64 KB, JSON no formato de `View`, todo item com citação.
 pub fn validate_view(bytes: &[u8]) -> Result<View, String> {
     if bytes.len() > VIEW_MAX {
-        return Err(format!("o resumo tem {} bytes, acima do limite de {VIEW_MAX}", bytes.len()));
+        return Err(format!(
+            "o resumo tem {} bytes, acima do limite de {VIEW_MAX}",
+            bytes.len()
+        ));
     }
     let v: View = serde_json::from_slice(bytes).map_err(|e| format!("resumo ilegível: {e}"))?;
     v.check()?;
@@ -274,33 +331,41 @@ pub fn validate_view(bytes: &[u8]) -> Result<View, String> {
 /// (ou sem citação) são ignoradas. Sem a linha `goal:`, o post não é um resumo: um post qualquer
 /// do narrador com `phase: done` no meio não apaga o resumo que estava na tela.
 pub fn parse_view(text: &str, from_n: u64) -> Option<View> {
-    let mut v = View { from_n, ..View::default() };
+    let mut v = View {
+        from_n,
+        ..View::default()
+    };
     for line in text.lines() {
         let line = line.trim().trim_start_matches(['-', '*']).trim();
-        let Some((key, rest)) = line.split_once(':') else { continue };
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
         let parts: Vec<&str> = rest.split('|').map(str::trim).collect();
         let item = |parts: &[&str]| match parts {
-            [text, cite] if !text.is_empty() && is_cite(cite) => Some(Item { text: text.to_string(), cite: cite.to_string() }),
+            [text, cite] if !text.is_empty() && is_cite(cite) => Some(Item {
+                text: text.to_string(),
+                cite: cite.to_string(),
+            }),
             _ => None,
         };
         match key.trim().to_lowercase().as_str() {
             "goal" if !rest.trim().is_empty() => v.goal = rest.trim().to_string(),
             "phase" if !rest.trim().is_empty() => v.phase = rest.trim().to_string(),
             "front" => match parts.as_slice() {
-                [state, title, cite] if !title.is_empty() && is_cite(cite) => match FrontState::parse(state) {
-                    Some(state) => v.fronts.push(Front { state, title: title.to_string(), cite: cite.to_string() }),
-                    None => continue,
-                },
+                [state, title, cite] if !title.is_empty() && is_cite(cite) => {
+                    match FrontState::parse(state) {
+                        Some(state) => v.fronts.push(Front {
+                            state,
+                            title: title.to_string(),
+                            cite: cite.to_string(),
+                        }),
+                        None => continue,
+                    }
+                }
                 _ => continue,
             },
-            "attention" => match item(&parts) {
-                Some(i) => v.attention.push(i),
-                None => continue,
-            },
-            "risk" => match item(&parts) {
-                Some(i) => v.risks.push(i),
-                None => continue,
-            },
+            "attention" => v.attention.extend(item(&parts)),
+            "risk" => v.risks.extend(item(&parts)),
             _ => continue,
         }
     }
@@ -309,7 +374,16 @@ pub fn parse_view(text: &str, from_n: u64) -> Option<View> {
 
 /// O resumo mais novo: o último post de um narrador que segue o formato.
 pub fn latest_view(entries: &[Entry], roster: &Roster) -> Option<View> {
-    entries.iter().rev().filter(|e| e.kind == Kind::Post && roster.get(&e.from).is_some_and(|m| m.spec.role == Role::Narrator)).find_map(|e| parse_view(&e.text, e.n))
+    entries
+        .iter()
+        .rev()
+        .filter(|e| {
+            e.kind == Kind::Post
+                && roster
+                    .get(&e.from)
+                    .is_some_and(|m| m.spec.role == Role::Narrator)
+        })
+        .find_map(|e| parse_view(&e.text, e.n))
 }
 
 /// Grava o `view.json` do swarm (troca atômica); recusa o que não passa na validação.
@@ -317,8 +391,10 @@ pub fn save_view(dir: &Path, v: &View) -> Result<(), String> {
     v.check()?;
     let bytes = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
     if bytes.len() > VIEW_MAX {
-        return Err(format!("o resumo tem {} bytes, acima do limite de {VIEW_MAX}", bytes.len()));
+        return Err(format!(
+            "o resumo tem {} bytes, acima do limite de {VIEW_MAX}",
+            bytes.len()
+        ));
     }
-    let tmp = dir.join(format!("view.json.tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, dir.join("view.json"))).map_err(|e| e.to_string())
+    crate::store::write_atomic(&dir.join("view.json"), &bytes).map_err(|e| e.to_string())
 }

@@ -1,14 +1,10 @@
 //! Extras da aba Terminal: detecção de scripts do projeto (`package.json`, `Cargo.toml`,
-//! `Makefile`/`GNUmakefile`, `pyproject.toml`) com cache barato por assinatura de arquivos, e
-//! reexportação do extrator de URLs locais do terminal.
+//! `Makefile`/`GNUmakefile`, `pyproject.toml`) com cache barato por assinatura de arquivos.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
-
-#[allow(unused_imports)]
-pub use crate::terminal::extract_local_urls;
+use std::time::{Duration, Instant, SystemTime};
 
 const MANIFEST_FILES: [&str; 5] = [
     "package.json",
@@ -17,6 +13,8 @@ const MANIFEST_FILES: [&str; 5] = [
     "GNUmakefile",
     "pyproject.toml",
 ];
+
+const SCRIPTS_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// Script executável detectado nos manifestos do projeto.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +32,7 @@ type ManifestSig = ([Option<(SystemTime, u64)>; 5], u8, u8);
 pub struct ScriptsCache {
     dir: Option<PathBuf>,
     sig: Option<ManifestSig>,
+    checked_at: Option<Instant>,
     scripts: Vec<ProjectScript>,
 }
 
@@ -45,7 +44,21 @@ impl ScriptsCache {
             self.dir = Some(dir.to_path_buf());
             self.sig = Some(sig);
         }
+        self.checked_at = Some(Instant::now());
         &self.scripts
+    }
+
+    /// Reaproveita a leitura anterior por até `SCRIPTS_CACHE_TTL` na mesma pasta para não fazer
+    /// dezenas de `stat` a cada quadro enquanto o Terminal está aberto.
+    pub fn scripts_for_throttled(&mut self, dir: &Path) -> &[ProjectScript] {
+        if self.dir.as_deref() == Some(dir)
+            && self
+                .checked_at
+                .is_some_and(|at| at.elapsed() < SCRIPTS_CACHE_TTL)
+        {
+            return &self.scripts;
+        }
+        self.scripts_for(dir)
     }
 }
 
@@ -53,20 +66,26 @@ fn dir_signature(dir: &Path) -> ManifestSig {
     let mut stamps = [None; 5];
     for (slot, file) in stamps.iter_mut().zip(MANIFEST_FILES) {
         if let Ok(meta) = fs::metadata(dir.join(file)) {
-            *slot = Some((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len()));
+            *slot = Some((
+                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                meta.len(),
+            ));
         }
     }
-    let js_pm = match detect_js_pm(dir) {
-        JsPm::Npm => 0,
-        JsPm::Pnpm => 1,
-        JsPm::Yarn => 2,
-        JsPm::Bun => 3,
+    let js_pm = if stamps[0].is_some() {
+        detect_js_pm(dir) as u8
+    } else {
+        0
     };
-    let py_pm = match detect_py_lockfile(dir) {
-        None => 0,
-        Some("uv run") => 1,
-        Some("poetry run") => 2,
-        Some(_) => 3,
+    let py_pm = if stamps[4].is_some() {
+        match detect_py_lockfile(dir) {
+            None => 0,
+            Some("uv run") => 1,
+            Some("poetry run") => 2,
+            Some(_) => 3,
+        }
+    } else {
+        0
     };
     (stamps, js_pm, py_pm)
 }
@@ -82,12 +101,12 @@ pub fn detect_scripts(dir: &Path) -> Vec<ProjectScript> {
     out
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum JsPm {
-    Pnpm,
-    Yarn,
-    Bun,
-    Npm,
+    Npm = 0,
+    Pnpm = 1,
+    Yarn = 2,
+    Bun = 3,
 }
 
 fn detect_js_pm(dir: &Path) -> JsPm {
@@ -143,7 +162,11 @@ fn detect_package_json(dir: &Path, out: &mut Vec<ProjectScript>) {
         .map(String::as_str)
         .filter(|n| !n.is_empty() && !is_lifecycle_script(n))
         .collect();
-    names.sort_by(|a, b| script_priority(a).cmp(&script_priority(b)).then_with(|| a.cmp(b)));
+    names.sort_by(|a, b| {
+        script_priority(a)
+            .cmp(&script_priority(b))
+            .then_with(|| a.cmp(b))
+    });
     for name in names {
         let run = match pm {
             JsPm::Pnpm => format!("pnpm run {name}"),
@@ -151,7 +174,11 @@ fn detect_package_json(dir: &Path, out: &mut Vec<ProjectScript>) {
             JsPm::Bun => format!("bun run {name}"),
             JsPm::Npm => format!("npm run {name}"),
         };
-        out.push(ProjectScript { name: name.to_string(), run, source: "package.json" });
+        out.push(ProjectScript {
+            name: name.to_string(),
+            run,
+            source: "package.json",
+        });
     }
 }
 
@@ -159,9 +186,21 @@ fn detect_cargo_toml(dir: &Path, out: &mut Vec<ProjectScript>) {
     let Ok(raw) = fs::read_to_string(dir.join("Cargo.toml")) else {
         return;
     };
-    out.push(ProjectScript { name: "check".into(), run: "cargo check".into(), source: "Cargo.toml" });
-    out.push(ProjectScript { name: "test".into(), run: "cargo test".into(), source: "Cargo.toml" });
-    out.push(ProjectScript { name: "run".into(), run: "cargo run".into(), source: "Cargo.toml" });
+    out.push(ProjectScript {
+        name: "check".into(),
+        run: "cargo check".into(),
+        source: "Cargo.toml",
+    });
+    out.push(ProjectScript {
+        name: "test".into(),
+        run: "cargo test".into(),
+        source: "Cargo.toml",
+    });
+    out.push(ProjectScript {
+        name: "run".into(),
+        run: "cargo run".into(),
+        source: "Cargo.toml",
+    });
 
     let mut in_bin = false;
     let mut seen_bins = HashSet::new();
@@ -215,7 +254,9 @@ fn detect_makefile(dir: &Path, out: &mut Vec<ProjectScript>) {
         }
         let target = &line[..colon];
         if target.is_empty()
-            || !target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || !target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         {
             continue;
         }
@@ -276,7 +317,10 @@ fn detect_pyproject_toml(dir: &Path, out: &mut Vec<ProjectScript>) {
         if let Some((k, _)) = clean.split_once('=') {
             let key = k.trim();
             let name = parse_toml_string(key).unwrap_or_else(|| key.to_string());
-            if !name.is_empty() && !name.chars().any(char::is_whitespace) && seen.insert(name.clone()) {
+            if !name.is_empty()
+                && !name.chars().any(char::is_whitespace)
+                && seen.insert(name.clone())
+            {
                 entries.push((name, is_poetry_scripts));
             }
         }
@@ -329,7 +373,9 @@ fn strip_toml_comment(line: &str) -> &str {
 }
 
 fn parse_toml_string(s: &str) -> Option<String> {
-    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
         Some(s[1..s.len() - 1].to_string())
     } else {
         None
@@ -423,11 +469,31 @@ name = 'migrator'
         assert_eq!(
             scripts,
             vec![
-                ProjectScript { name: "check".into(), run: "cargo check".into(), source: "Cargo.toml" },
-                ProjectScript { name: "test".into(), run: "cargo test".into(), source: "Cargo.toml" },
-                ProjectScript { name: "run".into(), run: "cargo run".into(), source: "Cargo.toml" },
-                ProjectScript { name: "worker".into(), run: "cargo run --bin worker".into(), source: "Cargo.toml" },
-                ProjectScript { name: "migrator".into(), run: "cargo run --bin migrator".into(), source: "Cargo.toml" },
+                ProjectScript {
+                    name: "check".into(),
+                    run: "cargo check".into(),
+                    source: "Cargo.toml"
+                },
+                ProjectScript {
+                    name: "test".into(),
+                    run: "cargo test".into(),
+                    source: "Cargo.toml"
+                },
+                ProjectScript {
+                    name: "run".into(),
+                    run: "cargo run".into(),
+                    source: "Cargo.toml"
+                },
+                ProjectScript {
+                    name: "worker".into(),
+                    run: "cargo run --bin worker".into(),
+                    source: "Cargo.toml"
+                },
+                ProjectScript {
+                    name: "migrator".into(),
+                    run: "cargo run --bin migrator".into(),
+                    source: "Cargo.toml"
+                },
             ]
         );
     }
@@ -458,8 +524,16 @@ test-unit: build
         assert_eq!(
             scripts,
             vec![
-                ProjectScript { name: "build".into(), run: "make build".into(), source: "Makefile" },
-                ProjectScript { name: "test-unit".into(), run: "make test-unit".into(), source: "Makefile" },
+                ProjectScript {
+                    name: "build".into(),
+                    run: "make build".into(),
+                    source: "Makefile"
+                },
+                ProjectScript {
+                    name: "test-unit".into(),
+                    run: "make test-unit".into(),
+                    source: "Makefile"
+                },
             ]
         );
     }
@@ -476,8 +550,16 @@ test-unit: build
         assert_eq!(
             detect_scripts(&dir_uv.0),
             vec![
-                ProjectScript { name: "serve".into(), run: "uv run serve".into(), source: "pyproject.toml" },
-                ProjectScript { name: "lint-fix".into(), run: "uv run lint-fix".into(), source: "pyproject.toml" },
+                ProjectScript {
+                    name: "serve".into(),
+                    run: "uv run serve".into(),
+                    source: "pyproject.toml"
+                },
+                ProjectScript {
+                    name: "lint-fix".into(),
+                    run: "uv run lint-fix".into(),
+                    source: "pyproject.toml"
+                },
             ]
         );
 
@@ -489,7 +571,11 @@ test-unit: build
         .unwrap();
         assert_eq!(
             detect_scripts(&dir_poetry.0),
-            vec![ProjectScript { name: "api".into(), run: "poetry run api".into(), source: "pyproject.toml" }]
+            vec![ProjectScript {
+                name: "api".into(),
+                run: "poetry run api".into(),
+                source: "pyproject.toml"
+            }]
         );
 
         let dir_pdm = TempDir::new("py-pdm");
@@ -501,7 +587,11 @@ test-unit: build
         .unwrap();
         assert_eq!(
             detect_scripts(&dir_pdm.0),
-            vec![ProjectScript { name: "worker".into(), run: "pdm run worker".into(), source: "pyproject.toml" }]
+            vec![ProjectScript {
+                name: "worker".into(),
+                run: "pdm run worker".into(),
+                source: "pyproject.toml"
+            }]
         );
     }
 
@@ -523,15 +613,25 @@ test-unit: build
     }
 
     #[test]
-    fn extract_local_urls_handles_all_hosts_and_punctuation() {
-        let sample = "Server at http://0.0.0.0:5173/app, also https://127.0.0.1:8443/api; and [https://[::1]:9000/v2].";
-        assert_eq!(
-            extract_local_urls(sample),
-            vec![
-                "http://localhost:5173/app",
-                "https://127.0.0.1:8443/api",
-                "https://[::1]:9000/v2",
-            ]
-        );
+    fn scripts_cache_throttles_immediate_repoll_but_switches_dirs() {
+        let d1 = TempDir::new("throttle-a");
+        let d2 = TempDir::new("throttle-b");
+        fs::write(d1.0.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+        fs::write(
+            d2.0.join("package.json"),
+            r#"{"scripts":{"test":"vitest"}}"#,
+        )
+        .unwrap();
+        let mut cache = ScriptsCache::default();
+        assert_eq!(cache.scripts_for_throttled(&d1.0)[0].name, "dev");
+        fs::write(
+            d1.0.join("package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        // Dentro da janela de TTL mantém o cache sem reler o disco a cada quadro.
+        assert_eq!(cache.scripts_for_throttled(&d1.0)[0].name, "dev");
+        // Trocar de pasta invalida na hora.
+        assert_eq!(cache.scripts_for_throttled(&d2.0)[0].name, "test");
     }
 }

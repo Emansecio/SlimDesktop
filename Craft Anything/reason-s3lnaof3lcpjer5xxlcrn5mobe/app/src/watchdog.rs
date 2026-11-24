@@ -29,7 +29,14 @@ pub struct Watch {
 
 impl Watch {
     pub fn new(now: f64) -> Self {
-        Self { started: now, last_beat: now, last_tick: now, postpone_until: f64::NEG_INFINITY, prompt: false, mark: None }
+        Self {
+            started: now,
+            last_beat: now,
+            last_tick: now,
+            postpone_until: f64::NEG_INFINITY,
+            prompt: false,
+            mark: None,
+        }
     }
 
     /// O agente mandou algo: está vivo.

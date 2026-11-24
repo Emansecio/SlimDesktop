@@ -17,7 +17,7 @@ const THUMB_MAX_H: u32 = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ImageSource {
-    StaticBytes { key: &'static str, bytes: &'static [u8] },
+    StaticBytes(&'static [u8]),
     File(PathBuf),
 }
 
@@ -57,7 +57,10 @@ impl ImageEngine {
             self.inflight.remove(&done.key);
             let entry = done.image.map(|img| {
                 let size = img.size;
-                let name = format!("backdrop:{}:{}:{}", done.key.source_id, done.key.blur, done.key.thumb as u8);
+                let name = format!(
+                    "backdrop:{}:{}:{}",
+                    done.key.source_id, done.key.blur, done.key.thumb as u8
+                );
                 let tex = ctx.load_texture(name, img, TextureOptions::LINEAR);
                 (tex, size)
             });
@@ -66,15 +69,28 @@ impl ImageEngine {
     }
 
     pub fn invalidate_prefix(&mut self, prefix: &str) {
-        self.textures.retain(|k, _| !k.source_id.starts_with(prefix));
-        self.inflight.retain(|k| !k.source_id.starts_with(prefix));
+        let matches =
+            |s: &str| s == prefix || s.strip_prefix(prefix).is_some_and(|r| r.starts_with(':'));
+        self.textures.retain(|k, _| !matches(&k.source_id));
+        self.inflight.retain(|k| !matches(&k.source_id));
     }
 
-    pub fn get_full(&mut self, ctx: &egui::Context, source_id: &str, source: ImageSource, blur: BackdropBlur) -> Option<(TextureHandle, [usize; 2])> {
+    pub fn get_full(
+        &mut self,
+        ctx: &egui::Context,
+        source_id: &str,
+        source: ImageSource,
+        blur: BackdropBlur,
+    ) -> Option<(TextureHandle, [usize; 2])> {
         self.get_or_load(ctx, source_id, source, blur, false)
     }
 
-    pub fn get_thumb(&mut self, ctx: &egui::Context, source_id: &str, source: ImageSource) -> Option<(TextureHandle, [usize; 2])> {
+    pub fn get_thumb(
+        &mut self,
+        ctx: &egui::Context,
+        source_id: &str,
+        source: ImageSource,
+    ) -> Option<(TextureHandle, [usize; 2])> {
         self.get_or_load(ctx, source_id, source, BackdropBlur::None, true)
     }
 
@@ -107,9 +123,13 @@ impl ImageEngine {
     }
 }
 
-fn decode_and_prepare(source: &ImageSource, blur: BackdropBlur, thumb: bool) -> Option<egui::ColorImage> {
+fn decode_and_prepare(
+    source: &ImageSource,
+    blur: BackdropBlur,
+    thumb: bool,
+) -> Option<egui::ColorImage> {
     let dyn_img = match source {
-        ImageSource::StaticBytes { bytes, .. } => image::load_from_memory(bytes).ok()?,
+        ImageSource::StaticBytes(bytes) => image::load_from_memory(bytes).ok()?,
         ImageSource::File(path) => image::open(path).ok()?,
     };
     let (w, h) = (dyn_img.width(), dyn_img.height());
@@ -139,7 +159,36 @@ fn decode_and_prepare(source: &ImageSource, blur: BackdropBlur, thumb: bool) -> 
         }
     }
     let size = [rgba.width() as usize, rgba.height() as usize];
-    Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_raw(),
+    ))
+}
+
+/// Uma passada 1D (horizontal ou vertical conforme `idx`) do box-blur separável.
+fn blur_line(src: &[u8], dst: &mut [u8], len: usize, radius: usize, idx: impl Fn(usize) -> usize) {
+    let span = (radius * 2 + 1) as u32;
+    let mut acc = [0u32; 4];
+    for d in -(radius as isize)..=(radius as isize) {
+        let s = d.clamp(0, (len - 1) as isize) as usize;
+        let p = idx(s);
+        for c in 0..4 {
+            acc[c] += u32::from(src[p + c]);
+        }
+    }
+    for i in 0..len {
+        let dst_p = idx(i);
+        for c in 0..4 {
+            dst[dst_p + c] = (acc[c] / span) as u8;
+        }
+        let out_i = (i as isize - radius as isize).clamp(0, (len - 1) as isize) as usize;
+        let in_i = (i as isize + radius as isize + 1).clamp(0, (len - 1) as isize) as usize;
+        let oi = idx(out_i);
+        let ii = idx(in_i);
+        for c in 0..4 {
+            acc[c] = acc[c] + u32::from(src[ii + c]) - u32::from(src[oi + c]);
+        }
+    }
 }
 
 /// Desfoque separável (horizontal + vertical, `passes` vezes): 3 passadas aproximam bem um blur
@@ -151,56 +200,12 @@ fn box_blur_rgba(img: &mut image::RgbaImage, radius: usize, passes: usize) {
     }
     let raw: &mut [u8] = img.as_mut();
     let mut tmp = vec![0u8; raw.len()];
-    let span = (radius * 2 + 1) as u32;
     for _ in 0..passes {
-        // Horizontal
         for y in 0..h {
-            let row = y * w * 4;
-            let mut acc = [0u32; 4];
-            for dx in -(radius as isize)..=(radius as isize) {
-                let sx = dx.clamp(0, (w - 1) as isize) as usize;
-                let idx = row + sx * 4;
-                for c in 0..4 {
-                    acc[c] += u32::from(raw[idx + c]);
-                }
-            }
-            for x in 0..w {
-                let dst = row + x * 4;
-                for c in 0..4 {
-                    tmp[dst + c] = (acc[c] / span) as u8;
-                }
-                let out_x = (x as isize - radius as isize).clamp(0, (w - 1) as isize) as usize;
-                let in_x = (x as isize + radius as isize + 1).clamp(0, (w - 1) as isize) as usize;
-                let oi = row + out_x * 4;
-                let ii = row + in_x * 4;
-                for c in 0..4 {
-                    acc[c] = acc[c] + u32::from(raw[ii + c]) - u32::from(raw[oi + c]);
-                }
-            }
+            blur_line(raw, &mut tmp, w, radius, |x| (y * w + x) * 4);
         }
-        // Vertical
         for x in 0..w {
-            let mut acc = [0u32; 4];
-            for dy in -(radius as isize)..=(radius as isize) {
-                let sy = dy.clamp(0, (h - 1) as isize) as usize;
-                let idx = (sy * w + x) * 4;
-                for c in 0..4 {
-                    acc[c] += u32::from(tmp[idx + c]);
-                }
-            }
-            for y in 0..h {
-                let dst = (y * w + x) * 4;
-                for c in 0..4 {
-                    raw[dst + c] = (acc[c] / span) as u8;
-                }
-                let out_y = (y as isize - radius as isize).clamp(0, (h - 1) as isize) as usize;
-                let in_y = (y as isize + radius as isize + 1).clamp(0, (h - 1) as isize) as usize;
-                let oi = (out_y * w + x) * 4;
-                let ii = (in_y * w + x) * 4;
-                for c in 0..4 {
-                    acc[c] = acc[c] + u32::from(tmp[ii + c]) - u32::from(tmp[oi + c]);
-                }
-            }
+            blur_line(&tmp, raw, h, radius, |y| (y * w + x) * 4);
         }
     }
 }
@@ -231,15 +236,86 @@ pub fn cover_uv(rect: Rect, tex_size: [usize; 2], focal: [f32; 2]) -> Rect {
 }
 
 /// Desenha uma textura com recorte `cover` e cantos arredondados reais.
-pub fn paint_textured_rect(painter: &egui::Painter, rect: Rect, radius: u8, tex: &TextureHandle, tex_size: [usize; 2], focal: [f32; 2], tint: Color32) {
+pub fn paint_textured_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: u8,
+    tex: &TextureHandle,
+    tex_size: [usize; 2],
+    focal: [f32; 2],
+) {
     let uv = cover_uv(rect, tex_size, focal);
-    let shape = egui::epaint::RectShape::filled(rect, CornerRadius::same(radius), tint).with_texture(tex.id(), uv);
+    let shape = egui::epaint::RectShape::filled(rect, CornerRadius::same(radius), Color32::WHITE)
+        .with_texture(tex.id(), uv);
     painter.add(shape);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalidate_prefix_does_not_evict_sibling_user_ids() {
+        let mut eng = ImageEngine::new();
+        eng.textures.insert(
+            CacheKey {
+                source_id: "user:123".into(),
+                blur: 0,
+                thumb: false,
+            },
+            None,
+        );
+        eng.textures.insert(
+            CacheKey {
+                source_id: "user:123:dark".into(),
+                blur: 0,
+                thumb: true,
+            },
+            None,
+        );
+        eng.textures.insert(
+            CacheKey {
+                source_id: "user:123-1".into(),
+                blur: 0,
+                thumb: false,
+            },
+            None,
+        );
+        eng.inflight.insert(CacheKey {
+            source_id: "user:123".into(),
+            blur: 0,
+            thumb: false,
+        });
+        eng.inflight.insert(CacheKey {
+            source_id: "user:123-1".into(),
+            blur: 0,
+            thumb: false,
+        });
+
+        eng.invalidate_prefix("user:123");
+
+        assert!(!eng.textures.contains_key(&CacheKey {
+            source_id: "user:123".into(),
+            blur: 0,
+            thumb: false
+        }));
+        assert!(!eng.textures.contains_key(&CacheKey {
+            source_id: "user:123:dark".into(),
+            blur: 0,
+            thumb: true
+        }));
+        assert!(eng.textures.contains_key(&CacheKey {
+            source_id: "user:123-1".into(),
+            blur: 0,
+            thumb: false
+        }));
+        assert!(eng.inflight.contains(&CacheKey {
+            source_id: "user:123-1".into(),
+            blur: 0,
+            thumb: false
+        }));
+        assert_eq!(eng.inflight.len(), 1);
+    }
 
     #[test]
     fn cover_uv_preserves_aspect_and_honors_focal_point() {

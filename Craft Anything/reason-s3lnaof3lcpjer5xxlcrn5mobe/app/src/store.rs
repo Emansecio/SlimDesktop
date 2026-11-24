@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -44,7 +47,9 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         model: String,
     },
-    Assistant { text: String },
+    Assistant {
+        text: String,
+    },
     Thinking {
         text: String,
         #[serde(default)]
@@ -70,7 +75,7 @@ pub enum Msg {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Session {
     pub id: u64,
     pub project_id: u64,
@@ -141,7 +146,11 @@ impl Session {
     /// a última coisa que o agente devolveu (senão duas conversas rodando ao mesmo tempo trocam de
     /// lugar na lista a cada evento).
     pub fn order_ms(&self) -> u64 {
-        if self.acted_ms != 0 { self.acted_ms } else { self.updated_ms }
+        if self.acted_ms != 0 {
+            self.acted_ms
+        } else {
+            self.updated_ms
+        }
     }
 
     /// A pessoa escreveu aqui: a conversa sobe na lista.
@@ -216,7 +225,8 @@ pub enum BackdropBlur {
 }
 
 impl BackdropBlur {
-    pub const ALL: [BackdropBlur; 3] = [BackdropBlur::None, BackdropBlur::Soft, BackdropBlur::Strong];
+    pub const ALL: [BackdropBlur; 3] =
+        [BackdropBlur::None, BackdropBlur::Soft, BackdropBlur::Strong];
     pub fn label(self) -> &'static str {
         match self {
             BackdropBlur::None => "Nenhum",
@@ -284,7 +294,11 @@ pub enum SortOrder {
 }
 
 impl SortOrder {
-    pub const ALL: [SortOrder; 3] = [SortOrder::Recent, SortOrder::Alphabetical, SortOrder::Manual];
+    pub const ALL: [SortOrder; 3] = [
+        SortOrder::Recent,
+        SortOrder::Alphabetical,
+        SortOrder::Manual,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             SortOrder::Recent => "Mais recentes",
@@ -395,7 +409,6 @@ impl Default for Settings {
     }
 }
 
-
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Store {
     #[serde(default)]
@@ -444,21 +457,39 @@ impl Store {
     /// continuam: a próxima mensagem abre uma nova.
     pub fn migrate_to_slim(&mut self) -> bool {
         let mut moved = HashSet::new();
-        for p in self.projects.iter_mut().filter(|p| p.agent == AgentKind::Legacy) {
+        for p in self
+            .projects
+            .iter_mut()
+            .filter(|p| p.agent == AgentKind::Legacy)
+        {
             p.agent = AgentKind::Slim;
             p.model.clear();
             p.provider.clear();
             moved.insert(p.id);
         }
-        for s in self.sessions.iter_mut().filter(|s| moved.contains(&s.project_id)) {
+        for s in self
+            .sessions
+            .iter_mut()
+            .filter(|s| moved.contains(&s.project_id))
+        {
             Arc::make_mut(s).model_override = None;
         }
         !moved.is_empty()
     }
 
-    pub fn add_project(&mut self, name: &str, path: PathBuf, agent: AgentKind, autonomy: Autonomy) -> u64 {
+    pub fn add_project(
+        &mut self,
+        name: &str,
+        path: PathBuf,
+        agent: AgentKind,
+        autonomy: Autonomy,
+    ) -> u64 {
         let id = self.new_id();
-        let name = if name.trim().is_empty() { folder_name(&path) } else { name.trim().to_string() };
+        let name = if name.trim().is_empty() {
+            folder_name(&path)
+        } else {
+            name.trim().to_string()
+        };
         self.projects.push(Project {
             id,
             name,
@@ -483,25 +514,7 @@ impl Store {
             title: "Nova sessão".into(),
             created_ms: t,
             updated_ms: t,
-            acted_ms: 0,
-            agent_session: None,
-            agent_session_kind: None,
-            messages: Vec::new(),
-            unread: false,
-            pinned: false,
-            archived: false,
-            context: (0, 0),
-            swarm: None,
-            model_override: None,
-            autonomy_override: None,
-            work: None,
-            cwd: None,
-            queued: Vec::new(),
-            seen: 0,
-            continued_from: None,
-            title_custom: false,
-            title_asked: false,
-            rev: 0,
+            ..Default::default()
         }));
         if let Some(p) = self.project_mut(project_id) {
             p.collapsed = false;
@@ -513,7 +526,10 @@ impl Store {
     pub fn remove_project(&mut self, id: u64) {
         self.projects.retain(|p| p.id != id);
         self.sessions.retain(|s| s.project_id != id);
-        if self.selected_session.is_some_and(|s| self.session(s).is_none()) {
+        if self
+            .selected_session
+            .is_some_and(|s| self.session(s).is_none())
+        {
             self.selected_session = None;
         }
     }
@@ -533,23 +549,31 @@ impl Store {
             .iter()
             .map(Arc::as_ref)
             // Fixadas aparecem na seção própria; arquivadas só na lista de arquivadas.
-            .filter(|s| s.project_id == project_id && s.archived == archived && (archived || !s.pinned))
+            .filter(|s| {
+                s.project_id == project_id && s.archived == archived && (archived || !s.pinned)
+            })
             .filter(|s| q.is_empty() || session_matches(s, &q))
             .collect();
         match self.settings.sort {
-            SortOrder::Recent | SortOrder::Manual => v.sort_by_key(|s| std::cmp::Reverse(s.order_ms())),
+            SortOrder::Recent | SortOrder::Manual => {
+                v.sort_by_key(|s| std::cmp::Reverse(s.order_ms()))
+            }
             SortOrder::Alphabetical => v.sort_by_key(|s| s.title.to_lowercase()),
         }
         v
     }
 
-    #[allow(dead_code)]
     pub fn sorted_projects(&self) -> Vec<&Project> {
         let mut v: Vec<&Project> = self.projects.iter().collect();
         match self.settings.sort {
             SortOrder::Recent => {
                 let last = |p: &Project| {
-                    self.sessions.iter().filter(|s| s.project_id == p.id).map(|s| s.order_ms()).max().unwrap_or(p.created_ms)
+                    self.sessions
+                        .iter()
+                        .filter(|s| s.project_id == p.id)
+                        .map(|s| s.order_ms())
+                        .max()
+                        .unwrap_or(p.created_ms)
                 };
                 // Uma conta por projeto (não uma por comparação).
                 v.sort_by_cached_key(|p| std::cmp::Reverse(last(p)));
@@ -561,7 +585,9 @@ impl Store {
     }
 
     pub fn move_project(&mut self, id: u64, delta: isize) {
-        let Some(i) = self.projects.iter().position(|p| p.id == id) else { return };
+        let Some(i) = self.projects.iter().position(|p| p.id == id) else {
+            return;
+        };
         let j = i as isize + delta;
         if j >= 0 && (j as usize) < self.projects.len() {
             self.projects.swap(i, j as usize);
@@ -569,7 +595,9 @@ impl Store {
     }
 
     pub fn move_project_to(&mut self, id: u64, target: usize) {
-        let Some(from) = self.projects.iter().position(|p| p.id == id) else { return };
+        let Some(from) = self.projects.iter().position(|p| p.id == id) else {
+            return;
+        };
         let to = target.min(self.projects.len().saturating_sub(1));
         if from != to {
             let p = self.projects.remove(from);
@@ -611,10 +639,19 @@ pub fn snippet(text: &str, q_lower: &str) -> Option<String> {
     }
     // Compara letra a letra em minúsculas: `to_lowercase` do texto inteiro pode mudar o
     // tamanho em bytes (İ, ẞ) e desalinhar a posição achada.
-    let chars: Vec<char> = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
-    let lower: Vec<char> = chars.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let chars: Vec<char> = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let lower: Vec<char> = chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
     let q: Vec<char> = q_lower.chars().collect();
-    let at = lower.windows(q.len()).position(|w| w == q.as_slice()).unwrap_or(0);
+    let at = lower
+        .windows(q.len())
+        .position(|w| w == q.as_slice())
+        .unwrap_or(0);
     let start = at.saturating_sub(SNIPPET_LEAD);
     let end = (start + SNIPPET_MAX).min(chars.len());
     let body: String = chars[start..end].iter().collect();
@@ -631,53 +668,60 @@ pub fn snippet(text: &str, q_lower: &str) -> Option<String> {
 }
 
 pub fn folder_name(p: &Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+    p.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.display().to_string())
 }
 
 /// Título curto a partir da primeira mensagem.
 pub fn title_from(text: &str) -> String {
-    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let first = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
     let mut t: String = first.chars().take(60).collect();
     if first.chars().count() > 60 {
         t.push('…');
     }
-    if t.is_empty() { "Nova sessão".into() } else { t }
-}
-
-pub fn relative_time(ms: u64, now: u64) -> String {
-    let d = now.saturating_sub(ms) / 1000;
-    match d {
-        0..=59 => "agora".into(),
-        60..=3599 => format!("{} min", d / 60),
-        3600..=86_399 => format!("{} h", d / 3600),
-        86_400..=604_799 => format!("{} d", d / 86_400),
-        _ => format!("{} sem", d / 604_800),
+    if t.is_empty() {
+        "Nova sessão".into()
+    } else {
+        t
     }
 }
 
-/// Tempo relativo compacto para a coluna direita das linhas de 1 linha na sidebar (`2m`, `4h`, `1d`,
-/// `3sem`). A semana leva "sem": só "s" leria como segundos.
-pub fn compact_relative_time(ms: u64, now: u64) -> String {
-    let d = now.saturating_sub(ms) / 1000;
-    match d {
-        0..=59 => "agora".into(),
-        60..=3599 => format!("{}m", d / 60),
-        3600..=86_399 => format!("{}h", d / 3600),
-        86_400..=604_799 => format!("{}d", d / 86_400),
-        _ => format!("{}sem", d / 604_800),
-    }
-}
+pub use crate::fmt::{compact_relative_time, relative_time};
 
-/// Diferença do fuso local para o UTC, em segundos (lida uma vez, de `date +%z`).
+/// Diferença do fuso local para o UTC, em segundos (lida uma vez do sistema).
 pub fn local_offset_s() -> i64 {
     static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *OFFSET.get_or_init(|| {
-        let out = std::process::Command::new("/bin/date").arg("+%z").output().ok();
-        out.and_then(|o| parse_offset(String::from_utf8_lossy(&o.stdout).trim())).unwrap_or(0)
+        #[cfg(unix)]
+        {
+            unsafe {
+                let t = libc::time(std::ptr::null_mut());
+                let mut tm: libc::tm = std::mem::zeroed();
+                if !libc::localtime_r(&t, &mut tm).is_null() {
+                    return tm.tm_gmtoff as i64;
+                }
+            }
+            0
+        }
+        #[cfg(not(unix))]
+        {
+            let out = std::process::Command::new("/bin/date")
+                .arg("+%z")
+                .output()
+                .ok();
+            out.and_then(|o| parse_offset(String::from_utf8_lossy(&o.stdout).trim()))
+                .unwrap_or(0)
+        }
     })
 }
 
 /// "-0300" → -10800. None se não estiver no formato ±HHMM.
+#[cfg(any(test, not(unix)))]
 pub fn parse_offset(s: &str) -> Option<i64> {
     let (sign, rest) = match s.as_bytes().first()? {
         b'+' => (1, &s[1..]),
@@ -717,14 +761,21 @@ fn civil(days: i64) -> (i64, u32, u32) {
 
 /// Nome do dia para separar a conversa: "Hoje", "Ontem", "12 de nov." (com o ano se for outro).
 pub fn day_label(ms: u64, now: u64, offset_s: i64) -> String {
-    const MONTHS: [&str; 12] = ["jan.", "fev.", "mar.", "abr.", "maio", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez."];
+    const MONTHS: [&str; 12] = [
+        "jan.", "fev.", "mar.", "abr.", "maio", "jun.", "jul.", "ago.", "set.", "out.", "nov.",
+        "dez.",
+    ];
     let (day, today) = (local_day(ms, offset_s), local_day(now, offset_s));
     match today - day {
         0 => "Hoje".into(),
         1 => "Ontem".into(),
         _ => {
             let (y, m, d) = civil(day);
-            let year = if civil(today).0 == y { String::new() } else { format!(" de {y}") };
+            let year = if civil(today).0 == y {
+                String::new()
+            } else {
+                format!(" de {y}")
+            };
             format!("{d} de {}{year}", MONTHS[m as usize - 1])
         }
     }
@@ -735,13 +786,29 @@ pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("SLIM_DESKTOP_HOME") {
         return PathBuf::from(dir);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let home = crate::util::home_dir().unwrap_or_else(std::env::temp_dir);
     let (base, name, old) = if cfg!(target_os = "macos") {
-        (home.join("Library/Application Support"), "Slim Desktop", "Bancada")
+        (
+            home.join("Library/Application Support"),
+            "Slim Desktop",
+            "Bancada",
+        )
     } else if cfg!(windows) {
-        (std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or(home), "Slim Desktop", "Bancada")
+        (
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or(home),
+            "Slim Desktop",
+            "Bancada",
+        )
     } else {
-        (std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")), "slim-desktop", "bancada")
+        (
+            std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local/share")),
+            "slim-desktop",
+            "bancada",
+        )
     };
     adopt_legacy_dir(base.join(old), base.join(name))
 }
@@ -755,7 +822,11 @@ fn adopt_legacy_dir(old: PathBuf, new: PathBuf) -> PathBuf {
     match std::fs::rename(&old, &new) {
         Ok(()) => new,
         Err(e) => {
-            eprintln!("não consegui mover {} para {}: {e}", old.display(), new.display());
+            eprintln!(
+                "não consegui mover {} para {}: {e}",
+                old.display(),
+                new.display()
+            );
             old
         }
     }
@@ -807,27 +878,36 @@ fn session_file_path(dir: &Path, id: u64) -> PathBuf {
 
 pub fn load(path: &Path) -> (Store, LoadOutcome) {
     match std::fs::read(path) {
-        Err(_) => (Store { version: 2, ..Default::default() }, LoadOutcome::Fresh),
+        Err(_) => (
+            Store {
+                version: 2,
+                ..Default::default()
+            },
+            LoadOutcome::Fresh,
+        ),
         Ok(bytes) => match serde_json::from_slice::<StateFile>(&bytes) {
             Ok(mut f) => {
-                let mut sessions = if f.version >= 2 || (!f.session_ids.is_empty() && f.sessions.is_empty()) {
-                    let dir = sessions_dir(path);
-                    let mut loaded = Vec::with_capacity(f.session_ids.len());
-                    for id in f.session_ids {
-                        let Ok(s_bytes) = std::fs::read(session_file_path(&dir, id)) else { continue };
-                        if let Ok(sess) = serde_json::from_slice::<Session>(&s_bytes) {
-                            loaded.push(Arc::new(sess));
+                let mut sessions =
+                    if f.version >= 2 || (!f.session_ids.is_empty() && f.sessions.is_empty()) {
+                        let dir = sessions_dir(path);
+                        let mut loaded = Vec::with_capacity(f.session_ids.len());
+                        for id in f.session_ids {
+                            let Ok(s_bytes) = std::fs::read(session_file_path(&dir, id)) else {
+                                continue;
+                            };
+                            if let Ok(sess) = serde_json::from_slice::<Session>(&s_bytes) {
+                                loaded.push(Arc::new(sess));
+                            }
                         }
-                    }
-                    // Fallback para o caso de existir sessão inline residual na transição v1->v2.
-                    if loaded.is_empty() && !f.sessions.is_empty() {
-                        std::mem::take(&mut f.sessions)
+                        // Fallback para o caso de existir sessão inline residual na transição v1->v2.
+                        if loaded.is_empty() && !f.sessions.is_empty() {
+                            std::mem::take(&mut f.sessions)
+                        } else {
+                            loaded
+                        }
                     } else {
-                        loaded
-                    }
-                } else {
-                    f.sessions
-                };
+                        f.sessions
+                    };
                 for s in &mut sessions {
                     if let Some(inner) = Arc::get_mut(s) {
                         inner.rev = 0;
@@ -843,7 +923,13 @@ pub fn load(path: &Path) -> (Store, LoadOutcome) {
                 };
                 s.migrate_to_slim();
                 // Garante que ids novos nunca colidam com os antigos.
-                let max = s.projects.iter().map(|p| p.id).chain(s.sessions.iter().map(|x| x.id)).max().unwrap_or(0);
+                let max = s
+                    .projects
+                    .iter()
+                    .map(|p| p.id)
+                    .chain(s.sessions.iter().map(|x| x.id))
+                    .max()
+                    .unwrap_or(0);
                 s.next_id = s.next_id.max(max);
                 s.version = 2;
                 (s, LoadOutcome::Loaded)
@@ -851,7 +937,13 @@ pub fn load(path: &Path) -> (Store, LoadOutcome) {
             Err(_) => {
                 let backup = path.with_extension(format!("json.ilegivel-{}", now_ms()));
                 let _ = std::fs::rename(path, &backup);
-                (Store { version: 2, ..Default::default() }, LoadOutcome::Recovered(backup))
+                (
+                    Store {
+                        version: 2,
+                        ..Default::default()
+                    },
+                    LoadOutcome::Recovered(backup),
+                )
             }
         },
     }
@@ -916,10 +1008,18 @@ pub fn save(path: &Path, store: &Store) -> std::io::Result<()> {
 
 /// A parte de `save` que mexe no disco (pode rodar fora da tela).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = std::path::PathBuf::from(tmp);
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
 }
@@ -927,16 +1027,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("slim-desktop-test-{tag}-{}", now_ms()));
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use crate::util::TestDir;
 
     #[test]
     fn snippets_show_the_text_around_the_match() {
-        assert_eq!(snippet("curto e direto", "direto").as_deref(), Some("curto e direto"));
+        assert_eq!(
+            snippet("curto e direto", "direto").as_deref(),
+            Some("curto e direto")
+        );
         assert_eq!(snippet("nada aqui", "outra"), None);
         assert_eq!(snippet("qualquer", ""), None);
         // Começo cortado (mais de 24 letras antes) e fim cortado (mais de 90 no total).
@@ -946,14 +1044,25 @@ mod tests {
         assert!(s.contains("o parser quebrou"), "{s}");
         assert_eq!(s.chars().count(), 92);
         // Quebras de linha viram espaço; maiúsculas e acentos não atrapalham.
-        assert_eq!(snippet("Erro no\nPARSER de ação", "parser de ação").as_deref(), Some("Erro no PARSER de ação"));
+        assert_eq!(
+            snippet("Erro no\nPARSER de ação", "parser de ação").as_deref(),
+            Some("Erro no PARSER de ação")
+        );
         // Letra que muda de tamanho em minúscula (İ) antes do achado não desalinha.
         assert_eq!(snippet("İİ parser", "parser").as_deref(), Some("İİ parser"));
-        let mut s: Session = serde_json::from_str(r#"{"id":1,"project_id":1,"title":"Título do parser","created_ms":0,"updated_ms":0}"#).unwrap();
+        let mut s: Session = serde_json::from_str(
+            r#"{"id":1,"project_id":1,"title":"Título do parser","created_ms":0,"updated_ms":0}"#,
+        )
+        .unwrap();
         assert_eq!(session_match(&s, "parser"), Some(None));
         s.title = "Outra".into();
-        s.messages.push(Msg::Assistant { text: "achei o parser".into() });
-        assert_eq!(session_match(&s, "parser"), Some(Some("achei o parser".into())));
+        s.messages.push(Msg::Assistant {
+            text: "achei o parser".into(),
+        });
+        assert_eq!(
+            session_match(&s, "parser"),
+            Some(Some("achei o parser".into()))
+        );
         assert_eq!(session_match(&s, "nada"), None);
     }
 
@@ -981,7 +1090,12 @@ mod tests {
     #[test]
     fn ids_are_unique_and_project_name_defaults_to_folder() {
         let mut s = Store::default();
-        let p = s.add_project("  ", PathBuf::from("/x/meu-app"), AgentKind::Slim, Autonomy::Full);
+        let p = s.add_project(
+            "  ",
+            PathBuf::from("/x/meu-app"),
+            AgentKind::Slim,
+            Autonomy::Full,
+        );
         let a = s.add_session(p);
         let b = s.add_session(p);
         assert!(p != a && a != b);
@@ -1005,7 +1119,10 @@ mod tests {
     #[test]
     fn what_the_agent_returns_does_not_reorder_the_list() {
         let mut s = Store::default();
-        let (p1, p2) = (s.add_project("um", "/tmp/um".into(), AgentKind::Slim, Autonomy::Edit), s.add_project("dois", "/tmp/dois".into(), AgentKind::Slim, Autonomy::Edit));
+        let (p1, p2) = (
+            s.add_project("um", "/tmp/um".into(), AgentKind::Slim, Autonomy::Edit),
+            s.add_project("dois", "/tmp/dois".into(), AgentKind::Slim, Autonomy::Edit),
+        );
         let (a, b) = (s.add_session(p1), s.add_session(p2));
         s.session_mut(a).unwrap().acted(100);
         s.session_mut(b).unwrap().acted(200);
@@ -1013,10 +1130,18 @@ mod tests {
         assert_eq!(projects(&s), [p2, p1]);
         // As duas rodando: cada evento muda o "há quanto tempo", e ninguém troca de lugar.
         for t in [300, 310, 320, 330] {
-            s.session_mut(if t % 20 == 0 { a } else { b }).unwrap().touch(t);
+            s.session_mut(if t % 20 == 0 { a } else { b })
+                .unwrap()
+                .touch(t);
             assert_eq!(projects(&s), [p2, p1], "evento em {t}");
         }
-        assert_eq!((s.session(a).unwrap().updated_ms, s.session(a).unwrap().order_ms()), (320, 100));
+        assert_eq!(
+            (
+                s.session(a).unwrap().updated_ms,
+                s.session(a).unwrap().order_ms()
+            ),
+            (320, 100)
+        );
         // A pessoa escreveu na de baixo: essa sobe.
         s.session_mut(a).unwrap().acted(400);
         assert_eq!(projects(&s), [p1, p2]);
@@ -1026,14 +1151,22 @@ mod tests {
         let d = s.add_session(p1);
         s.session_mut(c).unwrap().updated_ms = 50;
         s.session_mut(d).unwrap().updated_ms = 60;
-        let order = |s: &Store| s.project_sessions(p1, "", false).iter().map(|x| x.id).collect::<Vec<_>>();
+        let order = |s: &Store| {
+            s.project_sessions(p1, "", false)
+                .iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(order(&s), [a, d, c]);
         s.session_mut(c).unwrap().touch(500);
         s.session_mut(d).unwrap().touch(510);
         s.session_mut(c).unwrap().touch(520);
         assert_eq!(order(&s), [a, d, c]);
         // O arquivo antigo abre sem o campo.
-        let old: Session = serde_json::from_str(r#"{"id":7,"project_id":1,"title":"t","created_ms":1,"updated_ms":2}"#).unwrap();
+        let old: Session = serde_json::from_str(
+            r#"{"id":7,"project_id":1,"title":"t","created_ms":1,"updated_ms":2}"#,
+        )
+        .unwrap();
         assert_eq!((old.acted_ms, old.order_ms()), (0, 2));
     }
 
@@ -1049,11 +1182,23 @@ mod tests {
         s.session_mut(b).unwrap().title = "alfa".into();
         s.session_mut(b).unwrap().updated_ms = 5;
         s.session_mut(c).unwrap().archived = true;
-        assert_eq!(s.project_sessions(p, "", false).iter().map(|x| x.id).collect::<Vec<_>>(), vec![a, b]);
+        assert_eq!(
+            s.project_sessions(p, "", false)
+                .iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>(),
+            vec![a, b]
+        );
         s.settings.sort = SortOrder::Alphabetical;
         assert_eq!(s.project_sessions(p, "", false)[0].id, b);
         assert_eq!(s.project_sessions(p, "ZEB", false).len(), 1);
-        assert_eq!(s.project_sessions(p, "", true).iter().map(|x| x.id).collect::<Vec<_>>(), vec![c]);
+        assert_eq!(
+            s.project_sessions(p, "", true)
+                .iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>(),
+            vec![c]
+        );
         s.session_mut(a).unwrap().pinned = true;
         assert_eq!(s.project_sessions(p, "", false).len(), 1);
     }
@@ -1063,13 +1208,15 @@ mod tests {
         let mut s = Store::default();
         let p = s.add_project("A", "/a".into(), AgentKind::Slim, Autonomy::Edit);
         let a = s.add_session(p);
-        s.session_mut(a).unwrap().messages.push(Msg::Assistant { text: "Corrigi o Login".into() });
+        s.session_mut(a).unwrap().messages.push(Msg::Assistant {
+            text: "Corrigi o Login".into(),
+        });
         assert_eq!(s.project_sessions(p, "login", false).len(), 1);
     }
 
     #[test]
     fn save_and_load_round_trip_and_recover_from_garbage() {
-        let d = tmpdir("store");
+        let d = TestDir::new("store");
         let f = d.join("state.json");
         let mut s = Store::default();
         let p = s.add_project("A", "/a".into(), AgentKind::Slim, Autonomy::ReadOnly);
@@ -1082,9 +1229,10 @@ mod tests {
         std::fs::write(&f, b"{quebrado").unwrap();
         let (l, out) = load(&f);
         assert!(l.projects.is_empty());
-        let LoadOutcome::Recovered(b) = out else { panic!("esperava recuperação") };
+        let LoadOutcome::Recovered(b) = out else {
+            panic!("esperava recuperação")
+        };
         assert!(b.exists());
-        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
@@ -1110,16 +1258,25 @@ mod tests {
         assert_eq!(s.projects[0].id, b);
         let c = s.add_project("C", "/c".into(), AgentKind::Slim, Autonomy::Edit);
         s.move_project_to(c, 0);
-        assert_eq!(s.projects.iter().map(|p| p.id).collect::<Vec<_>>(), [c, b, a]);
+        assert_eq!(
+            s.projects.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [c, b, a]
+        );
         s.move_project_to(c, 99);
-        assert_eq!(s.projects.iter().map(|p| p.id).collect::<Vec<_>>(), [b, a, c]);
+        assert_eq!(
+            s.projects.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [b, a, c]
+        );
     }
 
     #[test]
     fn settings_without_sidebar_width_load_with_default() {
         let s: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(s.sidebar_width, crate::theme::SIDEBAR_WIDTH);
-        assert!(s.show_thinking, "arquivos antigos continuam mostrando o raciocínio");
+        assert!(
+            s.show_thinking,
+            "arquivos antigos continuam mostrando o raciocínio"
+        );
         assert_eq!(s.backdrop, BackdropSettings::default());
         assert_eq!(s.backdrop.id, DEFAULT_BACKDROP_ID);
     }
@@ -1132,7 +1289,10 @@ mod tests {
         assert!(settings.collapse_lead_ins);
         assert!(!settings.auto_lanes);
 
-        let session: Session = serde_json::from_str(r#"{"id":9,"project_id":1,"title":"antiga","created_ms":1,"updated_ms":2}"#).unwrap();
+        let session: Session = serde_json::from_str(
+            r#"{"id":9,"project_id":1,"title":"antiga","created_ms":1,"updated_ms":2}"#,
+        )
+        .unwrap();
         assert!(!session.title_custom);
         assert!(!session.title_asked);
     }
@@ -1153,7 +1313,8 @@ mod tests {
             speed: 0.5,
             blur: BackdropBlur::Soft,
         };
-        let back: BackdropSettings = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        let back: BackdropSettings =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert_eq!(back, custom);
     }
 
@@ -1163,8 +1324,20 @@ mod tests {
         let s: Session = serde_json::from_str(old).unwrap();
         assert!(s.swarm.is_none() && s.model_override.is_none() && s.autonomy_override.is_none());
         let plain = serde_json::to_string(&s).unwrap();
-        assert!(!plain.contains("swarm") && !plain.contains("override"), "sem campos vazios no arquivo: {plain}");
-        let member = Session { swarm: Some(SwarmLink { id: "ab-7".into(), member: "backend".into(), role: Default::default() }), model_override: Some("haiku".into()), autonomy_override: Some(Autonomy::ReadOnly), ..s };
+        assert!(
+            !plain.contains("swarm") && !plain.contains("override"),
+            "sem campos vazios no arquivo: {plain}"
+        );
+        let member = Session {
+            swarm: Some(SwarmLink {
+                id: "ab-7".into(),
+                member: "backend".into(),
+                role: Default::default(),
+            }),
+            model_override: Some("haiku".into()),
+            autonomy_override: Some(Autonomy::ReadOnly),
+            ..s
+        };
         let back: Session = serde_json::from_str(&serde_json::to_string(&member).unwrap()).unwrap();
         assert_eq!(back.swarm, member.swarm);
         assert_eq!(back.model_override.as_deref(), Some("haiku"));
@@ -1183,19 +1356,28 @@ mod tests {
         std::fs::write(old.join("state.json"), "antigo").unwrap();
         assert_eq!(adopt_legacy_dir(old.clone(), new.clone()), new);
         assert!(!old.exists());
-        assert_eq!(std::fs::read_to_string(new.join("state.json")).unwrap(), "antigo");
+        assert_eq!(
+            std::fs::read_to_string(new.join("state.json")).unwrap(),
+            "antigo"
+        );
         // As duas existem: a nova vale e a antiga fica intacta.
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("state.json"), "resto").unwrap();
         assert_eq!(adopt_legacy_dir(old.clone(), new.clone()), new);
-        assert_eq!(std::fs::read_to_string(new.join("state.json")).unwrap(), "antigo");
-        assert_eq!(std::fs::read_to_string(old.join("state.json")).unwrap(), "resto");
+        assert_eq!(
+            std::fs::read_to_string(new.join("state.json")).unwrap(),
+            "antigo"
+        );
+        assert_eq!(
+            std::fs::read_to_string(old.join("state.json")).unwrap(),
+            "resto"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn old_projects_on_outside_programs_move_to_slim() {
-        let d = tmpdir("migra");
+        let d = TestDir::new("migra");
         let f = d.join("state.json");
         // Arquivo de uma versão anterior: agente de fora, apelido do Claude Code e agente padrão.
         let old = r#"{"version":1,"next_id":3,"projects":[
@@ -1208,16 +1390,34 @@ mod tests {
             "settings":{"default_agent":"Codex","claude_path":"/x/claude","codex_path":"/x/codex"}}"#;
         std::fs::write(&f, old).unwrap();
         let (l, out) = load(&f);
-        assert!(matches!(out, LoadOutcome::Loaded), "campos que sumiram não impedem a leitura");
-        assert!(l.projects.iter().all(|p| p.agent == AgentKind::Slim), "{:?}", l.projects.iter().map(|p| p.agent).collect::<Vec<_>>());
+        assert!(
+            matches!(out, LoadOutcome::Loaded),
+            "campos que sumiram não impedem a leitura"
+        );
+        assert!(
+            l.projects.iter().all(|p| p.agent == AgentKind::Slim),
+            "{:?}",
+            l.projects.iter().map(|p| p.agent).collect::<Vec<_>>()
+        );
         let a = &l.projects[0];
-        assert_eq!((a.model.as_str(), a.effort.as_str(), a.autonomy), ("", "high", Autonomy::Edit), "apelido some; esforço e modo ficam");
+        assert_eq!(
+            (a.model.as_str(), a.effort.as_str(), a.autonomy),
+            ("", "high", Autonomy::Edit),
+            "apelido some; esforço e modo ficam"
+        );
         let b = &l.projects[1];
-        assert_eq!((b.model.as_str(), b.provider.as_str()), ("gpt-5.6-luna", "openai-codex"), "quem já era Slim não muda");
+        assert_eq!(
+            (b.model.as_str(), b.provider.as_str()),
+            ("gpt-5.6-luna", "openai-codex"),
+            "quem já era Slim não muda"
+        );
         // A sessão de swarm antiga abre: o modelo do programa de fora sai; a conversa dele fica
         // marcada como de outro agente (não é retomada no Slim).
         let s = &l.sessions[0];
-        assert_eq!((s.model_override.as_deref(), s.agent_session_kind), (None, Some(AgentKind::Legacy)));
+        assert_eq!(
+            (s.model_override.as_deref(), s.agent_session_kind),
+            (None, Some(AgentKind::Legacy))
+        );
         assert!(s.swarm.is_some());
         let mut again = l.clone();
         assert!(!again.migrate_to_slim(), "migrar de novo não muda nada");
@@ -1230,35 +1430,44 @@ mod tests {
     #[test]
     fn arc_session_store_clones_fast_and_round_trips_json() {
         let mut st = Store::default();
-        let pid = st.add_project("grande", PathBuf::from("/p"), AgentKind::Slim, Autonomy::Full);
+        let pid = st.add_project(
+            "grande",
+            PathBuf::from("/p"),
+            AgentKind::Slim,
+            Autonomy::Full,
+        );
         let payload = "x".repeat(8_000);
         for k in 0..50 {
             let sid = st.add_session(pid);
             let s = st.session_mut(sid).unwrap();
             s.title = format!("Sessão {k}");
             for _ in 0..20 {
-                s.messages.push(Msg::Assistant { text: payload.clone() });
+                s.messages.push(Msg::Assistant {
+                    text: payload.clone(),
+                });
             }
         }
         let t0 = std::time::Instant::now();
         let snap = st.clone();
         let elapsed = t0.elapsed();
-        assert!(elapsed < std::time::Duration::from_millis(5), "clone com Arc<Session> levou {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(5),
+            "clone com Arc<Session> levou {elapsed:?}"
+        );
         assert_eq!(snap.sessions.len(), 50);
 
-        let d = tmpdir("arc-roundtrip");
+        let d = TestDir::new("arc-roundtrip");
         let f = d.join("state.json");
         save(&f, &snap).unwrap();
         let (loaded, out) = load(&f);
         assert!(matches!(out, LoadOutcome::Loaded));
         assert_eq!(loaded.sessions.len(), 50);
         assert_eq!(loaded.sessions[0].messages.len(), 20);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn sharded_store_only_rewrites_dirty_sessions_and_cleans_removed() {
-        let d = tmpdir("sharded-inc");
+        let d = TestDir::new("sharded-inc");
         let f = d.join("state.json");
         let mut st = Store::default();
         let pid = st.add_project("p", PathBuf::from("/p"), AgentKind::Slim, Autonomy::Edit);
@@ -1277,7 +1486,10 @@ mod tests {
         std::fs::write(&s1_path, br#"{"sentinel":true}"#).unwrap();
         st.session_mut(s2).unwrap().title = "Alterada".into();
         save_sharded(&f, &st, &mut revs, &mut buf).unwrap();
-        assert_eq!(std::fs::read_to_string(&s1_path).unwrap(), r#"{"sentinel":true}"#);
+        assert_eq!(
+            std::fs::read_to_string(&s1_path).unwrap(),
+            r#"{"sentinel":true}"#
+        );
 
         // Remover s1 apaga o shard correspondente.
         st.remove_session(s1);
@@ -1287,6 +1499,5 @@ mod tests {
         let (reloaded, _) = load(&f);
         assert_eq!(reloaded.sessions.len(), 1);
         assert_eq!(reloaded.sessions[0].title, "Alterada");
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

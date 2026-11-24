@@ -70,7 +70,8 @@ pub(super) fn nearest_tick(
         let better = match best {
             None => true,
             Some((_, best_dist, best_has_preview)) => {
-                dist + 0.01 < best_dist || ((dist - best_dist).abs() <= 0.01 && has_preview && !best_has_preview)
+                dist + 0.01 < best_dist
+                    || ((dist - best_dist).abs() <= 0.01 && has_preview && !best_has_preview)
             }
         };
         if better {
@@ -80,47 +81,7 @@ pub(super) fn nearest_tick(
     best.map(|(idx, _, _)| idx)
 }
 
-/// Primeira linha não vazia do texto, com espaços colapsados e limitada a `max_chars` caracteres.
-pub(super) fn first_line_preview(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    if line.is_empty() {
-        return String::new();
-    }
-    let mut normalized = String::with_capacity(line.len().min(max_chars + 4));
-    let mut prev_space = false;
-    let mut count = 0usize;
-    let mut truncated = false;
-    for ch in line.chars() {
-        let is_sp = ch.is_whitespace();
-        if is_sp {
-            if prev_space {
-                continue;
-            }
-            prev_space = true;
-        } else {
-            prev_space = false;
-        }
-        if count >= max_chars {
-            truncated = true;
-            break;
-        }
-        normalized.push(if is_sp { ' ' } else { ch });
-        count += 1;
-    }
-    if truncated {
-        while normalized.chars().count() >= max_chars && !normalized.is_empty() {
-            normalized.pop();
-        }
-        while normalized.ends_with(' ') {
-            normalized.pop();
-        }
-        normalized.push('…');
-    }
-    normalized
-}
+pub(super) use crate::text_util::first_line_preview;
 
 /// Desenha o minimapa na borda direita de `inner_rect`. Devolve `Some(scroll_y)` quando a pessoa
 /// clica ou arrasta para navegar na conversa.
@@ -141,8 +102,14 @@ pub(super) fn paint_minimap(
         return None;
     }
     let rail = egui::Rect::from_min_max(
-        egui::pos2(inner_rect.right() - RAIL_W - RAIL_RIGHT_INSET, inner_rect.top() + RAIL_PAD_Y),
-        egui::pos2(inner_rect.right() - RAIL_RIGHT_INSET, inner_rect.bottom() - RAIL_PAD_Y),
+        egui::pos2(
+            inner_rect.right() - RAIL_W - RAIL_RIGHT_INSET,
+            inner_rect.top() + RAIL_PAD_Y,
+        ),
+        egui::pos2(
+            inner_rect.right() - RAIL_RIGHT_INSET,
+            inner_rect.bottom() - RAIL_PAD_Y,
+        ),
     );
     if rail.height() < 32.0 {
         return None;
@@ -170,12 +137,19 @@ pub(super) fn paint_minimap(
     );
     let band_fill = p.ink.gamma_multiply(0.06 + 0.06 * hover);
     let band_stroke = Stroke::new(1.0, p.border.gamma_multiply(0.55 + 0.45 * hover));
-    painter.rect(band, CornerRadius::same(theme::RADIUS_XS), band_fill, band_stroke, egui::StrokeKind::Inside);
+    painter.rect(
+        band,
+        CornerRadius::same(theme::RADIUS_XS),
+        band_fill,
+        band_stroke,
+        egui::StrokeKind::Inside,
+    );
 
     // Identifica o marcador sob o ponteiro (para realce e dica).
     let hovered_idx = if resp.hovered() {
-        ui.input(|i| i.pointer.hover_pos())
-            .and_then(|pos| nearest_tick(entries, pos.y, rail.top(), rail.height(), HOVER_RADIUS_PX))
+        ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+            nearest_tick(entries, pos.y, rail.top(), rail.height(), HOVER_RADIUS_PX)
+        })
     } else {
         None
     };
@@ -185,7 +159,8 @@ pub(super) fn paint_minimap(
     for (idx, entry) in entries.iter().enumerate() {
         let y = rail.top() + entry.y_frac.clamp(0.0, 1.0) * rail.height();
         let is_hot = hovered_idx == Some(idx);
-        let standalone_find = entry.is_find_hit && entry.preview.is_empty() && !entry.edited && !entry.has_error;
+        let standalone_find =
+            entry.is_find_hit && entry.preview.is_empty() && !entry.edited && !entry.has_error;
 
         if !standalone_find {
             let (mut w, h, color): (f32, f32, Color32) = if entry.has_error {
@@ -203,17 +178,27 @@ pub(super) fn paint_minimap(
                 egui::pos2(rail.right() - 2.0 - w, y - h * 0.5),
                 egui::pos2(rail.right() - 2.0, y + h * 0.5),
             );
-            painter.rect_filled(tick, CornerRadius::same(theme::RADIUS_XXS), color.gamma_multiply(alpha));
+            painter.rect_filled(
+                tick,
+                CornerRadius::same(theme::RADIUS_XXS),
+                color.gamma_multiply(alpha),
+            );
         }
 
         if entry.is_find_hit {
             let fw = if standalone_find { 12.0 } else { 4.0 };
-            let fx0 = if standalone_find { rail.right() - 2.0 - fw } else { rail.left() + 2.0 };
-            let find_tick = egui::Rect::from_min_max(
-                egui::pos2(fx0, y - 0.75),
-                egui::pos2(fx0 + fw, y + 0.75),
+            let fx0 = if standalone_find {
+                rail.right() - 2.0 - fw
+            } else {
+                rail.left() + 2.0
+            };
+            let find_tick =
+                egui::Rect::from_min_max(egui::pos2(fx0, y - 0.75), egui::pos2(fx0 + fw, y + 0.75));
+            painter.rect_filled(
+                find_tick,
+                CornerRadius::same(theme::RADIUS_XXS),
+                p.info.gamma_multiply(if is_hot { 1.0 } else { 0.85 }),
             );
-            painter.rect_filled(find_tick, CornerRadius::same(theme::RADIUS_XXS), p.info.gamma_multiply(if is_hot { 1.0 } else { 0.85 }));
         }
     }
 
@@ -249,16 +234,30 @@ pub(super) fn paint_minimap(
     if resp.dragged()
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        return Some(scroll_for_pointer(pos.y, rail.top(), rail.height(), viewport_h, content_h));
+        return Some(scroll_for_pointer(
+            pos.y,
+            rail.top(),
+            rail.height(),
+            viewport_h,
+            content_h,
+        ));
     }
     if resp.clicked()
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        if let Some(idx) = nearest_tick(entries, pos.y, rail.top(), rail.height(), HOVER_RADIUS_PX) {
-            let target = (entries[idx].y_frac.clamp(0.0, 1.0) * content_h - 24.0).clamp(0.0, max_scroll);
+        if let Some(idx) = nearest_tick(entries, pos.y, rail.top(), rail.height(), HOVER_RADIUS_PX)
+        {
+            let target =
+                (entries[idx].y_frac.clamp(0.0, 1.0) * content_h - 24.0).clamp(0.0, max_scroll);
             return Some(target);
         }
-        return Some(scroll_for_pointer(pos.y, rail.top(), rail.height(), viewport_h, content_h));
+        return Some(scroll_for_pointer(
+            pos.y,
+            rail.top(),
+            rail.height(),
+            viewport_h,
+            content_h,
+        ));
     }
     None
 }
@@ -295,12 +294,18 @@ mod tests {
     fn scroll_for_pointer_centers_and_clamps_within_bounds() {
         // Topo do trilho -> 0; base do trilho -> content_h - viewport_h.
         assert_eq!(scroll_for_pointer(10.0, 10.0, 200.0, 500.0, 2000.0), 0.0);
-        assert_eq!(scroll_for_pointer(210.0, 10.0, 200.0, 500.0, 2000.0), 1500.0);
+        assert_eq!(
+            scroll_for_pointer(210.0, 10.0, 200.0, 500.0, 2000.0),
+            1500.0
+        );
         // Meio do trilho (frac=0.5) -> 1000 - 250 = 750.
         assert!((scroll_for_pointer(110.0, 10.0, 200.0, 500.0, 2000.0) - 750.0).abs() < 1e-4);
         // Ponteiro fora dos limites continua respeitando o clamp.
         assert_eq!(scroll_for_pointer(-100.0, 10.0, 200.0, 500.0, 2000.0), 0.0);
-        assert_eq!(scroll_for_pointer(999.0, 10.0, 200.0, 500.0, 2000.0), 1500.0);
+        assert_eq!(
+            scroll_for_pointer(999.0, 10.0, 200.0, 500.0, 2000.0),
+            1500.0
+        );
     }
 
     #[test]
@@ -320,7 +325,10 @@ mod tests {
 
     #[test]
     fn first_line_preview_trims_collapses_spaces_and_truncates_utf8() {
-        assert_eq!(first_line_preview("\n   \n  Corrigir   o  botão   \nsegunda linha", 90), "Corrigir o botão");
+        assert_eq!(
+            first_line_preview("\n   \n  Corrigir   o  botão   \nsegunda linha", 90),
+            "Corrigir o botão"
+        );
         let long = "ação ".repeat(30);
         let cut = first_line_preview(&long, 20);
         assert!(cut.chars().count() <= 20);

@@ -11,6 +11,7 @@ trait AwakeBackend {
     fn release(&mut self);
 }
 
+#[derive(Default)]
 struct AwakeCore<B: AwakeBackend> {
     backend: B,
     holding: bool,
@@ -19,7 +20,11 @@ struct AwakeCore<B: AwakeBackend> {
 
 impl<B: AwakeBackend> AwakeCore<B> {
     fn new(backend: B) -> Self {
-        Self { backend, holding: false, release_at: None }
+        Self {
+            backend,
+            holding: false,
+            release_at: None,
+        }
     }
 
     fn update(&mut self, enabled: bool, busy: bool, now: Instant) -> Option<Duration> {
@@ -47,7 +52,7 @@ impl<B: AwakeBackend> AwakeCore<B> {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn is_holding(&self) -> bool {
         self.holding
     }
@@ -69,30 +74,22 @@ impl<B: AwakeBackend> Drop for AwakeCore<B> {
 
 /// Guarda de energia do processo: mantém o sistema acordado (a tela ainda pode apagar) enquanto
 /// o agente ou comandos trabalham, liberando imediatamente ao cair ou ao desativar a opção.
+#[derive(Default)]
 pub struct AwakeGuard {
     inner: AwakeCore<sys::OsBackend>,
 }
 
-impl Default for AwakeGuard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl AwakeGuard {
     pub fn new() -> Self {
-        Self { inner: AwakeCore::new(sys::OsBackend::default()) }
+        Self {
+            inner: AwakeCore::new(sys::OsBackend::default()),
+        }
     }
 
     /// Atualiza o estado conforme a preferência e a atividade atual. Retorna `Some(restante)`
     /// durante a janela de tolerância antes de liberar; caso contrário, `None`.
     pub fn update(&mut self, enabled: bool, busy: bool, now: Instant) -> Option<Duration> {
         self.inner.update(enabled, busy, now)
-    }
-
-    #[allow(dead_code)]
-    pub fn is_holding(&self) -> bool {
-        self.inner.is_holding()
     }
 }
 
@@ -209,7 +206,9 @@ mod tests {
 
     fn fake_guard() -> (AwakeCore<FakeBackend>, Counts) {
         let counts = Counts::default();
-        let guard = AwakeCore::new(FakeBackend { counts: counts.clone() });
+        let guard = AwakeCore::new(FakeBackend {
+            counts: counts.clone(),
+        });
         (guard, counts)
     }
 
@@ -236,7 +235,10 @@ mod tests {
         assert_eq!(counts.releases.get(), 0);
 
         // Ainda dentro da tolerância após 40s.
-        assert_eq!(guard.update(true, false, t_idle + Duration::from_secs(40)), Some(Duration::from_secs(20)));
+        assert_eq!(
+            guard.update(true, false, t_idle + Duration::from_secs(40)),
+            Some(Duration::from_secs(20))
+        );
         assert!(guard.is_holding());
 
         // Ao completar 60s, libera imediatamente.
@@ -245,7 +247,10 @@ mod tests {
         assert_eq!(counts.releases.get(), 1);
 
         // Chamadas ociosas seguintes não liberam de novo.
-        assert_eq!(guard.update(true, false, t_idle + GRACE + Duration::from_secs(5)), None);
+        assert_eq!(
+            guard.update(true, false, t_idle + GRACE + Duration::from_secs(5)),
+            None
+        );
         assert_eq!(counts.releases.get(), 1);
     }
 
@@ -255,7 +260,10 @@ mod tests {
         let t0 = Instant::now();
 
         guard.update(true, true, t0);
-        assert_eq!(guard.update(true, false, t0 + Duration::from_secs(1)), Some(GRACE));
+        assert_eq!(
+            guard.update(true, false, t0 + Duration::from_secs(1)),
+            Some(GRACE)
+        );
         assert_eq!(guard.update(true, true, t0 + Duration::from_secs(30)), None);
         assert!(guard.is_holding());
         assert_eq!(counts.acquires.get(), 1);
@@ -264,7 +272,10 @@ mod tests {
         // Nova ociosidade reinicia a janela cheia de 60s.
         let t2 = t0 + Duration::from_secs(50);
         assert_eq!(guard.update(true, false, t2), Some(GRACE));
-        assert_eq!(guard.update(true, false, t2 + Duration::from_secs(59)), Some(Duration::from_secs(1)));
+        assert_eq!(
+            guard.update(true, false, t2 + Duration::from_secs(59)),
+            Some(Duration::from_secs(1))
+        );
         assert!(guard.is_holding());
         assert_eq!(guard.update(true, false, t2 + GRACE), None);
         assert!(!guard.is_holding());
@@ -282,8 +293,14 @@ mod tests {
         assert_eq!(counts.releases.get(), 1);
 
         guard.update(true, true, t0 + Duration::from_secs(3));
-        assert_eq!(guard.update(true, false, t0 + Duration::from_secs(4)), Some(GRACE));
-        assert_eq!(guard.update(false, false, t0 + Duration::from_secs(10)), None);
+        assert_eq!(
+            guard.update(true, false, t0 + Duration::from_secs(4)),
+            Some(GRACE)
+        );
+        assert_eq!(
+            guard.update(false, false, t0 + Duration::from_secs(10)),
+            None
+        );
         assert!(!guard.is_holding());
         assert_eq!(counts.acquires.get(), 2);
         assert_eq!(counts.releases.get(), 2);
