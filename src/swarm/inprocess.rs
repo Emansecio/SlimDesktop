@@ -34,23 +34,29 @@ pub fn mark_hub_active() {
     HUB_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
 }
 
+use crate::util::lock_unpoisoned as lock;
+
 pub fn has_pending_rpcs() -> bool {
-    !PENDING_RPCS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .is_empty()
+    !lock(&PENDING_RPCS).is_empty()
 }
 
 pub fn take_rpcs() -> Vec<SwarmRpc> {
     mark_hub_active();
-    let mut guard = PENDING_RPCS.lock().unwrap_or_else(|p| p.into_inner());
-    std::mem::take(&mut *guard)
+    let mut guard = lock(&PENDING_RPCS);
+    still_wanted(std::mem::take(&mut *guard))
+}
+
+/// Só os pedidos que ainda têm quem espere a resposta. Quem desistiu (o turno foi parado, ou os
+/// 30 s passaram e o agente ouviu "tente de novo") não é atendido: fazer depois criaria agentes
+/// que ninguém pediu mais, ou em dobro.
+fn still_wanted(rpcs: Vec<SwarmRpc>) -> Vec<SwarmRpc> {
+    rpcs.into_iter().filter(|r| !r.reply.is_closed()).collect()
 }
 
 /// Atualiza o cursor sincronizado após Push Delivery (`Engine`), para a instância em
 /// memória de `MemberTools` não retroceder nem reler posts já entregues inline.
 pub fn sync_member_cursor(dir: &Path, member: &str, cursor: u64) {
-    let mut map = SYNCED_CURSORS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut map = lock(&SYNCED_CURSORS);
     let key = (dir.to_path_buf(), member.to_string());
     let slot = map.entry(key).or_insert(0);
     if cursor > *slot {
@@ -59,9 +65,7 @@ pub fn sync_member_cursor(dir: &Path, member: &str, cursor: u64) {
 }
 
 pub fn synced_member_cursor(dir: &Path, member: &str) -> Option<u64> {
-    SYNCED_CURSORS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+    lock(&SYNCED_CURSORS)
         .get(&(dir.to_path_buf(), member.to_string()))
         .copied()
 }
@@ -90,12 +94,12 @@ impl slim_cli::InProcessMcpToolHandler for InProcessSwarmHandler {
             return Box::pin(async move {
                 // Valida argumentos localmente antes de acordar o host.
                 {
-                    let mut guard = tools.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut guard = lock(&tools);
                     guard.validate_team_call(&arguments)?;
                 }
                 let (tx, rx) = oneshot::channel();
                 {
-                    let mut queue = PENDING_RPCS.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut queue = lock(&PENDING_RPCS);
                     queue.push(SwarmRpc {
                         dir: dir.clone(),
                         actor: actor.clone(),
@@ -104,7 +108,7 @@ impl slim_cli::InProcessMcpToolHandler for InProcessSwarmHandler {
                     });
                 }
                 crate::agent::wake();
-                let res = tokio::time::timeout(std::time::Duration::from_secs(30), rx)
+                let res = tokio::time::timeout(super::tools::REQUEST_TIMEOUT, rx)
                     .await
                     .map_err(|_| {
                         "Slim Desktop did not answer in time (is it open?). Try again in a moment."
@@ -114,7 +118,7 @@ impl slim_cli::InProcessMcpToolHandler for InProcessSwarmHandler {
                         r.map_err(|_| "Slim Desktop swarm hub closed before answering.".to_string())
                     })?;
                 // Sincroniza offset local depois que o host atualizou o quadro.
-                let mut guard = tools.lock().unwrap_or_else(|p| p.into_inner());
+                let mut guard = lock(&tools);
                 let _ = guard.sync_after_rpc();
                 res
             });
@@ -123,7 +127,7 @@ impl slim_cli::InProcessMcpToolHandler for InProcessSwarmHandler {
         let tools = Arc::clone(&self.tools);
         Box::pin(async move {
             let outcome = tokio::task::spawn_blocking(move || {
-                let mut guard = tools.lock().unwrap_or_else(|p| p.into_inner());
+                let mut guard = lock(&tools);
                 guard.call(&name, &arguments)
             })
             .await
@@ -179,4 +183,33 @@ pub fn mcp_server(dir: PathBuf, member: &str) -> slim_cli::InProcessMcpServer {
         specs,
         handler,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_whose_caller_gave_up_is_not_handled() {
+        let rpc = |name: &str| {
+            let (reply, rx) = oneshot::channel();
+            (
+                SwarmRpc {
+                    dir: PathBuf::from("/d"),
+                    actor: name.to_string(),
+                    args: Value::Null,
+                    reply,
+                },
+                rx,
+            )
+        };
+        let (kept, _waiting) = rpc("waits");
+        let (dropped, gone) = rpc("gave-up");
+        drop(gone);
+        let left = still_wanted(vec![dropped, kept]);
+        assert_eq!(
+            left.iter().map(|r| r.actor.as_str()).collect::<Vec<_>>(),
+            ["waits"]
+        );
+    }
 }

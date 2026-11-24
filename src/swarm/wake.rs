@@ -20,8 +20,13 @@ pub struct Ring {
 }
 
 impl Ring {
-    fn add(ring: &mut Option<Ring>, e: &Entry) {
-        let r = ring.get_or_insert_with(|| Ring { first: e.n, last: e.n, count: 0, from: Vec::new() });
+    pub(super) fn add(ring: &mut Option<Ring>, e: &Entry) {
+        let r = ring.get_or_insert_with(|| Ring {
+            first: e.n,
+            last: e.n,
+            count: 0,
+            from: Vec::new(),
+        });
         r.first = r.first.min(e.n);
         r.last = r.last.max(e.n);
         r.count += 1;
@@ -30,31 +35,53 @@ impl Ring {
         }
     }
 
-    /// A mensagem que entra na sessão do agente (em inglês, como as respostas das ferramentas).
-    pub fn text(&self) -> String {
-        let range = if self.first == self.last { format!("#{}", self.first) } else { format!("#{}–#{}", self.first, self.last) };
+    /// A primeira linha da mensagem que acorda o agente (em inglês, como as respostas das
+    /// ferramentas): quantos posts o chamam e de quem.
+    pub fn header(&self) -> String {
+        let range = if self.first == self.last {
+            format!("#{}", self.first)
+        } else {
+            format!("#{}–#{}", self.first, self.last)
+        };
         let who: Vec<String> = self.from.iter().map(|f| format!("@{f}")).collect();
         let who = match who.as_slice() {
             [] => String::new(),
             [one] => one.clone(),
             [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
         };
-        let (msgs, them) = if self.count == 1 { ("1 new message".to_string(), "it") } else { (format!("{} new messages", self.count), "them") };
-        format!("Board: {msgs} for you ({range}) from {who}. Read {them} with board_read.")
+        let msgs = crate::fmt::plural(self.count, "new message", "new messages");
+        format!("Board: {msgs} for you ({range}) from {who}.")
+    }
+
+    /// O aviso sozinho, quando os posts não vão junto.
+    pub fn text(&self) -> String {
+        format!(
+            "{} Read {} with board_read.",
+            self.header(),
+            if self.count == 1 { "it" } else { "them" }
+        )
     }
 }
 
 /// O post chama este agente: não é dele, é post ou aviso, e o menciona (ou ele ouve tudo).
 /// Pausado por cota, só a menção direta o chama (e o registro já o tirou da pausa). Entre dois
-/// que ouvem tudo (monitor e narrador), só a menção: senão um acordaria o outro sem fim.
+/// que ouvem tudo (monitor e narrador), só a menção: senão um acordaria o outro sem fim. Num brief,
+/// só o dono é chamado: os colegas citados ("avise @check quando acabar") são referência.
 pub fn calls_on(e: &Entry, m: &Member, roster: &Roster) -> bool {
     if e.from == m.spec.name || m.paused || !matches!(e.kind, Kind::Post | Kind::Note) {
         return false;
     }
-    if e.mentions_member(&m.spec.name) {
+    if e.mentions_member(&m.spec.name)
+        && e.brief_for
+            .as_deref()
+            .is_none_or(|owner| owner == m.spec.name)
+    {
         return true;
     }
-    m.spec.role.hears_everything() && !roster.get(&e.from).is_some_and(|a| a.spec.role.hears_everything())
+    m.spec.role.hears_everything()
+        && !roster
+            .get(&e.from)
+            .is_some_and(|a| a.spec.role.hears_everything())
 }
 
 /// Como terminou o turno de um agente.
@@ -100,7 +127,14 @@ impl Wake {
 
     /// O turno acabou. `last_read`: até onde ele leu; `head`: última linha do quadro; `recent`:
     /// linhas a partir de depois de `last_read` (as anteriores são ignoradas).
-    pub fn turn_ended(&mut self, m: &Member, roster: &Roster, last_read: u64, head: u64, recent: &[Entry]) -> TurnEnd {
+    pub fn turn_ended(
+        &mut self,
+        m: &Member,
+        roster: &Roster,
+        last_read: u64,
+        head: u64,
+        recent: &[Entry],
+    ) -> TurnEnd {
         let name = &m.spec.name;
         if m.removed {
             self.parked.remove(name);
@@ -109,7 +143,10 @@ impl Wake {
             return TurnEnd::Gone;
         }
         let mut ring = None;
-        for e in recent.iter().filter(|e| e.n > last_read && e.n <= head && calls_on(e, m, roster)) {
+        for e in recent
+            .iter()
+            .filter(|e| e.n > last_read && e.n <= head && calls_on(e, m, roster))
+        {
             Ring::add(&mut ring, e);
         }
         let Some(ring) = ring else {
@@ -134,11 +171,18 @@ impl Wake {
     /// Linhas novas no quadro: junta um aviso para cada agente dormindo que elas chamam. Passar a
     /// mesma linha duas vezes não conta duas vezes.
     pub fn on_entries(&mut self, entries: &[Entry], roster: &Roster) {
-        let Some(top) = entries.iter().map(|e| e.n).max() else { return };
+        let Some(top) = entries.iter().map(|e| e.n).max() else {
+            return;
+        };
         for (name, since) in self.parked.iter_mut() {
-            let Some(m) = roster.get(name).filter(|m| !m.removed) else { continue };
+            let Some(m) = roster.get(name).filter(|m| !m.removed) else {
+                continue;
+            };
             let mut ring = self.pending.remove(name);
-            for e in entries.iter().filter(|e| e.n > *since && calls_on(e, m, roster)) {
+            for e in entries
+                .iter()
+                .filter(|e| e.n > *since && calls_on(e, m, roster))
+            {
                 Ring::add(&mut ring, e);
             }
             if let Some(r) = ring {
@@ -147,8 +191,10 @@ impl Wake {
             *since = (*since).max(top);
         }
         // Removidos não dormem mais.
-        self.parked.retain(|name, _| roster.get(name).is_some_and(|m| !m.removed));
-        self.pending.retain(|name, _| roster.get(name).is_some_and(|m| !m.removed));
+        self.parked
+            .retain(|name, _| roster.get(name).is_some_and(|m| !m.removed));
+        self.pending
+            .retain(|name, _| roster.get(name).is_some_and(|m| !m.removed));
     }
 
     /// Os avisos a mandar agora; quem os recebe deixa de dormir.

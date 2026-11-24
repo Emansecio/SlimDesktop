@@ -2,7 +2,9 @@
 //! um diff); as camadas da interface se separam por profundidade (fundo, superfície, peça
 //! elevada) e a importância do texto por tons de cinza.
 
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Stroke, Visuals};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Stroke, Visuals,
+};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -242,16 +244,30 @@ pub const LIST_ROW: f32 = LIST_STEP - LIST_GAP;
 /// Elevação em três níveis. Plano (cartões, blocos): só a borda. Flutuante (menus, avisos,
 /// campo de mensagem): borda leve e esta sombra. Janela (diálogos): só a sombra maior.
 pub fn shadow_float(p: &Palette) -> egui::epaint::Shadow {
-    egui::epaint::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if p.dark { 0x50 } else { 0x16 }) }
+    egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 20,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 0x50 } else { 0x16 }),
+    }
 }
 
 pub fn shadow_modal(p: &Palette) -> egui::epaint::Shadow {
-    egui::epaint::Shadow { offset: [0, 18], blur: 48, spread: 0, color: Color32::from_black_alpha(if p.dark { 0x66 } else { 0x26 }) }
+    egui::epaint::Shadow {
+        offset: [0, 18],
+        blur: 48,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 0x66 } else { 0x26 }),
+    }
 }
 
 /// Fundo de uma peça elevada: um degrau acima de onde ela está (no claro, branco).
 pub fn raised_fill(p: &Palette) -> Color32 {
-    if p.dark { p.raised.lerp_to_gamma(p.ink, 0.05) } else { Color32::WHITE }
+    if p.dark {
+        p.raised.lerp_to_gamma(p.ink, 0.05)
+    } else {
+        Color32::WHITE
+    }
 }
 
 /// Peça elevada (o escolhido de um seletor, a aba e a sessão ativas): sombra curta embaixo, fundo
@@ -259,23 +275,59 @@ pub fn raised_fill(p: &Palette) -> Color32 {
 /// separam assim, por profundidade, e não por cor.
 pub fn raised(r: egui::Rect, radius: u8, p: &Palette) -> Vec<egui::Shape> {
     let cr = CornerRadius::same(radius);
-    let shadow = egui::epaint::Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha(if p.dark { 0x70 } else { 0x1c }) };
-    let mut shapes = vec![shadow.as_shape(r, cr).into(), egui::epaint::RectShape::new(r, cr, raised_fill(p), Stroke::new(1.0, p.border), egui::StrokeKind::Inside).into()];
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 1],
+        blur: 4,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 0x70 } else { 0x1c }),
+    };
+    let mut shapes = vec![
+        shadow.as_shape(r, cr).into(),
+        egui::epaint::RectShape::new(
+            r,
+            cr,
+            raised_fill(p),
+            Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        )
+        .into(),
+    ];
     if p.dark {
         let (y, inset) = (r.top() + 1.0, f32::from(radius));
-        shapes.push(egui::Shape::line_segment([egui::pos2(r.left() + inset, y), egui::pos2(r.right() - inset, y)], Stroke::new(1.0, Color32::from_white_alpha(0x12))));
+        shapes.push(egui::Shape::line_segment(
+            [
+                egui::pos2(r.left() + inset, y),
+                egui::pos2(r.right() - inset, y),
+            ],
+            Stroke::new(1.0, Color32::from_white_alpha(0x12)),
+        ));
     }
     shapes
 }
 
 /// Trilha funda (o fundo dos seletores): um degrau abaixo do que está em volta, com borda.
 pub fn well(r: egui::Rect, radius: u8, p: &Palette) -> egui::Shape {
-    let fill = if p.dark { p.page.lerp_to_gamma(Color32::BLACK, 0.3) } else { p.highlight };
-    egui::epaint::RectShape::new(r, CornerRadius::same(radius), fill, Stroke::new(1.0, p.border), egui::StrokeKind::Inside).into()
+    let fill = if p.dark {
+        p.page.lerp_to_gamma(Color32::BLACK, 0.3)
+    } else {
+        p.highlight
+    };
+    egui::epaint::RectShape::new(
+        r,
+        CornerRadius::same(radius),
+        fill,
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    )
+    .into()
 }
 
 pub fn apply(ctx: &egui::Context, p: &Palette) {
-    let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
+    let mut v = if p.dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
     v.panel_fill = p.page;
     v.window_fill = p.menu;
     v.extreme_bg_color = if p.dark { p.highlight } else { p.raised };
@@ -288,7 +340,12 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     v.selection.stroke = Stroke::new(1.0, p.accent);
     v.hyperlink_color = p.accent;
     v.override_text_color = Some(p.ink);
-    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
         w.corner_radius = CornerRadius::same(ROW_RADIUS);
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
@@ -341,11 +398,22 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     style.interaction.tooltip_delay = 0.35;
     style.interaction.tooltip_grace_time = 0.4;
     // Texto sem tamanho explícito cai na escala do app (`FS_*`), não nos padrões do egui.
-    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(FS_UI));
-    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(FS_UI));
-    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(FS_SMALL));
-    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(FS_PAGE));
-    style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(MONO));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(FS_UI));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(FS_UI));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(FS_SMALL));
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::proportional(FS_PAGE),
+    );
+    style
+        .text_styles
+        .insert(egui::TextStyle::Monospace, egui::FontId::monospace(MONO));
     style.animation_time = MOTION_MOVE;
     ctx.set_global_style(style);
 }
@@ -368,12 +436,19 @@ const INTER_600: &[u8] = include_bytes!("../assets/fonts/Inter-600.ttf");
 const MONO_400: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-400.ttf");
 const ICONS: &[u8] = include_bytes!("../assets/fonts/lucide-subset.ttf");
 
+static FONT_MEDIUM: std::sync::LazyLock<FontFamily> =
+    std::sync::LazyLock::new(|| FontFamily::Name("medium".into()));
+static FONT_SEMIBOLD: std::sync::LazyLock<FontFamily> =
+    std::sync::LazyLock::new(|| FontFamily::Name("semibold".into()));
+static FONT_ICONS: std::sync::LazyLock<FontFamily> =
+    std::sync::LazyLock::new(|| FontFamily::Name("icons".into()));
+
 pub fn medium(size: f32) -> egui::FontId {
-    egui::FontId::new(size, FontFamily::Name("medium".into()))
+    egui::FontId::new(size, FONT_MEDIUM.clone())
 }
 
 pub fn semibold(size: f32) -> egui::FontId {
-    egui::FontId::new(size, FontFamily::Name("semibold".into()))
+    egui::FontId::new(size, FONT_SEMIBOLD.clone())
 }
 
 /// Letras que a interface mostra (ASCII, português acentuado e símbolos de uso frequente).
@@ -402,33 +477,54 @@ pub const WARM_GLYPH_STEPS: usize = 8;
 /// a primeira abertura de Configurações, paleta ou outra conversa paga a rasterização no meio
 /// da animação. `step` conta de 0; devolve `true` enquanto restam passos.
 pub fn warm_glyphs(ctx: &egui::Context, step: usize) -> bool {
-    let Some(font) = warm_font(step) else { return false };
+    let Some(font) = warm_font(step) else {
+        return false;
+    };
     ctx.fonts_mut(|f| {
-        f.layout(WARM_CHARS.to_string(), font, Color32::PLACEHOLDER, f32::INFINITY);
+        f.layout(
+            WARM_CHARS.to_string(),
+            font,
+            Color32::PLACEHOLDER,
+            f32::INFINITY,
+        );
     });
     step + 1 < WARM_GLYPH_STEPS
 }
 
 pub fn icons(size: f32) -> egui::FontId {
-    egui::FontId::new(size, FontFamily::Name("icons".into()))
+    egui::FontId::new(size, FONT_ICONS.clone())
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let mut add = |name: &str, bytes: &'static [u8]| {
-        fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(FontData::from_static(bytes)));
     };
     add("inter", INTER_400);
     add("inter-medium", INTER_500);
     add("inter-semibold", INTER_600);
     add("mono", MONO_400);
     add("icons", ICONS);
-    let symbols = std::fs::read("/System/Library/Fonts/SFNS.ttf").ok().map(|b| {
-        fonts.font_data.insert("system-symbols".into(), Arc::new(FontData::from_owned(b)));
-        "system-symbols".to_string()
-    });
-    let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let mono_defaults = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
+    let symbols = std::fs::read("/System/Library/Fonts/SFNS.ttf")
+        .ok()
+        .map(|b| {
+            fonts
+                .font_data
+                .insert("system-symbols".into(), Arc::new(FontData::from_owned(b)));
+            "system-symbols".to_string()
+        });
+    let defaults = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mono_defaults = fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
     let chain = |first: &str| -> Vec<String> {
         // Ícones Lucide vivem apenas em U+E041..U+E4A3 (Private Use Area). Ficam antes da Inter
         // porque a Inter 4.1 também ocupa parte da PUA (ex.: U+E06D) com numerais alternativos.
@@ -440,13 +536,21 @@ pub fn install_fonts(ctx: &egui::Context) {
         v.extend(defaults.iter().cloned());
         v
     };
-    fonts.families.insert(FontFamily::Proportional, chain("inter"));
-    fonts.families.insert(FontFamily::Name("medium".into()), chain("inter-medium"));
-    fonts.families.insert(FontFamily::Name("semibold".into()), chain("inter-semibold"));
+    fonts
+        .families
+        .insert(FontFamily::Proportional, chain("inter"));
+    fonts
+        .families
+        .insert(FONT_MEDIUM.clone(), chain("inter-medium"));
+    fonts
+        .families
+        .insert(FONT_SEMIBOLD.clone(), chain("inter-semibold"));
     let mut mono = vec!["mono".to_string()];
     mono.extend(mono_defaults);
     fonts.families.insert(FontFamily::Monospace, mono);
-    fonts.families.insert(FontFamily::Name("icons".into()), vec!["icons".into()]);
+    fonts
+        .families
+        .insert(FONT_ICONS.clone(), vec!["icons".into()]);
     ctx.set_fonts(fonts);
 }
 

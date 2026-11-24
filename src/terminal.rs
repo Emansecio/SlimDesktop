@@ -4,7 +4,10 @@
 //! teclas de controle (`⌃C`, `⌃D`, `Tab`, setas, `Esc`), seleção/cópia e redimensionamento ao vivo.
 
 use crate::theme::{self, Palette};
-use eframe::egui::{self, Color32, CornerRadius, Event, EventFilter, FontId, Id, Key, Margin, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, Event, EventFilter, FontId, Id, Key, Margin, Modifiers, Pos2,
+    Rect, Sense, Stroke, Ui, Vec2,
+};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -76,13 +79,22 @@ impl Drop for TerminalSession {
     }
 }
 
+fn pty_size(rows: u16, cols: u16) -> PtySize {
+    PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
 impl TerminalSession {
     pub fn spawn(cwd: &Path, rows: u16, cols: u16) -> Result<Self, String> {
         let rows = rows.max(MIN_ROWS);
         let cols = cols.max(MIN_COLS);
         let pty_system = native_pty_system();
         let pair = pty_system
-            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .openpty(pty_size(rows, cols))
             .map_err(|e| format!("Não consegui abrir o PTY: {e}"))?;
 
         let shell = default_shell();
@@ -99,9 +111,6 @@ impl TerminalSession {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("PATH", crate::agent::child_path_env());
-        if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
-            cmd.env("LANG", "en_US.UTF-8");
-        }
 
         let child = pair
             .slave
@@ -197,7 +206,7 @@ impl TerminalSession {
         }
         self.rows = rows;
         self.cols = cols;
-        let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        let _ = self.master.resize(pty_size(rows, cols));
         if let Ok(mut p) = self.parser.lock() {
             p.set_size(rows, cols);
         }
@@ -205,16 +214,20 @@ impl TerminalSession {
         self.selection = None;
     }
 
+    fn reset_scroll(&mut self) {
+        self.scroll_offset = 0;
+        if let Ok(mut p) = self.parser.lock() {
+            p.set_scrollback(0);
+        }
+        self.touched();
+    }
+
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         if bytes.is_empty() || self.is_exited() {
             return;
         }
         if self.scroll_offset > 0 {
-            self.scroll_offset = 0;
-            if let Ok(mut p) = self.parser.lock() {
-                p.set_scrollback(0);
-            }
-            self.touched();
+            self.reset_scroll();
         }
         let _ = self.writer.write_all(bytes);
         let _ = self.writer.flush();
@@ -231,12 +244,8 @@ impl TerminalSession {
     }
 
     pub fn clear_screen(&mut self) {
-        self.scroll_offset = 0;
         self.selection = None;
-        if let Ok(mut p) = self.parser.lock() {
-            p.set_scrollback(0);
-        }
-        self.touched();
+        self.reset_scroll();
         // Envia Ctrl+L para limpar a tela visível mantendo o prompt do shell sincronizado.
         self.write_bytes(b"\x0c");
     }
@@ -323,23 +332,49 @@ pub fn show_terminal(
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
                 term_id,
-                EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+                EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
             );
         });
     }
 
     // Um poço no painel: o fundo já o separa do resto, e o contorno só marca o foco do teclado.
-    let stroke = if focused { Stroke::new(1.0, p.border_strong) } else { Stroke::NONE };
-    ui.painter().rect(outer, CornerRadius::same(theme::RADIUS_M), bg, stroke, egui::StrokeKind::Inside);
+    let stroke = if focused {
+        Stroke::new(1.0, p.border_strong)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(
+        outer,
+        CornerRadius::same(theme::RADIUS_M),
+        bg,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
 
     let pad = Margin::symmetric(10, 8);
     let canvas = Rect::from_min_max(
-        Pos2::new(outer.left() + f32::from(pad.left), outer.top() + f32::from(pad.top)),
-        Pos2::new((outer.right() - f32::from(pad.right)).max(outer.left() + 40.0), (outer.bottom() - f32::from(pad.bottom)).max(outer.top() + 40.0)),
+        Pos2::new(
+            outer.left() + f32::from(pad.left),
+            outer.top() + f32::from(pad.top),
+        ),
+        Pos2::new(
+            (outer.right() - f32::from(pad.right)).max(outer.left() + 40.0),
+            (outer.bottom() - f32::from(pad.bottom)).max(outer.top() + 40.0),
+        ),
     );
 
     let mono = FontId::monospace(TERM_FONT_SIZE);
-    let cell_w = ui.painter().layout_no_wrap("M".to_owned(), mono.clone(), fg_default).size().x.max(6.0);
+    let cell_w = ui
+        .painter()
+        .layout_no_wrap("M".to_owned(), mono.clone(), fg_default)
+        .size()
+        .x
+        .max(6.0);
     let cell_h = (TERM_FONT_SIZE * 1.45).round().max(14.0);
     let cols = ((canvas.width() / cell_w).floor() as u16).max(MIN_COLS);
     let rows = ((canvas.height() / cell_h).floor() as u16).max(MIN_ROWS);
@@ -347,15 +382,22 @@ pub fn show_terminal(
 
     // Seleção de texto por clique e arraste.
     let pos_to_cell = |pos: Pos2| -> (u16, u16) {
-        let c = (((pos.x - canvas.left()) / cell_w).floor().max(0.0) as u16).min(cols.saturating_sub(1));
-        let r = (((pos.y - canvas.top()) / cell_h).floor().max(0.0) as u16).min(rows.saturating_sub(1));
+        let c = (((pos.x - canvas.left()) / cell_w).floor().max(0.0) as u16)
+            .min(cols.saturating_sub(1));
+        let r =
+            (((pos.y - canvas.top()) / cell_h).floor().max(0.0) as u16).min(rows.saturating_sub(1));
         (r, c)
     };
-    if resp.drag_started() && let Some(pos) = resp.interact_pointer_pos() {
+    if resp.drag_started()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
         let start = pos_to_cell(pos);
         session.selection = Some((start, start));
         session.selecting = true;
-    } else if session.selecting && resp.dragged() && let Some(pos) = resp.interact_pointer_pos() {
+    } else if session.selecting
+        && resp.dragged()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
         if let Some((start, _)) = session.selection {
             session.selection = Some((start, pos_to_cell(pos)));
         }
@@ -370,7 +412,11 @@ pub fn show_terminal(
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.5 {
             let lines = ((scroll_y.abs() / cell_h).ceil() as usize).max(1);
-            let alt = session.parser.lock().map(|p| p.screen().alternate_screen()).unwrap_or(false);
+            let alt = session
+                .parser
+                .lock()
+                .map(|p| p.screen().alternate_screen())
+                .unwrap_or(false);
             if alt {
                 let seq = if scroll_y > 0.0 { b"\x1b[A" } else { b"\x1b[B" };
                 for _ in 0..lines.min(5) {
@@ -395,7 +441,12 @@ pub fn show_terminal(
         let (app_cursor, bracketed) = session
             .parser
             .lock()
-            .map(|p| (p.screen().application_cursor(), p.screen().bracketed_paste()))
+            .map(|p| {
+                (
+                    p.screen().application_cursor(),
+                    p.screen().bracketed_paste(),
+                )
+            })
             .unwrap_or((false, false));
 
         let events = ui.input(|i| i.events.clone());
@@ -426,7 +477,12 @@ pub fn show_terminal(
                         to_send.extend_from_slice(text.as_bytes());
                     }
                 }
-                Event::Key { key, pressed: true, modifiers, .. } => {
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
                     if session.is_exited() && key == Key::Enter && !modifiers.any() {
                         restart_on_enter = true;
                         continue;
@@ -483,24 +539,48 @@ pub fn show_terminal(
     if session.grid.as_ref().is_none_or(|g| g.key != key) {
         session.grid = build_grid(session, key, &mono, cell_h).map(|(jobs, bgs, hollow)| {
             // A trava da tela do shell já foi solta: medir o texto não segura quem lê o PTY.
-            let lines = jobs.into_iter().map(|(r, job)| (r, painter.layout_job(job))).collect();
-            Grid { key, lines, bgs, hollow }
+            let lines = jobs
+                .into_iter()
+                .map(|(r, job)| (r, painter.layout_job(job)))
+                .collect();
+            Grid {
+                key,
+                lines,
+                bgs,
+                hollow,
+            }
         });
     }
     if let Some(grid) = &session.grid {
         for &(r, c0, c1, color) in &grid.bgs {
             let y = canvas.top() + f32::from(r) * cell_h;
-            let (x0, x1) = (canvas.left() + f32::from(c0) * cell_w, canvas.left() + f32::from(c1) * cell_w);
-            painter.rect_filled(Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + cell_h)), 0.0, color);
+            let (x0, x1) = (
+                canvas.left() + f32::from(c0) * cell_w,
+                canvas.left() + f32::from(c1) * cell_w,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + cell_h)),
+                0.0,
+                color,
+            );
         }
         for (r, galley) in &grid.lines {
-            painter.galley(Pos2::new(canvas.left(), canvas.top() + f32::from(*r) * cell_h), galley.clone(), fg_default);
+            painter.galley(
+                Pos2::new(canvas.left(), canvas.top() + f32::from(*r) * cell_h),
+                galley.clone(),
+                fg_default,
+            );
         }
         // Cursor vazado quando o terminal não está focado.
         if let Some((cur_r, cur_c)) = grid.hollow {
             let x = canvas.left() + f32::from(cur_c) * cell_w;
             let y = canvas.top() + f32::from(cur_r) * cell_h;
-            painter.rect_stroke(Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h)), 0.0, Stroke::new(1.0, p.text2), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h)),
+                0.0,
+                Stroke::new(1.0, p.text2),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 
@@ -513,10 +593,19 @@ pub fn show_terminal(
         None
     };
     if let Some(text) = status {
-        let galley = ui.painter().layout_no_wrap(text, FontId::proportional(theme::FS_CAPTION), p.text3);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(text, FontId::proportional(theme::FS_CAPTION), p.text3);
         let pad = Vec2::new(theme::SPACE_S, theme::SPACE_XXS);
-        let tag = Rect::from_min_size(Pos2::new(outer.right() - theme::SPACE_M - galley.size().x - 2.0 * pad.x, outer.top() + theme::SPACE_S), galley.size() + 2.0 * pad);
-        ui.painter().rect_filled(tag, CornerRadius::same(theme::RADIUS_XS), p.raised);
+        let tag = Rect::from_min_size(
+            Pos2::new(
+                outer.right() - theme::SPACE_M - galley.size().x - 2.0 * pad.x,
+                outer.top() + theme::SPACE_S,
+            ),
+            galley.size() + 2.0 * pad,
+        );
+        ui.painter()
+            .rect_filled(tag, CornerRadius::same(theme::RADIUS_XS), p.raised);
         ui.painter().galley(tag.min + pad, galley, p.text3);
     }
 
@@ -526,7 +615,16 @@ pub fn show_terminal(
 /// O texto de cada linha e os fundos, lidos da tela do shell com a trava presa só durante a
 /// leitura. Os fundos saem na ordem em que eram pintados (por linha, da esquerda para a direita).
 #[allow(clippy::type_complexity)]
-fn build_grid(session: &TerminalSession, key: GridKey, mono: &FontId, cell_h: f32) -> Option<(Vec<(u16, egui::text::LayoutJob)>, Vec<(u16, u16, u16, Color32)>, Option<(u16, u16)>)> {
+fn build_grid(
+    session: &TerminalSession,
+    key: GridKey,
+    mono: &FontId,
+    cell_h: f32,
+) -> Option<(
+    Vec<(u16, egui::text::LayoutJob)>,
+    Vec<(u16, u16, u16, Color32)>,
+    Option<(u16, u16)>,
+)> {
     let [bg, fg_default, sel_bg, _] = key.colors;
     let (rows, cols, focused) = (key.rows, key.cols, key.focused);
     let parser = session.parser.lock().ok()?;
@@ -543,25 +641,30 @@ fn build_grid(session: &TerminalSession, key: GridKey, mono: &FontId, cell_h: f3
         let mut run_underline = false;
         let mut bg_start: Option<(u16, Color32)> = None;
 
-        let flush_text = |job: &mut egui::text::LayoutJob, text: &mut String, fg: Color32, underline: bool| {
-            if text.is_empty() {
-                return;
-            }
-            let mut fmt = egui::TextFormat::simple(mono.clone(), fg);
-            fmt.line_height = Some(cell_h);
-            if underline {
-                fmt.underline = Stroke::new(1.0, fg);
-            }
-            job.append(text, 0.0, fmt);
-            text.clear();
-        };
+        let flush_text =
+            |job: &mut egui::text::LayoutJob, text: &mut String, fg: Color32, underline: bool| {
+                if text.is_empty() {
+                    return;
+                }
+                let mut fmt = egui::TextFormat::simple(mono.clone(), fg);
+                fmt.line_height = Some(cell_h);
+                if underline {
+                    fmt.underline = Stroke::new(1.0, fg);
+                }
+                job.append(text, 0.0, fmt);
+                text.clear();
+            };
 
         for c in 0..cols {
-            let Some(cell) = screen.cell(r, c) else { continue };
+            let Some(cell) = screen.cell(r, c) else {
+                continue;
+            };
             if cell.is_wide_continuation() {
                 continue;
             }
-            let is_selected = key.sel.is_some_and(|(sr, sc, er, ec)| cell_in_selection(r, c, sr, sc, er, ec));
+            let is_selected = key
+                .sel
+                .is_some_and(|(sr, sc, er, ec)| cell_in_selection(r, c, sr, sc, er, ec));
             let is_cursor_cell = show_cursor && focused && r == cur_r && c == cur_c;
 
             let mut fg = map_color(cell.fgcolor(), fg_default, key.dark, cell.bold());
@@ -618,23 +721,15 @@ fn build_grid(session: &TerminalSession, key: GridKey, mono: &FontId, cell_h: f3
             jobs.push((r, job));
         }
     }
-    let hollow = (show_cursor && !focused && cur_r < rows && cur_c < cols).then_some((cur_r, cur_c));
+    let hollow =
+        (show_cursor && !focused && cur_r < rows && cur_c < cols).then_some((cur_r, cur_c));
     Some((jobs, bgs, hollow))
 }
 
 fn default_shell() -> String {
     #[cfg(unix)]
     {
-        std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.trim().is_empty() && Path::new(s).exists())
-            .unwrap_or_else(|| {
-                if Path::new("/bin/zsh").exists() {
-                    "/bin/zsh".into()
-                } else {
-                    "/bin/sh".into()
-                }
-            })
+        crate::util::user_shell()
     }
     #[cfg(windows)]
     {
@@ -643,31 +738,23 @@ fn default_shell() -> String {
 }
 
 fn normalize_selection(a: (u16, u16), b: (u16, u16)) -> (u16, u16, u16, u16) {
-    if a <= b { (a.0, a.1, b.0, b.1) } else { (b.0, b.1, a.0, a.1) }
+    if a <= b {
+        (a.0, a.1, b.0, b.1)
+    } else {
+        (b.0, b.1, a.0, a.1)
+    }
 }
 
 fn cell_in_selection(r: u16, c: u16, sr: u16, sc: u16, er: u16, ec: u16) -> bool {
-    if r < sr || r > er {
-        return false;
-    }
-    if sr == er {
-        return c >= sc && c <= ec;
-    }
-    if r == sr {
-        c >= sc
-    } else if r == er {
-        c <= ec
-    } else {
-        true
-    }
+    (sr, sc) <= (r, c) && (r, c) <= (er, ec)
 }
 
 /// Traduz teclas especiais e atalhos `Ctrl`/`Alt` para sequências ANSI/VT100 enviadas ao PTY.
 fn encode_key(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
-    if mods.ctrl {
-        if let Some(ctrl_byte) = ctrl_key_byte(key) {
-            return Some(vec![ctrl_byte]);
-        }
+    if mods.ctrl
+        && let Some(ctrl_byte) = ctrl_key_byte(key)
+    {
+        return Some(vec![ctrl_byte]);
     }
     if mods.alt {
         match key {
@@ -683,10 +770,34 @@ fn encode_key(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
         Key::Tab if mods.shift => b"\x1b[Z",
         Key::Tab => b"\t",
         Key::Escape => b"\x1b",
-        Key::ArrowUp => if app_cursor { b"\x1bOA" } else { b"\x1b[A" },
-        Key::ArrowDown => if app_cursor { b"\x1bOB" } else { b"\x1b[B" },
-        Key::ArrowRight => if app_cursor { b"\x1bOC" } else { b"\x1b[C" },
-        Key::ArrowLeft => if app_cursor { b"\x1bOD" } else { b"\x1b[D" },
+        Key::ArrowUp => {
+            if app_cursor {
+                b"\x1bOA"
+            } else {
+                b"\x1b[A"
+            }
+        }
+        Key::ArrowDown => {
+            if app_cursor {
+                b"\x1bOB"
+            } else {
+                b"\x1b[B"
+            }
+        }
+        Key::ArrowRight => {
+            if app_cursor {
+                b"\x1bOC"
+            } else {
+                b"\x1b[C"
+            }
+        }
+        Key::ArrowLeft => {
+            if app_cursor {
+                b"\x1bOD"
+            } else {
+                b"\x1b[D"
+            }
+        }
         Key::Home => b"\x1b[H",
         Key::End => b"\x1b[F",
         Key::Insert => b"\x1b[2~",
@@ -711,39 +822,15 @@ fn encode_key(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
 }
 
 fn ctrl_key_byte(key: Key) -> Option<u8> {
-    let b = match key {
-        Key::A => 0x01,
-        Key::B => 0x02,
-        Key::C => 0x03,
-        Key::D => 0x04,
-        Key::E => 0x05,
-        Key::F => 0x06,
-        Key::G => 0x07,
-        Key::H => 0x08,
-        Key::I => 0x09,
-        Key::J => 0x0a,
-        Key::K => 0x0b,
-        Key::L => 0x0c,
-        Key::M => 0x0d,
-        Key::N => 0x0e,
-        Key::O => 0x0f,
-        Key::P => 0x10,
-        Key::Q => 0x11,
-        Key::R => 0x12,
-        Key::S => 0x13,
-        Key::T => 0x14,
-        Key::U => 0x15,
-        Key::V => 0x16,
-        Key::W => 0x17,
-        Key::X => 0x18,
-        Key::Y => 0x19,
-        Key::Z => 0x1a,
-        Key::OpenBracket => 0x1b,
-        Key::Backslash => 0x1c,
-        Key::CloseBracket => 0x1d,
-        _ => return None,
-    };
-    Some(b)
+    if let &[b @ b'A'..=b'Z'] = key.name().as_bytes() {
+        return Some(b & 0x1f);
+    }
+    match key {
+        Key::OpenBracket => Some(0x1b),
+        Key::Backslash => Some(0x1c),
+        Key::CloseBracket => Some(0x1d),
+        _ => None,
+    }
 }
 
 fn map_color(color: vt100::Color, default: Color32, dark: bool, bold_bright: bool) -> Color32 {
@@ -762,19 +849,47 @@ fn map_color(color: vt100::Color, default: Color32, dark: bool, bold_bright: boo
 fn ansi_256_color(idx: u8, dark: bool) -> Color32 {
     // Paleta ANSI 16 cores ajustada para contraste limpo em tema escuro e claro.
     const DARK16: [(u8, u8, u8); 16] = [
-        (0x28, 0x2a, 0x30), (0xe0, 0x6c, 0x75), (0x98, 0xc3, 0x79), (0xe5, 0xc0, 0x7b),
-        (0x61, 0xaf, 0xef), (0xc6, 0x78, 0xdd), (0x56, 0xb6, 0xc2), (0xd8, 0xdc, 0xe4),
-        (0x6c, 0x73, 0x80), (0xf2, 0x8b, 0x94), (0xb4, 0xdc, 0x96), (0xf2, 0xd2, 0x94),
-        (0x84, 0xc4, 0xf8), (0xd8, 0x9b, 0xec), (0x78, 0xcf, 0xda), (0xf4, 0xf6, 0xfa),
+        (0x28, 0x2a, 0x30),
+        (0xe0, 0x6c, 0x75),
+        (0x98, 0xc3, 0x79),
+        (0xe5, 0xc0, 0x7b),
+        (0x61, 0xaf, 0xef),
+        (0xc6, 0x78, 0xdd),
+        (0x56, 0xb6, 0xc2),
+        (0xd8, 0xdc, 0xe4),
+        (0x6c, 0x73, 0x80),
+        (0xf2, 0x8b, 0x94),
+        (0xb4, 0xdc, 0x96),
+        (0xf2, 0xd2, 0x94),
+        (0x84, 0xc4, 0xf8),
+        (0xd8, 0x9b, 0xec),
+        (0x78, 0xcf, 0xda),
+        (0xf4, 0xf6, 0xfa),
     ];
     const LIGHT16: [(u8, u8, u8); 16] = [
-        (0x1f, 0x23, 0x28), (0xc0, 0x39, 0x2b), (0x2e, 0x7d, 0x32), (0x9a, 0x67, 0x00),
-        (0x1f, 0x6f, 0xeb), (0x82, 0x50, 0xdf), (0x1b, 0x7c, 0x83), (0x57, 0x60, 0x6a),
-        (0x6e, 0x77, 0x81), (0xd7, 0x3a, 0x49), (0x22, 0x86, 0x3a), (0xb0, 0x88, 0x00),
-        (0x03, 0x66, 0xd6), (0x6f, 0x42, 0xc1), (0x31, 0x92, 0xaa), (0x24, 0x29, 0x2f),
+        (0x1f, 0x23, 0x28),
+        (0xc0, 0x39, 0x2b),
+        (0x2e, 0x7d, 0x32),
+        (0x9a, 0x67, 0x00),
+        (0x1f, 0x6f, 0xeb),
+        (0x82, 0x50, 0xdf),
+        (0x1b, 0x7c, 0x83),
+        (0x57, 0x60, 0x6a),
+        (0x6e, 0x77, 0x81),
+        (0xd7, 0x3a, 0x49),
+        (0x22, 0x86, 0x3a),
+        (0xb0, 0x88, 0x00),
+        (0x03, 0x66, 0xd6),
+        (0x6f, 0x42, 0xc1),
+        (0x31, 0x92, 0xaa),
+        (0x24, 0x29, 0x2f),
     ];
     if idx < 16 {
-        let (r, g, b) = if dark { DARK16[idx as usize] } else { LIGHT16[idx as usize] };
+        let (r, g, b) = if dark {
+            DARK16[idx as usize]
+        } else {
+            LIGHT16[idx as usize]
+        };
         return Color32::from_rgb(r, g, b);
     }
     if idx < 232 {
@@ -805,7 +920,11 @@ pub fn extract_local_urls(text: &str) -> Vec<String> {
             i += rest.chars().next().map_or(1, char::len_utf8);
             continue;
         };
-        let scheme = if scheme_len == 8 { "https://" } else { "http://" };
+        let scheme = if scheme_len == 8 {
+            "https://"
+        } else {
+            "http://"
+        };
         let after_scheme = &rest[scheme_len..];
 
         let Some((host_len, norm_host)) = match_local_host(after_scheme) else {
@@ -837,7 +956,9 @@ pub fn extract_local_urls(text: &str) -> Vec<String> {
                 after_port
                     .find(|c: char| !is_url_tail_char(c))
                     .unwrap_or(after_port.len())
-            } else if first.is_ascii_alphanumeric() || first == '.' && after_port[1..].starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            } else if first.is_ascii_alphanumeric()
+                || first == '.' && after_port[1..].starts_with(|c: char| c.is_ascii_alphanumeric())
+            {
                 // Rejeita lixo colado à porta (ex.: `:3000abc`).
                 i += scheme_len + host_len + 1 + port_digits;
                 continue;
@@ -866,9 +987,14 @@ pub fn extract_local_urls(text: &str) -> Vec<String> {
 
 fn match_scheme_prefix(s: &str) -> Option<usize> {
     let b = s.as_bytes();
-    if b.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://")) {
+    if b.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         Some(8)
-    } else if b.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://")) {
+    } else if b
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
         Some(7)
     } else {
         None
@@ -877,7 +1003,9 @@ fn match_scheme_prefix(s: &str) -> Option<usize> {
 
 fn match_local_host(s: &str) -> Option<(usize, &'static str)> {
     let b = s.as_bytes();
-    if b.get(..9).is_some_and(|p| p.eq_ignore_ascii_case(b"localhost")) {
+    if b.get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"localhost"))
+    {
         Some((9, "localhost"))
     } else if s.starts_with("127.0.0.1") {
         Some((9, "127.0.0.1"))
@@ -906,11 +1034,26 @@ mod tests {
         assert_eq!(encode_key(Key::C, Modifiers::CTRL, false), Some(vec![0x03]));
         assert_eq!(encode_key(Key::D, Modifiers::CTRL, false), Some(vec![0x04]));
         assert_eq!(encode_key(Key::L, Modifiers::CTRL, false), Some(vec![0x0c]));
-        assert_eq!(encode_key(Key::Enter, Modifiers::NONE, false), Some(b"\r".to_vec()));
-        assert_eq!(encode_key(Key::Tab, Modifiers::SHIFT, false), Some(b"\x1b[Z".to_vec()));
-        assert_eq!(encode_key(Key::ArrowUp, Modifiers::NONE, false), Some(b"\x1b[A".to_vec()));
-        assert_eq!(encode_key(Key::ArrowUp, Modifiers::NONE, true), Some(b"\x1bOA".to_vec()));
-        assert_eq!(encode_key(Key::ArrowLeft, Modifiers::ALT, false), Some(b"\x1bb".to_vec()));
+        assert_eq!(
+            encode_key(Key::Enter, Modifiers::NONE, false),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(
+            encode_key(Key::Tab, Modifiers::SHIFT, false),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            encode_key(Key::ArrowUp, Modifiers::NONE, false),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            encode_key(Key::ArrowUp, Modifiers::NONE, true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            encode_key(Key::ArrowLeft, Modifiers::ALT, false),
+            Some(b"\x1bb".to_vec())
+        );
     }
 
     #[test]
@@ -936,7 +1079,11 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        assert!(saw, "PTY deve executar comandos reais e renderizar a saída: {}", session.visible_text());
+        assert!(
+            saw,
+            "PTY deve executar comandos reais e renderizar a saída: {}",
+            session.visible_text()
+        );
     }
 
     #[test]

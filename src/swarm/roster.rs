@@ -3,7 +3,7 @@
 //! em memória, lendo só o que foi acrescentado.
 
 use super::board::{Entry, Kind};
-use super::mentions::{self, Via, COORDINATOR};
+use super::mentions::{self, COORDINATOR, Via};
 
 /// Quem assina as linhas do próprio app (registro, respostas, avisos).
 pub const APP: &str = "app";
@@ -47,6 +47,19 @@ impl Role {
             Role::Narrator => "narrator",
         }
     }
+
+    pub fn parse(s: &str) -> Result<Role, String> {
+        match s {
+            "" | "worker" => Ok(Role::Worker),
+            "verifier" => Ok(Role::Verifier),
+            "monitor" => Ok(Role::Monitor),
+            "narrator" => Ok(Role::Narrator),
+            "coordinator" => Ok(Role::Coordinator),
+            other => Err(format!(
+                "unknown role {other:?}; use worker, verifier, monitor or narrator"
+            )),
+        }
+    }
 }
 
 /// Onde o agente trabalha: a pasta do coordenador, uma cópia própria (worktree) ou um clone.
@@ -57,6 +70,19 @@ pub enum Workspace {
     Same,
     Copy,
     Clone,
+}
+
+impl Workspace {
+    pub fn parse(s: &str) -> Result<Workspace, String> {
+        match s {
+            "" | "same" => Ok(Workspace::Same),
+            "copy" => Ok(Workspace::Copy),
+            "clone" => Ok(Workspace::Clone),
+            other => Err(format!(
+                "unknown workspace {other:?}; use same, copy or clone"
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,7 +117,9 @@ pub struct MemberSpec {
 
 /// Valor desconhecido (papel, agente ou pasta gravados por uma versão mais nova) vira o padrão em
 /// vez de descartar a linha inteira (e com ela a entrada do agente no registro).
-fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(
+    d: D,
+) -> Result<T, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
@@ -100,19 +128,29 @@ fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + De
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Control {
-    Add { member: MemberSpec },
+    Add {
+        member: MemberSpec,
+    },
     /// Permanente: o nome fica reservado e o agente perde o acesso às ferramentas.
-    Remove { name: String },
+    Remove {
+        name: String,
+    },
     Model {
         name: String,
         model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<AgentKind>,
     },
-    Title { title: String },
+    Title {
+        title: String,
+    },
     /// Sem cota: o agente para até ser mencionado, ter o modelo trocado ou receber mensagem sua.
-    Pause { name: String },
-    Resume { name: String },
+    Pause {
+        name: String,
+    },
+    Resume {
+        name: String,
+    },
     /// Integração do trabalho de um agente (pasta própria) ao checkout da pessoa.
     Land {
         name: String,
@@ -136,7 +174,11 @@ pub enum Control {
         by: String,
     },
     /// Um agente entra num canal (`on`) ou sai dele.
-    Subscribe { name: String, channel: String, on: bool },
+    Subscribe {
+        name: String,
+        channel: String,
+        on: bool,
+    },
     /// O coordenador deu o trabalho como pronto (`team done`).
     Done,
     /// Mudança de uma versão mais nova do app: ignorada, sem perder a linha.
@@ -240,7 +282,11 @@ pub enum RosterError {
     YouWereRemoved,
     NoSuchMember(String),
     Removed(String),
-    NotYours { act: Act, target: String, creator: String },
+    NotYours {
+        act: Act,
+        target: String,
+        creator: String,
+    },
     Coordinator,
     NameTaken(String),
     BadName(String, mentions::NameError),
@@ -255,19 +301,47 @@ impl fmt::Display for RosterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RosterError::NotMember(n) => write!(f, "@{n} is not a member of this swarm"),
-            RosterError::YouWereRemoved => write!(f, "you were removed from this swarm and can no longer use its tools"),
-            RosterError::NoSuchMember(n) => write!(f, "there is no member named @{n}; check team status"),
-            RosterError::Removed(n) => write!(f, "@{n} was removed and cannot come back; add a new member instead"),
-            RosterError::NotYours { act, target, creator } => {
-                write!(f, "you may only {} members you added, and @{target} was added by @{creator}; ask @{creator} on the board", act.verb())
+            RosterError::YouWereRemoved => write!(
+                f,
+                "you were removed from this swarm and can no longer use its tools"
+            ),
+            RosterError::NoSuchMember(n) => {
+                write!(f, "there is no member named @{n}; check team status")
+            }
+            RosterError::Removed(n) => write!(
+                f,
+                "@{n} was removed and cannot come back; add a new member instead"
+            ),
+            RosterError::NotYours {
+                act,
+                target,
+                creator,
+            } => {
+                write!(
+                    f,
+                    "you may only {} members you added, and @{target} was added by @{creator}; ask @{creator} on the board",
+                    act.verb()
+                )
             }
             RosterError::Coordinator => write!(f, "the coordinator cannot be removed"),
-            RosterError::NameTaken(n) => write!(f, "the swarm already has (or had) a member named @{n}; pick another name"),
+            RosterError::NameTaken(n) => write!(
+                f,
+                "the swarm already has (or had) a member named @{n}; pick another name"
+            ),
             RosterError::BadName(n, e) => write!(f, "invalid name {n:?}: {e}"),
             RosterError::GroupSize => write!(f, "a group has from 1 to {GROUP_MAX} copies"),
-            RosterError::Full(max) => write!(f, "the swarm already has {max} active members, the limit; remove one first"),
-            RosterError::SecondCoordinator => write!(f, "a swarm has one coordinator; use role worker, verifier, monitor or narrator"),
-            RosterError::GroupName(n) => write!(f, "@{n} already names a group (@{n}-1, @{n}-2…); pick another name"),
+            RosterError::Full(max) => write!(
+                f,
+                "the swarm already has {max} active members, the limit; remove one first"
+            ),
+            RosterError::SecondCoordinator => write!(
+                f,
+                "a swarm has one coordinator; use role worker, verifier, monitor or narrator"
+            ),
+            RosterError::GroupName(n) => write!(
+                f,
+                "@{n} already names a group (@{n}-1, @{n}-2…); pick another name"
+            ),
         }
     }
 }
@@ -305,7 +379,11 @@ impl Roster {
                     m.brief_n = Some(e.n);
                 }
                 // Ser chamado pelo nome (ou pelo grupo) tira da pausa por cota; `@all` não.
-                for to in e.mentions.iter().filter(|m| matches!(m.via, Via::Name | Via::Group)) {
+                for to in e
+                    .mentions
+                    .iter()
+                    .filter(|m| matches!(m.via, Via::Name | Via::Group))
+                {
                     if let Some(m) = self.get_mut(&to.to) {
                         m.paused = false;
                     }
@@ -320,7 +398,11 @@ impl Roster {
             Control::Add { member } => {
                 // Nome repetido no quadro (dois pedidos ao mesmo tempo): vale o primeiro. Só o
                 // coordenador tem nome reservado.
-                let valid = if member.role == Role::Coordinator { member.name == COORDINATOR } else { mentions::check_name(&member.name).is_ok() };
+                let valid = if member.role == Role::Coordinator {
+                    member.name == COORDINATOR
+                } else {
+                    mentions::check_name(&member.name).is_ok()
+                };
                 if valid && !self.is_taken(&member.name) {
                     // Um swarm não cruza provedores: todo agente roda no programa do coordenador,
                     // diga o que disser a linha.
@@ -330,15 +412,30 @@ impl Roster {
                     }
                     // Só canais que existem e estão abertos, sem repetir.
                     let mut seen = Vec::new();
-                    member.channels.retain(|c| self.open_channel(c) && !seen.contains(c) && {
-                        seen.push(c.clone());
-                        true
+                    member.channels.retain(|c| {
+                        self.open_channel(c) && !seen.contains(c) && {
+                            seen.push(c.clone());
+                            true
+                        }
                     });
-                    self.members.push(Member { spec: member.clone(), added_n: n, brief_n: None, last_post_n: 0, posts: 0, removed: false, paused: false, land: None, land_head: String::new() });
+                    self.members.push(Member {
+                        spec: member.clone(),
+                        added_n: n,
+                        brief_n: None,
+                        last_post_n: 0,
+                        posts: 0,
+                        removed: false,
+                        paused: false,
+                        land: None,
+                        land_head: String::new(),
+                    });
                 }
             }
             Control::Remove { name } => {
-                if let Some(m) = self.get_mut(name).filter(|m| m.spec.role != Role::Coordinator) {
+                if let Some(m) = self
+                    .get_mut(name)
+                    .filter(|m| m.spec.role != Role::Coordinator)
+                {
                     m.removed = true;
                     m.paused = false;
                 }
@@ -364,17 +461,32 @@ impl Roster {
                     m.paused = false;
                 }
             }
-            Control::Land { name, state, detail, head } => {
+            Control::Land {
+                name,
+                state,
+                detail,
+                head,
+            } => {
                 // Só quem tem pasta própria tem o que integrar.
-                if let Some(m) = self.get_mut(name).filter(|m| *state != LandState::Unknown && m.spec.workspace != Workspace::Same) {
+                if let Some(m) = self
+                    .get_mut(name)
+                    .filter(|m| *state != LandState::Unknown && m.spec.workspace != Workspace::Same)
+                {
                     m.land = Some((*state, detail.clone()));
                     m.land_head = head.clone();
                 }
             }
             Control::Channel { name, state, by } => match state {
                 ChannelState::Created => {
-                    if mentions::check_name(name).is_ok() && self.channel(name).is_none() && self.channels.len() < CHANNEL_MAX {
-                        self.channels.push(Channel { name: name.clone(), archived: false, created_by: by.clone() });
+                    if mentions::check_name(name).is_ok()
+                        && self.channel(name).is_none()
+                        && self.channels.len() < CHANNEL_MAX
+                    {
+                        self.channels.push(Channel {
+                            name: name.clone(),
+                            archived: false,
+                            created_by: by.clone(),
+                        });
                     }
                 }
                 ChannelState::Archived => {
@@ -412,19 +524,34 @@ impl Roster {
     /// A casa do agente: o primeiro canal dele que ainda está aberto. É onde cai o brief e onde
     /// ele posta quando não diz o canal.
     pub fn home(&self, name: &str) -> Option<&str> {
-        self.get(name)?.spec.channels.iter().map(String::as_str).find(|c| self.open_channel(c))
+        self.get(name)?
+            .spec
+            .channels
+            .iter()
+            .map(String::as_str)
+            .find(|c| self.open_channel(c))
     }
 
     /// `me` lê esta linha? Fora de canal, todos leem. Num canal: quem está inscrito, quem
     /// postou, quem foi chamado nela, o dono do brief, o coordenador, o narrador e o monitor.
     /// É organização, não segredo: qualquer agente pode se inscrever num canal aberto.
     pub fn sees(&self, me: &str, e: &Entry) -> bool {
-        let Some(c) = e.channel.as_deref() else { return true };
-        if me == COORDINATOR || e.from == me || e.brief_for.as_deref() == Some(me) || e.mentions.iter().any(|m| m.to == me) {
+        let Some(c) = e.channel.as_deref() else {
+            return true;
+        };
+        if me == COORDINATOR
+            || e.from == me
+            || e.brief_for.as_deref() == Some(me)
+            || e.mentions.iter().any(|m| m.to == me)
+        {
             return true;
         }
         // O monitor também: ele é chamado para dizer o que está parado, esteja onde estiver.
-        self.get(me).is_some_and(|m| m.spec.role.hears_everything() || m.spec.role == Role::Monitor || m.spec.channels.iter().any(|x| x == c))
+        self.get(me).is_some_and(|m| {
+            m.spec.role.hears_everything()
+                || m.spec.role == Role::Monitor
+                || m.spec.channels.iter().any(|x| x == c)
+        })
     }
 
     pub fn get(&self, name: &str) -> Option<&Member> {
@@ -453,9 +580,17 @@ impl Roster {
         let (stem, from) = match mentions::split_group(base) {
             Some((stem, k)) => (stem.to_string(), k.saturating_add(1)),
             // Cabe o sufixo nos 24 caracteres.
-            None => (base[..base.len().min(mentions::NAME_MAX - 4)].trim_end_matches('-').to_string(), 2),
+            None => (
+                base[..base.len().min(mentions::NAME_MAX - 4)]
+                    .trim_end_matches('-')
+                    .to_string(),
+                2,
+            ),
         };
-        (from..).map(|i| format!("{stem}-{i}")).find(|n| n.len() <= mentions::NAME_MAX && !self.is_taken(n)).unwrap_or_else(|| stem.clone())
+        (from..)
+            .map(|i| format!("{stem}-{i}"))
+            .find(|n| n.len() <= mentions::NAME_MAX && !self.is_taken(n))
+            .unwrap_or_else(|| stem.clone())
     }
 
     /// Nomes de um grupo de `k` cópias: `base-1` … `base-k`, todos livres.
@@ -475,7 +610,13 @@ impl Roster {
 
     /// Confere se `actor` pode criar agentes com estes nomes e este papel num swarm de até
     /// `max` agentes ativos.
-    pub fn check_add(&self, actor: &str, names: &[String], role: Role, max: usize) -> Result<(), RosterError> {
+    pub fn check_add(
+        &self,
+        actor: &str,
+        names: &[String],
+        role: Role,
+        max: usize,
+    ) -> Result<(), RosterError> {
         self.check_actor(actor)?;
         if role == Role::Coordinator {
             return Err(RosterError::SecondCoordinator);
@@ -486,7 +627,11 @@ impl Roster {
                 return Err(RosterError::NameTaken(n.clone()));
             }
             // `fix` com `fix-1` e `fix-2` existindo passaria a responder pelo grupo.
-            if self.members.iter().any(|m| mentions::in_group(&m.spec.name, n)) {
+            if self
+                .members
+                .iter()
+                .any(|m| mentions::in_group(&m.spec.name, n))
+            {
                 return Err(RosterError::GroupName(n.clone()));
             }
         }
@@ -500,18 +645,27 @@ impl Roster {
     /// os ajudantes que ele criou (e o próprio modelo). Ninguém remove o coordenador.
     pub fn check(&self, actor: &str, act: Act, target: &str) -> Result<(), RosterError> {
         self.check_actor(actor)?;
-        let t = self.get(target).ok_or_else(|| RosterError::NoSuchMember(target.to_string()))?;
+        let t = self
+            .get(target)
+            .ok_or_else(|| RosterError::NoSuchMember(target.to_string()))?;
         if t.removed {
             return Err(RosterError::Removed(target.to_string()));
         }
         if act == Act::Remove && t.spec.role == Role::Coordinator {
             return Err(RosterError::Coordinator);
         }
-        let own = matches!(act, Act::Model | Act::Land | Act::Fork | Act::Join | Act::Subscribe) && actor == target;
+        let own = matches!(
+            act,
+            Act::Model | Act::Land | Act::Fork | Act::Join | Act::Subscribe
+        ) && actor == target;
         if actor == COORDINATOR || own || t.spec.created_by == actor {
             return Ok(());
         }
-        Err(RosterError::NotYours { act, target: target.to_string(), creator: t.spec.created_by.clone() })
+        Err(RosterError::NotYours {
+            act,
+            target: target.to_string(),
+            creator: t.spec.created_by.clone(),
+        })
     }
 
     fn check_actor(&self, actor: &str) -> Result<(), RosterError> {

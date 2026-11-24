@@ -31,10 +31,18 @@ impl fmt::Display for NameError {
             NameError::Empty => write!(f, "the name is empty"),
             NameError::TooLong => write!(f, "the name is longer than {NAME_MAX} characters"),
             NameError::BadStart => write!(f, "the name must start with a lowercase letter"),
-            NameError::BadChar(c) => write!(f, "the name may only use lowercase letters, digits and '-', not {c:?}"),
+            NameError::BadChar(c) => write!(
+                f,
+                "the name may only use lowercase letters, digits and '-', not {c:?}"
+            ),
             NameError::Reserved => write!(f, "that name is reserved; pick another"),
         }
     }
+}
+
+/// Remove espaços e o `#` inicial de um nome de canal.
+pub fn clean_channel(raw: &str) -> &str {
+    raw.trim().trim_start_matches('#')
 }
 
 /// Nome de agente ou de canal: `^[a-z][a-z0-9-]{0,23}$`, sem `-` no fim.
@@ -103,13 +111,22 @@ pub fn tokens(text: &str) -> Vec<Token> {
                 Some(b) => (true, b),
                 None => (false, rest),
             };
-            let len = body.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-')).unwrap_or(body.len());
+            let len = body
+                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+                .unwrap_or(body.len());
             let word = body[..len].trim_end_matches('-');
             // "@joão" ou "@fix_bug" não são "@jo" nem "@fix": a palavra continua além do nome.
-            let cut = body[len..].chars().next().is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+            let cut = body[len..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
             if !cut && word.starts_with(|ch: char| ch.is_ascii_alphabetic()) {
                 let word = word.to_ascii_lowercase();
-                out.push(if channel { Token::Channel(word) } else { Token::Member(word) });
+                out.push(if channel {
+                    Token::Channel(word)
+                } else {
+                    Token::Member(word)
+                });
             }
         }
         prev = Some(c);
@@ -133,7 +150,9 @@ pub enum MentionError {
 impl fmt::Display for MentionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MentionError::Main => write!(f, "@#main cannot be mentioned; use @all to call everyone"),
+            MentionError::Main => {
+                write!(f, "@#main cannot be mentioned; use @all to call everyone")
+            }
         }
     }
 }
@@ -162,7 +181,10 @@ pub fn resolve(text: &str, author: &str, roster: &Roster) -> Result<Resolved, Me
         }
         match out.mentions.iter_mut().find(|m| m.to == to) {
             Some(m) => m.via = m.via.min(via),
-            None => out.mentions.push(Mention { to: to.to_string(), via }),
+            None => out.mentions.push(Mention {
+                to: to.to_string(),
+                via,
+            }),
         }
     };
     for token in tokens(text) {
@@ -179,7 +201,11 @@ pub fn resolve(text: &str, author: &str, roster: &Roster) -> Result<Resolved, Me
                 if exact {
                     add(&w, Via::Name, &mut out);
                 }
-                let group: Vec<String> = roster.active().filter(|m| in_group(&m.spec.name, &w)).map(|m| m.spec.name.clone()).collect();
+                let group: Vec<String> = roster
+                    .active()
+                    .filter(|m| in_group(&m.spec.name, &w))
+                    .map(|m| m.spec.name.clone())
+                    .collect();
                 if !exact && group.is_empty() && !out.unknown.contains(&w) {
                     out.unknown.push(w);
                 }
@@ -189,7 +215,11 @@ pub fn resolve(text: &str, author: &str, roster: &Roster) -> Result<Resolved, Me
             }
             Token::Channel(c) if c == "main" => return Err(MentionError::Main),
             Token::Channel(c) => {
-                let inside: Vec<String> = roster.active().filter(|m| m.spec.channels.contains(&c)).map(|m| m.spec.name.clone()).collect();
+                let inside: Vec<String> = roster
+                    .active()
+                    .filter(|m| m.spec.channels.contains(&c))
+                    .map(|m| m.spec.name.clone())
+                    .collect();
                 if inside.is_empty() {
                     let tag = format!("#{c}");
                     if !out.unknown.contains(&tag) {

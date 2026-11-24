@@ -69,15 +69,34 @@ pub struct Entry {
 
 impl Entry {
     pub fn post(from: &str, text: &str, mentions: Vec<Mention>) -> Entry {
-        Entry { n: 0, from: from.to_string(), at_ms: 0, kind: Kind::Post, text: text.to_string(), mentions, channel: None, control: None, request_id: None, brief_for: None, data: None }
+        Entry {
+            n: 0,
+            from: from.to_string(),
+            at_ms: 0,
+            kind: Kind::Post,
+            text: text.to_string(),
+            mentions,
+            channel: None,
+            control: None,
+            request_id: None,
+            brief_for: None,
+            data: None,
+        }
     }
 
     pub fn control(from: &str, c: Control) -> Entry {
-        Entry { kind: Kind::Control, control: Some(c), ..Entry::post(from, "", Vec::new()) }
+        Entry {
+            kind: Kind::Control,
+            control: Some(c),
+            ..Entry::post(from, "", Vec::new())
+        }
     }
 
     pub fn note(text: &str, mentions: Vec<Mention>) -> Entry {
-        Entry { kind: Kind::Note, ..Entry::post(super::roster::APP, text, mentions) }
+        Entry {
+            kind: Kind::Note,
+            ..Entry::post(super::roster::APP, text, mentions)
+        }
     }
 
     /// Chama este agente (menção direta, de grupo, de canal ou `@all`).
@@ -109,11 +128,18 @@ impl fmt::Display for BoardError {
         match self {
             BoardError::Io(e) => write!(f, "could not write to the board: {e}"),
             BoardError::Empty => write!(f, "the message is empty"),
-            BoardError::TooLarge(n) => write!(f, "message too large ({n} bytes, limit {POST_MAX}); post a summary and write the details to a file"),
-            BoardError::LineTooLarge(n) => write!(f, "entry too large ({n} bytes, limit {LINE_MAX})"),
+            BoardError::TooLarge(n) => write!(
+                f,
+                "message too large ({n} bytes, limit {POST_MAX}); post a summary and write the details to a file"
+            ),
+            BoardError::LineTooLarge(n) => {
+                write!(f, "entry too large ({n} bytes, limit {LINE_MAX})")
+            }
             BoardError::MissingControl => write!(f, "control entry without a change"),
             BoardError::Busy => write!(f, "the board is busy; retry in a moment"),
-            BoardError::Exhausted => write!(f, "the board has no line numbers left; start a new swarm"),
+            BoardError::Exhausted => {
+                write!(f, "the board has no line numbers left; start a new swarm")
+            }
         }
     }
 }
@@ -136,7 +162,9 @@ pub struct Board {
 
 impl Board {
     pub fn at(dir: &Path) -> Board {
-        Board { path: dir.join("board.jsonl") }
+        Board {
+            path: dir.join("board.jsonl"),
+        }
     }
 
     #[cfg(test)]
@@ -148,7 +176,9 @@ impl Board {
     pub fn append(&self, mut e: Entry) -> Result<Entry, BoardError> {
         match e.kind {
             Kind::Post | Kind::Note if e.text.trim().is_empty() => return Err(BoardError::Empty),
-            Kind::Post | Kind::Note if e.text.len() > POST_MAX => return Err(BoardError::TooLarge(e.text.len())),
+            Kind::Post | Kind::Note if e.text.len() > POST_MAX => {
+                return Err(BoardError::TooLarge(e.text.len()));
+            }
             Kind::Control if e.control.is_none() => return Err(BoardError::MissingControl),
             _ => {}
         }
@@ -183,7 +213,12 @@ impl Board {
     pub fn read_from(&self, offset: u64) -> io::Result<Batch> {
         let mut f = match File::open(&self.path) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Batch { offset, ..Batch::default() }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Batch {
+                    offset,
+                    ..Batch::default()
+                });
+            }
             Err(e) => return Err(e),
         };
         let len = f.metadata()?.len();
@@ -192,7 +227,11 @@ impl Board {
         let restarted = offset > len || (offset > 0 && !newline_before(&mut f, offset)?);
         let offset = if restarted { 0 } else { offset };
         if offset == len {
-            return Ok(Batch { offset, restarted, ..Batch::default() });
+            return Ok(Batch {
+                offset,
+                restarted,
+                ..Batch::default()
+            });
         }
         f.seek(SeekFrom::Start(offset))?;
         let want = (len - offset).min(READ_MAX);
@@ -202,12 +241,28 @@ impl Board {
         let Some(end) = buf.iter().rposition(|b| *b == b'\n') else {
             // Uma "linha" maior que a leitura inteira é lixo: pula-a.
             if want == READ_MAX {
-                return Ok(Batch { offset: offset + want, skipped: 1, restarted, ..Batch::default() });
+                return Ok(Batch {
+                    offset: offset + want,
+                    skipped: 1,
+                    restarted,
+                    ..Batch::default()
+                });
             }
-            return Ok(Batch { offset, restarted, ..Batch::default() });
+            return Ok(Batch {
+                offset,
+                restarted,
+                ..Batch::default()
+            });
         };
-        let mut out = Batch { offset: offset + end as u64 + 1, restarted, ..Batch::default() };
-        for line in buf[..end].split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)) {
+        let mut out = Batch {
+            offset: offset + end as u64 + 1,
+            restarted,
+            ..Batch::default()
+        };
+        for line in buf[..end]
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+        {
             match serde_json::from_slice::<Entry>(line) {
                 // O quadro nunca escreve linha maior que `LINE_MAX`: uma maior veio por fora.
                 Ok(e) if line.len() <= LINE_MAX + 1 => out.entries.push(e),
@@ -225,7 +280,9 @@ fn lock(f: &File) -> Result<(), BoardError> {
     loop {
         match f.try_lock() {
             Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2))
+            }
             Err(std::fs::TryLockError::WouldBlock) => return Err(BoardError::Busy),
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
@@ -259,7 +316,11 @@ fn last_number(f: &mut File, len: u64) -> io::Result<(u64, bool)> {
             lines.remove(0);
         }
         // A linha inteira tem de ser válida, como na leitura: um pedaço que só tenha `"n"` não conta.
-        if let Some(e) = lines.iter().rev().find_map(|l| serde_json::from_slice::<Entry>(l).ok()) {
+        if let Some(e) = lines
+            .iter()
+            .rev()
+            .find_map(|l| serde_json::from_slice::<Entry>(l).ok())
+        {
             return Ok((e.n, ends));
         }
         if start == 0 {
@@ -286,7 +347,9 @@ impl RateLimit {
         self.tokens = match self.last {
             // Começa com a rajada inteira.
             None => Self::BURST,
-            Some(last) => (self.tokens + now.saturating_duration_since(last).as_secs_f64() * Self::PER_S).min(Self::BURST),
+            Some(last) => (self.tokens
+                + now.saturating_duration_since(last).as_secs_f64() * Self::PER_S)
+                .min(Self::BURST),
         };
         self.last = Some(now);
         if self.tokens >= 1.0 {

@@ -3,11 +3,21 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
 
-pub const SKIP_DIRS: [&str; 9] = [".git", "node_modules", "target", ".next", "dist", "build", ".venv", "__pycache__", ".DS_Store"];
+pub const SKIP_DIRS: [&str; 9] = [
+    ".git",
+    "node_modules",
+    "target",
+    ".next",
+    "dist",
+    "build",
+    ".venv",
+    "__pycache__",
+    ".DS_Store",
+];
 pub const MAX_ENTRIES_PER_DIR: usize = 500;
 pub const MAX_PREVIEW: usize = 200_000;
+pub const NO_DIFF: &str = "Sem diferenças.";
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -34,10 +44,18 @@ pub fn list_dir_counted(dir: &Path) -> std::io::Result<(Vec<Entry>, usize)> {
             }
             // Não segue links simbólicos de pasta (evita ciclos).
             let ft = e.file_type().ok()?;
-            Some(Entry { is_dir: ft.is_dir(), path: e.path(), name })
+            Some(Entry {
+                is_dir: ft.is_dir(),
+                path: e.path(),
+                name,
+            })
         })
         .collect();
-    v.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    v.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     let more = v.len().saturating_sub(MAX_ENTRIES_PER_DIR);
     v.truncate(MAX_ENTRIES_PER_DIR);
     Ok((v, more))
@@ -47,9 +65,14 @@ pub fn list_dir_counted(dir: &Path) -> std::io::Result<(Vec<Entry>, usize)> {
 /// mostrar (binário, sem acesso).
 pub fn preview_file(path: &Path) -> Result<String, String> {
     use std::io::Read;
-    let Ok(f) = std::fs::File::open(path) else { return Err("Não foi possível abrir o arquivo.".into()) };
+    let Ok(f) = std::fs::File::open(path) else {
+        return Err("Não foi possível abrir o arquivo.".into());
+    };
     let mut buf = Vec::new();
-    if f.take(MAX_PREVIEW as u64 + 1).read_to_end(&mut buf).is_err() {
+    if f.take(MAX_PREVIEW as u64 + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
         return Err("Não foi possível ler o arquivo.".into());
     }
     if buf.iter().take(8000).any(|&b| b == 0) {
@@ -76,14 +99,50 @@ pub struct Change {
     pub untracked: bool,
 }
 
+pub(crate) fn git_cmd(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    cmd
+}
+
+pub(crate) fn run_git_stdout(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = git_cmd(dir)
+        .args(args)
+        .output()
+        .map_err(|e| format!("Falha ao executar git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Err(if !err.is_empty() {
+            err
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("git {} falhou.", args.first().copied().unwrap_or(""))
+        })
+    }
+}
+
 /// Mudanças do git dentro da pasta do projeto. None quando ela não está num repositório git.
 /// Formato curto com caminhos relativos à pasta (o `--porcelain` os daria a partir da raiz do
 /// repositório) e `-- .` para o git não varrer o repositório inteiro quando o projeto é uma subpasta.
 pub fn git_status(dir: &Path) -> Option<Vec<Change>> {
-    let out = Command::new("git")
-        .args(["-c", "status.relativePaths=true", "-c", "color.status=false", "status", "--short", "-uall", "--", "."])
-        .current_dir(dir)
-        .stdin(Stdio::null())
+    let out = git_cmd(dir)
+        .args([
+            "-c",
+            "status.relativePaths=true",
+            "-c",
+            "color.status=false",
+            "status",
+            "--short",
+            "-uall",
+            "--",
+            ".",
+        ])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -92,9 +151,19 @@ pub fn git_status(dir: &Path) -> Option<Vec<Change>> {
     let mut changes = parse_porcelain(&String::from_utf8_lossy(&out.stdout));
     // `--relative` dá os caminhos a partir da pasta, como o status; `--no-renames`, um caminho
     // por linha. Sem commit ainda (ou se falhar), as mudanças só ficam sem a contagem.
-    let counted = Command::new("git").args(["diff", "--numstat", "--no-renames", "--relative", "HEAD", "--", "."]).current_dir(dir).stdin(Stdio::null()).output();
-    if let Ok(out) = counted.as_ref().map(|o| String::from_utf8_lossy(&o.stdout)) {
-        apply_numstat(&mut changes, &out);
+    if let Ok(counted) = run_git_stdout(
+        dir,
+        &[
+            "diff",
+            "--numstat",
+            "--no-renames",
+            "--relative",
+            "HEAD",
+            "--",
+            ".",
+        ],
+    ) {
+        apply_numstat(&mut changes, &counted);
     }
     Some(changes)
 }
@@ -126,52 +195,55 @@ pub fn parse_porcelain(s: &str) -> Vec<Change> {
             let untracked = xy == "??";
             let staged = !untracked && x != ' ';
             let unstaged = untracked || y != ' ';
-            let path = l[3..].rsplit(" -> ").next().unwrap_or(&l[3..]).trim_matches('"').to_string();
-            Change { code: xy.trim().to_string(), path, lines: None, staged, unstaged, untracked }
+            let path = l[3..]
+                .rsplit(" -> ")
+                .next()
+                .unwrap_or(&l[3..])
+                .trim_matches('"')
+                .to_string();
+            Change {
+                code: xy.trim().to_string(),
+                path,
+                lines: None,
+                staged,
+                unstaged,
+                untracked,
+            }
         })
         .collect()
 }
 
+fn git_stdout_lossy(dir: &Path, args: &[&str]) -> String {
+    git_cmd(dir)
+        .args(args)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
+fn nonempty_clip(s: &str) -> Option<String> {
+    (!s.trim().is_empty()).then(|| crate::agent::clip(s, MAX_PREVIEW))
+}
+
 pub fn git_diff(dir: &Path, file: &str) -> String {
-    let run = |args: &[&str]| {
-        Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .stdin(Stdio::null())
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default()
-    };
-    let d = run(&["diff", "--no-color", "HEAD", "--", file]);
-    if !d.trim().is_empty() {
-        return crate::agent::clip(&d, MAX_PREVIEW);
-    }
-    untracked_diff_preview(dir, file)
+    let d = git_stdout_lossy(dir, &["diff", "--no-color", "HEAD", "--", file]);
+    nonempty_clip(&d).unwrap_or_else(|| untracked_diff_preview(dir, file))
 }
 
 pub fn git_diff_mode(dir: &Path, file: &str, staged: bool) -> String {
-    let run = |args: &[&str]| {
-        Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .stdin(Stdio::null())
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default()
-    };
     if staged {
-        let d = run(&["diff", "--no-color", "--cached", "--", file]);
-        return if !d.trim().is_empty() { crate::agent::clip(&d, MAX_PREVIEW) } else { "Sem diferenças.".into() };
+        let d = git_stdout_lossy(dir, &["diff", "--no-color", "--cached", "--", file]);
+        return nonempty_clip(&d).unwrap_or_else(|| NO_DIFF.into());
     }
-    let d = run(&["diff", "--no-color", "--", file]);
-    if !d.trim().is_empty() {
-        return crate::agent::clip(&d, MAX_PREVIEW);
+    let d = git_stdout_lossy(dir, &["diff", "--no-color", "--", file]);
+    if let Some(clipped) = nonempty_clip(&d) {
+        return clipped;
     }
-    let st = run(&["status", "--short", "--", file]);
+    let st = git_stdout_lossy(dir, &["status", "--short", "--", file]);
     if st.starts_with("??") {
         return untracked_diff_preview(dir, file);
     }
-    "Sem diferenças.".into()
+    NO_DIFF.into()
 }
 
 fn untracked_diff_preview(dir: &Path, file: &str) -> String {
@@ -186,48 +258,37 @@ fn untracked_diff_preview(dir: &Path, file: &str) -> String {
             Err(e) => e,
         };
     }
-    "Sem diferenças.".into()
-}
-
-fn run_git_checked(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Falha ao executar git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Err(if !err.is_empty() { err } else if !stdout.is_empty() { stdout } else { "Comando git falhou.".into() })
-    }
+    NO_DIFF.into()
 }
 
 pub fn git_stage_file(dir: &Path, file: &str) -> Result<(), String> {
-    run_git_checked(dir, &["add", "--", file]).map(|_| ())
+    run_git_stdout(dir, &["add", "--", file]).map(|_| ())
 }
 
 pub fn git_unstage_file(dir: &Path, file: &str) -> Result<(), String> {
-    if run_git_checked(dir, &["reset", "HEAD", "--", file]).is_ok() {
+    if run_git_stdout(dir, &["reset", "HEAD", "--", file]).is_ok() {
         return Ok(());
     }
-    run_git_checked(dir, &["rm", "--cached", "--", file]).map(|_| ())
+    run_git_stdout(dir, &["rm", "--cached", "--", file]).map(|_| ())
 }
 
 pub fn git_discard_file(dir: &Path, file: &str, untracked: bool) -> Result<(), String> {
     if untracked {
-        let root_canon = dir.canonicalize().map_err(|e| format!("Caminho inválido: {e}"))?;
+        let root_canon = dir
+            .canonicalize()
+            .map_err(|e| format!("Caminho inválido: {e}"))?;
         let target = dir.join(file);
         let parent = target.parent().unwrap_or(dir);
-        let parent_canon = parent.canonicalize().map_err(|e| format!("Caminho inválido: {e}"))?;
+        let parent_canon = parent
+            .canonicalize()
+            .map_err(|e| format!("Caminho inválido: {e}"))?;
         if !parent_canon.starts_with(&root_canon) {
             return Err("Caminho fora da pasta do projeto.".into());
         }
-        return std::fs::remove_file(&target).map_err(|e| format!("Não consegui remover {file}: {e}"));
+        return std::fs::remove_file(&target)
+            .map_err(|e| format!("Não consegui remover {file}: {e}"));
     }
-    run_git_checked(dir, &["checkout", "--", file]).map(|_| ())
+    run_git_stdout(dir, &["checkout", "--", file]).map(|_| ())
 }
 
 pub fn git_commit(dir: &Path, message: &str) -> Result<String, String> {
@@ -235,8 +296,13 @@ pub fn git_commit(dir: &Path, message: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Escreva uma mensagem de commit primeiro.".into());
     }
-    let out = run_git_checked(dir, &["commit", "-m", trimmed])?;
-    let summary = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("Commit criado.").trim().to_string();
+    let out = run_git_stdout(dir, &["commit", "-m", trimmed])?;
+    let summary = out
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("Commit criado.")
+        .trim()
+        .to_string();
     Ok(summary)
 }
 
@@ -280,7 +346,12 @@ pub fn parse_diff(text: &str) -> Option<Diff> {
             // "@@ -12,5 +12,7 @@ fn exemplo()"
             let (ranges, ctx) = rest.split_once(" @@").unwrap_or((rest, ""));
             let start = |sign: char| {
-                ranges.split_whitespace().find_map(|r| r.strip_prefix(sign)).and_then(|r| r.split(',').next()).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0)
+                ranges
+                    .split_whitespace()
+                    .find_map(|r| r.strip_prefix(sign))
+                    .and_then(|r| r.split(',').next())
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(0)
             };
             old = start('-').max(1);
             new = start('+').max(1);
@@ -321,7 +392,14 @@ pub fn parse_diff(text: &str) -> Option<Diff> {
                 (Some(old - 1), Some(new - 1))
             }
         };
-        d.lines.push(DiffLine { kind, old: o, new: n, text: body.to_string(), raw_hunk: None, highlights: Vec::new() });
+        d.lines.push(DiffLine {
+            kind,
+            old: o,
+            new: n,
+            text: body.to_string(),
+            raw_hunk: None,
+            highlights: Vec::new(),
+        });
     }
     if !in_hunk {
         return None;
@@ -440,16 +518,25 @@ fn word_diff_pair(a: &str, b: &str) -> (Vec<std::ops::Range<usize>>, Vec<std::op
         ch_a.extend(mid_a[i..].iter().cloned());
         ch_b.extend(mid_b[j..].iter().cloned());
     }
-    let non_ws = |s: &str| -> usize { s.chars().filter(|c| !c.is_whitespace()).map(char::len_utf8).sum() };
+    let non_ws = |s: &str| -> usize {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .map(char::len_utf8)
+            .sum()
+    };
     let total = non_ws(a) + non_ws(b);
-    let changed = ch_a.iter().map(|r| non_ws(&a[r.clone()])).sum::<usize>() + ch_b.iter().map(|r| non_ws(&b[r.clone()])).sum::<usize>();
+    let changed = ch_a.iter().map(|r| non_ws(&a[r.clone()])).sum::<usize>()
+        + ch_b.iter().map(|r| non_ws(&b[r.clone()])).sum::<usize>();
     if total == 0 || changed * 100 > total * 62 {
         return (Vec::new(), Vec::new());
     }
     (normalize_highlights(a, ch_a), normalize_highlights(b, ch_b))
 }
 
-fn normalize_highlights(s: &str, ranges: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize>> {
+fn normalize_highlights(
+    s: &str,
+    ranges: Vec<std::ops::Range<usize>>,
+) -> Vec<std::ops::Range<usize>> {
     let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
     for r in ranges {
         if let Some(prev) = merged.last_mut()
@@ -473,7 +560,11 @@ fn normalize_highlights(s: &str, ranges: Vec<std::ops::Range<usize>>) -> Vec<std
 
 pub fn build_hunk_patch(file: &str, lines: &[DiffLine], hunk_start_idx: usize) -> Option<String> {
     let hdr = match lines.get(hunk_start_idx) {
-        Some(DiffLine { kind: DiffKind::Hunk, raw_hunk: Some(h), .. }) => h,
+        Some(DiffLine {
+            kind: DiffKind::Hunk,
+            raw_hunk: Some(h),
+            ..
+        }) => h,
         _ => return None,
     };
     let mut patch = format!("--- a/{file}\n+++ b/{file}\n{hdr}\n");
@@ -510,9 +601,8 @@ pub fn git_apply_hunk(dir: &Path, patch: &str, cached: bool, reverse: bool) -> R
         args.push("--reverse");
     }
     args.push("-");
-    let mut child = Command::new("git")
+    let mut child = git_cmd(dir)
         .args(&args)
-        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -521,122 +611,19 @@ pub fn git_apply_hunk(dir: &Path, patch: &str, cached: bool, reverse: bool) -> R
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(patch.as_bytes());
     }
-    let out = child.wait_with_output().map_err(|e| format!("Falha no git apply: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Falha no git apply: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { "git apply falhou.".into() } else { err })
+        Err(if err.is_empty() {
+            "git apply falhou.".into()
+        } else {
+            err
+        })
     }
-}
-
-/// Um comando de terminal rodando em segundo plano na pasta do projeto. Chega a saída
-/// (stdout e stderr juntos) e o código de saída (None quando o comando nem chegou a rodar).
-pub struct TermRun {
-    pub rx: Receiver<(String, Option<i32>)>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl TermRun {
-    /// Pede o encerramento do comando em execução.
-    pub fn stop(&self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-pub fn run_shell(dir: &Path, command: &str) -> std::io::Result<TermRun> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let mut child = Command::new(shell)
-        .args(["-lc", command])
-        .current_dir(dir)
-        .env("PATH", crate::agent::child_path_env())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let stop = std::sync::Arc::new(AtomicBool::new(false));
-    let stop_flag = stop.clone();
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let cap = 4 * MAX_PREVIEW;
-        let t_out = read_pipe_capped(stdout, cap);
-        let t_err = read_pipe_capped(stderr, cap);
-        let status = loop {
-            if stop_flag.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                break child.wait();
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => break Ok(st),
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(30)),
-                Err(e) => break Err(e),
-            }
-        };
-        let out_b = t_out.join().unwrap_or_default();
-        let err_b = t_err.join().unwrap_or_default();
-        let res = match status {
-            Ok(st) => {
-                let mut t = String::from_utf8_lossy(&out_b).to_string();
-                t.push_str(&String::from_utf8_lossy(&err_b));
-                if stop_flag.load(Ordering::Relaxed) && !st.success() {
-                    if !t.is_empty() && !t.ends_with('\n') {
-                        t.push('\n');
-                    }
-                    t.push_str("(comando interrompido)");
-                }
-                (crate::agent::clip(&t, MAX_PREVIEW), st.code())
-            }
-            Err(e) => (format!("Erro: {e}"), None),
-        };
-        let _ = tx.send(res);
-        crate::agent::wake();
-    });
-    Ok(TermRun { rx, stop })
-}
-
-/// Lê um pipe de saída até o fim para não travar o processo filho, retendo no máximo `cap` bytes
-/// (primeira metade + fim mais recente) para evitar pico de memória.
-fn read_pipe_capped(pipe: Option<impl std::io::Read + Send + 'static>, cap: usize) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let Some(p) = pipe else {
-            return Vec::new();
-        };
-        read_capped(p, cap)
-    })
-}
-
-fn read_capped(mut p: impl std::io::Read, cap: usize) -> Vec<u8> {
-    let half = cap / 2;
-    let mut head = Vec::new();
-    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
-    let mut dropped = false;
-    let mut chunk = [0u8; 8192];
-    while let Ok(n) = p.read(&mut chunk) {
-        if n == 0 {
-            break;
-        }
-        let mut rest = &chunk[..n];
-        if !dropped && head.len() < half {
-            let take = (half - head.len()).min(rest.len());
-            head.extend_from_slice(&rest[..take]);
-            rest = &rest[take..];
-        }
-        if !rest.is_empty() {
-            tail.extend(rest);
-            while tail.len() > half {
-                tail.pop_front();
-                dropped = true;
-            }
-        }
-    }
-    if dropped {
-        head.extend_from_slice(b"\n...\n");
-    }
-    head.extend(tail);
-    head
 }
 
 /// Branch atual do repositório git que contém `dir`: o nome curto, ou os 7 primeiros caracteres
@@ -651,7 +638,11 @@ pub fn git_branch(dir: &Path) -> Option<String> {
         } else if dot.is_file() {
             let link = std::fs::read_to_string(&dot).ok()?;
             let target = Path::new(link.trim().strip_prefix("gitdir:")?.trim());
-            if target.is_absolute() { target.to_path_buf() } else { d.join(target) }
+            if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                d.join(target)
+            }
         } else {
             at = d.parent();
             continue;
@@ -675,21 +666,35 @@ pub fn head_name(head: &str) -> Option<String> {
 /// num repositório, os que o git conhece e os novos não ignorados (respeita o .gitignore); fora
 /// dele, uma varredura que pula pastas ocultas e as de build mais comuns.
 pub fn project_files(dir: &Path, limit: usize) -> Vec<String> {
-    let git = Command::new("git")
-        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."])
-        .current_dir(dir)
-        .stdin(Stdio::null())
+    let git = git_cmd(dir)
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        ])
         .stderr(Stdio::null())
         .output();
     if let Ok(out) = git
         && out.status.success()
     {
-        return out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).take(limit).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+        return out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .take(limit)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
     }
     let mut out = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     while let Some((d, depth)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             if out.len() >= limit {
                 return out;
@@ -755,7 +760,14 @@ mod tests {
         assert_eq!(c.len(), 3);
         assert_eq!(
             c[0],
-            Change { code: "M".into(), path: "src/a.rs".into(), lines: None, staged: false, unstaged: true, untracked: false }
+            Change {
+                code: "M".into(),
+                path: "src/a.rs".into(),
+                lines: None,
+                staged: false,
+                unstaged: true,
+                untracked: false
+            }
         );
         assert_eq!(c[1].code, "??");
         assert!(c[1].untracked && c[1].unstaged && !c[1].staged);
@@ -767,10 +779,22 @@ mod tests {
     fn porcelain_distinguishes_staged_unstaged_and_untracked() {
         let c = parse_porcelain("M  a.rs\n M b.rs\nMM c.rs\n?? d.rs\n");
         assert_eq!(c.len(), 4);
-        assert_eq!((c[0].staged, c[0].unstaged, c[0].untracked), (true, false, false));
-        assert_eq!((c[1].staged, c[1].unstaged, c[1].untracked), (false, true, false));
-        assert_eq!((c[2].staged, c[2].unstaged, c[2].untracked), (true, true, false));
-        assert_eq!((c[3].staged, c[3].unstaged, c[3].untracked), (false, true, true));
+        assert_eq!(
+            (c[0].staged, c[0].unstaged, c[0].untracked),
+            (true, false, false)
+        );
+        assert_eq!(
+            (c[1].staged, c[1].unstaged, c[1].untracked),
+            (false, true, false)
+        );
+        assert_eq!(
+            (c[2].staged, c[2].unstaged, c[2].untracked),
+            (true, true, false)
+        );
+        assert_eq!(
+            (c[3].staged, c[3].unstaged, c[3].untracked),
+            (false, true, true)
+        );
     }
 
     #[test]
@@ -779,23 +803,34 @@ mod tests {
         apply_numstat(&mut c, "12\t3\tsrc/a.rs\n-\t-\timg.png\nlinha quebrada\n");
         assert_eq!(c[0].lines, Some((12, 3)));
         assert_eq!(c[1].lines, None, "binário: o git não conta linhas");
-        assert_eq!(c[2].lines, None, "arquivo fora do git não aparece no numstat");
+        assert_eq!(
+            c[2].lines, None,
+            "arquivo fora do git não aparece no numstat"
+        );
     }
 
     #[test]
     fn list_dir_counts_what_the_limit_left_out() {
-        let d = std::env::temp_dir().join(format!("slim-desktop-ws-many-{}", crate::store::now_ms()));
+        let d =
+            std::env::temp_dir().join(format!("slim-desktop-ws-many-{}", crate::store::now_ms()));
         std::fs::create_dir_all(&d).unwrap();
         for k in 0..MAX_ENTRIES_PER_DIR + 3 {
             std::fs::write(d.join(format!("f{k:04}.txt")), "").unwrap();
         }
         let (shown, more) = list_dir_counted(&d).unwrap();
         assert_eq!((shown.len(), more), (MAX_ENTRIES_PER_DIR, 3));
-        assert_eq!(shown[0].name, "f0000.txt", "ficam os primeiros pela ordem da lista");
+        assert_eq!(
+            shown[0].name, "f0000.txt",
+            "ficam os primeiros pela ordem da lista"
+        );
         std::fs::remove_file(d.join("f0000.txt")).unwrap();
         std::fs::remove_file(d.join("f0001.txt")).unwrap();
         std::fs::remove_file(d.join("f0002.txt")).unwrap();
-        assert_eq!(list_dir_counted(&d).unwrap().1, 0, "no limite exato, nada ficou de fora");
+        assert_eq!(
+            list_dir_counted(&d).unwrap().1,
+            0,
+            "no limite exato, nada ficou de fora"
+        );
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -806,10 +841,17 @@ mod tests {
         std::fs::create_dir_all(d.join("node_modules")).unwrap();
         std::fs::write(d.join("a.txt"), "oi").unwrap();
         let v = list_dir(&d).unwrap();
-        assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["zpasta", "a.txt"]);
+        assert_eq!(
+            v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["zpasta", "a.txt"]
+        );
         assert_eq!(preview_file(&d.join("a.txt")), Ok("oi".to_string()));
         std::fs::write(d.join("b.bin"), [0u8, 1, 2]).unwrap();
-        assert!(preview_file(&d.join("b.bin")).unwrap_err().contains("binário"));
+        assert!(
+            preview_file(&d.join("b.bin"))
+                .unwrap_err()
+                .contains("binário")
+        );
         assert!(preview_file(&d.join("b.bin")).is_err() && preview_file(&d.join("nada")).is_err());
         let _ = std::fs::remove_dir_all(d);
     }
@@ -821,10 +863,27 @@ mod tests {
         assert_eq!((d.added, d.removed), (2, 1));
         assert_eq!(
             d.lines[0],
-            DiffLine { kind: DiffKind::Hunk, old: None, new: None, text: "fn main()".into(), raw_hunk: Some("@@ -10,3 +10,4 @@ fn main()".into()), highlights: Vec::new() }
+            DiffLine {
+                kind: DiffKind::Hunk,
+                old: None,
+                new: None,
+                text: "fn main()".into(),
+                raw_hunk: Some("@@ -10,3 +10,4 @@ fn main()".into()),
+                highlights: Vec::new()
+            }
         );
-        let nums: Vec<(Option<u32>, Option<u32>)> = d.lines[1..].iter().map(|l| (l.old, l.new)).collect();
-        assert_eq!(nums, vec![(Some(10), Some(10)), (Some(11), None), (None, Some(11)), (None, Some(12)), (Some(12), Some(13))]);
+        let nums: Vec<(Option<u32>, Option<u32>)> =
+            d.lines[1..].iter().map(|l| (l.old, l.new)).collect();
+        assert_eq!(
+            nums,
+            vec![
+                (Some(10), Some(10)),
+                (Some(11), None),
+                (None, Some(11)),
+                (None, Some(12)),
+                (Some(12), Some(13))
+            ]
+        );
         assert_eq!(d.lines[2].text, "b");
         // Arquivo novo (fora do git): um trecho só, tudo adição a partir da linha 1.
         let d = parse_diff("@@ -0,0 +1,2 @@\n+um\n+dois").unwrap();
@@ -843,25 +902,25 @@ mod tests {
             "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -10,3 +10,4 @@ fn main()\n a\n-b\n+c\n+d\n e\n"
         );
         let patch1 = build_hunk_patch("src/x.rs", &d.lines, 6).unwrap();
-        assert_eq!(patch1, "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -30,1 +31,1 @@ fn tail()\n-x\n+y\n");
+        assert_eq!(
+            patch1,
+            "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -30,1 +31,1 @@ fn tail()\n-x\n+y\n"
+        );
         assert_eq!(build_hunk_patch("src/x.rs", &d.lines, 1), None);
-    }
-
-    #[test]
-    fn shell_runs_in_folder() {
-        let d = std::env::temp_dir();
-        let r = run_shell(&d, "echo ola; exit 3").unwrap();
-        let (out, code) = r.rx.recv().unwrap();
-        assert!(out.contains("ola"));
-        assert_eq!(code, Some(3));
     }
 
     #[test]
     fn head_names_branches_and_detached_commits() {
         assert_eq!(head_name("ref: refs/heads/main\n"), Some("main".into()));
         assert_eq!(head_name("ref: refs/heads/feat/x"), Some("feat/x".into()));
-        assert_eq!(head_name("ref: refs/remotes/o/y"), Some("refs/remotes/o/y".into()));
-        assert_eq!(head_name("0123456789abcdef0123456789abcdef01234567\n"), Some("0123456".into()));
+        assert_eq!(
+            head_name("ref: refs/remotes/o/y"),
+            Some("refs/remotes/o/y".into())
+        );
+        assert_eq!(
+            head_name("0123456789abcdef0123456789abcdef01234567\n"),
+            Some("0123456".into())
+        );
         assert_eq!(head_name("ref:"), None);
         assert_eq!(head_name("lixo"), None);
         assert_eq!(head_name(""), None);
@@ -869,58 +928,75 @@ mod tests {
 
     #[test]
     fn git_branch_walks_up_and_follows_worktree_links() {
-        let root = std::env::temp_dir().join(format!("slim-desktop-branch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::util::TestDir::new("branch");
         let sub = root.join("repo/app/src");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(root.join("repo/.git")).unwrap();
         std::fs::write(root.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        assert_eq!(git_branch(&sub), Some("main".into()), "a pasta do projeto pode ser uma subpasta");
+        assert_eq!(
+            git_branch(&sub),
+            Some("main".into()),
+            "a pasta do projeto pode ser uma subpasta"
+        );
         // Worktree: `.git` é um arquivo que aponta para a pasta de verdade.
         std::fs::create_dir_all(root.join("wt")).unwrap();
         std::fs::create_dir_all(root.join("repo/.git/worktrees/wt")).unwrap();
-        std::fs::write(root.join("repo/.git/worktrees/wt/HEAD"), "ref: refs/heads/outro\n").unwrap();
+        std::fs::write(
+            root.join("repo/.git/worktrees/wt/HEAD"),
+            "ref: refs/heads/outro\n",
+        )
+        .unwrap();
         std::fs::write(root.join("wt/.git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
         assert_eq!(git_branch(&root.join("wt")), Some("outro".into()));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn mention_matches_rank_names_before_paths() {
-        let files: Vec<String> = ["src/app.rs", "src/app/providers.rs", "docs/mapa.md", "Cargo.toml", "tests/APP_test.rs"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(match_files(&files, "app", 10), ["src/app.rs", "tests/APP_test.rs", "src/app/providers.rs"], "nome que começa, depois caminho; sem diferenciar maiúsculas");
+        let files: Vec<String> = [
+            "src/app.rs",
+            "src/app/providers.rs",
+            "docs/mapa.md",
+            "Cargo.toml",
+            "tests/APP_test.rs",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            match_files(&files, "app", 10),
+            ["src/app.rs", "tests/APP_test.rs", "src/app/providers.rs"],
+            "nome que começa, depois caminho; sem diferenciar maiúsculas"
+        );
         assert_eq!(match_files(&files, "ma", 10), ["docs/mapa.md"]);
-        assert_eq!(match_files(&files, "", 2), ["Cargo.toml", "src/app.rs"], "sem busca, os mais curtos (no empate, pelo caminho)");
+        assert_eq!(
+            match_files(&files, "", 2),
+            ["Cargo.toml", "src/app.rs"],
+            "sem busca, os mais curtos (no empate, pelo caminho)"
+        );
         assert!(match_files(&files, "xyz", 10).is_empty());
         assert!(match_files(&files, "a", 0).is_empty());
     }
 
     #[test]
     fn project_files_outside_git_skip_hidden_and_build_folders() {
-        let root = std::env::temp_dir().join(format!("slim-desktop-arquivos-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::util::TestDir::new("arquivos");
         for d in ["src", "target/debug", ".hidden", "node_modules/x"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        for f in ["src/a.rs", "README.md", "target/debug/b", ".hidden/c", "node_modules/x/d.js", ".env"] {
+        for f in [
+            "src/a.rs",
+            "README.md",
+            "target/debug/b",
+            ".hidden/c",
+            "node_modules/x/d.js",
+            ".env",
+        ] {
             std::fs::write(root.join(f), "").unwrap();
         }
         let mut got = project_files(&root, 100);
         got.sort();
         assert_eq!(got, ["README.md", "src/a.rs"]);
         assert_eq!(project_files(&root, 1).len(), 1, "o limite vale");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn read_capped_preserves_small_streams_and_bounds_large_ones() {
-        let small = b"ola mundo";
-        assert_eq!(read_capped(&small[..], 100), small);
-        let big: Vec<u8> = (0..5000).map(|i| b'a' + (i % 26) as u8).collect();
-        let got = read_capped(&big[..], 200);
-        assert!(got.len() <= 210);
-        assert!(got.starts_with(&big[..100]));
-        assert!(got.ends_with(&big[big.len() - 100..]));
     }
 
     fn hl_slices(l: &DiffLine) -> Vec<&str> {
@@ -935,7 +1011,9 @@ mod tests {
 
     #[test]
     fn word_diff_highlights_single_word_rename() {
-        let d = parse_diff("@@ -1,1 +1,1 @@\n-let count = items.len();\n+let total = items.len();\n").unwrap();
+        let d =
+            parse_diff("@@ -1,1 +1,1 @@\n-let count = items.len();\n+let total = items.len();\n")
+                .unwrap();
         assert_eq!(hl_slices(&d.lines[1]), vec!["count"]);
         assert_eq!(hl_slices(&d.lines[2]), vec!["total"]);
     }

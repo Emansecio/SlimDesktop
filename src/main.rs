@@ -5,13 +5,16 @@ mod agent;
 mod app;
 mod awake;
 mod backdrop;
+mod fmt;
 mod project_hub;
 mod skills;
 mod slim;
 mod store;
 mod swarm;
 mod terminal;
+mod text_util;
 mod theme;
+mod util;
 mod watchdog;
 mod workspace;
 
@@ -25,12 +28,23 @@ use store::{Msg, Store};
 
 enum Mode {
     Normal,
-    Screenshot { out: PathBuf },
-    SelfTest { out: PathBuf },
+    Screenshot {
+        out: PathBuf,
+    },
+    SelfTest {
+        out: PathBuf,
+    },
     /// Servidor MCP do quadro de um swarm para um agente (o app o inicia; não abre janela).
-    SwarmMcp { dir: PathBuf, member: String },
+    SwarmMcp {
+        dir: PathBuf,
+        member: String,
+    },
     /// Teste real de um swarm no Slim, na pasta `dir` (gasta cota do provedor: só com autorização).
-    SwarmLive { out: PathBuf, dir: PathBuf, task: String },
+    SwarmLive {
+        out: PathBuf,
+        dir: PathBuf,
+        task: String,
+    },
 }
 
 fn parse_args() -> Result<Mode, String> {
@@ -39,11 +53,19 @@ fn parse_args() -> Result<Mode, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--screenshot" => {
-                return args.get(i + 1).map(|p| Mode::Screenshot { out: PathBuf::from(p) }).ok_or("--screenshot precisa de um arquivo .png".into());
+                return args
+                    .get(i + 1)
+                    .map(|p| Mode::Screenshot {
+                        out: PathBuf::from(p),
+                    })
+                    .ok_or("--screenshot precisa de um arquivo .png".into());
             }
             "--swarm-mcp" => {
                 return match (args.get(i + 1), args.get(i + 2)) {
-                    (Some(dir), Some(member)) => Ok(Mode::SwarmMcp { dir: PathBuf::from(dir), member: member.clone() }),
+                    (Some(dir), Some(member)) => Ok(Mode::SwarmMcp {
+                        dir: PathBuf::from(dir),
+                        member: member.clone(),
+                    }),
                     _ => Err("--swarm-mcp precisa da pasta do swarm e do nome do agente".into()),
                 };
             }
@@ -54,7 +76,12 @@ fn parse_args() -> Result<Mode, String> {
                 };
             }
             "--self-test" => {
-                return args.get(i + 1).map(|p| Mode::SelfTest { out: PathBuf::from(p) }).ok_or("--self-test precisa de um arquivo .json".into());
+                return args
+                    .get(i + 1)
+                    .map(|p| Mode::SelfTest {
+                        out: PathBuf::from(p),
+                    })
+                    .ok_or("--self-test precisa de um arquivo .json".into());
             }
             _ => i += 1,
         }
@@ -80,6 +107,15 @@ fn main() {
     // `bash --noprofile --norc` herdando o ambiente do processo: vale o do shell de login, como no
     // terminal, e as pastas onde os instaladores põem programas. O servidor do quadro (aberto
     // pelo Slim a cada agente) já herda o ambiente certo do app.
+    // A leitura das conversas salvas não depende do ambiente do shell: roda enquanto ele responde,
+    // e a partida custa o maior dos dois em vez da soma.
+    let preload = matches!(mode, Mode::Normal).then(|| {
+        let path = store::data_dir().join("state.json");
+        std::thread::spawn(move || {
+            let loaded = store::load(&path);
+            (path, loaded)
+        })
+    });
     let login = match mode {
         Mode::SwarmMcp { .. } => None,
         #[cfg(unix)]
@@ -87,13 +123,21 @@ fn main() {
         #[cfg(not(unix))]
         _ => None,
     };
-    let path = agent::merged_path(login.as_deref().and_then(agent::login_path), std::env::var_os("PATH").as_deref(), &agent::extra_path_dirs());
+    let path = agent::merged_path(
+        login.as_deref().and_then(agent::login_path),
+        std::env::var_os("PATH").as_deref(),
+        &agent::extra_path_dirs(),
+    );
+    // Termina antes do primeiro `set_var`: nenhuma outra thread do app pode estar viva nele.
+    let preload = preload.and_then(|t| t.join().ok());
     // SAFETY: antes de qualquer outra thread do app existir; a leitura do shell de login, se ainda
     // estiver viva, só lê o pipe e não toca no ambiente. `set_var` só é perigoso com outra thread
     // lendo ou mudando o ambiente ao mesmo tempo.
     unsafe { std::env::set_var("PATH", path) };
     // O que o app ainda não tem vem do shell (o que já veio, como HOME, fica). Sem log: há segredos.
-    for (name, value) in agent::login_vars_to_set(login.unwrap_or_default(), |k| std::env::var_os(k).is_some()) {
+    for (name, value) in
+        agent::login_vars_to_set(login.unwrap_or_default(), |k| std::env::var_os(k).is_some())
+    {
         // SAFETY: como acima.
         unsafe { std::env::set_var(name, value) };
     }
@@ -128,7 +172,10 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         // Barra de título transparente por cima do conteúdo: os botões da janela ficam sobre a sidebar.
-        viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false);
     }
     if automated {
         // Checagens automáticas não roubam o foco de quem está usando o computador.
@@ -138,7 +185,10 @@ fn main() {
             viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
         }
     }
-    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    let mut options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
     #[cfg(target_os = "macos")]
     if automated {
         options.event_loop_builder = Some(Box::new(|b| {
@@ -161,11 +211,20 @@ fn main() {
                 Mode::SwarmMcp { .. } => unreachable!("o servidor do swarm não abre janela"),
                 Mode::Normal => {
                     let path = store::data_dir().join("state.json");
-                    let (mut st, outcome) = store::load(&path);
+                    // O que foi lido antes só vale se o ambiente do shell não mudou a pasta de dados.
+                    let (mut st, outcome) = match preload {
+                        Some((early, loaded)) if early == path => loaded,
+                        _ => store::load(&path),
+                    };
                     // Os dois rodam sempre: `|` não pula o segundo quando o primeiro já mudou algo.
-                    let bootstrapped = app::mcp::ensure_chrome_devtools_mcp_global(&mut st.settings) | skills::ensure_agent_browser(&mut st.settings);
+                    let bootstrapped =
+                        app::mcp::ensure_chrome_devtools_mcp_global(&mut st.settings)
+                            | skills::ensure_agent_browser(&mut st.settings);
                     let notice = match outcome {
-                        store::LoadOutcome::Recovered(b) => Some(format!("Os dados salvos estavam ilegíveis; guardei uma cópia em {}.", b.display())),
+                        store::LoadOutcome::Recovered(b) => Some(format!(
+                            "Os dados salvos estavam ilegíveis; guardei uma cópia em {}.",
+                            b.display()
+                        )),
                         _ => None,
                     };
                     let mut app = App::new(st, Some(path), notice);
@@ -173,7 +232,7 @@ fn main() {
                         app.mark_dirty();
                     }
                     app.prewarm_selected();
-                    Box::new(Shell { app, auto: None, pointer: None, scroll: 0.0, clicks: Vec::new(), tick: 0 })
+                    Box::new(Shell::new(app, None))
                 }
                 Mode::Screenshot { out } => {
                     // Só para conferência: SLIM_DESKTOP_SHOT_VIEW=new|settings|panel|code|stall|dialog|error|providers[-login|-key|-loading] mostra outra tela,
@@ -192,11 +251,15 @@ fn main() {
                         st.settings.backdrop.id = bg.trim().to_string();
                     }
                     match std::env::var("SLIM_DESKTOP_SHOT_BACKDROP_SCOPE").as_deref() {
-                        Ok("new") => st.settings.backdrop.scope = store::BackdropScope::NewSessionOnly,
+                        Ok("new") => {
+                            st.settings.backdrop.scope = store::BackdropScope::NewSessionOnly
+                        }
                         Ok("all") => st.settings.backdrop.scope = store::BackdropScope::Everywhere,
                         _ => {}
                     }
-                    let pointer = std::env::var("SLIM_DESKTOP_SHOT_POINTER").ok().and_then(|v| parse_point(&v));
+                    let pointer = std::env::var("SLIM_DESKTOP_SHOT_POINTER")
+                        .ok()
+                        .and_then(|v| parse_point(&v));
                     match view.as_str() {
                         "new" => st.selected_session = None,
                         "empty" => {
@@ -209,14 +272,23 @@ fn main() {
                         "rail" => st.settings.sidebar_collapsed = true,
                         // A conversa com seis turnos: os três mais antigos aparecem recolhidos.
                         "turns" => {
-                            if let Some(s) = st.sessions.iter_mut().find(|s| Some(s.id) == st.selected_session) {
+                            if let Some(s) = st
+                                .sessions
+                                .iter_mut()
+                                .find(|s| Some(s.id) == st.selected_session)
+                            {
                                 let s = std::sync::Arc::make_mut(s);
                                 let turn = std::mem::take(&mut s.messages);
                                 for _ in 0..3 {
                                     s.messages.extend(turn.iter().cloned());
                                 }
-                                for ask in ["Qual arquivo guarda a escolha?", "E no primeiro uso?"] {
-                                    s.messages.push(Msg::User { text: ask.into(), at_ms: store::now_ms(), model: "GPT-5.6 Sol".into() });
+                                for ask in ["Qual arquivo guarda a escolha?", "E no primeiro uso?"]
+                                {
+                                    s.messages.push(Msg::User {
+                                        text: ask.into(),
+                                        at_ms: store::now_ms(),
+                                        model: "GPT-5.6 Sol".into(),
+                                    });
                                     s.messages.push(Msg::Assistant { text: "Fica em `settings.json`; sem escolha salva, segue o sistema.".into() });
                                 }
                                 s.messages.extend(turn);
@@ -226,9 +298,19 @@ fn main() {
                         "code" => code_mode_demo(&mut st),
                         // A sessão aberta termina num erro do provedor (o cartão de erro).
                         "error" => {
-                            if let Some(s) = st.sessions.iter_mut().find(|s| Some(s.id) == st.selected_session) {
+                            if let Some(s) = st
+                                .sessions
+                                .iter_mut()
+                                .find(|s| Some(s.id) == st.selected_session)
+                            {
                                 let text = "provider error: tools.2.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level\nTask remains pending verification; this run did not confirm completion.".to_string();
-                                std::sync::Arc::make_mut(s).messages.push(store::Msg::Status { text, is_error: true, at_ms: store::now_ms() - 4 * 3_600_000 });
+                                std::sync::Arc::make_mut(s)
+                                    .messages
+                                    .push(store::Msg::Status {
+                                        text,
+                                        is_error: true,
+                                        at_ms: store::now_ms() - 4 * 3_600_000,
+                                    });
                             }
                         }
                         _ => {}
@@ -238,14 +320,19 @@ fn main() {
                     app.use_demo_accounts();
                     match view.as_str() {
                         "settings" => app.open_settings(),
-                        v if v.starts_with("settings-") => app.demo_settings(&v["settings-".len()..]),
+                        v if v.starts_with("settings-") => {
+                            app.demo_settings(&v["settings-".len()..])
+                        }
                         v if v.starts_with("providers") => app.demo_providers(v),
                         "dialog" => app.open_new_project(),
-                        "find" | "search" | "search-filter" | "ask" | "question" | "context" | "plan" | "plan-open" | "terminal" | "terminal-empty" | "jobs" | "jobs-many" => app.demo_view(&view),
+                        "find" | "search" | "search-filter" | "ask" | "question" | "context"
+                        | "plan" | "plan-open" | "terminal" | "terminal-empty" | "jobs"
+                        | "jobs-many" => app.demo_view(&view),
                         v if v.starts_with("subagents") => app.demo_subagents(v),
                         // swarm-board|agents|graph|replay|summary|data|footer: o painel do swarm com um swarm de exemplo.
                         v if v.starts_with("swarm-") => {
-                            let root = std::env::temp_dir().join(format!("slim-desktop-shot-swarm-{}", std::process::id()));
+                            let root = std::env::temp_dir()
+                                .join(format!("slim-desktop-shot-swarm-{}", std::process::id()));
                             if app.demo_swarm(root, &v["swarm-".len()..]).is_none() {
                                 eprintln!("não consegui montar o swarm de exemplo");
                             }
@@ -261,37 +348,77 @@ fn main() {
                         app.demo_stall();
                     }
                     // SLIM_DESKTOP_SHOT_SCROLL=px rola a área sob o ponteiro para baixo antes da foto.
-                    let scroll = std::env::var("SLIM_DESKTOP_SHOT_SCROLL").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+                    let scroll = env_parse("SLIM_DESKTOP_SHOT_SCROLL", 0.0f32);
+                    let scroll = if scroll.is_finite() && scroll > 0.0 {
+                        scroll
+                    } else {
+                        0.0
+                    };
                     // SLIM_DESKTOP_SHOT_CLICK="x,y;r:x,y" clica nesses pontos, em ordem, antes da foto ("r:" = botão direito).
-                    let clicks = std::env::var("SLIM_DESKTOP_SHOT_CLICK").map(|v| parse_clicks(&v)).unwrap_or_default();
-                    Box::new(Shell { app, auto: Some(Auto::shot(out)), pointer, scroll, clicks, tick: 0 })
+                    let clicks = std::env::var("SLIM_DESKTOP_SHOT_CLICK")
+                        .map(|v| parse_clicks(&v))
+                        .unwrap_or_default();
+                    let mut shell = Shell::new(
+                        app,
+                        Some(Auto::new(AutoKind::Shot {
+                            out,
+                            requested: false,
+                        })),
+                    );
+                    shell.pointer = pointer;
+                    shell.scroll = scroll;
+                    shell.clicks = clicks;
+                    Box::new(shell)
                 }
                 Mode::SwarmLive { out, dir, task } => {
                     let mut st = Store::default();
-                    let p = st.add_project("swarm-live", dir.clone(), AgentKind::Slim, Autonomy::Edit);
+                    let p =
+                        st.add_project("swarm-live", dir.clone(), AgentKind::Slim, Autonomy::Edit);
                     // Sem SLIM_SWARM_MODEL, o modelo padrão do provedor em uso no Slim.
-                    if let (Some(pr), Ok(model)) = (st.project_mut(p), std::env::var("SLIM_SWARM_MODEL")) {
+                    if let (Some(pr), Ok(model)) =
+                        (st.project_mut(p), std::env::var("SLIM_SWARM_MODEL"))
+                    {
                         pr.model = model;
                     }
                     let sid = st.add_session(p);
                     st.selected_session = Some(sid);
                     let mut app = App::new(st, None, None);
                     // Teto em tokens (entrada mais saída de todos os agentes).
-                    let budget = std::env::var("SLIM_SWARM_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000_000u64);
-                    let minutes = std::env::var("SLIM_SWARM_MINUTES").ok().and_then(|v| v.parse().ok()).unwrap_or(20u64);
-                    let live = Live { out, sid, started: std::time::Instant::now(), limit: std::time::Duration::from_secs(minutes * 60), quiet_since: None, refused: Vec::new(), budget, finished: false, painted: 0, hidden_ticks: 0 };
+                    let budget = env_parse("SLIM_SWARM_BUDGET", 2_000_000u64);
+                    let minutes = env_parse("SLIM_SWARM_MINUTES", 20u64);
+                    let live = Live {
+                        out,
+                        sid,
+                        started: std::time::Instant::now(),
+                        limit: std::time::Duration::from_secs(minutes * 60),
+                        quiet_since: None,
+                        refused: Vec::new(),
+                        budget,
+                        finished: false,
+                        painted: 0,
+                        hidden_ticks: 0,
+                    };
                     if let Err(e) = app.swarm_live_start(dir.join(".swarms"), sid, &task, budget) {
                         eprintln!("swarm-live: {e}");
                         std::process::exit(1);
                     }
-                    Box::new(Shell { app, auto: Some(Auto { frame: 0, kind: AutoKind::Live(live), shot_done: Default::default(), shot_err: Default::default() }), pointer: None, scroll: 0.0, clicks: Vec::new(), tick: 0 })
+                    Box::new(Shell::new(app, Some(Auto::new(AutoKind::Live(live)))))
                 }
                 Mode::SelfTest { out } => {
                     let (st, dir, ids) = self_test_store();
                     let mut app = App::new(st, None, None);
                     app.set_backdrop_fixed_time(Some(5.0));
                     app.use_demo_accounts();
-                    Box::new(Shell { app, auto: Some(Auto::test(out, dir, ids)), pointer: None, scroll: 0.0, clicks: Vec::new(), tick: 0 })
+                    let t = TestState {
+                        project: ids.0,
+                        session_a: ids.1,
+                        session_b: ids.2,
+                        ..Default::default()
+                    };
+                    Box::new(Shell::new(
+                        app,
+                        Some(Auto::new(AutoKind::Test { out, dir, t })),
+                    ))
                 }
             };
             Ok(shell)
@@ -314,6 +441,26 @@ struct Shell {
     clicks: Vec<(egui::Pos2, bool)>,
     /// Quadros já desenhados (marca a hora de cada clique).
     tick: u32,
+}
+
+impl Shell {
+    fn new(app: App, auto: Option<Auto>) -> Self {
+        Shell {
+            app,
+            auto,
+            pointer: None,
+            scroll: 0.0,
+            clicks: Vec::new(),
+            tick: 0,
+        }
+    }
+}
+
+fn env_parse<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<T>().ok())
+        .unwrap_or(default)
 }
 
 /// Primeiro clique no quadro 40; os seguintes a cada 25 quadros (a foto sai no 120).
@@ -368,7 +515,11 @@ impl eframe::App for Shell {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.app.frame(ui);
-        if let Some(Auto { kind: AutoKind::Live(l), .. }) = &mut self.auto {
+        if let Some(Auto {
+            kind: AutoKind::Live(l),
+            ..
+        }) = &mut self.auto
+        {
             l.painted += 1;
         }
         if let Some(a) = &mut self.auto
@@ -390,7 +541,10 @@ impl eframe::App for Shell {
         }
         self.tick += 1;
         // Enquanto há cliques a dar, o mouse fica no ponto do clique da vez; depois, no ponto pedido.
-        let due = self.tick.checked_sub(CLICK_START).map(|t| ((t / CLICK_EVERY) as usize, t % CLICK_EVERY));
+        let due = self
+            .tick
+            .checked_sub(CLICK_START)
+            .map(|t| ((t / CLICK_EVERY) as usize, t % CLICK_EVERY));
         let clicking = match due {
             Some((i, phase)) if i < self.clicks.len() => Some((self.clicks[i], phase)),
             None => self.clicks.first().map(|c| (*c, u32::MAX)),
@@ -398,16 +552,31 @@ impl eframe::App for Shell {
         };
         if let Some(((pos, secondary), phase)) = clicking {
             raw_input.events.push(egui::Event::PointerMoved(pos));
-            let button = if secondary { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+            let button = if secondary {
+                egui::PointerButton::Secondary
+            } else {
+                egui::PointerButton::Primary
+            };
             if phase == 2 || phase == 4 {
-                raw_input.events.push(egui::Event::PointerButton { pos, button, pressed: phase == 2, modifiers: egui::Modifiers::NONE });
+                raw_input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: phase == 2,
+                    modifiers: egui::Modifiers::NONE,
+                });
             }
         } else if let Some(pos) = self.pointer.or(self.clicks.last().map(|c| c.0)) {
             raw_input.events.push(egui::Event::PointerMoved(pos));
             if self.scroll > 0.0 {
                 let step = self.scroll.min(60.0);
                 self.scroll -= step;
-                raw_input.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -step), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown });
+                raw_input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -step),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                });
             }
         }
     }
@@ -416,7 +585,12 @@ impl eframe::App for Shell {
         if let Some(gl) = gl {
             self.app.destroy_gl(gl);
         }
-        agent::stop_all_blocking(self.app.runs.values().chain(self.app.closing.values().map(|(h, _)| h)));
+        agent::stop_all_blocking(
+            self.app
+                .runs
+                .values()
+                .chain(self.app.closing.values().map(|(h, _)| h)),
+        );
         // Os motores vivos das conversas (jobs em segundo plano, servidores MCP, LSP) fecham junto.
         // Algum não fechou a tempo: os processos das ferramentas dele não ficam rodando sem o app.
         if !slim::shutdown_engines(std::time::Instant::now() + agent::STOP_GRACE) {
@@ -438,8 +612,15 @@ struct Auto {
 }
 
 enum AutoKind {
-    Shot { out: PathBuf, requested: bool },
-    Test { out: PathBuf, dir: PathBuf, t: TestState },
+    Shot {
+        out: PathBuf,
+        requested: bool,
+    },
+    Test {
+        out: PathBuf,
+        dir: PathBuf,
+        t: TestState,
+    },
     Live(Live),
 }
 
@@ -477,12 +658,13 @@ struct TestState {
 }
 
 impl Auto {
-    fn shot(out: PathBuf) -> Self {
-        Auto { frame: 0, kind: AutoKind::Shot { out, requested: false }, shot_done: Default::default(), shot_err: Default::default() }
-    }
-    fn test(out: PathBuf, dir: PathBuf, (project, session_a, session_b): (u64, u64, u64)) -> Self {
-        let t = TestState { project, session_a, session_b, ..Default::default() };
-        Auto { frame: 0, kind: AutoKind::Test { out, dir, t }, shot_done: Default::default(), shot_err: Default::default() }
+    fn new(kind: AutoKind) -> Self {
+        Auto {
+            frame: 0,
+            kind,
+            shot_done: Default::default(),
+            shot_err: Default::default(),
+        }
     }
 
     /// O passo deste modo não precisa da tela: roda no `logic`, também com a janela escondida.
@@ -527,14 +709,12 @@ impl Auto {
                     t.written = true;
                     let all = t.steps.iter().all(|s| s["passed"] == true);
                     let json = serde_json::json!({ "version": 1, "steps": t.steps });
-                    if let Some(parent) = out.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if let Err(e) = std::fs::write(&*out, serde_json::to_vec_pretty(&json).unwrap()) {
-                        eprintln!("Não consegui salvar o resultado: {e}");
-                    }
+                    write_json(out, &json, "o resultado");
                     let _ = std::fs::remove_dir_all(&*dir);
-                    println!("self-test: {}", if all { "tudo passou" } else { "há falhas" });
+                    println!(
+                        "self-test: {}",
+                        if all { "tudo passou" } else { "há falhas" }
+                    );
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 if self.frame > 3000 {
@@ -552,7 +732,11 @@ impl Auto {
                 }
                 l.hidden_ticks += ctx.input(|i| i.viewport().minimized == Some(true)) as u32;
                 let (done, stopped, busy) = app.swarm_live_tick(l.sid, &mut l.refused);
-                l.quiet_since = if busy { None } else { l.quiet_since.or(Some(std::time::Instant::now())) };
+                l.quiet_since = if busy {
+                    None
+                } else {
+                    l.quiet_since.or(Some(std::time::Instant::now()))
+                };
                 let quiet = l.quiet_since.is_some_and(|t| t.elapsed() >= LIVE_QUIET);
                 let out_of_time = l.started.elapsed() >= l.limit;
                 let end = match () {
@@ -572,13 +756,12 @@ impl Auto {
                     report["ticks"] = self.frame.into();
                     report["hidden_ticks"] = l.hidden_ticks.into();
                     report["painted_frames"] = l.painted.into();
-                    if let Some(parent) = l.out.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if let Err(e) = std::fs::write(&l.out, serde_json::to_vec_pretty(&report).unwrap_or_default()) {
-                        eprintln!("Não consegui salvar o relatório: {e}");
-                    }
-                    println!("swarm-live: {end} em {} s, {} tokens", l.started.elapsed().as_secs(), report["tokens"].as_u64().unwrap_or(0));
+                    write_json(&l.out, &report, "o relatório");
+                    println!(
+                        "swarm-live: {end} em {} s, {} tokens",
+                        l.started.elapsed().as_secs(),
+                        report["tokens"].as_u64().unwrap_or(0)
+                    );
                     l.finished = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -600,8 +783,13 @@ fn run_self_test(app: &mut App, t: &mut TestState) -> bool {
         6 => {
             let first = app.store.selected_session;
             app.select_session(t.session_b);
-            let switched = first == Some(t.session_a) && app.store.selected_session == Some(t.session_b);
-            let before = app.store.project(t.project).map(|p| p.collapsed).unwrap_or_default();
+            let switched =
+                first == Some(t.session_a) && app.store.selected_session == Some(t.session_b);
+            let before = app
+                .store
+                .project(t.project)
+                .map(|p| p.collapsed)
+                .unwrap_or_default();
             if let Some(p) = app.store.project_mut(t.project) {
                 p.collapsed = !p.collapsed;
             }
@@ -645,7 +833,12 @@ fn run_self_test(app: &mut App, t: &mut TestState) -> bool {
         8..=12 => t.phase += 1,
         13 => {
             let d = app.drawn.clone();
-            let ok = d.sidebar && d.project_rows >= 2 && d.header && d.composer && d.messages >= 4 && d.workspace;
+            let ok = d.sidebar
+                && d.project_rows >= 2
+                && d.header
+                && d.composer
+                && d.messages >= 4
+                && d.workspace;
             t.steps.push(serde_json::json!({
                 "step": "hud",
                 "passed": ok,
@@ -674,17 +867,38 @@ pub(crate) fn save_png(out: &std::path::Path, img: &egui::ColorImage) -> Result<
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-    let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    let bytes: Vec<u8> = img
+        .pixels
+        .iter()
+        .flat_map(|c| c.to_srgba_unmultiplied())
+        .collect();
     writer.write_image_data(&bytes).map_err(|e| e.to_string())
 }
+
+const DEMO_MODEL: &str = "GPT-5.6 Sol";
 
 /// Dados de exemplo só para a foto da tela (nada é salvo).
 fn demo_store() -> Store {
     let mut st = Store::default();
     let here = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-    let p1 = st.add_project("slim-desktop", here.clone(), AgentKind::Slim, Autonomy::Edit);
-    let p2 = st.add_project("site-portfolio", here.join("src"), AgentKind::Slim, Autonomy::Edit);
-    let p3 = st.add_project("api-estoque", std::env::temp_dir(), AgentKind::Slim, Autonomy::ReadOnly);
+    let p1 = st.add_project(
+        "slim-desktop",
+        here.clone(),
+        AgentKind::Slim,
+        Autonomy::Edit,
+    );
+    let p2 = st.add_project(
+        "site-portfolio",
+        here.join("src"),
+        AgentKind::Slim,
+        Autonomy::Edit,
+    );
+    let p3 = st.add_project(
+        "api-estoque",
+        std::env::temp_dir(),
+        AgentKind::Slim,
+        Autonomy::ReadOnly,
+    );
     let now = store::now_ms();
     let mk = |st: &mut Store, p: u64, title: &str, ago_min: u64| {
         let id = st.add_session(p);
@@ -703,7 +917,7 @@ fn demo_store() -> Store {
     st.session_mut(pin).unwrap().pinned = true;
     let s = st.session_mut(main).unwrap();
     s.messages = vec![
-        Msg::User { text: "Adicione um modo escuro na tela de configurações e lembre a escolha.".into(), at_ms: now, model: "GPT-5.6 Sol".into() },
+        Msg::User { text: "Adicione um modo escuro na tela de configurações e lembre a escolha.".into(), at_ms: now, model: DEMO_MODEL.into() },
         Msg::Assistant { text: "Vou ver como o tema é aplicado hoje em `src/theme.rs` antes de mexer.".into() },
         Msg::Tool { id: "1".into(), name: "Read".into(), input: "{\"file_path\":\"src/theme.rs\"}".into(), output: Some("…".into()), is_error: false, started_ms: now - 48_000, ended_ms: now - 44_000 },
         Msg::Tool {
@@ -737,13 +951,23 @@ fn demo_store() -> Store {
 /// A sessão aberta da foto no modo Código: como o Slim projeta um turno com `codemode` (o
 /// programa primeiro, depois cada chamada que ele fez, com o verbo da ferramenta chamada).
 fn code_mode_demo(st: &mut Store) {
-    let Some(sid) = st.selected_session else { return };
-    let Some(pid) = st.session(sid).map(|s| s.project_id) else { return };
+    let Some(sid) = st.selected_session else {
+        return;
+    };
+    let Some(pid) = st.session(sid).map(|s| s.project_id) else {
+        return;
+    };
     if let Some(pr) = st.project_mut(pid) {
         pr.autonomy = Autonomy::Code;
     }
     let now = store::now_ms();
-    let tool = |id: &str, name: &str, input: &str, output: &str, is_error: bool, from_s: u64, to_s: u64| Msg::Tool {
+    let tool = |id: &str,
+                name: &str,
+                input: &str,
+                output: &str,
+                is_error: bool,
+                from_s: u64,
+                to_s: u64| Msg::Tool {
         id: id.into(),
         name: name.into(),
         input: input.into(),
@@ -755,7 +979,7 @@ fn code_mode_demo(st: &mut Store) {
     let Some(s) = st.session_mut(sid) else { return };
     s.title = "Trocar o tema sem reiniciar".into();
     s.messages = vec![
-        Msg::User { text: "Faça a troca de tema valer na hora, sem reiniciar o app.".into(), at_ms: now - 60_000, model: "GPT-5.6 Sol".into() },
+        Msg::User { text: "Faça a troca de tema valer na hora, sem reiniciar o app.".into(), at_ms: now - 60_000, model: DEMO_MODEL.into() },
         tool("c1", "codemode", "const [theme, app] = await Promise.all([…", "{\"theme\":\"src/theme.rs\",\"calls\":2}", false, 58, 52),
         tool("c1:1", "read", "{\"path\":\"src/theme.rs\"}", "pub fn apply(ctx: &egui::Context) {", false, 57, 56),
         tool("c1:2", "search", "{\"query\":\"set_visuals\"}", "src/app.rs\n412: ctx.set_visuals(v);", false, 57, 55),
@@ -775,8 +999,18 @@ fn self_test_store() -> (Store, PathBuf, (u64, u64, u64)) {
     let _ = std::fs::create_dir_all(dir.join("src"));
     let _ = std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"teste\"\n");
     let mut st = Store::default();
-    let p = st.add_project("projeto-teste", dir.clone(), AgentKind::Mock, Autonomy::Edit);
-    let p2 = st.add_project("outro-projeto", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+    let p = st.add_project(
+        "projeto-teste",
+        dir.clone(),
+        AgentKind::Mock,
+        Autonomy::Edit,
+    );
+    let p2 = st.add_project(
+        "outro-projeto",
+        std::env::temp_dir(),
+        AgentKind::Slim,
+        Autonomy::Edit,
+    );
     let a = st.add_session(p);
     st.session_mut(a).unwrap().title = "Sessão A".into();
     let b = st.add_session(p);
@@ -788,7 +1022,9 @@ fn self_test_store() -> (Store, PathBuf, (u64, u64, u64)) {
 
 /// Ícone do aplicativo no Dock e na barra de título, embutido de `assets/icon.png`.
 fn app_icon() -> Option<egui::IconData> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/icon.png").as_slice()));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(
+        include_bytes!("../assets/icon.png").as_slice(),
+    ));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()?];
@@ -797,7 +1033,18 @@ fn app_icon() -> Option<egui::IconData> {
         return None;
     }
     buf.truncate(info.buffer_size());
-    Some(egui::IconData { rgba: buf, width: info.width, height: info.height })
+    Some(egui::IconData {
+        rgba: buf,
+        width: info.width,
+        height: info.height,
+    })
+}
+
+fn write_json(path: &std::path::Path, value: &impl serde::Serialize, err_label: &str) {
+    let bytes = serde_json::to_vec_pretty(value).unwrap_or_default();
+    if let Err(e) = store::write_atomic(path, &bytes) {
+        eprintln!("Não consegui salvar {err_label}: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -810,10 +1057,15 @@ mod tests {
         assert_eq!((icon.width, icon.height), (256, 256));
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
         // A logo: miolo branco e vazio, o anel preto perto da borda do quadrado, o canto transparente.
-        let px = |x: usize, y: usize| <[u8; 4]>::try_from(&icon.rgba[(y * 256 + x) * 4..][..4]).unwrap();
+        let px =
+            |x: usize, y: usize| <[u8; 4]>::try_from(&icon.rgba[(y * 256 + x) * 4..][..4]).unwrap();
         assert_eq!(px(128, 128), [255, 255, 255, 255], "miolo vazio");
         let ring_y = 128 - (256.0 * 824.0 / 1024.0 * (0.425 - 0.065 / 2.0)) as usize;
-        assert!(px(128, ring_y)[..3].iter().all(|&c| c < 40) && px(128, ring_y)[3] == 255, "anel preto: {:?}", px(128, ring_y));
+        assert!(
+            px(128, ring_y)[..3].iter().all(|&c| c < 40) && px(128, ring_y)[3] == 255,
+            "anel preto: {:?}",
+            px(128, ring_y)
+        );
         assert_eq!(px(0, 0)[3], 0, "canto fora do quadrado");
     }
 
@@ -833,23 +1085,46 @@ mod tests {
     fn logic_alone_runs_the_app() {
         use eframe::App as _;
         let (st, dir, (_, _, sid)) = self_test_store();
-        let mut shell = Shell { app: App::new(st, None, None), auto: None, pointer: None, scroll: 0.0, clicks: Vec::new(), tick: 0 };
+        let mut shell = Shell::new(App::new(st, None, None), None);
         let ctx = egui::Context::default();
         let mut frame = eframe::Frame::_new_kittest();
         shell.app.send(sid, "olá agente".into());
         let t0 = std::time::Instant::now();
-        while shell.app.runs.contains_key(&sid) && t0.elapsed() < std::time::Duration::from_secs(10) {
-            let _ = ctx.run_logic(&egui::RawInput { focused: false, ..Default::default() }, |ctx| shell.logic(ctx, &mut frame));
+        while shell.app.runs.contains_key(&sid) && t0.elapsed() < std::time::Duration::from_secs(10)
+        {
+            let _ = ctx.run_logic(
+                &egui::RawInput {
+                    focused: false,
+                    ..Default::default()
+                },
+                |ctx| shell.logic(ctx, &mut frame),
+            );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let replied = shell.app.store.session(sid).unwrap().messages.iter().any(|m| matches!(m, Msg::Assistant { text } if text == "Recebi: olá agente"));
-        assert!(replied && !shell.app.runs.contains_key(&sid), "o turno terminou só com `logic`");
+        let replied = shell
+            .app
+            .store
+            .session(sid)
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| matches!(m, Msg::Assistant { text } if text == "Recebi: olá agente"));
+        assert!(
+            replied && !shell.app.runs.contains_key(&sid),
+            "o turno terminou só com `logic`"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn shot_clicks_parse_in_order_and_skip_bad_points() {
-        assert_eq!(parse_clicks("10,20; r:30,40 ;x;5"), vec![(egui::pos2(10.0, 20.0), false), (egui::pos2(30.0, 40.0), true)]);
+        assert_eq!(
+            parse_clicks("10,20; r:30,40 ;x;5"),
+            vec![
+                (egui::pos2(10.0, 20.0), false),
+                (egui::pos2(30.0, 40.0), true)
+            ]
+        );
         assert!(parse_clicks("").is_empty());
     }
 }

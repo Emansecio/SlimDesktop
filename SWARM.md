@@ -206,6 +206,32 @@ disso o agente é marcado como travado.
 **Cabeça do quadro:** toda resposta de `board_post` e `board_read` termina com "último post #N;
 você leu até #M", para o agente saber se ficou para trás sem precisar de gancho.
 
+### 3.4.1 O que chega na mensagem que acorda (como está hoje)
+
+O texto acima descreve o desenho original (aviso curto e `board_read`). Hoje o motor entrega o
+conteúdo na própria mensagem, e as ferramentas rodam dentro do app (`swarm/inprocess.rs`):
+
+- **Tudo o que não foi lido, de uma vez.** A mensagem cobre do cursor do agente até o fim do
+  quadro: os posts que o chamam vão inteiros (até 12 KB; o resto fica para o `board_read`), e o
+  que os colegas postaram sem chamá-lo vai em uma linha cada (os 8 últimos). O cursor só anda se a
+  sessão começou; se não começou, a próxima menção entrega junto o que ficou.
+- **Primeira mensagem.** Sai no fim do pedido que criou o agente (`add` ou `bootstrap`), com a
+  atribuição e a linha `Team:` (quem mais está no swarm e o papel de cada um). Quem nasce com
+  `start: "on_mention"` dorme a partir do próprio brief e recebe essa mesma abertura na primeira
+  chamada.
+- **No meio de um turno, nada.** Trabalhando ou esperando a sua resposta, o agente não recebe
+  aviso; o fim do turno entrega o que ficou sem ler, uma vez.
+- **Turno que acaba com erro.** O agente dorme (sem novo aviso na hora), aparece como "Falhou" com
+  o erro e o botão "Tentar de novo", e o coordenador recebe um aviso no quadro. Pausa por cota
+  também avisa o coordenador.
+- **Lote.** O `bootstrap` confere as vagas do time inteiro antes de criar qualquer agente; se
+  falhar no meio, a resposta diz quem já foi criado.
+- **Integração.** `team land` prevê a junção (`git merge-tree`, sem tocar em nada). Se há
+  conflito, a pessoa não é perguntada: a resposta traz os arquivos e o comando para o agente
+  resolver na cópia dele.
+- **Vigia do silêncio.** O primeiro aviso vem em 10 s quando há uma ponta solta concreta (agente
+  chamado que terminou sem postar, ou resultado que não chamou ninguém); senão, em 60 s.
+
 ### 3.5 Ferramentas MCP (nomes e textos próprios)
 
 | Ferramenta | Quem usa | O que faz |

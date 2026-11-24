@@ -28,8 +28,7 @@ It opens its own browser. Do not attach it to a browser another tool is driving 
 
 /// Pasta global de skills do Slim, pela mesma regra dele (`USERPROFILE`, depois `HOME`).
 fn global_skills_dir() -> Option<PathBuf> {
-    let profile = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(profile).join(".slim").join("skills"))
+    Some(crate::util::home_dir()?.join(".slim").join("skills"))
 }
 
 /// Grava a skill `agent-browser` uma única vez, quando o `agent-browser` está instalado. Sem
@@ -40,7 +39,9 @@ pub fn ensure_agent_browser(settings: &mut crate::store::Settings) -> bool {
     if settings.agent_browser_skill_bootstrapped || !crate::agent::in_path(AGENT_BROWSER) {
         return false;
     }
-    let Some(root) = global_skills_dir() else { return false };
+    let Some(root) = global_skills_dir() else {
+        return false;
+    };
     if write_agent_browser_skill(&root).is_err() {
         return false;
     }
@@ -53,7 +54,11 @@ fn write_agent_browser_skill(root: &Path) -> std::io::Result<()> {
     let dir = root.join(AGENT_BROWSER);
     std::fs::create_dir_all(&dir)?;
     // `create_new` não passa por cima do arquivo de ninguém, nem numa corrida entre duas janelas.
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join("SKILL.md")) {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("SKILL.md"))
+    {
         Ok(mut file) => std::io::Write::write_all(&mut file, AGENT_BROWSER_SKILL.as_bytes()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
@@ -65,18 +70,29 @@ mod tests {
     use super::*;
 
     fn temp_root(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("slim-desktop-skills-{tag}-{}-{}", std::process::id(), crate::store::now_ms()))
+        std::env::temp_dir().join(format!(
+            "slim-desktop-skills-{tag}-{}-{}",
+            std::process::id(),
+            crate::store::now_ms()
+        ))
     }
 
     #[test]
     fn the_skill_is_one_the_slim_finds_and_loads() {
         let root = temp_root("nova");
         write_agent_browser_skill(&root).expect("grava a skill");
-        let found = slim_core::skills::discover(&[slim_core::skills::SkillRoot::new(&root, 0)]).expect("descoberta");
-        let entry = found.active(AGENT_BROWSER).expect("o Slim acha a skill pelo nome");
+        let found = slim_core::skills::discover(&[slim_core::skills::SkillRoot::new(&root, 0)])
+            .expect("descoberta");
+        let entry = found
+            .active(AGENT_BROWSER)
+            .expect("o Slim acha a skill pelo nome");
         assert!(entry.metadata.description.contains("agent-browser CLI"));
         // Sem `run.sh`, carregar a skill devolve as instruções.
-        let body = slim_core::skills::fallback_skill_body(&entry.path, slim_core::skills::DEFAULT_SKILL_SCRIPT).expect("instruções");
+        let body = slim_core::skills::fallback_skill_body(
+            &entry.path,
+            slim_core::skills::DEFAULT_SKILL_SCRIPT,
+        )
+        .expect("instruções");
         assert!(body.contains("agent-browser skills get core"));
         std::fs::remove_dir_all(root).expect("limpeza");
     }
@@ -94,7 +110,13 @@ mod tests {
 
     #[test]
     fn nothing_is_written_again_once_bootstrapped() {
-        let mut settings = crate::store::Settings { agent_browser_skill_bootstrapped: true, ..Default::default() };
-        assert!(!ensure_agent_browser(&mut settings), "já feito: não grava nem pede para salvar");
+        let mut settings = crate::store::Settings {
+            agent_browser_skill_bootstrapped: true,
+            ..Default::default()
+        };
+        assert!(
+            !ensure_agent_browser(&mut settings),
+            "já feito: não grava nem pede para salvar"
+        );
     }
 }
