@@ -71,7 +71,7 @@ impl AgentKind {
     /// do Slim). Vazio: o agente não tem essa opção.
     pub fn effort_levels(self) -> &'static [&'static str] {
         match self {
-            AgentKind::Slim => &["low", "medium", "high", "xhigh", "max", "ultra"],
+            AgentKind::Slim => &["off", "low", "medium", "high", "xhigh", "max", "ultra"],
             AgentKind::Mock | AgentKind::Legacy => &[],
         }
     }
@@ -89,6 +89,7 @@ impl AgentKind {
     /// Nome do nível de esforço na interface.
     pub fn effort_label(id: &str) -> &'static str {
         match id {
+            "off" => "Sem raciocínio",
             "low" => "Baixo",
             "medium" => "Médio",
             "high" => "Alto",
@@ -693,6 +694,8 @@ mod tests {
     #[test]
     fn only_the_slim_takes_an_effort_level() {
         assert_eq!(AgentKind::Slim.effort_for(" ultra "), "ultra");
+        assert_eq!(AgentKind::Slim.effort_for("off"), "off");
+        assert_eq!(AgentKind::effort_label("off"), "Sem raciocínio");
         assert_eq!(AgentKind::Slim.effort_for("high; rm -rf /"), "");
         assert_eq!(AgentKind::Slim.effort_for(""), "");
         assert_eq!(AgentKind::Mock.effort_for("low"), "");

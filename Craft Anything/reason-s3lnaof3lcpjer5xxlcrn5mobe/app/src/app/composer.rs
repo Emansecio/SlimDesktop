@@ -2790,6 +2790,12 @@ impl App {
         if !agent.is_native() {
             return all.to_vec();
         }
+        let fallback = || {
+            all.iter()
+                .copied()
+                .filter(|level| *level != "off")
+                .collect::<Vec<_>>()
+        };
         let listed = provider
             .and_then(|p| self.accounts.catalog(p))
             .and_then(|c| c.models.iter().find(|m| m.id == id))
@@ -2804,14 +2810,14 @@ impl App {
                             .copied()
                             .filter(|l| m.reasoning_levels.iter().any(|r| r == l))
                             .collect(),
-                        None => return all.to_vec(),
+                        None => return fallback(),
                     }
                 }
                 Some(kind) => match known_effort_levels(kind, id) {
                     Some(levels) => levels.to_vec(),
-                    None => return all.to_vec(),
+                    None => return fallback(),
                 },
-                None => return all.to_vec(),
+                None => return fallback(),
             },
         };
         all.iter()
@@ -2906,6 +2912,11 @@ impl App {
             self.model_menu.more = false;
             self.model_menu.tab_anim = None;
             self.accounts.ensure_status();
+            if !self.accounts.offline
+                && self.accounts.is_connected(slim_tui::api::LoginProvider::Devin)
+            {
+                self.accounts.refresh_models(slim_tui::api::LoginProvider::Devin);
+            }
             self.model_menu.open = self.project_provider(&proj);
             // A hora vem antes: `input` dentro de `data_mut` pega a mesma trava do contexto (trava o app).
             let now = ui.input(|i| i.time);

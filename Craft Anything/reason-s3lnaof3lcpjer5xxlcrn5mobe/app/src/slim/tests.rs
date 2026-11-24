@@ -3919,9 +3919,26 @@ fn live_model_command_covers_all_providers_including_anthropic_and_defaults() {
     ));
     assert!(matches!(
         live_model_command("devin", sp::DEVIN_DEFAULT_MODEL, ""),
-        Some(UiCommand::SetDevinModel { .. })
+        Some(UiCommand::SetDevinModel { effort: None, .. })
     ));
+    assert!(live_model_command("anthropic", "claude-opus-4-6", "off").is_none());
     assert!(live_model_command("", "gpt-5.6-luna", "high").is_none());
+}
+
+
+#[test]
+fn devin_effort_validation_uses_catalog_routes() {
+    let entry = slim_core::provider::DevinCatalogEntry {
+        id: "swe-2".into(),
+        effort_routes: vec![
+            ("medium".into(), "swe-2-medium".into()),
+            ("high".into(), "swe-2-high".into()),
+        ],
+        ..Default::default()
+    };
+    assert!(devin_effort_supported(Some(&entry), slim_tui::api::ReasoningEffort::High));
+    assert!(!devin_effort_supported(Some(&entry), slim_tui::api::ReasoningEffort::Ultra));
+    assert!(devin_effort_supported(None, slim_tui::api::ReasoningEffort::Ultra));
 }
 
 #[test]
