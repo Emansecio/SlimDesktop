@@ -16,6 +16,7 @@ impl App {
             always: HashSet::new(),
             tray_open: HashMap::new(),
             tool_facts: HashMap::new(),
+            codemode_summaries: HashMap::new(),
             ws: WsState::default(),
             toasts: Vec::new(),
             theme: ThemeAnim::default(),

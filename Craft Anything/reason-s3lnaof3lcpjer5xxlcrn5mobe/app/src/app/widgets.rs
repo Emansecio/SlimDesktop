@@ -2085,7 +2085,7 @@ impl ToolKind {
             Self::Web
         } else if eq("task") || eq("agent") || eq("subagent") || eq("subagent_control") {
             Self::Subagent
-        } else if eq("codemode") {
+        } else if eq("codemode") || eq("batch_code") {
             Self::CodeMode
         } else if eq("code_intel") {
             Self::CodeIntel
@@ -5301,7 +5301,9 @@ pub(in crate::app) fn codemode_children(steps: &[Msg], parent_idx: usize) -> usi
     let Some(Msg::Tool { id, name, .. }) = steps.get(parent_idx) else {
         return 0;
     };
-    if !name.eq_ignore_ascii_case("codemode") || id.is_empty() {
+    if !(name.eq_ignore_ascii_case("codemode") || name.eq_ignore_ascii_case("batch_code"))
+        || id.is_empty()
+    {
         return 0;
     }
     steps[parent_idx + 1..]
@@ -6050,7 +6052,7 @@ pub(in crate::app) fn code_info(info: &str) -> (&str, Option<&str>) {
 /// modelo ("codemode failed after N tool call(s); …"): a linha que explica é o erro depois dele,
 /// como o terminal mostra.
 pub(in crate::app) fn step_failure(name: &str, output: &str) -> (Option<String>, Option<String>) {
-    if name == "codemode" {
+    if matches!(name, "codemode" | "batch_code") {
         let why = slim_tui::api::tool_output_preview(name, output);
         let why = why.trim();
         return (None, (!why.is_empty()).then(|| elide_chars(why, 200)));

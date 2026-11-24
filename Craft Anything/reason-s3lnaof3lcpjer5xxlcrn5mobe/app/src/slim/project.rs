@@ -308,6 +308,9 @@ pub(super) fn phase_label(phase: slim_core::ProviderPhase, label: &str) -> Strin
             Some(rest) if rest.starts_with(" · codemode") => {
                 format!("Preparando programa{}", &rest[" · codemode".len()..])
             }
+            Some(rest) if rest.starts_with(" · batch_code") => {
+                format!("Preparando programa{}", &rest[" · batch_code".len()..])
+            }
             Some(rest) => format!("Preparando ferramenta{rest}"),
             None => label.into(),
         },
