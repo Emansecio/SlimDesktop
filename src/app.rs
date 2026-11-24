@@ -586,6 +586,9 @@ pub struct App {
     pub(in crate::app) tray_open: HashMap<u64, Option<TrayPart>>,
     /// O que se tira da entrada de cada passo (lida uma vez, não a cada quadro), por (sessão, índice).
     pub(in crate::app) tool_facts: HashMap<(u64, usize), std::sync::Arc<ToolFacts>>,
+    /// Cache de resumo e estatísticas de grupos `SmartGroup::CodeMode` por `(sid, idx)`.
+    pub(in crate::app) codemode_summaries:
+        HashMap<(u64, usize), ((usize, usize), String, Option<(usize, usize)>)>,
     pub(in crate::app) ws: WsState,
     /// Estado preservado do painel lateral por id de projeto.
     pub(in crate::app) ws_saved: HashMap<u64, WsState>,

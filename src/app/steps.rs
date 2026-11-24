@@ -384,21 +384,48 @@ impl App {
                                     let running = output.is_none() && active;
                                     let end = if running { now } else { ended_ms };
                                     let took = step_took(started_ms, end);
-                                    let mut stats: Option<(usize, usize)> = None;
-                                    let mut child_sums = Vec::with_capacity(*children);
-                                    for (j, cm) in child_slice.iter().enumerate() {
-                                        if let Msg::Tool { name: cn, input: ci, .. } = cm {
-                                            let f = self.facts(sid, start + k + 1 + j, cn, ci);
-                                            child_sums.push(f.summary.clone());
-                                            if let Some((a, d)) = f.stats {
-                                                let (sa, sd) = stats.unwrap_or((0, 0));
-                                                stats = Some((sa + a, sd + d));
+                                    let sum_key = (
+                                        *children,
+                                        child_slice
+                                            .iter()
+                                            .map(|cm| match cm {
+                                                Msg::Tool { name, input, .. } => {
+                                                    name.len() + input.len()
+                                                }
+                                                _ => 0,
+                                            })
+                                            .sum::<usize>(),
+                                    );
+                                    let (target, stats) = if let Some((k_prev, t, s)) =
+                                        self.codemode_summaries.get(&(sid, start + k))
+                                        && *k_prev == sum_key
+                                    {
+                                        (t.clone(), *s)
+                                    } else {
+                                        let mut stats: Option<(usize, usize)> = None;
+                                        let mut child_sums = Vec::with_capacity(*children);
+                                        for (j, cm) in child_slice.iter().enumerate() {
+                                            if let Msg::Tool { name: cn, input: ci, .. } = cm {
+                                                let f = self.facts(sid, start + k + 1 + j, cn, ci);
+                                                child_sums.push(f.summary.clone());
+                                                if let Some((a, d)) = f.stats {
+                                                    let (sa, sd) = stats.unwrap_or((0, 0));
+                                                    stats = Some((sa + a, sd + d));
+                                                }
+                                            } else {
+                                                child_sums.push(String::new());
                                             }
-                                        } else {
-                                            child_sums.push(String::new());
                                         }
-                                    }
-                                    let target = codemode_summary(child_slice, |j, _, _| child_sums.get(j).cloned().unwrap_or_default());
+                                        let target = codemode_summary(child_slice, |j, _, _| {
+                                            child_sums.get(j).cloned().unwrap_or_default()
+                                        });
+                                        if self.codemode_summaries.len() > 256 {
+                                            self.codemode_summaries.clear();
+                                        }
+                                        self.codemode_summaries
+                                            .insert((sid, start + k), (sum_key, target.clone(), stats));
+                                        (target, stats)
+                                    };
                                     let recovered = is_error && step_is_recovered(steps, k, turn_recovered);
                                     let note = match output {
                                         Some(o) if !is_error => program_note(o).filter(|nt| {
@@ -2402,7 +2429,8 @@ pub(in crate::app) fn codemode_result(
 pub(in crate::app) fn codemode_clean_failure(output: &str) -> &str {
     let trimmed = output.trim();
     if let Some((first, rest)) = trimmed.split_once('\n')
-        && first.starts_with("codemode failed after ")
+        && (first.starts_with("codemode failed after ")
+            || first.starts_with("batch_code failed after "))
         && !rest.trim().is_empty()
     {
         return rest.trim();
