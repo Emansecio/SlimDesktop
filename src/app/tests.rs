@@ -853,7 +853,8 @@ fn effort_levels_of_a_model_outside_the_catalog_come_from_slim() {
     );
     assert_eq!(
         app.effort_levels_for(AgentKind::Slim, p, "modelo-digitado-x"),
-        AgentKind::Slim.effort_levels()
+        ["low", "medium", "high", "xhigh", "max", "ultra"],
+        "fora do catálogo o Off não aparece: ele depende da lane Devin"
     );
     assert_eq!(
         jobs_stop_text(1),
@@ -5770,6 +5771,20 @@ fn effort_follows_what_each_model_accepts() {
         6,
         "fora do catálogo: a escolha é da pessoa"
     );
+    app.accounts.catalogs[crate::accounts::index(L::Devin)] = Some(crate::accounts::Catalog {
+        models: vec![crate::accounts::Model {
+            id: "claude-opus-4-6".into(),
+            name: "Claude Opus 4.6".into(),
+            context_tokens: 200_000,
+            efforts: vec!["off", "high"],
+        }],
+        source: crate::accounts::Source::Cache,
+    });
+    assert_eq!(
+        app.effort_levels_for(AgentKind::Slim, Some(L::Devin), "claude-opus-4-6"),
+        ["off", "high"],
+        "a lane Off aparece quando o catálogo Devin a declara"
+    );
     assert_eq!(
         app.default_effort_for(Some(L::Anthropic), "claude-opus-5-5"),
         Some("medium"),
@@ -5811,6 +5826,15 @@ fn effort_follows_what_each_model_accepts() {
         app.run_effort(&proj, "gpt-5.6-sol"),
         "",
         "padrão continua padrão"
+    );
+    proj.provider = crate::accounts::meta(L::Devin).store_key.to_string();
+    proj.effort = "off".into();
+    assert_eq!(app.run_effort(&proj, "claude-opus-4-6"), "off");
+    proj.provider = crate::accounts::meta(L::Anthropic).store_key.to_string();
+    assert_eq!(
+        app.run_effort(&proj, "claude-opus-4-6"),
+        "",
+        "off não vaza para a Anthropic"
     );
 }
 

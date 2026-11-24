@@ -72,6 +72,19 @@ pub(super) fn gateway_kind(provider: &str) -> Option<slim_core::provider::Provid
     })
 }
 
+pub(super) fn devin_effort_supported(
+    entry: Option<&slim_core::provider::DevinCatalogEntry>,
+    effort: ReasoningEffort,
+) -> bool {
+    entry.is_none_or(|entry| {
+        entry.effort_routes.is_empty()
+            || entry
+                .effort_routes
+                .iter()
+                .any(|(route, _)| route == effort.id())
+    })
+}
+
 pub(super) fn live_effort_for(
     provider: &str,
     model: &str,
@@ -81,7 +94,15 @@ pub(super) fn live_effort_for(
     let trimmed = effort.trim();
     if !trimmed.is_empty() {
         let eff = ReasoningEffort::parse(trimmed)?;
-        let supported = if let Some(kind) = gateway_kind(provider) {
+        if eff == ReasoningEffort::Off && provider != "devin" {
+            return None;
+        }
+        let supported = if provider == "devin" {
+            slim_cli::devin_catalog::DevinCatalog::production()
+                .ok()
+                .map(|catalog| catalog.load_or_fallback())
+                .is_none_or(|snapshot| devin_effort_supported(snapshot.find(model), eff))
+        } else if let Some(kind) = gateway_kind(provider) {
             let levels = sp::gateway_reasoning_levels(kind, model);
             levels.is_empty() || levels.contains(&eff.id())
         } else {
@@ -170,6 +191,17 @@ pub(super) fn live_model_command(provider: &str, model: &str, effort: &str) -> O
     if !valid_model {
         return None;
     }
+    if provider == "devin" {
+        let effort = if effort.trim().is_empty() {
+            None
+        } else {
+            Some(live_effort_for(provider, model, effort)?)
+        };
+        return Some(UiCommand::SetDevinModel {
+            model: model.to_string(),
+            effort,
+        });
+    }
     let eff = live_effort_for(provider, model, effort)?;
     let model = model.to_string();
     Some(match provider {
@@ -185,7 +217,6 @@ pub(super) fn live_model_command(provider: &str, model: &str, effort: &str) -> O
         "command-code" => UiCommand::SetCommandCodeModel { model, effort: eff },
         "xai" => UiCommand::SetXaiModel { model, effort: eff },
         "open-design" => UiCommand::SetOpenDesignModel { model, effort: eff },
-        "devin" => UiCommand::SetDevinModel { model, effort: eff },
         _ => return None,
     })
 }
