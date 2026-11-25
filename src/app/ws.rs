@@ -13,6 +13,7 @@ impl App {
         self.switch_ws_project(pid);
         let ws_dir = self.active_workspace_dir(&proj);
         if self.ws.dir.as_ref() != Some(&ws_dir) {
+            let switching = self.ws.dir.is_some();
             self.ws.dir = Some(ws_dir.clone());
             self.ws.tree.dir_cache.clear();
             self.ws.tree.all_files = None;
@@ -28,8 +29,10 @@ impl App {
             self.ws.diff.file = None;
             self.ws.diff.diff = Ok(workspace::Diff::default());
             self.ws.diff.rx.clear();
-            self.ws.preview.file = None;
-            self.ws.preview.reload_at = None;
+            if switching {
+                self.ws.preview.file = None;
+                self.ws.preview.reload_at = None;
+            }
             self.ws.changes.discard_confirm = None;
             self.ws.index.wake = None;
             self.ws.index.daemon = slim_core::project_index::for_workspace(&ws_dir).ok();

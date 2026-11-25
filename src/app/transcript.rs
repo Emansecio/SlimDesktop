@@ -1740,8 +1740,9 @@ impl App {
         self.ws.project = Some(pid);
     }
 
-    /// Abre no painel do projeto (aba Arquivos) um arquivo citado na conversa, se estiver dentro
-    /// da pasta do projeto.
+    /// Abre no painel do projeto (aba Arquivos) um arquivo citado na conversa.
+    /// Caminhos absolutos existentes (ou `~/…`) abrem diretamente na prévia; caminhos relativos
+    /// ficam restritos à pasta do projeto (com fallback para sufixo único no índice do projeto).
     pub(in crate::app) fn open_project_file(&mut self, ctx: &egui::Context, sid: u64, rel: &str) {
         let Some((pid, root)) = self
             .store
@@ -1750,21 +1751,51 @@ impl App {
         else {
             return;
         };
-        let path = Path::new(rel);
-        let full = if path.is_absolute() {
-            path.to_path_buf()
+        let expanded: PathBuf = if let Some(rest) = rel.strip_prefix("~/")
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            PathBuf::from(home).join(rest)
         } else {
-            root.join(rel.trim_start_matches("./"))
+            PathBuf::from(rel)
         };
-        let inside = full
-            .canonicalize()
-            .ok()
-            .zip(root.canonicalize().ok())
-            .is_some_and(|(f, r)| f.starts_with(r));
-        if !inside || !full.is_file() {
-            self.toast(format!("Não achei {rel} na pasta do projeto."));
-            return;
-        }
+        let full = if expanded.is_absolute() {
+            if !expanded.is_file() {
+                self.toast(format!("Não achei o arquivo {rel}."));
+                return;
+            }
+            expanded
+        } else {
+            let clean = rel.trim_start_matches("./");
+            let root_canon = root.canonicalize().ok();
+            let direct = root.join(clean);
+            let is_inside = |p: &Path| {
+                p.canonicalize()
+                    .ok()
+                    .zip(root_canon.as_ref())
+                    .is_some_and(|(f, r)| f.starts_with(r))
+            };
+            if direct.is_file() && is_inside(&direct) {
+                direct
+            } else {
+                let suffix = format!("/{clean}");
+                let fallback = self
+                    .ws
+                    .tree
+                    .all_files
+                    .as_ref()
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|p| *p == clean || p.ends_with(&suffix))
+                            .map(|p| root.join(p))
+                    })
+                    .filter(|p| p.is_file() && is_inside(p));
+                let Some(found) = fallback else {
+                    self.toast(format!("Não achei {rel} na pasta do projeto."));
+                    return;
+                };
+                found
+            }
+        };
         self.switch_ws_project(pid);
         self.store.settings.show_workspace = true;
         self.ws.tab = Some(WsTab::Files);
