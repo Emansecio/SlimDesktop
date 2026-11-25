@@ -407,6 +407,21 @@ impl App {
         let Some(path) = self.ws.preview.file.clone() else {
             return;
         };
+        if let Some((decoded_path, bytes, maybe_img)) = self.ws.preview.image_rx.poll()
+            && decoded_path == path
+        {
+            if let Some(img) = maybe_img {
+                let size = img.size;
+                let tex = ctx.load_texture(
+                    format!("previa:{}", decoded_path.display()),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.ws.preview.image = Some((tex, size));
+                self.ws.preview.lines = Ok(Vec::new());
+                self.ws.preview.meta = format!("{}×{}, {}", size[0], size[1], fmt_size(bytes));
+            }
+        }
         if let Some(until) = self.ws.preview.highlight_until {
             if Instant::now() < until {
                 ctx.request_repaint_after(Duration::from_millis(50));
@@ -433,18 +448,13 @@ impl App {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-            && let Some(img) = png_full(&path)
         {
-            let size = img.size;
-            let tex = ctx.load_texture(
-                format!("previa:{}", path.display()),
-                img,
-                egui::TextureOptions::LINEAR,
-            );
-            self.ws.preview.image = Some((tex, size));
-            self.ws.preview.lines = Ok(Vec::new());
-            self.ws.preview.meta = format!("{}×{}, {}", size[0], size[1], fmt_size(bytes));
             self.ws.preview.stamp = new_stamp;
+            let p_bg = path.clone();
+            self.ws.preview.image_rx.spawn(ctx, move || {
+                let img = png_full(&p_bg);
+                (p_bg, bytes, img)
+            });
             return;
         }
         let next = workspace::preview_file(&path).map(|t| {
@@ -1027,18 +1037,15 @@ impl App {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-            && let Some(img) = png_full(path)
         {
-            let size = img.size;
-            let tex = ctx.load_texture(
-                format!("previa:{}", path.display()),
-                img,
-                egui::TextureOptions::LINEAR,
-            );
-            self.ws.preview.image = Some((tex, size));
             self.ws.preview.lines = Ok(Vec::new());
-            self.ws.preview.meta = format!("{}×{}, {}", size[0], size[1], fmt_size(bytes));
+            self.ws.preview.meta = format!("Carregando imagem ({})…", fmt_size(bytes));
             self.ws.preview.file = Some(path.to_path_buf());
+            let p_bg = path.to_path_buf();
+            self.ws.preview.image_rx.spawn(ctx, move || {
+                let img = png_full(&p_bg);
+                (p_bg, bytes, img)
+            });
             return;
         }
         self.ws.preview.lines = workspace::preview_file(path)

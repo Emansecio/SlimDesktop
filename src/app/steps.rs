@@ -280,38 +280,90 @@ impl App {
         } else {
             0
         };
-        // Deduplica `TodoWrite`: enquanto o chip do plano (`plan_part`) está visível, oculta no bloco ativo; em blocos
-        // concluídos, mantém apenas o último snapshot da lista de tarefas.
-        let last_todo = steps
-            .iter()
-            .rposition(|m| matches!(m, Msg::Tool { name, .. } if is_todo_tool(name)));
-        let hidden_mask: Vec<bool> = steps
-            .iter()
-            .enumerate()
-            .map(|(k, m)| {
-                matches!(m, Msg::Tool { name, .. } if is_todo_tool(name))
-                    && ((active && plan_visible) || (!active && Some(k) != last_todo))
-            })
-            .collect();
-        // Pré-calcula os grupos semânticos (Code Mode pai/filhos, edições no mesmo arquivo, exploração mista).
-        let single_files: Vec<Option<String>> = steps
-            .iter()
-            .enumerate()
-            .map(|(k, m)| match m {
-                Msg::Tool { name, input, .. } if is_edit_tool(name) => {
-                    let f = self.facts(sid, start + k, name, input);
-                    if f.files.len() == 1 {
-                        f.files.first().cloned()
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            })
-            .collect();
-        let groups = smart_step_groups(steps, &hidden_mask, |k, _, _| {
-            single_files.get(k).cloned().flatten()
+        // Cache por (sessão, início, quantidade de passos, estado ativo/plano, hidden) + assinatura rápida do bloco.
+        let last_sig: u64 = steps.last().map_or(0, |m| match m {
+            Msg::Tool {
+                name,
+                input,
+                output,
+                is_error,
+                ended_ms,
+                ..
+            } => {
+                ((name.len() as u64) << 40)
+                    ^ ((input.len() as u64) << 24)
+                    ^ ((output.as_deref().map_or(0, str::len) as u64) << 8)
+                    ^ (u64::from(*is_error) << 1)
+                    ^ u64::from(*ended_ms != 0)
+            }
+            Msg::Thinking { text, .. } => text.len() as u64,
+            _ => 0,
         });
+        let wg_key: super::WorkGroupKey = (sid, start, steps.len(), active, plan_visible, hidden);
+        let (hidden_mask, groups, hidden_summary) =
+            if let Some((sig, hm, grp, hsum)) = self.work_group_cache.get(&wg_key)
+                && *sig == last_sig
+            {
+                (
+                    std::rc::Rc::clone(hm),
+                    std::rc::Rc::clone(grp),
+                    hsum.clone(),
+                )
+            } else {
+                // Deduplica `TodoWrite`: enquanto o chip do plano (`plan_part`) está visível, oculta no bloco ativo; em blocos
+                // concluídos, mantém apenas o último snapshot da lista de tarefas.
+                let last_todo = steps
+                    .iter()
+                    .rposition(|m| matches!(m, Msg::Tool { name, .. } if is_todo_tool(name)));
+                let hidden_mask: std::rc::Rc<[bool]> = steps
+                    .iter()
+                    .enumerate()
+                    .map(|(k, m)| {
+                        matches!(m, Msg::Tool { name, .. } if is_todo_tool(name))
+                            && ((active && plan_visible) || (!active && Some(k) != last_todo))
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
+                // Pré-calcula os grupos semânticos (Code Mode pai/filhos, edições no mesmo arquivo, exploração mista).
+                let single_files: Vec<Option<String>> = steps
+                    .iter()
+                    .enumerate()
+                    .map(|(k, m)| match m {
+                        Msg::Tool { name, input, .. } if is_edit_tool(name) => {
+                            let f = self.facts(sid, start + k, name, input);
+                            if f.files.len() == 1 {
+                                f.files.first().cloned()
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let groups: std::rc::Rc<[(usize, SmartGroup)]> =
+                    smart_step_groups(steps, &hidden_mask, |k, _, _| {
+                        single_files.get(k).cloned().flatten()
+                    })
+                    .into();
+                let hsum = if hidden > 0 {
+                    hidden_steps_summary(&steps[..hidden])
+                } else {
+                    String::new()
+                };
+                if self.work_group_cache.len() > 256 {
+                    self.work_group_cache.clear();
+                }
+                self.work_group_cache.insert(
+                    wg_key,
+                    (
+                        last_sig,
+                        std::rc::Rc::clone(&hidden_mask),
+                        std::rc::Rc::clone(&groups),
+                        hsum.clone(),
+                    ),
+                );
+                (hidden_mask, groups, hsum)
+            };
         state.show_body_unindented(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(theme::SPACE_L);
@@ -321,7 +373,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.add_space(theme::SPACE_XXS);
                     if hidden > 0 {
-                        let note_str = hidden_steps_summary(&steps[..hidden]);
+                        let note_str = &hidden_summary;
                         let target = format!("{} anteriores", plural(hidden, "passo", "passos"));
                         let fold = tool_row(
                             ui,

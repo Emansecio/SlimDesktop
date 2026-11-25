@@ -890,15 +890,46 @@ pub fn load(path: &Path) -> (Store, LoadOutcome) {
                 let mut sessions =
                     if f.version >= 2 || (!f.session_ids.is_empty() && f.sessions.is_empty()) {
                         let dir = sessions_dir(path);
-                        let mut loaded = Vec::with_capacity(f.session_ids.len());
-                        for id in f.session_ids {
-                            let Ok(s_bytes) = std::fs::read(session_file_path(&dir, id)) else {
-                                continue;
-                            };
-                            if let Ok(sess) = serde_json::from_slice::<Session>(&s_bytes) {
-                                loaded.push(Arc::new(sess));
-                            }
-                        }
+                        let ids = f.session_ids;
+                        let loaded: Vec<Arc<Session>> = if ids.len() <= 2 {
+                            ids.into_iter()
+                                .filter_map(|id| {
+                                    let s_bytes =
+                                        std::fs::read(session_file_path(&dir, id)).ok()?;
+                                    serde_json::from_slice::<Session>(&s_bytes)
+                                        .ok()
+                                        .map(Arc::new)
+                                })
+                                .collect()
+                        } else {
+                            let threads = std::thread::available_parallelism()
+                                .map(|n| n.get())
+                                .unwrap_or(4)
+                                .min(ids.len())
+                                .clamp(1, 8);
+                            let chunk_size = ids.len().div_ceil(threads);
+                            let mut slots: Vec<Option<Arc<Session>>> = vec![None; ids.len()];
+                            std::thread::scope(|scope| {
+                                let dir_ref = &dir;
+                                for (id_chunk, slot_chunk) in
+                                    ids.chunks(chunk_size).zip(slots.chunks_mut(chunk_size))
+                                {
+                                    scope.spawn(move || {
+                                        for (id, slot) in id_chunk.iter().zip(slot_chunk.iter_mut())
+                                        {
+                                            if let Ok(s_bytes) =
+                                                std::fs::read(session_file_path(dir_ref, *id))
+                                                && let Ok(sess) =
+                                                    serde_json::from_slice::<Session>(&s_bytes)
+                                            {
+                                                *slot = Some(Arc::new(sess));
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            slots.into_iter().flatten().collect()
+                        };
                         // Fallback para o caso de existir sessão inline residual na transição v1->v2.
                         if loaded.is_empty() && !f.sessions.is_empty() {
                             std::mem::take(&mut f.sessions)

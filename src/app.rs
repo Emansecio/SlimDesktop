@@ -180,6 +180,14 @@ pub struct Drawn {
 }
 
 pub(in crate::app) type DiffReadResult = (String, bool, Result<workspace::Diff, String>);
+pub(in crate::app) type PngDecodeResult = (PathBuf, u64, Option<egui::ColorImage>);
+pub(in crate::app) type WorkGroupKey = (u64, usize, usize, bool, bool, usize);
+pub(in crate::app) type WorkGroupValue = (
+    u64,
+    std::rc::Rc<[bool]>,
+    std::rc::Rc<[(usize, SmartGroup)]>,
+    String,
+);
 pub(in crate::app) type SkillsList = std::sync::Arc<Vec<(String, String)>>;
 pub(in crate::app) type SkillsRx = std::sync::mpsc::Receiver<(PathBuf, Vec<(String, String)>)>;
 pub(in crate::app) type FindHitsCache = (u64, u64, usize, String, std::rc::Rc<[usize]>);
@@ -192,6 +200,8 @@ pub(in crate::app) struct FilePreview {
     pub(in crate::app) meta: String,
     /// Prévia de imagem (PNG) quando o arquivo selecionado é imagem.
     pub(in crate::app) image: Option<(egui::TextureHandle, [usize; 2])>,
+    /// Decodificação assíncrona de PNG fora da thread da UI.
+    pub(in crate::app) image_rx: bg::BgSlot<PngDecodeResult>,
     /// Auto-reload do arquivo aberto: `(modified, len)` e linhas destacadas após mudança em disco.
     pub(in crate::app) stamp: Option<(std::time::SystemTime, u64)>,
     pub(in crate::app) reload_at: Option<Instant>,
@@ -209,6 +219,7 @@ impl Default for FilePreview {
             lines: Ok(Vec::new()),
             meta: String::new(),
             image: None,
+            image_rx: bg::BgSlot::default(),
             stamp: None,
             reload_at: None,
             changed_lines: HashSet::new(),
@@ -589,6 +600,8 @@ pub struct App {
     /// Cache de resumo e estatísticas de grupos `SmartGroup::CodeMode` por `(sid, idx)`.
     pub(in crate::app) codemode_summaries:
         HashMap<(u64, usize), ((usize, usize), String, Option<(usize, usize)>)>,
+    /// Cache de grupos semânticos de passos por turno (`work_group`) para evitar recomputar por frame.
+    pub(in crate::app) work_group_cache: HashMap<WorkGroupKey, WorkGroupValue>,
     pub(in crate::app) ws: WsState,
     /// Estado preservado do painel lateral por id de projeto.
     pub(in crate::app) ws_saved: HashMap<u64, WsState>,
