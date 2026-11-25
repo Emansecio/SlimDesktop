@@ -27,6 +27,8 @@ use user_store::{USER_PREFIX, UserWallpaper, UserWallpapers};
 
 /// Intervalo entre quadros dos fundos animados (~30 fps: fluido para névoas e ondas lentas, leve na bateria).
 const ANIM_FRAME: Duration = Duration::from_millis(33);
+/// Intervalo mais leve (~15 fps) enquanto o agente trabalha, reduzindo pressão de GPU durante streaming.
+const ANIM_FRAME_WORKING: Duration = Duration::from_millis(66);
 /// Tempo ocioso antes de iniciar a desaceleração suave até 0% de GPU.
 const IDLE_REST_DELAY: Duration = Duration::from_secs(20);
 /// Duração da rampa de desaceleração do relógio dos shaders até o repouso total.
@@ -567,7 +569,12 @@ impl BackdropState {
                 let frame =
                     self.step_shader_frame(Instant::now(), settings, preview_time, reduce_motion);
                 if frame.should_repaint {
-                    ui.ctx().request_repaint_after(ANIM_FRAME);
+                    let interval = if self.motion.agent_state == AgentBackdropState::Working {
+                        ANIM_FRAME_WORKING
+                    } else {
+                        ANIM_FRAME
+                    };
+                    ui.ctx().request_repaint_after(interval);
                 }
 
                 let failed = self.gl.lock().is_ok_and(|g| g.has_failed(id));
