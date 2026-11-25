@@ -883,6 +883,7 @@ pub(in crate::app) fn model_context_window(
         LoginProvider::Xai => sp::xai_model(model).map(|m| m.context_window),
         LoginProvider::OpenDesign => sp::open_design_model(model).map(|m| m.context_window),
         LoginProvider::Devin => sp::devin_model(model).map(|m| m.context_window),
+        LoginProvider::AntigravityCli => sp::antigravity_model(model).map(|m| m.context_window),
     }
 }
 
@@ -7890,6 +7891,13 @@ pub(in crate::app) fn find_stable_md_split(body: &str) -> usize {
         }
     }
     last_split
+}
+
+/// Igual a `find_stable_md_split(body)`, mas só relê a partir de `stable`, um corte já devolvido
+/// para um prefixo idêntico de `body`: ele fica no começo de linha e fora de cerca de código,
+/// então a varredura do resto começa com `in_code = false`. O custo por frame passa a ser O(Δ).
+pub(in crate::app) fn find_stable_md_split_from(body: &str, stable: usize) -> usize {
+    stable + find_stable_md_split(&body[stable..])
 }
 
 pub(in crate::app) fn block_sig(b: &MdBlock) -> u64 {

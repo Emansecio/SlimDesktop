@@ -124,6 +124,13 @@ pub(super) fn live_effort_for(
                 "opencode-zen" => sp::zen_model(model).is_some_and(|m| {
                     m.reasoning_levels.is_empty() || m.reasoning_levels.contains(&eff.id())
                 }),
+                "antigravity-cli" => matches!(
+                    eff,
+                    ReasoningEffort::Low
+                        | ReasoningEffort::Medium
+                        | ReasoningEffort::High
+                        | ReasoningEffort::XHigh
+                ),
                 _ => false,
             }
         };
@@ -149,6 +156,7 @@ pub(super) fn live_effort_for(
             pick(&levels)
         }),
         "opencode-zen" => sp::zen_model(model).and_then(|m| pick(m.reasoning_levels)),
+        "antigravity-cli" => Some(ReasoningEffort::High),
         _ => None,
     }
 }
@@ -170,6 +178,7 @@ pub(super) fn live_model_command(provider: &str, model: &str, effort: &str) -> O
         "xai" => Some(sp::XAI_DEFAULT_MODEL),
         "open-design" => Some(sp::OPEN_DESIGN_DEFAULT_MODEL),
         "devin" => Some(sp::DEVIN_DEFAULT_MODEL),
+        "antigravity-cli" => Some(sp::ANTIGRAVITY_DEFAULT_MODEL),
         _ => None,
     };
     let model = match model.trim() {
@@ -186,10 +195,22 @@ pub(super) fn live_model_command(provider: &str, model: &str, effort: &str) -> O
         "xai" => sp::is_xai_model_id(model),
         "open-design" => sp::is_open_design_model_id(model),
         "devin" => sp::is_devin_model_id(model),
+        "antigravity-cli" => sp::is_antigravity_model_id(model),
         _ => return None,
     };
     if !valid_model {
         return None;
+    }
+    if provider == "antigravity-cli" {
+        let effort = if effort.trim().is_empty() {
+            None
+        } else {
+            Some(live_effort_for(provider, model, effort)?)
+        };
+        return Some(UiCommand::SetAntigravityModel {
+            model: model.to_string(),
+            effort,
+        });
     }
     if provider == "devin" {
         let effort = if effort.trim().is_empty() {

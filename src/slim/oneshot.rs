@@ -25,6 +25,7 @@ pub(super) fn default_provider_endpoint(kind: slim_core::provider::ProviderKind)
         ProviderKind::Xai => slim_core::provider::XAI_BASE_URL,
         ProviderKind::OpenDesign => slim_core::provider::OPEN_DESIGN_BASE_URL,
         ProviderKind::Devin => slim_core::provider::DEVIN_DEFAULT_BASE_URL,
+        ProviderKind::AntigravityCli => slim_core::provider::ANTIGRAVITY_DEFAULT_BASE_URL,
     }
 }
 
