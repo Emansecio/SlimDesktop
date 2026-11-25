@@ -17,6 +17,7 @@ impl App {
             tray_open: HashMap::new(),
             tool_facts: HashMap::new(),
             codemode_summaries: HashMap::new(),
+            work_group_cache: HashMap::new(),
             ws: WsState::default(),
             toasts: Vec::new(),
             theme: ThemeAnim::default(),
