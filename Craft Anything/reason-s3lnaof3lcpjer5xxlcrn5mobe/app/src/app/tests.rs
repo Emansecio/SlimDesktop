@@ -1432,6 +1432,15 @@ fn file_paths_in_code_spans_and_code_blocks_open_in_the_panel() {
         ("src/a.rs:42:7", "src/a.rs"),
         ("./web/index.tsx", "./web/index.tsx"),
         ("assets/logo.svg", "assets/logo.svg"),
+        (
+            "/Users/thiagomacbookpro/Slim/analysis_outputs/2026-11-25-RELATORIO-PERFORMANCE-58-OPORTUNIDADES.md",
+            "/Users/thiagomacbookpro/Slim/analysis_outputs/2026-11-25-RELATORIO-PERFORMANCE-58-OPORTUNIDADES.md",
+        ),
+        (
+            "/Users/thiagomacbookpro/Documents/Craft Anything/app/src/app.rs#L10-L20",
+            "/Users/thiagomacbookpro/Documents/Craft Anything/app/src/app.rs",
+        ),
+        ("~/Slim/README.md", "~/Slim/README.md"),
     ] {
         assert_eq!(file_ref(code), Some(path), "{code}");
     }
@@ -1461,6 +1470,16 @@ fn file_paths_in_code_spans_and_code_blocks_open_in_the_panel() {
         Color32::BLACK,
     );
     assert_eq!(links, vec![(5..18, format!("{FILE_LINK}src/app.rs"))]);
+    let (_, md_links) = inline_job(
+        "veja [relatório](file:///Users/a/Craft%20Anything/doc.md#L1-L5)",
+        &theme::DARK,
+        14.0,
+        Color32::BLACK,
+    );
+    assert_eq!(
+        md_links,
+        vec![(5..14, format!("{FILE_LINK}/Users/a/Craft Anything/doc.md"))]
+    );
 }
 
 #[test]

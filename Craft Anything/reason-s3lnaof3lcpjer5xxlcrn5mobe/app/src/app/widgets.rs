@@ -5993,21 +5993,23 @@ pub(in crate::app) fn file_request_id() -> Id {
     Id::unique("abrir-arquivo-do-texto")
 }
 
-/// O `código` é um caminho de arquivo ("src/app.rs", "Cargo.toml", "src/a.rs:42"): devolve o
-/// caminho sem a linha. Precisa de uma barra ou de uma extensão conhecida ("self.store" não é).
+/// O `código` é um caminho de arquivo ("src/app.rs", "Cargo.toml", "src/a.rs:42",
+/// "/Users/…/file.md#L10-L20"): devolve o caminho sem a linha/âncora. Precisa de uma barra ou de
+/// uma extensão conhecida ("self.store" não é).
 pub(in crate::app) fn file_ref(code: &str) -> Option<&str> {
     let s = code.trim();
-    if s.is_empty()
-        || s.len() > 200
-        || s.contains("://")
-        || !s
-            .chars()
-            .all(|c| c.is_alphanumeric() || "/._-@+:".contains(c))
-    {
+    if s.is_empty() || s.len() > 512 || s.contains("://") {
         return None;
     }
+    let abs_like = s.starts_with('/') || s.starts_with("~/");
+    if !s.chars().all(|c| {
+        c.is_alphanumeric() || "/._-@+:#~".contains(c) || (abs_like && c == ' ')
+    }) {
+        return None;
+    }
+    // Sem o "#L42" / "#L10-L20" do fim.
+    let mut path = s.split_once('#').map_or(s, |(head, _)| head);
     // Sem o ":42" (ou ":42:7") do fim.
-    let mut path = s;
     for _ in 0..2 {
         if let Some((head, n)) = path.rsplit_once(':')
             && !n.is_empty()
@@ -6028,6 +6030,17 @@ pub(in crate::app) fn file_ref(code: &str) -> Option<&str> {
                 && (1..=6).contains(&ext.len())
                 && ext.chars().all(|c| c.is_ascii_alphanumeric())));
     looks.then_some(path)
+}
+
+/// Converte o destino de um link Markdown (`file:///…` ou caminho de arquivo) em `FILE_LINK`.
+fn file_link_url(target: &str) -> Option<String> {
+    let raw = target.trim();
+    let decoded = if let Some(rest) = raw.strip_prefix("file://") {
+        rest.replace("%20", " ")
+    } else {
+        raw.to_string()
+    };
+    file_ref(&decoded).map(|p| format!("{FILE_LINK}{p}"))
 }
 
 /// A linha de informação de um bloco de código ("rust", "rust:src/app.rs", "src/app.rs"): a
@@ -8345,11 +8358,14 @@ pub(in crate::app) fn md_text_sized(
     }
     let Some(pos) = resp.hover_pos() else { return };
     let local = pos - at;
-    if !galley.rect.contains(local) {
+    if !galley.rect.expand(4.0).contains(local) {
         return;
     }
     let ci = galley.cursor_from_pos(local.to_vec2()).index.0;
-    if let Some((range, url)) = links.iter().find(|(r, _)| r.contains(&ci)) {
+    if let Some((range, url)) = links
+        .iter()
+        .find(|(r, _)| r.contains(&ci) || (ci == r.end && ci > r.start))
+    {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         let clicked = resp.clicked();
         // Caminho de arquivo no `código`: abre no painel do projeto (quem desenha a conversa atende).
@@ -8436,6 +8452,7 @@ pub(in crate::app) fn inline_spans(seg: &str) -> Vec<Span> {
             && let Some(mid) = rest.find("](")
             && let Some(end) = rest[mid + 2..].find(')')
             && let Some(url) = safe_url(&rest[mid + 2..mid + 2 + end])
+                .or_else(|| file_link_url(&rest[mid + 2..mid + 2 + end]))
             && mid > 1
         {
             flush(&mut out, &mut buf, bold, italic);
