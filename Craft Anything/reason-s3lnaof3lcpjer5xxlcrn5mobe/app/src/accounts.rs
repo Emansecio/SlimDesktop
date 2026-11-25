@@ -65,7 +65,7 @@ pub struct Meta {
 }
 
 /// Na mesma ordem do `/login` do Slim.
-pub const PROVIDERS: [Meta; 9] = [
+pub const PROVIDERS: [Meta; 10] = [
     Meta {
         login: LoginProvider::Anthropic,
         kind: ProviderKind::Anthropic,
@@ -165,6 +165,17 @@ pub const PROVIDERS: [Meta; 9] = [
         logo: Some("devin"),
         catalog: true,
     },
+    Meta {
+        login: LoginProvider::AntigravityCli,
+        kind: ProviderKind::AntigravityCli,
+        name: "Antigravity CLI",
+        plan: "Conta Google (agy acp)",
+        method: Method::Browser,
+        oauth: Some(OAuthProvider::AntigravityCli),
+        store_key: "antigravity-cli",
+        logo: None,
+        catalog: true,
+    },
 ];
 
 pub fn index(p: LoginProvider) -> usize {
@@ -218,6 +229,41 @@ fn bundled(p: LoginProvider) -> Option<Catalog> {
                 efforts: m.reasoning_levels.to_vec(),
             })
             .collect(),
+        LoginProvider::AntigravityCli => {
+            if let Ok(cat) = slim_cli::antigravity_catalog::AntigravityCatalog::production() {
+                let snap = cat.load_or_fallback();
+                return Some(Catalog {
+                    models: snap
+                        .models
+                        .into_iter()
+                        .map(|m| Model {
+                            id: m.id,
+                            name: m.display_name,
+                            context_tokens: m.context_window,
+                            efforts: m
+                                .reasoning_levels
+                                .iter()
+                                .filter_map(|l| static_effort(l))
+                                .collect(),
+                        })
+                        .collect(),
+                    source: match snap.source {
+                        slim_cli::antigravity_catalog::CatalogSource::Live => Source::Live,
+                        slim_cli::antigravity_catalog::CatalogSource::Cache => Source::Cache,
+                        slim_cli::antigravity_catalog::CatalogSource::Fallback => Source::Bundled,
+                    },
+                });
+            }
+            sp::antigravity_models()
+                .iter()
+                .map(|m| Model {
+                    id: m.id.into(),
+                    name: m.display_name.into(),
+                    context_tokens: m.context_window,
+                    efforts: m.reasoning_levels.to_vec(),
+                })
+                .collect()
+        }
         _ => return None,
     };
     Some(Catalog {
@@ -469,6 +515,69 @@ pub struct Catalog {
 type CatalogFetchMsg = (LoginProvider, Result<Vec<Model>, String>);
 type FetchedPair = (Sender<CatalogFetchMsg>, Receiver<CatalogFetchMsg>);
 
+enum AgyLoginEvent {
+    Progress(String),
+    AuthUrl(String),
+    Done(Result<(), String>),
+}
+
+struct AgyLoginTask {
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    code_tx: Option<tokio::sync::oneshot::Sender<String>>,
+    events_rx: Receiver<AgyLoginEvent>,
+}
+
+fn static_effort(s: &str) -> Option<&'static str> {
+    match s {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+fn fetch_antigravity_models() -> Result<Vec<Model>, String> {
+    let service = OAuthService::production().map_err(|e| e.to_string())?;
+    let stored = service
+        .credential(OAuthProvider::AntigravityCli)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "login do Antigravity CLI não encontrado".to_string())?;
+    let rt = slim_cli::shared_runtime().map_err(|e| format!("{e:?}"))?;
+    let snap = rt.block_on(async move {
+        let fresh = service
+            .fresh_credential(OAuthProvider::AntigravityCli, stored)
+            .await
+            .map_err(|e| e.to_string())?;
+        service.shutdown().await;
+        let cred = slim_core::provider::AgyCredential {
+            access: fresh.credential.access,
+            refresh: fresh.credential.refresh,
+            expires_ms: fresh.credential.expires,
+            email: fresh.credential.account_id.clone(),
+            account_id: fresh.credential.account_id,
+        };
+        let cat = slim_cli::antigravity_catalog::AntigravityCatalog::production()
+            .map_err(|e| format!("{e:?}"))?;
+        cat.refresh(&cred).await.map_err(|e| format!("{e:?}"))
+    })?;
+    Ok(snap
+        .models
+        .into_iter()
+        .map(|m| Model {
+            id: m.id,
+            name: m.display_name,
+            context_tokens: m.context_window,
+            efforts: m
+                .reasoning_levels
+                .iter()
+                .filter_map(|l| static_effort(l))
+                .collect(),
+        })
+        .collect())
+}
+
 const PROVIDER_COUNT: usize = PROVIDERS.len();
 
 pub struct Accounts {
@@ -500,8 +609,9 @@ pub struct Accounts {
     pub offline: bool,
     runtime: Option<(TuiRuntimeHandle, UiChannels)>,
     service: Option<OAuthService>,
-    /// Respostas das consultas feitas pelo próprio app (hoje, só a da Anthropic).
+    /// Respostas das consultas feitas pelo próprio app (Anthropic e Antigravity CLI).
     fetched: FetchedPair,
+    agy_login: Option<AgyLoginTask>,
 }
 
 impl Accounts {
@@ -535,6 +645,7 @@ impl Accounts {
             runtime: None,
             service: None,
             fetched: channel(),
+            agy_login: None,
         }
     }
 
@@ -704,6 +815,16 @@ impl Accounts {
         self.error = None;
         match meta(p).method {
             Method::ApiKey => self.key_form = Some((p, String::new())),
+            Method::Browser if p == LoginProvider::AntigravityCli => {
+                self.flow = Some(Flow {
+                    provider: p,
+                    stage: Stage::Starting,
+                    note: "Preparando o Antigravity CLI (agy)…".into(),
+                });
+                if !self.offline {
+                    self.start_antigravity_login();
+                }
+            }
             Method::Browser => {
                 self.flow = Some(Flow {
                     provider: p,
@@ -739,8 +860,91 @@ impl Accounts {
         );
     }
 
+    /// Envia o código de autorização (ou URL de callback) colado para o `agy acp --login`.
+    pub fn submit_manual_code(&mut self, code: String) {
+        let trimmed = code.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(task) = self.agy_login.as_mut()
+            && let Some(tx) = task.code_tx.take()
+        {
+            let _ = tx.send(trimmed);
+            if let Some(flow) = &mut self.flow {
+                flow.note = "Concluindo login no Antigravity CLI…".into();
+            }
+        }
+    }
+
+    fn start_antigravity_login(&mut self) {
+        let Ok(service) = OAuthService::production() else {
+            self.fail(
+                LoginProvider::AntigravityCli,
+                "Não consegui abrir o cofre de login do Slim.".into(),
+            );
+            return;
+        };
+        let (ev_tx, ev_rx) = channel::<AgyLoginEvent>();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
+        self.agy_login = Some(AgyLoginTask {
+            cancel_tx,
+            code_tx: Some(code_tx),
+            events_rx: ev_rx,
+        });
+        let started = std::thread::Builder::new()
+            .name("login-antigravity-cli".into())
+            .spawn(move || {
+                let Ok(rt) = slim_cli::shared_runtime() else {
+                    let _ = ev_tx.send(AgyLoginEvent::Done(Err(
+                        "Runtime assíncrono indisponível.".into(),
+                    )));
+                    crate::agent::wake();
+                    return;
+                };
+                let (prog_tx, mut prog_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<slim_cli::oauth::OAuthProgress>();
+                let ev_tx_prog = ev_tx.clone();
+                let res = rt.block_on(async move {
+                    let forward = tokio::spawn(async move {
+                        while let Some(p) = prog_rx.recv().await {
+                            match p {
+                                slim_cli::oauth::OAuthProgress::Message(m) => {
+                                    let _ = ev_tx_prog.send(AgyLoginEvent::Progress(m));
+                                }
+                                slim_cli::oauth::OAuthProgress::AuthUrl { url, .. } => {
+                                    let _ = ev_tx_prog.send(AgyLoginEvent::AuthUrl(url));
+                                }
+                            }
+                            crate::agent::wake();
+                        }
+                    });
+                    let out = service
+                        .login_antigravity_cli(prog_tx, cancel_rx, code_rx)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    let _ = forward.await;
+                    service.shutdown().await;
+                    out
+                });
+                let _ = ev_tx.send(AgyLoginEvent::Done(res));
+                crate::agent::wake();
+            });
+        if started.is_err() {
+            self.agy_login = None;
+            self.fail(
+                LoginProvider::AntigravityCli,
+                "Não consegui iniciar o login do Antigravity CLI.".into(),
+            );
+        }
+    }
+
     /// Fecha o login ou o formulário em andamento.
     pub fn cancel(&mut self) {
+        if let Some(task) = self.agy_login.take() {
+            let _ = task.cancel_tx.send(true);
+        }
         if let Some(flow) = self.flow.take()
             && matches!(flow.stage, Stage::Starting | Stage::Browser { .. })
             && let Some((_, ch)) = &self.runtime
@@ -863,6 +1067,22 @@ impl Accounts {
             }
             return;
         }
+        if p == LoginProvider::AntigravityCli {
+            self.loading = Some((p, Instant::now()));
+            if !self.offline {
+                let tx = self.fetched.0.clone();
+                let started = std::thread::Builder::new()
+                    .name("modelos-antigravity".into())
+                    .spawn(move || {
+                        let _ = tx.send((p, fetch_antigravity_models()));
+                        crate::agent::wake();
+                    });
+                if started.is_err() {
+                    self.loading = None;
+                }
+            }
+            return;
+        }
         let command = match p {
             LoginProvider::OpenAiCodex => UiCommand::RefreshCodexModels,
             LoginProvider::OpenCodeGo => UiCommand::RefreshOpenCodeModels,
@@ -871,7 +1091,7 @@ impl Accounts {
             LoginProvider::CommandCode => UiCommand::RefreshCommandCodeModels,
             LoginProvider::OpenDesign => UiCommand::RefreshOpenDesignModels,
             LoginProvider::Devin => UiCommand::RefreshDevinModels,
-            LoginProvider::Anthropic | LoginProvider::Xai => return,
+            LoginProvider::Anthropic | LoginProvider::Xai | LoginProvider::AntigravityCli => return,
         };
         self.loading = Some((p, Instant::now()));
         if !self.offline && !self.send(command) {
@@ -955,6 +1175,53 @@ impl Accounts {
         }
         for ev in events {
             self.apply(ev);
+        }
+        let mut agy_done: Option<Result<(), String>> = None;
+        if let Some(task) = self.agy_login.as_ref() {
+            while let Ok(ev) = task.events_rx.try_recv() {
+                match ev {
+                    AgyLoginEvent::Progress(msg) => {
+                        if let Some(flow) = &mut self.flow {
+                            flow.note = msg;
+                        }
+                    }
+                    AgyLoginEvent::AuthUrl(url) => {
+                        if let Some(flow) = &mut self.flow {
+                            flow.stage = Stage::Browser {
+                                url,
+                                code: Some("__MANUAL_CODE__".into()),
+                            };
+                        }
+                    }
+                    AgyLoginEvent::Done(res) => agy_done = Some(res),
+                }
+            }
+        }
+        if let Some(res) = agy_done {
+            self.agy_login = None;
+            let p = LoginProvider::AntigravityCli;
+            match res {
+                Ok(()) => {
+                    self.connected[index(p)] = true;
+                    self.active = Some(p);
+                    self.call_back = true;
+                    self.flow = None;
+                    self.error = None;
+                    self.pulse = Some((p, Instant::now()));
+                    self.notices
+                        .push((true, format!("Conectado: {}", meta(p).name)));
+                    if !self.offline {
+                        self.restart_runtime();
+                        crate::slim::retire_idle_engines(meta(p).store_key);
+                    }
+                    self.refresh_models(p);
+                }
+                Err(msg) => {
+                    if self.flow.as_ref().is_some_and(|f| f.provider == p) {
+                        self.fail(p, msg);
+                    }
+                }
+            }
         }
         while let Ok((p, result)) = self.fetched.1.try_recv() {
             if self.loading.is_some_and(|(l, _)| l == p) {

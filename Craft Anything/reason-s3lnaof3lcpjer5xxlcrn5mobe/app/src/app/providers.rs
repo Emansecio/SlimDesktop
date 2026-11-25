@@ -106,6 +106,7 @@ enum Act {
     Connect(LoginProvider),
     Cancel,
     SaveKey,
+    SubmitCode(String),
     AskDisconnect(LoginProvider),
     Disconnect(LoginProvider),
     Use(LoginProvider),
@@ -786,7 +787,37 @@ fn browser_panel(ui: &mut Ui, cx: &mut RowCx, m: &Meta, flow: &accounts::Flow) {
             );
         }
         if let Stage::Browser { url, code } = &flow.stage {
-            if let Some(code) = code {
+            if code.as_deref() == Some("__MANUAL_CODE__") {
+                let id = Id::unique(("agy-manual-code", m.store_key));
+                let mut draft = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+                ui.add_space(theme::SPACE_XXS);
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 96.0).max(160.0);
+                    let field = settings_text_field(
+                        ui,
+                        &p,
+                        id,
+                        &mut draft,
+                        "Cole o código ou a URL de retorno…",
+                        w,
+                        false,
+                    );
+                    let ready = !draft.trim().is_empty();
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let clicked = ui
+                        .add_enabled_ui(ready, |ui| {
+                            Btn::new("Confirmar", Kind::Primary)
+                                .small()
+                                .show(ui, &p)
+                                .clicked()
+                        })
+                        .inner;
+                    if ready && (clicked || enter) {
+                        cx.acts.push(Act::SubmitCode(std::mem::take(&mut draft)));
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(id, draft));
+            } else if let Some(code) = code {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Código para digitar:")
@@ -1709,6 +1740,7 @@ impl App {
                 }
                 Act::Cancel => self.accounts.cancel(),
                 Act::SaveKey => self.accounts.save_key(),
+                Act::SubmitCode(code) => self.accounts.submit_manual_code(code),
                 Act::AskDisconnect(pr) => self.dlg.ask_disconnect = Some((pr, Instant::now())),
                 Act::Disconnect(pr) => self.accounts.disconnect(pr),
                 Act::Use(pr) => self.accounts.use_provider(pr),
