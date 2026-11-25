@@ -797,13 +797,13 @@ impl App {
                                 b
                             };
                             let body = trim_partial_fence(&text[..shown_bytes]);
-                            let split = find_stable_md_split(body);
-                            if split < state.stable_bytes
+                            if state.stable_bytes > body.len()
                                 || !body.is_char_boundary(state.stable_bytes)
                             {
                                 state.stable_bytes = 0;
                                 state.stable_blocks.clear();
                             }
+                            let split = find_stable_md_split_from(body, state.stable_bytes);
                             if split > state.stable_bytes {
                                 state
                                     .stable_blocks
