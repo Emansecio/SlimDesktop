@@ -3800,6 +3800,8 @@ name = "slim-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
+ "flate2",
  "futures-util",
  "httpdate",
  "ignore",
@@ -3812,6 +3814,7 @@ dependencies = [
  "sha2",
  "tokio",
  "windows-sys 0.59.0",
+ "zstd",
 ]
 
 [[package]]

@@ -2146,6 +2146,16 @@ fn stable_md_split_respects_code_fences_and_matches_full_parse() {
         md_blocks(full),
         "parse incremental coincide com o parse inteiro"
     );
+
+    // A releitura a partir do último corte estável dá o mesmo corte da varredura completa
+    // em todo prefixo do streaming, inclusive com cercas abertas e linhas em branco dentro delas.
+    let mut stable = 0usize;
+    for end in (0..=full.len()).filter(|&e| full.is_char_boundary(e)) {
+        let body = &full[..end];
+        let split = find_stable_md_split_from(body, stable);
+        assert_eq!(split, find_stable_md_split(body), "prefixo de {end} bytes");
+        stable = split;
+    }
 }
 
 #[test]
