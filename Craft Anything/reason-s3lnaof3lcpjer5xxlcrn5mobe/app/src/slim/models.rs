@@ -24,13 +24,29 @@ impl Drop for PrewarmGuard {
     }
 }
 
-/// Pré-aquece conexão HTTP com o provedor e, quando a conversa já tem sessão do Slim, retoma o
-/// motor em segundo plano para eliminar latência fria ao enviar a próxima mensagem.
+/// Pré-aquece conexão HTTP, auth JWT (Devin) ou subprocesso ACP (Antigravity) e,
+/// quando a conversa já tem sessão do Slim, retoma o motor em segundo plano para
+/// eliminar latência fria ao enviar a próxima mensagem.
 pub fn prewarm(req: RunRequest) {
     if req.kind != AgentKind::Slim {
         return;
     }
-    let endpoint = prewarm_endpoint_for(req.provider.trim());
+    let provider = req.provider.trim().to_owned();
+    let endpoint = prewarm_endpoint_for(&provider);
+    let cwd_for_warm = req.cwd.clone();
+    let session_for_warm = req.resume.clone();
+    let model_for_warm = (!req.model.trim().is_empty()).then(|| req.model.clone());
+    let effort_for_warm = (!req.effort.trim().is_empty()).then(|| req.effort.clone());
+    let trigger_provider_prewarm = move || {
+        slim_cli::prewarm_provider(
+            &provider,
+            endpoint,
+            Some(&cwd_for_warm),
+            session_for_warm.as_deref(),
+            model_for_warm.as_deref(),
+            effort_for_warm.as_deref(),
+        );
+    };
     let resume_key = req.resume.as_ref().and_then(|id| {
         session_path(&req.cwd, id)
             .is_some_and(|p| p.is_file())
@@ -39,9 +55,7 @@ pub fn prewarm(req: RunRequest) {
     if let Some((cwd, id)) = resume_key {
         let already_warm = find_live_entry(&lock(&POOL), &cwd, &id).is_some();
         if already_warm {
-            if let Some(ep) = endpoint {
-                route(move || slim_cli::prewarm_provider_endpoint(ep));
-            }
+            route(trigger_provider_prewarm);
             return;
         }
         let inserted = lock(&PREWARMING).insert((cwd.clone(), id.clone()));
@@ -50,13 +64,11 @@ pub fn prewarm(req: RunRequest) {
         }
         route(move || {
             let _guard = PrewarmGuard(cwd, id);
-            if let Some(ep) = endpoint {
-                slim_cli::prewarm_provider_endpoint(ep);
-            }
+            trigger_provider_prewarm();
             open(req, HostMsg::Prewarm);
         });
-    } else if let Some(ep) = endpoint {
-        route(move || slim_cli::prewarm_provider_endpoint(ep));
+    } else {
+        route(trigger_provider_prewarm);
     }
 }
 
