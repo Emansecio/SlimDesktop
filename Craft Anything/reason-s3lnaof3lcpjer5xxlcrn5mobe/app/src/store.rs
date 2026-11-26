@@ -988,6 +988,19 @@ pub fn save_sharded(
     saved_revs: &mut std::collections::HashMap<u64, u64>,
     buf: &mut Vec<u8>,
 ) -> std::io::Result<()> {
+    let mut header_hash = None;
+    save_sharded_with_header_hash(path, store, saved_revs, &mut header_hash, buf)
+}
+
+/// Igual a [`save_sharded`], mas também evita reescrever `state.json` quando o cabeçalho
+/// serializado (projetos, configurações, `session_ids`, `selected_session`, `next_id`) não mudou.
+pub fn save_sharded_with_header_hash(
+    path: &Path,
+    store: &Store,
+    saved_revs: &mut std::collections::HashMap<u64, u64>,
+    last_header_hash: &mut Option<u64>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
     let dir = sessions_dir(path);
     std::fs::create_dir_all(&dir)?;
 
@@ -1027,7 +1040,15 @@ pub fn save_sharded(
         selected_session: store.selected_session,
     };
     serde_json::to_writer(&mut *buf, &header).map_err(std::io::Error::other)?;
-    write_atomic(path, buf)
+    let mut hasher = crate::util::Fnv64::new();
+    hasher.bytes(buf);
+    let header_hash = hasher.finish_u64();
+    if *last_header_hash == Some(header_hash) && path.exists() {
+        return Ok(());
+    }
+    write_atomic(path, buf)?;
+    *last_header_hash = Some(header_hash);
+    Ok(())
 }
 
 /// Grava em arquivo temporário e troca de nome: uma queda no meio não corrompe o arquivo.
