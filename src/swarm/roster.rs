@@ -261,6 +261,8 @@ pub enum Act {
     Join,
     /// Inscrever ou tirar de um canal (o próprio agente também pode).
     Subscribe,
+    /// Redirecionar um membro durante o turno em andamento (`team steer`).
+    Steer,
 }
 
 impl Act {
@@ -272,6 +274,7 @@ impl Act {
             Act::Fork => "fork",
             Act::Join => "put a member in the folder of",
             Act::Subscribe => "change the channels of",
+            Act::Steer => "steer",
         }
     }
 }
@@ -651,7 +654,7 @@ impl Roster {
         if t.removed {
             return Err(RosterError::Removed(target.to_string()));
         }
-        if act == Act::Remove && t.spec.role == Role::Coordinator {
+        if matches!(act, Act::Remove | Act::Steer) && t.spec.role == Role::Coordinator {
             return Err(RosterError::Coordinator);
         }
         let own = matches!(

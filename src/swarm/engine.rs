@@ -28,6 +28,9 @@ pub const DEFAULT_MAX_MEMBERS: usize = 6;
 pub const DEFAULT_BUDGET_TOKENS: u64 = 20_000_000;
 /// A partir desta fração do teto a tela avisa que ele está perto.
 pub const BUDGET_WARN: f64 = 0.8;
+/// A partir desta fração do teto o swarm entra em wrap-up gracioso (sem novos membros,
+/// steer nos ativos e snapshot de worktrees) antes do corte em 100%.
+pub const BUDGET_SETTLE: f64 = 0.95;
 /// Os limites que a pessoa pode pôr pelo painel.
 pub const MEMBERS_LIMIT: usize = 16;
 pub const BUDGET_TOKENS_LIMIT: u64 = 1_000_000_000;
@@ -112,6 +115,11 @@ pub trait Host {
     ) -> Result<u64, String>;
     /// Manda uma mensagem à sessão (ou põe na fila, se ela estiver trabalhando).
     fn send(&mut self, session: u64, text: &str);
+    /// Entrega instrução imediata durante o turno em andamento (`SteerInbox`).
+    /// Devolve `false` se o agente não estiver rodando ou não suportar steer.
+    fn steer(&mut self, _session: u64, _text: &str) -> bool {
+        false
+    }
     fn stop(&mut self, session: u64);
     fn set_model(&mut self, session: u64, model: &str);
     fn run_state(&self, session: u64) -> RunState;
@@ -186,6 +194,8 @@ pub struct Engine {
     /// pedido, quando o registro já tem o time inteiro.
     starting: Vec<(String, u64)>,
     quiet: Quiet,
+    /// Entrou nos últimos 5% do orçamento: bloqueia novos membros e orienta wrap-up.
+    settling: bool,
 }
 
 #[derive(Default)]
@@ -197,6 +207,12 @@ struct MemberRuntime {
     failed: HashMap<String, (String, u8)>,
     /// Agentes que esperam a primeira chamada e nasceram da conversa de outro (de quem).
     forked: HashMap<String, String>,
+    /// Última linha do quadro já analisada pelo detector de estagnação (evita O(N) em quadro ocioso).
+    stagnation_head: u64,
+    /// Piso mínimo de linhas consideradas pelo detector (avança em reabertura, `land` ou intervenção humana).
+    stagnation_floor: u64,
+    /// Chaves de ciclos de estagnação já avisados (limpas após `land` ou mensagem da pessoa).
+    stagnation_warned: HashSet<String>,
 }
 
 /// Vigia do silêncio: todos esperando sem o trabalho ter sido dado como pronto.
@@ -287,6 +303,7 @@ impl Engine {
             runtime: MemberRuntime::default(),
             starting: Vec::new(),
             quiet: Quiet::default(),
+            settling: false,
         };
         // O quadro inteiro (cada leitura traz no máximo alguns MB).
         loop {
@@ -297,6 +314,8 @@ impl Engine {
             }
         }
         let head = e.roster.head;
+        e.runtime.stagnation_head = head;
+        e.runtime.stagnation_floor = head;
         for m in e.roster.active() {
             e.wake.park(&m.spec.name, head);
         }
@@ -335,6 +354,9 @@ impl Engine {
             self.entries.clear();
             self.unseen.clear();
             self.roster = Roster::default();
+            self.runtime.stagnation_head = 0;
+            self.runtime.stagnation_floor = 0;
+            self.runtime.stagnation_warned.clear();
         }
         self.offset = batch.offset;
         for e in batch.entries {
@@ -640,11 +662,24 @@ impl Engine {
         if self.meta.stopped {
             return Ok(());
         }
-        if self.meta.budget_tokens > 0 && self.weighted_tokens(host) >= self.meta.budget_tokens {
-            self.stop(host, Stop::Tokens);
-            return Ok(());
+        if self.meta.budget_tokens > 0 {
+            let used = self.weighted_tokens(host);
+            if used >= self.meta.budget_tokens {
+                self.stop(host, Stop::Tokens);
+                return Ok(());
+            }
+            if !self.settling
+                && settle_cap(self.meta.budget_tokens).is_some_and(|cap| used >= cap)
+            {
+                self.enter_settling(used, host);
+            }
         }
         self.check_silent(host);
+        self.check_stagnation();
+        if !self.unseen.is_empty() {
+            let extra = std::mem::take(&mut self.unseen);
+            self.wake.on_entries(&extra, &self.roster);
+        }
         let head = self.roster.head;
         for (name, ring) in self.wake.take_rings() {
             if let Some(session) = self.session_of(&name) {
@@ -652,6 +687,143 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Entra na fase de wrap-up gracioso ao atingir 95% do teto de tokens:
+    /// bloqueia novos membros, guarda snapshots em worktrees parados, envia
+    /// `steer` para membros trabalhando e avisa `@coordinator`.
+    fn enter_settling(&mut self, used: u64, host: &mut dyn Host) {
+        self.settling = true;
+        let members: Vec<(String, u64, Role, Workspace, bool)> = self
+            .roster
+            .active()
+            .filter(|m| m.spec.session_id > 0)
+            .map(|m| {
+                (
+                    m.spec.name.clone(),
+                    m.spec.session_id,
+                    m.spec.role,
+                    m.spec.workspace,
+                    matches!(m.land, Some((LandState::Asked, _))),
+                )
+            })
+            .collect();
+        for (name, session, role, ws, land_asked) in members {
+            let state = host.run_state(session);
+            if ws != Workspace::Same && !land_asked && state == RunState::Waiting {
+                let _ = host.work_snapshot(session, &format!("swarm: wrap-up snapshot of @{name}"));
+            }
+            if matches!(role, Role::Worker | Role::Verifier) && state == RunState::Working {
+                let _ = host.steer(
+                    session,
+                    "[Budget wrap-up] The swarm reached 95% of its token cap. Stop starting new work, post a concise summary of what is done and pending on the board, and end your turn.",
+                );
+            }
+        }
+        let cap = self.meta.budget_tokens;
+        self.note(&format!(
+            "@coordinator [budget] reached 95% of the token cap ({used} of {cap}). Entering wrap-up: no new members can be added; gather results, integrate verified work, or prepare to stop before the cap."
+        ));
+    }
+
+    /// Detector determinístico de estagnação: só roda quando entrou algum post de progresso
+    /// novo (`roster.head > stagnation_head`). Emite no máximo 1 nota `[stagnation]`
+    /// por ciclo para `@coordinator` (nunca acorda workers em loop).
+    fn check_stagnation(&mut self) {
+        let prev_head = self.runtime.stagnation_head;
+        if self.roster.head <= prev_head || self.is_done() {
+            return;
+        }
+        self.runtime.stagnation_head = self.roster.head;
+        let newly_from = self.entries.partition_point(|e| e.n <= prev_head);
+        if !self.entries[newly_from..].iter().any(|e| self.is_progress(e)) {
+            return;
+        }
+        let floor = self.roster.done_n.max(self.runtime.stagnation_floor);
+        let start = self.entries.partition_point(|e| e.n <= floor);
+        let progress: Vec<&Entry> = self.entries[start..]
+            .iter()
+            .filter(|e| self.is_progress(e))
+            .collect();
+        if progress.len() < 3 {
+            return;
+        }
+        let window_start = progress.len().saturating_sub(16);
+        let window = &progress[window_start..];
+        let mut alert: Option<(String, String)> = None;
+
+        // 1) Mesmo membro repetindo o mesmo conteúdo normalizado >= 3 vezes.
+        let mut counts: HashMap<(&str, String), (usize, u64)> = HashMap::new();
+        for e in window {
+            let fp = normalize_post_fingerprint(&e.text);
+            if fp.is_empty() {
+                continue;
+            }
+            let entry = counts.entry((e.from.as_str(), fp)).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = e.n;
+        }
+        if let Some((key, from, n_rep, last_n)) = counts
+            .into_iter()
+            .filter(|(_, (count, _))| *count >= 3)
+            .filter_map(|((from, fp), (n_rep, last_n))| {
+                let key = format!("rep:{from}:{fp}");
+                (!self.runtime.stagnation_warned.contains(&key))
+                    .then_some((key, from, n_rep, last_n))
+            })
+            .max_by_key(|(_, _, _, last_n)| *last_n)
+        {
+            alert = Some((
+                key,
+                format!(
+                    "member {from} repeated essentially the same post {n_rep} times (latest #{last_n})"
+                ),
+            ));
+        }
+
+        // 2) Ping-pong estrito A <-> B por 3 ciclos consecutivos (6 posts) com >= 2 `fail` de Verifier.
+        if alert.is_none() && window.len() >= 6 {
+            let tail = &window[window.len() - 6..];
+            let a = tail[0].from.as_str();
+            let b = tail[1].from.as_str();
+            let alternates = a != b
+                && tail[2].from == a
+                && tail[3].from == b
+                && tail[4].from == a
+                && tail[5].from == b;
+            if alternates {
+                let fails = tail
+                    .iter()
+                    .filter(|e| {
+                        self.roster
+                            .get(&e.from)
+                            .is_some_and(|m| m.spec.role == Role::Verifier)
+                            && parse_verifier_verdict(&e.text) == Some(false)
+                    })
+                    .count();
+                if fails >= 2 {
+                    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                    let key = format!("ping:{lo}:{hi}");
+                    if !self.runtime.stagnation_warned.contains(&key) {
+                        alert = Some((
+                            key,
+                            format!(
+                                "members {a} and {b} looped for 3 consecutive fail/fix cycles (#{}..#{})",
+                                tail[0].n, tail[5].n
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some((key, detail)) = alert {
+            self.runtime.stagnation_warned.insert(key);
+            self.note(&format!(
+                "@coordinator [stagnation] {detail}. Stop retrying the same approach: use team steer to redirect, change model or owner, or ask the person."
+            ));
+            self.runtime.stagnation_head = self.roster.head;
+        }
     }
 
     /// Agentes trabalhando sem produzir nada há mais de `SILENT_S`: travados, com um aviso ao
@@ -858,27 +1030,34 @@ impl Engine {
             .and_then(|m| m.land.as_ref())
             .map(|(_, d)| d.clone())
             .unwrap_or_default();
-        if accept
-            && !host
-                .work_pending(session)
-                .is_ok_and(|p| p.commits > 0 && worktree::describe(&p) == shown_detail)
-        {
-            let e = "the request no longer matches what is in the folder".to_string();
-            self.append(Entry::control(
-                APP,
-                Control::Land {
-                    name: name.to_string(),
-                    state: LandState::Failed,
-                    detail: e.clone(),
-                    head: String::new(),
-                },
-            ))?;
-            self.note(&format!("@coordinator integrating the work of {name} failed: {e}. Nothing changed in the person's checkout. Ask for team land again."));
-            let _ = self.poll(host);
-            return Err(format!(
-                "Não integrei o trabalho de @{name}: a pasta mudou desde o pedido. Peça a integração de novo."
-            ));
+        let mut landed_files: Vec<String> = Vec::new();
+        if accept {
+            let matches_shown = match host.work_pending(session) {
+                Ok(p) if p.commits > 0 && worktree::describe(&p) == shown_detail => {
+                    landed_files = p.files;
+                    true
+                }
+                _ => false,
+            };
+            if !matches_shown {
+                let e = "the request no longer matches what is in the folder".to_string();
+                self.append(Entry::control(
+                    APP,
+                    Control::Land {
+                        name: name.to_string(),
+                        state: LandState::Failed,
+                        detail: e.clone(),
+                        head: String::new(),
+                    },
+                ))?;
+                self.note(&format!("@coordinator integrating the work of {name} failed: {e}. Nothing changed in the person's checkout. Ask for team land again."));
+                let _ = self.poll(host);
+                return Err(format!(
+                    "Não integrei o trabalho de @{name}: a pasta mudou desde o pedido. Peça a integração de novo."
+                ));
+            }
         }
+        let files_summary = summarize_files(&landed_files, 8);
         let (state, detail, said, shown) = if !accept {
             (
                 LandState::Refused,
@@ -890,14 +1069,21 @@ impl Engine {
             )
         } else {
             match host.work_land(session, &expect) {
-                Ok(head) => (
-                    LandState::Done,
-                    head.clone(),
-                    format!(
-                        "@coordinator the person integrated the work of {name} into their checkout (now at {head})."
-                    ),
-                    Ok(format!("Trabalho de @{name} integrado ({head}).")),
-                ),
+                Ok(head) => {
+                    let touched = if files_summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Changed files: {files_summary}.")
+                    };
+                    (
+                        LandState::Done,
+                        head.clone(),
+                        format!(
+                            "@coordinator the person integrated the work of {name} into their checkout (now at {head}).{touched}"
+                        ),
+                        Ok(format!("Trabalho de @{name} integrado ({head}).")),
+                    )
+                }
                 Err(e) => (
                     LandState::Failed,
                     e.clone(),
@@ -908,7 +1094,8 @@ impl Engine {
                 ),
             }
         };
-        self.append(Entry::control(
+        let landed_head = (state == LandState::Done).then(|| detail.clone());
+        let entry = self.append(Entry::control(
             APP,
             Control::Land {
                 name: name.to_string(),
@@ -917,9 +1104,51 @@ impl Engine {
                 head: String::new(),
             },
         ))?;
+        if landed_head.is_some() {
+            self.runtime.stagnation_floor = self.runtime.stagnation_floor.max(entry.n);
+            self.runtime.stagnation_warned.clear();
+        }
         self.note(&said);
+        if let Some(head) = landed_head {
+            self.notify_stale_worktrees(name, &head, &files_summary, host);
+        }
         let _ = self.poll(host);
         shown
+    }
+
+    /// Após um `land` bem-sucedido, verifica outros worktrees abertos e alerta
+    /// apenas aqueles cujo `git merge-tree` já prevê conflito com a nova base.
+    fn notify_stale_worktrees(
+        &mut self,
+        landed_name: &str,
+        landed_head: &str,
+        files_summary: &str,
+        host: &dyn Host,
+    ) {
+        let others: Vec<(String, u64)> = self
+            .roster
+            .active()
+            .filter(|m| {
+                m.spec.name != landed_name
+                    && m.spec.workspace != Workspace::Same
+                    && m.spec.session_id > 0
+                    && !matches!(m.land, Some((LandState::Done, _)))
+            })
+            .map(|m| (m.spec.name.clone(), m.spec.session_id))
+            .collect();
+        for (other, session) in others {
+            if let Some((conflict_files, cmd)) = host.work_conflicts(session) {
+                let touched = if files_summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({files_summary})")
+                };
+                self.note(&format!(
+                    "@coordinator @{other} [stale-base] member {landed_name} landed {landed_head}{touched}; your copy now conflicts in {}. Run `{cmd}` inside your copy to sync before calling team land.",
+                    summarize_files(&conflict_files, 8)
+                ));
+            }
+        }
     }
 
     /// O turno de um agente acabou (`error`: o último erro, se acabou com erro).
@@ -1019,6 +1248,8 @@ impl Engine {
         self.wake.unpark(&name);
         self.runtime.stuck.remove(&name);
         self.runtime.failed.remove(&name);
+        self.runtime.stagnation_warned.clear();
+        self.runtime.stagnation_floor = self.roster.head;
         // Você escreveu: a conta de avisos do vigia recomeça.
         self.quiet.notes = 0;
         if self.roster.get(&name).is_some_and(|m| m.paused) {
@@ -1027,6 +1258,7 @@ impl Engine {
         if self.meta.stopped {
             self.meta.stopped = false;
             self.meta.stop_reason.clear();
+            self.settling = false;
             if self.meta.tokens_at_stop > 0 {
                 self.meta.budget_tokens = self
                     .meta
@@ -1046,19 +1278,37 @@ impl Engine {
         } else {
             0
         };
-        for m in self.roster.active() {
-            if m.spec.session_id > 0 {
-                host.stop(m.spec.session_id);
-            }
-        }
-        for m in self
+        let active: Vec<(String, u64, Workspace, bool)> = self
             .roster
             .active()
-            .map(|m| m.spec.name.clone())
-            .collect::<Vec<_>>()
-        {
-            self.wake.park(&m, self.roster.head);
+            .map(|m| {
+                (
+                    m.spec.name.clone(),
+                    m.spec.session_id,
+                    m.spec.workspace,
+                    matches!(m.land, Some((LandState::Asked, _))),
+                )
+            })
+            .collect();
+        for (_, session, _, _) in &active {
+            if *session > 0 {
+                host.stop(*session);
+            }
         }
+        if why == Stop::Tokens {
+            for (name, session, ws, land_asked) in &active {
+                if *session > 0 && *ws != Workspace::Same && !land_asked {
+                    let _ = host.work_snapshot(
+                        *session,
+                        &format!("swarm: budget-cap snapshot of @{name}"),
+                    );
+                }
+            }
+        }
+        for (name, _, _, _) in &active {
+            self.wake.park(name, self.roster.head);
+        }
+        self.settling = false;
         // O motivo fica em português para a tela; o aviso no quadro, em inglês para os modelos.
         let (shown, said) = match why {
             Stop::Person => ("parado por você".to_string(), "by the person".to_string()),
@@ -1175,6 +1425,9 @@ impl Engine {
         self.meta.budget_tokens = tokens;
         self.meta.max_members = max_members;
         self.meta.tokens_at_stop = 0;
+        if tokens == 0 || settle_cap(tokens).is_none_or(|cap| used < cap) {
+            self.settling = false;
+        }
         write_meta(&self.dir, &self.meta)
             .map_err(|e| format!("Não consegui salvar os limites: {e}"))
     }
@@ -1229,7 +1482,7 @@ impl Engine {
             }
             _ => {}
         }
-        self.land(COORDINATOR, name, host)
+        self.land(COORDINATOR, name, true, host)
             .map(|_| ())
             .map_err(|e| format!("Não consegui preparar a integração de @{name}: {e}"))
     }
@@ -1340,7 +1593,18 @@ impl Engine {
                     .unwrap_or(false),
                 host,
             ),
-            "land" => self.land(actor, &s("name").unwrap_or_else(|| actor.to_string()), host),
+            "land" => self.land(
+                actor,
+                &s("name").unwrap_or_else(|| actor.to_string()),
+                args.get("force").and_then(Value::as_bool).unwrap_or(false),
+                host,
+            ),
+            "steer" => self.steer_member(
+                actor,
+                &s("name").unwrap_or_default(),
+                &s("text").unwrap_or_default(),
+                host,
+            ),
             "model" => self.switch_model(
                 actor,
                 &s("name").unwrap_or_else(|| actor.to_string()),
@@ -1374,7 +1638,38 @@ impl Engine {
                 if self.is_done() {
                     Err("the work is already marked done; a new result from a worker or verifier reopens it".into())
                 } else {
-                    self.append(Entry::control(APP, Control::Done)).map(|_| "Marked the work as done. Tell the person what was done; nobody is called for silence anymore unless a worker or verifier posts a new result.".to_string())
+                    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                    if !force {
+                        let fails = unresolved_verifier_failures(&self.entries, &self.roster);
+                        if !fails.is_empty() {
+                            let list = fails
+                                .iter()
+                                .map(|(target, verifier, n)| {
+                                    format!("@{verifier}'s fail (#{n}) for @{target}")
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return Err(format!(
+                                "cannot mark done while unresolved verifier failures remain ({list}); have them fixed and re-verified, or call team done with force: true to close anyway"
+                            ));
+                        }
+                    }
+                    let pending_lands = self.lands_asked();
+                    let extra = if pending_lands.is_empty() {
+                        String::new()
+                    } else {
+                        let who = pending_lands
+                            .iter()
+                            .map(|(n, _)| format!("@{n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(" Note: integrations for {who} are still awaiting the person's confirmation.")
+                    };
+                    self.append(Entry::control(APP, Control::Done)).map(|_| {
+                        format!(
+                            "Marked the work as done. Tell the person what was done; nobody is called for silence anymore unless a worker or verifier posts a new result.{extra}"
+                        )
+                    })
                 }
             }
             "done" => Err("only @coordinator marks the work as done".into()),
@@ -1394,6 +1689,11 @@ impl Engine {
         if self.meta.stopped {
             return Err(
                 "the swarm is stopped; nobody can be added until the person writes again".into(),
+            );
+        }
+        if self.settling {
+            return Err(
+                "the swarm is wrapping up near its token cap; no new members can be added".into(),
             );
         }
         let members = args
@@ -1469,6 +1769,11 @@ impl Engine {
         if self.meta.stopped {
             return Err(
                 "the swarm is stopped; nobody can be added until the person writes again".into(),
+            );
+        }
+        if self.settling {
+            return Err(
+                "the swarm is wrapping up near its token cap; no new members can be added".into(),
             );
         }
         let s = |k: &str| {
@@ -1866,10 +2171,21 @@ impl Engine {
 
     /// Pede a integração do trabalho de `name` (que tem pasta própria) ao checkout da pessoa. O
     /// app guarda num commit o que estiver solto e só junta depois que ela confirmar na tela.
-    fn land(&mut self, actor: &str, name: &str, host: &mut dyn Host) -> Result<String, String> {
+    fn land(
+        &mut self,
+        actor: &str,
+        name: &str,
+        force: bool,
+        host: &mut dyn Host,
+    ) -> Result<String, String> {
         if self.meta.stopped {
             return Err(
                 "the swarm is stopped; nothing is integrated until the person writes again".into(),
+            );
+        }
+        if force && actor != COORDINATOR {
+            return Err(
+                "only @coordinator may pass `force: true` to override a verifier failure".into(),
             );
         }
         self.roster
@@ -1902,6 +2218,22 @@ impl Engine {
                 "@{name} is in the middle of a turn; ask for integration once team status shows it waiting"
             ));
         }
+        let has_verifier = self
+            .roster
+            .active()
+            .any(|x| x.spec.role == Role::Verifier);
+        let verdict = has_verifier
+            .then(|| latest_verifier_verdict(&self.entries, &self.roster, name))
+            .flatten();
+        if !force
+            && let Some(ref v) = verdict
+            && !v.passed
+        {
+            return Err(format!(
+                "@{} reported fail in #{} for @{name}; fix the issues and have the verifier re-check before calling team land (or pass force: true to override)",
+                v.verifier, v.post_n
+            ));
+        }
         let pending = host.work_snapshot(session, &format!("swarm: work of @{name}"))?;
         if pending.commits == 0 {
             return Err(format!("@{name} has nothing new to integrate"));
@@ -1924,9 +2256,68 @@ impl Engine {
                 head: pending.head.clone(),
             },
         ))?;
+        let verify_note = match verdict {
+            Some(v) if v.passed && !v.stale => {
+                format!(" Verified by @{} in #{}.", v.verifier, v.post_n)
+            }
+            _ if has_verifier => {
+                // Sem `@name` para não acordar o worker enquanto aguarda o humano.
+                self.note(&format!(
+                    "[unverified] member {name}'s work ({detail}) was submitted for integration without a fresh verifier pass."
+                ));
+                " Warning: no fresh verifier pass was recorded for this work yet.".to_string()
+            }
+            _ => String::new(),
+        };
         Ok(format!(
-            "Asked the person to integrate @{name}'s work ({detail}). It is merged into their checkout only when they confirm; the result will be posted on the board. Keep @{name} until then."
+            "Asked the person to integrate @{name}'s work ({detail}).{verify_note} It is merged into their checkout only when they confirm; the result will be posted on the board. Keep @{name} until then."
         ))
+    }
+
+    fn steer_member(
+        &mut self,
+        actor: &str,
+        name: &str,
+        text: &str,
+        host: &mut dyn Host,
+    ) -> Result<String, String> {
+        if self.meta.stopped {
+            return Err(
+                "the swarm is stopped; nobody can be steered until the person writes again".into(),
+            );
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("steer needs a non-empty `text`".into());
+        }
+        if text.len() > super::board::POST_MAX {
+            return Err(format!(
+                "steer text is too long ({} bytes, limit {})",
+                text.len(),
+                super::board::POST_MAX
+            ));
+        }
+        self.roster
+            .check(actor, Act::Steer, name)
+            .map_err(|e| e.to_string())?;
+        let Some(session) = self.session_of(name) else {
+            return Err(format!("@{name} has no active session to steer"));
+        };
+        let msg = format!("[Steering from @{actor}] {trimmed}");
+        if host.run_state(session) == RunState::Working && host.steer(session, &msg) {
+            // Sem `@` antes dos nomes para não acordar nem o autor nem o alvo após o steer.
+            self.note(&format!("{actor} steered member {name} mid-turn."));
+            Ok(format!("Steered @{name} mid-turn."))
+        } else {
+            self.wake.unpark(name);
+            host.send(session, &msg);
+            if host.run_state(session) != RunState::Working {
+                self.wake.park(name, self.roster.head);
+            }
+            Ok(format!(
+                "@{name} was not mid-turn; delivered the instruction as its next message."
+            ))
+        }
     }
 
     fn switch_model(
@@ -2202,6 +2593,196 @@ pub fn unanswered(entries: &[Entry], roster: &Roster) -> Vec<(u64, String)> {
     // Do mais antigo ao mais novo; num mesmo post, na ordem em que foram chamados.
     out.sort_by_key(|(n, _)| *n);
     out
+}
+
+/// Limiar (95%) a partir do qual o swarm entra em wrap-up gracioso.
+fn settle_cap(budget: u64) -> Option<u64> {
+    if budget < 20 {
+        return None;
+    }
+    let cap = ((budget as f64) * BUDGET_SETTLE) as u64;
+    (cap > 0 && cap < budget).then_some(cap)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VerifierVerdict {
+    pub(super) post_n: u64,
+    pub(super) verifier: String,
+    pub(super) passed: bool,
+    pub(super) stale: bool,
+}
+
+/// Extrai o veredito explícito (`pass`/`fail`) da primeira linha substantiva de
+/// um post de verificador (pulando linhas contendo apenas `@menções`), evitando
+/// falsos positivos com negações ("did not pass").
+pub(super) fn parse_verifier_verdict(text: &str) -> Option<bool> {
+    let mut chosen: Option<(String, Vec<String>)> = None;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()).take(3) {
+        let lower = line.to_ascii_lowercase();
+        let words: Vec<String> = lower
+            .split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '_')
+                    .to_string()
+            })
+            .filter(|w| !w.is_empty() && !w.starts_with('@'))
+            .collect();
+        if !words.is_empty() {
+            chosen = Some((lower, words));
+            break;
+        }
+    }
+    let (lower, words) = chosen?;
+    for neg in [
+        "did not pass",
+        "didn't pass",
+        "not pass",
+        "not verified",
+        "not approved",
+        "changes requested",
+        "changes_requested",
+    ] {
+        if lower.contains(neg) {
+            return Some(false);
+        }
+    }
+    let first = words.first()?.as_str();
+    let token = if matches!(first, "verdict" | "status" | "result") {
+        words.get(1)?.as_str()
+    } else {
+        first
+    };
+    match token {
+        "pass" | "passed" | "approved" | "verified" => Some(true),
+        "fail" | "failed" | "rejected" | "blocked" => Some(false),
+        _ => None,
+    }
+}
+
+/// Último veredito de um `Verifier` ativo para `target` desde a última integração
+/// concluída (`LandState::Done`) daquele membro. Ignora broadcasts (`@all` / `#canal`)
+/// para não contaminar outros workers.
+pub(super) fn latest_verifier_verdict(
+    entries: &[Entry],
+    roster: &Roster,
+    target: &str,
+) -> Option<VerifierVerdict> {
+    let mut target_posted_after = false;
+    for e in entries.iter().rev() {
+        if matches!(
+            &e.control,
+            Some(Control::Land {
+                name,
+                state: LandState::Done,
+                ..
+            }) if name == target
+        ) {
+            break;
+        }
+        if e.kind != Kind::Post || e.brief_for.is_some() {
+            continue;
+        }
+        if e.from == target {
+            target_posted_after = true;
+            continue;
+        }
+        let Some(m) = roster.get(&e.from) else {
+            continue;
+        };
+        if m.removed || m.spec.role != Role::Verifier {
+            continue;
+        }
+        let direct_mention = e
+            .mentions
+            .iter()
+            .any(|x| x.to == target && matches!(x.via, mentions::Via::Name | mentions::Via::Group));
+        let attached_without_other_worker = m.spec.with == target
+            && !e.mentions.iter().any(|x| {
+                x.to != target
+                    && matches!(x.via, mentions::Via::Name | mentions::Via::Group)
+                    && roster
+                        .get(&x.to)
+                        .is_some_and(|w| w.spec.role == Role::Worker)
+            });
+        if !(direct_mention || attached_without_other_worker) {
+            continue;
+        }
+        if let Some(passed) = parse_verifier_verdict(&e.text) {
+            return Some(VerifierVerdict {
+                post_n: e.n,
+                verifier: e.from.clone(),
+                passed,
+                stale: target_posted_after,
+            });
+        }
+    }
+    None
+}
+
+/// Lista `(target, verifier, post_n)` para membros ativos cujo último veredito
+/// de verificador ainda é `fail` (sem `pass` ou `LandState::Done` posterior).
+fn unresolved_verifier_failures(entries: &[Entry], roster: &Roster) -> Vec<(String, String, u64)> {
+    let mut out = Vec::new();
+    for m in roster.active().filter(|m| m.spec.role == Role::Worker) {
+        if let Some(v) = latest_verifier_verdict(entries, roster, &m.spec.name)
+            && !v.passed
+        {
+            out.push((m.spec.name.clone(), v.verifier, v.post_n));
+        }
+    }
+    out
+}
+
+/// Normaliza o texto de um post para detectar repetições/estagnação sem falsos
+/// positivos em números de linha, hashes ou respostas muito curtas (< 24 chars).
+pub(super) fn normalize_post_fingerprint(text: &str) -> String {
+    let prefix: String = text.chars().take(240).collect();
+    let mut out = String::with_capacity(prefix.len());
+    for raw in prefix.split_whitespace() {
+        if raw.starts_with('@') {
+            continue;
+        }
+        let tok: String = raw
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if tok.is_empty() {
+            continue;
+        }
+        let is_num = tok.chars().all(|c| c.is_ascii_digit());
+        let is_hex_hash = tok.len() >= 7
+            && tok.chars().all(|c| c.is_ascii_hexdigit())
+            && tok.chars().any(|c| c.is_ascii_digit());
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if is_num || is_hex_hash {
+            out.push('#');
+        } else {
+            out.push_str(&tok);
+        }
+    }
+    if out.len() < 24 {
+        String::new()
+    } else {
+        out
+    }
+}
+
+fn summarize_files(files: &[String], max: usize) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    if files.len() <= max {
+        files.join(", ")
+    } else {
+        format!(
+            "{} (+{} more)",
+            files[..max].join(", "),
+            files.len() - max
+        )
+    }
 }
 
 use crate::text_util::one_line;

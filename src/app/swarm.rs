@@ -862,6 +862,14 @@ impl Host for App {
         }
     }
 
+    fn steer(&mut self, session: u64, text: &str) -> bool {
+        self.swarm_member(session)
+            && self
+                .runs
+                .get(&session)
+                .is_some_and(|h| h.steer(text.to_string()))
+    }
+
     fn stop(&mut self, session: u64) {
         if !self.swarm_member(session) {
             return;
