@@ -258,8 +258,9 @@ pub(super) fn can_live_switch_model(e: &HostEntry, key: &EngineKey, config: Conf
     let target_changed =
         e.key.provider != key.provider || e.key.model != key.model || e.key.effort != key.effort;
     let thinking_changed = e.key.thinking != key.thinking;
+    let fast_changed = e.key.anthropic_fast != key.anthropic_fast;
     e.key.board == key.board
-        && (target_changed || thinking_changed)
+        && (target_changed || thinking_changed || fast_changed)
         && !e.no_login
         && !keeps_old_key(e)
         && (e.config == config || e.jobs > 0 || e.shell_notes)

@@ -13,6 +13,7 @@ fn req(resume: Option<&str>, autonomy: Autonomy, model: &str, prompt: &str) -> R
         swarm: None,
         provider: String::new(),
         show_thinking: true,
+        anthropic_fast: false,
     }
 }
 
@@ -3951,6 +3952,7 @@ fn can_live_switch_model_allows_cross_provider_anthropic_and_thinking_toggle() {
             effort: "high".into(),
             board: None,
             thinking: true,
+            anthropic_fast: false,
         },
         config: cfg,
         ..HostEntry::default()
@@ -3961,6 +3963,7 @@ fn can_live_switch_model_allows_cross_provider_anthropic_and_thinking_toggle() {
         effort: "high".into(),
         board: None,
         thinking: true,
+        anthropic_fast: false,
     };
     let to_anthropic_low = EngineKey {
         provider: "anthropic".into(),
@@ -3968,9 +3971,15 @@ fn can_live_switch_model_allows_cross_provider_anthropic_and_thinking_toggle() {
         effort: "low".into(),
         board: None,
         thinking: false,
+        anthropic_fast: false,
+    };
+    let to_anthropic_fast = EngineKey {
+        anthropic_fast: true,
+        ..entry.key.clone()
     };
     assert!(can_live_switch_model(&entry, &to_codex, cfg));
     assert!(can_live_switch_model(&entry, &to_anthropic_low, cfg));
+    assert!(can_live_switch_model(&entry, &to_anthropic_fast, cfg));
 }
 
 #[test]
@@ -4051,4 +4060,106 @@ fn fast_speculative_compaction_reports_instant_notice() {
             "O Slim resumiu a conversa instantaneamente (184.000 → 22.000 tokens).".into()
         )]
     );
+}
+
+#[test]
+fn anthropic_fast_mode_flag_and_live_switch_work_cleanly() {
+    let mut r = req(None, Autonomy::Full, "claude-opus-5-5", "oi");
+    r.provider = "anthropic".into();
+    assert!(!build_args(&r, None).unwrap().contains(&"--anthropic-fast".to_string()));
+    r.anthropic_fast = true;
+    assert!(build_args(&r, None).unwrap().contains(&"--anthropic-fast".to_string()));
+
+    let mut d = req(None, Autonomy::Full, "swe-2", "oi");
+    d.provider = "devin".into();
+    d.anthropic_fast = true;
+    assert!(!build_args(&d, None).unwrap().contains(&"--anthropic-fast".to_string()));
+}
+
+#[test]
+fn maybe_keep_alive_skips_4m_ping_for_anthropic_1h_prefix() {
+    let cwd = PathBuf::from("/tmp/slim-test-ka-anthropic-1h");
+    let sid_ant = "ka-ant-1h-sess";
+    let sid_dev = "ka-dev-5m-sess";
+    let (tx_ant, _rx_ant) = std::sync::mpsc::channel::<HostMsg>();
+    let (cmd_tx_ant, cmd_rx_ant) = std::sync::mpsc::channel::<UiCommand>();
+    let (tx_dev, _rx_dev) = std::sync::mpsc::channel::<HostMsg>();
+    let (cmd_tx_dev, cmd_rx_dev) = std::sync::mpsc::channel::<UiCommand>();
+
+    let now = Instant::now();
+    let old = now - Duration::from_secs(260);
+    {
+        let mut ctx = lock(&LIVE_CONTEXT);
+        ctx.insert(
+            (cwd.clone(), sid_ant.into()),
+            ContextTelemetry {
+                cache_read_tokens: 40_000,
+                ..ContextTelemetry::default()
+            },
+        );
+        ctx.insert(
+            (cwd.clone(), sid_dev.into()),
+            ContextTelemetry {
+                cache_read_tokens: 40_000,
+                ..ContextTelemetry::default()
+            },
+        );
+    }
+    let id_ant = 9_990_001;
+    let id_dev = 9_990_002;
+    {
+        let mut pool = lock(&POOL);
+        pool.insert(
+            id_ant,
+            HostEntry {
+                tx: Some(tx_ant),
+                commands: Some(cmd_tx_ant),
+                key: EngineKey {
+                    provider: "anthropic".into(),
+                    ..EngineKey::default()
+                },
+                cwd: cwd.clone(),
+                session: Some(sid_ant.into()),
+                idle_since: Some(old),
+                last_provider_activity: Some(old),
+                ..HostEntry::default()
+            },
+        );
+        pool.insert(
+            id_dev,
+            HostEntry {
+                tx: Some(tx_dev),
+                commands: Some(cmd_tx_dev),
+                key: EngineKey {
+                    provider: "devin".into(),
+                    ..EngineKey::default()
+                },
+                cwd: cwd.clone(),
+                session: Some(sid_dev.into()),
+                idle_since: Some(old),
+                last_provider_activity: Some(old),
+                ..HostEntry::default()
+            },
+        );
+    }
+
+    assert!(
+        maybe_keep_alive(&cwd, sid_ant, true, false).is_none(),
+        "Anthropic >= 8k tokens already uses 1h TTL and must not send a 4m keep-alive ping"
+    );
+    assert!(cmd_rx_ant.try_recv().is_err());
+
+    assert!(
+        maybe_keep_alive(&cwd, sid_dev, true, false).is_some(),
+        "Devin (5m TTL) must still trigger keep-alive in the 4m..5m window"
+    );
+    assert!(matches!(cmd_rx_dev.try_recv(), Ok(UiCommand::CacheKeepAlive)));
+
+    // Clean up static test entries
+    let mut pool = lock(&POOL);
+    pool.remove(&id_ant);
+    pool.remove(&id_dev);
+    let mut ctx = lock(&LIVE_CONTEXT);
+    ctx.remove(&(cwd.clone(), sid_ant.into()));
+    ctx.remove(&(cwd, sid_dev.into()));
 }

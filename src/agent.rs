@@ -259,6 +259,8 @@ pub struct RunRequest {
     pub provider: String,
     /// Mostra o resumo do raciocínio do modelo (o `--thinking-display` do Slim).
     pub show_thinking: bool,
+    /// Anthropic Fast Mode (`"speed": "fast"`, opt-in, 2× custo por token).
+    pub anthropic_fast: bool,
 }
 
 /// O que um agente de swarm recebe a mais em cada execução (ver `swarm/`).
@@ -916,6 +918,7 @@ mod tests {
             swarm: None,
             provider: String::new(),
             show_thinking: true,
+            anthropic_fast: false,
         }
     }
 

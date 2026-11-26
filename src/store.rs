@@ -346,6 +346,10 @@ pub struct Settings {
     /// pensando, mas o resumo não aparece e a resposta começa mais cedo.
     #[serde(default = "default_true")]
     pub show_thinking: bool,
+    /// Anthropic Fast Mode (`"speed": "fast"`, opt-in): até 2,5× mais tokens/s
+    /// em modelos Claude compatíveis na API oficial, com custo 2× por token.
+    #[serde(default)]
+    pub anthropic_fast: bool,
     /// Plano de fundo da tela inicial e das conversas (ver `backdrop/`).
     #[serde(default)]
     pub backdrop: BackdropSettings,
@@ -398,6 +402,7 @@ impl Default for Settings {
             sent_count: 0,
             compact_chat: false,
             show_thinking: true,
+            anthropic_fast: false,
             backdrop: BackdropSettings::default(),
             chrome_devtools_mcp_bootstrapped: false,
             agent_browser_skill_bootstrapped: false,

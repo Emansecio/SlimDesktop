@@ -7,6 +7,7 @@ pub(super) struct EngineKey {
     pub(super) provider: String,
     pub(super) board: Option<String>,
     pub(super) thinking: bool,
+    pub(super) anthropic_fast: bool,
 }
 
 impl EngineKey {
@@ -17,6 +18,7 @@ impl EngineKey {
             provider: req.provider.clone(),
             board: req.swarm.as_ref().map(mcp_toml),
             thinking: req.show_thinking,
+            anthropic_fast: req.anthropic_fast,
         }
     }
 }
@@ -939,6 +941,7 @@ pub fn maybe_keep_alive(
     has_draft: bool,
 ) -> Option<Duration> {
     const MIN_CACHED_PREFIX_TOKENS: u64 = 25_000;
+    const ANTHROPIC_ONE_HOUR_TTL_MIN_TOKENS: u64 = 8_000;
     const RENEW_FROM: Duration = Duration::from_secs(240);
     const RENEW_BEFORE: Duration = Duration::from_secs(298);
     const MAX_IDLE_KEEP_ALIVE: Duration = Duration::from_secs(900);
@@ -969,6 +972,12 @@ pub fn maybe_keep_alive(
     for e in pool.values_mut() {
         if e.tx.is_none() || e.jobs > 0 || e.cwd != cwd || e.session.as_deref() != Some(session_id)
         {
+            continue;
+        }
+        // Na API oficial da Anthropic, prefixos >= 32 KiB (~8k tokens) já recebem
+        // `ttl: "1h"` no system, anchor e tail: o ping de 4 min é redundante e
+        // desperdiça rate-limit/custo dentro do teto de 15 min de ociosidade.
+        if e.key.provider == "anthropic" && prefix_tokens >= ANTHROPIC_ONE_HOUR_TTL_MIN_TOKENS {
             continue;
         }
         let Some(idle_since) = e.idle_since else {
