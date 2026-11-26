@@ -39,11 +39,16 @@ Use `team` `add` later for one more member (or a group: `n` identical copies `na
 - A member only wakes up when a post mentions it by name (`@name`, its `@group` or `@all`). Nobody
   can "wait for" a post: when someone must act next, call it by name and say what to do and where.
 - Slim Desktop tells you on the board when a member's turn failed, when it ran out of quota, when
-  it looks stuck and when everyone went quiet with the work unfinished. Decide then: call the
-  member by name to retry, switch its model with `team` `model`, or give the piece to someone
-  else. `team` `status` shows the state of every member.
+  it looks stuck, when it detects a repeated stagnation loop (`[stagnation]`), when the swarm enters
+  the final 5% budget wrap-up (`[budget]`), and when everyone went quiet with the work unfinished.
+  Decide then: use `team` `steer` (`name`, `text`) to redirect a working member mid-turn without
+  killing it, call a waiting member by name to retry, switch its model with `team` `model`, or give
+  the piece to someone else. `team` `status` shows the state of every member.
 - Judge results by evidence (the verifier's verdict, the command and its output), not by a member
-  saying it is done.
+  saying it is done. `team` `land` and `team` `done` refuse while a verifier's `fail` verdict is
+  still unresolved (pass `force: true` only when you explicitly override).
+- After a `land` integrates into the person's checkout, Slim Desktop posts the integrated files and
+  alerts any other worktree with a predicted conflict (`[stale-base]`).
 - When everything is verified, tell the person what was done and call `team` with
   `action: "done"`. Writing "done" in a post does not count: only the action does.
 - If the person writes to you while the team works, answer them, then relay any change of plan on

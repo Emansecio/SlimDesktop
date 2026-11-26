@@ -1100,6 +1100,7 @@ struct FakeHost {
     next: u64,
     created: Vec<MemberSpec>,
     sent: Vec<(u64, String)>,
+    steered: Vec<(u64, String)>,
     stopped: Vec<u64>,
     models: Vec<(u64, String)>,
     working: HashSet<u64>,
@@ -1149,6 +1150,14 @@ impl Host for FakeHost {
         self.sent.push((session, text.to_string()));
         if !self.broken.contains(&session) {
             self.working.insert(session);
+        }
+    }
+    fn steer(&mut self, session: u64, text: &str) -> bool {
+        if self.working.contains(&session) {
+            self.steered.push((session, text.to_string()));
+            true
+        } else {
+            false
         }
     }
     fn stop(&mut self, session: u64) {
@@ -5442,4 +5451,386 @@ fn channel_names_with_leading_spaces_match_between_tools_and_engine() {
             }))
             .is_ok()
     );
+}
+
+#[test]
+fn team_steer_delivers_mid_turn_and_falls_back_when_waiting() {
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    host.sent.clear();
+    host.steered.clear();
+
+    // Backend está Working -> steer entrega mid-turn sem enfileirar outro turno nem acordar ninguém.
+    host.working.insert(BACKEND);
+    let res = team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "steer", "name": "backend", "text": "use PostgreSQL instead of SQLite"}),
+    )
+    .unwrap();
+    assert!(res.contains("Steered @backend mid-turn."));
+    assert_eq!(host.steered.len(), 1);
+    assert_eq!(host.steered[0].0, BACKEND);
+    assert!(host.steered[0].1.contains("use PostgreSQL instead of SQLite"));
+    assert!(
+        host.sent.is_empty(),
+        "mid-turn steer must not wake or queue a duplicate turn"
+    );
+
+    // Worker não pode dar steer no coordenador.
+    assert!(
+        team_call(
+            &mut eng,
+            &mut host,
+            "backend",
+            json!({"action": "steer", "name": "coordinator", "text": "pivot"}),
+        )
+        .is_err()
+    );
+
+    // Quando o membro está Waiting -> fallback sem perda via Host::send.
+    host.working.remove(&BACKEND);
+    let res = team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "steer", "name": "backend", "text": "check edge case"}),
+    )
+    .unwrap();
+    assert!(res.contains("delivered the instruction as its next message"));
+    assert_eq!(host.sent.len(), 1);
+    assert_eq!(host.sent[0].0, BACKEND);
+    assert!(host.sent[0].1.contains("check edge case"));
+}
+
+#[test]
+fn budget_settlement_enters_wrap_up_at_95_percent_and_resets_on_resume() {
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    eng.person_limits(1_000_000, 6, &host).unwrap();
+    host.steered.clear();
+    host.sent.clear();
+    host.working.insert(BACKEND);
+
+    // 95% -> entra em wrap-up (steer no worker ativo, nota para @coordinator, bloqueia add/bootstrap).
+    host.tokens.insert(BACKEND, 960_000);
+    eng.poll(&mut host).unwrap();
+    assert!(!eng.meta.stopped);
+    assert!(
+        host.steered
+            .iter()
+            .any(|(s, t)| *s == BACKEND && t.contains("[Budget wrap-up]")),
+        "working member must receive mid-turn wrap-up steer"
+    );
+    assert!(
+        eng.entries
+            .iter()
+            .any(|e| e.kind == Kind::Note && e.text.contains("[budget]")),
+        "coordinator must receive 95% budget wrap-up note"
+    );
+    assert!(
+        team_call(
+            &mut eng,
+            &mut host,
+            COORDINATOR,
+            json!({"action": "add", "name": "extra", "brief": "New work."}),
+        )
+        .is_err(),
+        "new members must be refused during wrap-up"
+    );
+
+    // Aumentar o teto acima de 95% limpa o estado de wrap-up e volta a permitir add.
+    eng.person_limits(5_000_000, 6, &host).unwrap();
+    assert!(
+        team_call(
+            &mut eng,
+            &mut host,
+            COORDINATOR,
+            json!({"action": "add", "name": "extra", "brief": "New work."}),
+        )
+        .is_ok()
+    );
+
+    // Ao atingir 100% -> snapshot best-effort de worktree sujo antes de Stop::Tokens.
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "writer", "workspace": "copy", "brief": "Write file."}),
+    )
+    .unwrap();
+    let writer_sid = eng.roster.get("writer").unwrap().spec.session_id;
+    host.work.insert(
+        writer_sid,
+        Pending {
+            commits: 0,
+            head: "h2".into(),
+            files: vec!["src/a.rs".into()],
+            dirty: 2,
+        },
+    );
+    host.tokens.insert(BACKEND, 5_000_000);
+    eng.poll(&mut host).unwrap();
+    assert!(eng.meta.stopped);
+    assert_eq!(host.work.get(&writer_sid).unwrap().dirty, 0);
+    assert_eq!(host.work.get(&writer_sid).unwrap().commits, 1);
+}
+
+#[test]
+fn verifier_gate_blocks_land_and_done_on_open_fail_until_pass_or_force() {
+    use super::engine::parse_verifier_verdict;
+
+    // Parser de veredito: sem falsos positivos em negações nem frases comuns.
+    assert_eq!(parse_verifier_verdict("pass — 42 tests green"), Some(true));
+    assert_eq!(parse_verifier_verdict("@writer @coordinator **PASS**: all checks ok"), Some(true));
+    assert_eq!(parse_verifier_verdict("@writer @coordinator\nPASS — all checks ok"), Some(true));
+    assert_eq!(parse_verifier_verdict("verdict: verified"), Some(true));
+    assert_eq!(parse_verifier_verdict("fail: test_auth panicked at line 12"), Some(false));
+    assert_eq!(parse_verifier_verdict("@writer @coordinator\nFAIL — auth panic"), Some(false));
+    assert_eq!(parse_verifier_verdict("@writer @coordinator tests did not pass"), Some(false));
+    assert_eq!(parse_verifier_verdict("ok, I will start checking now"), None);
+
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "writer", "workspace": "copy", "brief": "Implement feature."}),
+    )
+    .unwrap();
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "check", "role": "verifier", "with": "writer", "start": "on_mention", "brief": "Verify writer."}),
+    )
+    .unwrap();
+    let writer_sid = eng.roster.get("writer").unwrap().spec.session_id;
+    host.working.remove(&writer_sid);
+    host.work.insert(
+        writer_sid,
+        Pending {
+            commits: 1,
+            head: "deadbeef".into(),
+            files: vec!["src/feat.rs".into()],
+            dirty: 0,
+        },
+    );
+
+    // Verifier posta FAIL -> bloqueia team land e team done; worker não pode usar force: true.
+    let mut check_tools = MemberTools::open(eng.dir.clone(), "check");
+    check_tools
+        .call("board_post", &json!({"text": "@writer @coordinator\nfail — cargo test failed in auth"}))
+        .unwrap();
+    eng.poll(&mut host).unwrap();
+    // `@writer` lê o quadro e encerra o turno para testar o gate de veredito no land.
+    tools(&eng, "writer").call("board_read", &json!({})).unwrap();
+    end_turn(&mut eng, &mut host, writer_sid, None);
+
+    let land_err = team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "land", "name": "writer"}),
+    )
+    .unwrap_err();
+    assert!(land_err.contains("reported fail"), "{land_err}");
+
+    let self_force_err = team_call(
+        &mut eng,
+        &mut host,
+        "writer",
+        json!({"action": "land", "name": "writer", "force": true}),
+    )
+    .unwrap_err();
+    assert!(self_force_err.contains("only @coordinator"), "{self_force_err}");
+
+    let done_err = team_call(&mut eng, &mut host, COORDINATOR, json!({"action": "done"})).unwrap_err();
+    assert!(done_err.contains("unresolved verifier failures"), "{done_err}");
+
+    // Broadcast `@all` de verificador não contamina outro worker (`backend`).
+    check_tools
+        .call("board_post", &json!({"text": "@all fail — unrelated global warning"}))
+        .unwrap();
+    eng.poll(&mut host).unwrap();
+    assert!(
+        super::engine::latest_verifier_verdict(&eng.entries, &eng.roster, "backend").is_none(),
+        "@all broadcast must not fabricate a verifier verdict for unrelated workers"
+    );
+
+    // Verifier posta PASS -> libera team land (com nota "Verified by @check") e team done.
+    check_tools
+        .call("board_post", &json!({"text": "@writer @coordinator pass — all 18 tests green"}))
+        .unwrap();
+    eng.poll(&mut host).unwrap();
+    tools(&eng, "writer").call("board_read", &json!({})).unwrap();
+    end_turn(&mut eng, &mut host, writer_sid, None);
+
+    let land_ok = team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "land", "name": "writer"}),
+    )
+    .unwrap();
+    assert!(land_ok.contains("Verified by @check"), "{land_ok}");
+    assert!(team_call(&mut eng, &mut host, COORDINATOR, json!({"action": "done"})).is_ok());
+}
+
+#[test]
+fn post_land_notifies_diffstat_and_warns_conflicting_worktrees() {
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({
+            "action": "bootstrap",
+            "members": [
+                {"name": "w1", "workspace": "copy", "brief": "Edit api."},
+                {"name": "w2", "workspace": "copy", "brief": "Edit ui."},
+                {"name": "w3", "workspace": "copy", "brief": "Edit docs."}
+            ]
+        }),
+    )
+    .unwrap();
+    let s1 = eng.roster.get("w1").unwrap().spec.session_id;
+    let s2 = eng.roster.get("w2").unwrap().spec.session_id;
+    let s3 = eng.roster.get("w3").unwrap().spec.session_id;
+    host.working.clear();
+    host.work.insert(
+        s1,
+        Pending {
+            commits: 1,
+            head: "11111111".into(),
+            files: vec!["src/api.rs".into(), "src/types.rs".into()],
+            dirty: 0,
+        },
+    );
+    host.work.insert(
+        s2,
+        Pending {
+            commits: 1,
+            head: "22222222".into(),
+            files: vec!["src/types.rs".into()],
+            dirty: 0,
+        },
+    );
+    host.work.insert(
+        s3,
+        Pending {
+            commits: 1,
+            head: "33333333".into(),
+            files: vec!["README.md".into()],
+            dirty: 0,
+        },
+    );
+    // Só w2 conflita após o land de w1; w3 não conflita e não deve ser acordado.
+    host.conflicts.insert(
+        s2,
+        (vec!["src/types.rs".into()], "git merge abc12345".into()),
+    );
+    team_call(&mut eng, &mut host, COORDINATOR, json!({"action": "land", "name": "w1"})).unwrap();
+    host.sent.clear();
+
+    eng.land_decided("w1", true, &mut host).unwrap();
+    assert!(
+        eng.entries
+            .iter()
+            .any(|e| e.kind == Kind::Note && e.text.contains("Changed files: src/api.rs, src/types.rs")),
+        "land note must summarize integrated files"
+    );
+    assert!(
+        eng.entries.iter().any(|e| {
+            e.kind == Kind::Note
+                && e.text.contains("[stale-base]")
+                && e.text.contains("@w2")
+                && e.text.contains("git merge abc12345")
+        }),
+        "conflicting worktree w2 must get a [stale-base] note"
+    );
+    assert!(
+        host.sent.iter().any(|(s, _)| *s == s2),
+        "conflicting w2 must be woken"
+    );
+    assert!(
+        !host.sent.iter().any(|(s, _)| *s == s3),
+        "non-conflicting w3 must not be woken unnecessarily"
+    );
+}
+
+#[test]
+fn stagnation_detector_flags_repeated_posts_and_verifier_ping_pong_once() {
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "check", "role": "verifier", "start": "on_mention", "brief": "Verify."}),
+    )
+    .unwrap();
+    let mut b_tools = MemberTools::open(eng.dir.clone(), "backend");
+    let mut c_tools = MemberTools::open(eng.dir.clone(), "check");
+
+    // 1) Mesmo membro repetindo o mesmo erro normalizado 3x (números/hashes variando) -> 1 alerta.
+    for (line, hash) in [(12, "a1b2c3d4"), (19, "dead1234"), (44, "99887766")] {
+        b_tools
+            .call(
+                "board_post",
+                &json!({"text": format!("@coordinator build failed at line {line} commit {hash} with missing symbol foo")}),
+            )
+            .unwrap();
+        eng.poll(&mut host).unwrap();
+    }
+    let stag_notes: Vec<_> = eng
+        .entries
+        .iter()
+        .filter(|e| e.kind == Kind::Note && e.text.contains("[stagnation]"))
+        .collect();
+    assert_eq!(stag_notes.len(), 1, "must emit exactly one stagnation note");
+    assert!(stag_notes[0].mentions_member(COORDINATOR));
+    assert!(!stag_notes[0].mentions_member("backend"), "must not wake the looping worker");
+
+    // Novo poll sem novidade não duplica alerta.
+    eng.poll(&mut host).unwrap();
+    assert_eq!(
+        eng.entries
+            .iter()
+            .filter(|e| e.kind == Kind::Note && e.text.contains("[stagnation]"))
+            .count(),
+        1
+    );
+
+    // 2) Ping-pong backend <-> check por 3 ciclos com `fail` do verificador (textos distintos) -> novo alerta [stagnation].
+    // Usa instâncias novas de MemberTools nesta fase para não bater no rate limit em memória em <1ms.
+    let mut b_tools = MemberTools::open(eng.dir.clone(), "backend");
+    for (fix_msg, fail_msg) in [
+        (
+            "@check refactored token parser to reject empty bearer headers cleanly",
+            "@backend @coordinator fail — jwt expiry clock skew unit test still failing",
+        ),
+        (
+            "@check adjusted refresh window clamping inside session store helper",
+            "@backend @coordinator fail — concurrent logout race reproduced under integration test",
+        ),
+        (
+            "@check added mutex guard around active credential rotation sequence",
+            "@backend @coordinator fail — deadlock detected during shutdown handshake check",
+        ),
+    ] {
+        b_tools.call("board_post", &json!({"text": fix_msg})).unwrap();
+        eng.poll(&mut host).unwrap();
+        c_tools.call("board_post", &json!({"text": fail_msg})).unwrap();
+        eng.poll(&mut host).unwrap();
+    }
+    let ping_notes = eng
+        .entries
+        .iter()
+        .filter(|e| e.kind == Kind::Note && e.text.contains("[stagnation]") && e.text.contains("looped for 3 consecutive"))
+        .count();
+    assert_eq!(ping_notes, 1, "must detect 3-cycle verifier ping-pong exactly once");
 }

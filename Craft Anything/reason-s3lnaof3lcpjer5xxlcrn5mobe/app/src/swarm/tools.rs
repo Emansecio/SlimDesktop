@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 /// Quanto esperar a resposta do app a um pedido.
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_POLL: Duration = Duration::from_millis(100);
-const TEAM_ACTIONS: &str = "add, bootstrap, remove, land, model, models, status, title, done, channels, channel_create, channel_archive, subscribe or unsubscribe";
+const TEAM_ACTIONS: &str = "add, bootstrap, remove, land, steer, model, models, status, title, done, channels, channel_create, channel_archive, subscribe or unsubscribe";
 /// Posts por leitura: padrão e máximo.
 const READ_DEFAULT: usize = 20;
 const READ_MAX: usize = 100;
@@ -325,7 +325,31 @@ impl MemberTools {
                 str_arg(args, "model")?;
                 check(Act::Model, target)?;
             }
-            "land" => check(Act::Land, target)?,
+            "land" => {
+                if args.get("force").and_then(Value::as_bool).unwrap_or(false)
+                    && self.me != COORDINATOR
+                {
+                    return Err(
+                        "only @coordinator may pass `force: true` to override a verifier failure"
+                            .into(),
+                    );
+                }
+                check(Act::Land, target)?;
+            }
+            "steer" => {
+                let target = str_arg(args, "name")?;
+                let text = str_arg(args, "text")?;
+                if text.trim().is_empty() {
+                    return Err("steer needs a non-empty `text`".into());
+                }
+                if text.len() > POST_MAX {
+                    return Err(format!(
+                        "steer text is too long ({} bytes, limit {POST_MAX})",
+                        text.len()
+                    ));
+                }
+                check(Act::Steer, target)?;
+            }
             "done" => {
                 if self.me != COORDINATOR {
                     return Err("only @coordinator marks the work as done; tell @coordinator on the board that your part is finished".into());
@@ -678,12 +702,14 @@ impl ToolHost for MemberTools {
             },
             {
                 "name": "team",
-                "description": "Manage swarm members. `add` creates a member (or a group: `n` identical copies, one copy per item of `tasks`, or `n` copies sharing the `tasks` list) and posts its `brief` on the board; a new member remembers nothing else, so the brief must say what it owns, what it must not touch and what done looks like. Use `bootstrap` (coordinator only) to set title/channels and create several members in one call. A member normally works in the person's own folder; `workspace: \"copy\"` gives it its own copy of the project on its own branch, so members that edit the same files do not collide, `with` puts a member inside another member's copy, and `fork` clones a waiting member's settled conversation and prefix cache (`start: \"on_mention\"` registers a lazy verifier without burning turns until `@mentioned`). `land` asks the person to integrate the work of a member that has its own copy. `remove` ends a member for good and deletes its copy. `model` switches the model of a waiting member; `models` lists available models. `status` shows each member's state and folder.",
+                "description": "Manage swarm members. `add` creates a member (or a group: `n` identical copies, one copy per item of `tasks`, or `n` copies sharing the `tasks` list) and posts its `brief` on the board; a new member remembers nothing else, so the brief must say what it owns, what it must not touch and what done looks like. Use `bootstrap` (coordinator only) to set title/channels and create several members in one call. A member normally works in the person's own folder; `workspace: \"copy\"` gives it its own copy of the project on its own branch, so members that edit the same files do not collide, `with` puts a member inside another member's copy, and `fork` clones a waiting member's settled conversation and prefix cache (`start: \"on_mention\"` registers a lazy verifier without burning turns until `@mentioned`). `land` asks the person to integrate the work of a member that has its own copy. `steer` sends a real-time course correction (`text`) to a working member mid-turn without killing it. `remove` ends a member for good and deletes its copy. `model` switches the model of a waiting member; `models` lists available models. `status` shows each member's state and folder.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["add", "bootstrap", "remove", "land", "model", "models", "status", "title", "done", "channels", "channel_create", "channel_archive", "subscribe", "unsubscribe"]},
+                        "action": {"type": "string", "enum": ["add", "bootstrap", "remove", "land", "steer", "model", "models", "status", "title", "done", "channels", "channel_create", "channel_archive", "subscribe", "unsubscribe"]},
                         "name": {"type": "string", "description": "Member name: lowercase letters, digits and '-', starting with a letter (for a group, the base name)."},
+                        "text": {"type": "string", "description": "For steer: concise mid-turn correction delivered to the working member (up to 4096 bytes)."},
+                        "force": {"type": "boolean", "description": "For land or done: explicitly override an unresolved verifier `fail` verdict."},
                         "role": {"type": "string", "enum": ["worker", "verifier", "monitor", "narrator"], "description": "For add (default worker). A verifier reads, runs the usual test and check commands without asking, and cannot edit files. A monitor sleeps and is called only when everyone goes quiet before the work is done."},
                         "role_line": {"type": "string", "description": "For add: one line about the member's job, shown to the person."},
                         "brief": {"type": "string", "description": "For add: the assignment, posted on the board."},
