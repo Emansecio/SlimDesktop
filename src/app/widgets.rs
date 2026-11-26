@@ -2538,9 +2538,10 @@ impl Saver {
         let thread = std::thread::Builder::new()
             .name("slim-desktop-salvar".into())
             .spawn(move || {
-                // Reaproveita o buffer e o mapa de revisões já gravadas em disco por sessão.
+                // Reaproveita o buffer, o mapa de revisões e o hash do cabeçalho já gravados em disco.
                 let mut buf = Vec::with_capacity(4096);
                 let mut saved_revs = HashMap::new();
+                let mut last_header_hash = None;
                 while let Ok(mut task) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
                         task = newer;
@@ -2549,8 +2550,13 @@ impl Saver {
                         #[cfg(test)]
                         SaveTask::Bytes(bytes) => store::write_atomic(&path, &bytes),
                         SaveTask::Store(snapshot) => {
-                            let res =
-                                store::save_sharded(&path, &snapshot, &mut saved_revs, &mut buf);
+                            let res = store::save_sharded_with_header_hash(
+                                &path,
+                                &snapshot,
+                                &mut saved_revs,
+                                &mut last_header_hash,
+                                &mut buf,
+                            );
                             // Solta o retrato logo após serializar.
                             drop(snapshot);
                             res

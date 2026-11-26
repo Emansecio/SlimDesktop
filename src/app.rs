@@ -872,22 +872,44 @@ pub(in crate::app) struct TurnLayout {
     pub(in crate::app) segs: Vec<TurnSeg>,
     /// Mensagens da pessoa e respostas do agente (o botão "ir para o fim" conta as novas).
     pub(in crate::app) talk: usize,
+    /// Mensagens de `talk` contadas no último turno (para atualização incremental O(1) em streaming).
+    last_turn_talk: usize,
 }
 
 impl TurnLayout {
     /// Põe os turnos em dia com as mensagens. Só relê a conversa quando ela pode ter mudado; um
     /// turno que continua igual (mesmo lugar, mesma assinatura) mantém as alturas.
+    /// Durante streaming (`busy`), reprocessa apenas o último turno em O(1) sobre o histórico.
     pub(in crate::app) fn sync(&mut self, msgs: &[Msg], rev: u64, key: TurnKey, busy: bool) {
         let fresh = self.segs.is_empty() && !msgs.is_empty();
         if fresh || self.rev != rev || self.len != msgs.len() {
+            let can_incremental = !fresh
+                && busy
+                && self.busy
+                && msgs.len() >= self.len
+                && self.segs.last().is_some_and(|last| {
+                    let s = last.start as usize;
+                    s < msgs.len() && matches!(msgs[s], Msg::User { .. }) == last.from_user
+                });
             self.rev = rev;
             self.len = msgs.len();
-            let old = std::mem::take(&mut self.segs);
-            let mut segs: Vec<TurnSeg> = Vec::with_capacity(old.len() + 1);
-            let mut talk = 0;
-            let mut i = 0;
+            let (mut segs, old, mut i, mut talk) = if can_incremental {
+                let last_old = self.segs.pop();
+                let start = last_old.as_ref().map_or(0, |s| s.start as usize);
+                let base_talk = self.talk.saturating_sub(self.last_turn_talk);
+                let segs = std::mem::take(&mut self.segs);
+                let old = last_old.into_iter().collect::<Vec<_>>();
+                (segs, old, start, base_talk)
+            } else {
+                let old = std::mem::take(&mut self.segs);
+                let segs = Vec::with_capacity(old.len() + 1);
+                (segs, old, 0usize, 0usize)
+            };
+            let old_base = segs.len();
+            let mut last_turn_talk = 0usize;
             while i < msgs.len() {
                 let start = i;
+                let mut turn_talk = 0usize;
                 let mut sig =
                     crate::util::Fnv64::seeded((start as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
                 let mut busy_dep = false;
@@ -896,11 +918,11 @@ impl TurnLayout {
                 loop {
                     let (tag, a, b, c) = match &msgs[i] {
                         Msg::User { text, at_ms, model } => {
-                            talk += 1;
+                            turn_talk += 1;
                             (1u64, text.len() as u64, *at_ms, model.len() as u64)
                         }
                         Msg::Assistant { text } => {
-                            talk += 1;
+                            turn_talk += 1;
                             (2, text.len() as u64, 0, 0)
                         }
                         Msg::Thinking { text, at_ms } => (3, text.len() as u64, *at_ms, 0),
@@ -945,6 +967,8 @@ impl TurnLayout {
                         break;
                     }
                 }
+                talk += turn_talk;
+                last_turn_talk = turn_talk;
                 let sig = sig.finish_u64();
                 let len = (i - start) as u32;
                 let (from_user, user_at) = match &msgs[start] {
@@ -952,7 +976,7 @@ impl TurnLayout {
                     _ => (false, 0),
                 };
                 let kept = old
-                    .get(segs.len())
+                    .get(segs.len().saturating_sub(old_base))
                     .filter(|o| o.start as usize == start && o.len == len && o.sig == sig);
                 segs.push(match kept {
                     Some(o) => TurnSeg {
@@ -982,6 +1006,7 @@ impl TurnLayout {
             }
             self.segs = segs;
             self.talk = talk;
+            self.last_turn_talk = last_turn_talk;
         }
         if self.key != key {
             self.key = key;
