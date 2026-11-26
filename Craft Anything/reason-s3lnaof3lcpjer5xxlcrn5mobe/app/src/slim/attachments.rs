@@ -391,6 +391,9 @@ pub fn build_args(req: &RunRequest, mcp_config: Option<&Path>) -> Result<Vec<Str
         }
         .into(),
     );
+    if req.anthropic_fast && req.provider.trim() == "anthropic" {
+        a.push("--anthropic-fast".into());
+    }
     // O provedor da conversa, e não o que estiver ativo no Slim quando o motor abrir (outra
     // conversa pode ter trocado nesse meio-tempo).
     let provider = req.provider.trim();

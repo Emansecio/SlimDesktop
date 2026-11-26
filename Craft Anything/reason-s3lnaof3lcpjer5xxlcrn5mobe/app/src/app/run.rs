@@ -86,6 +86,9 @@ impl App {
         }
         a.load_swarms();
         a.restore_queues();
+        if !cfg!(test) {
+            a.prewarm_selected();
+        }
         a
     }
 
@@ -353,6 +356,7 @@ impl App {
             swarm,
             provider,
             show_thinking: self.store.settings.show_thinking,
+            anthropic_fast: self.store.settings.anthropic_fast,
         }
     }
 

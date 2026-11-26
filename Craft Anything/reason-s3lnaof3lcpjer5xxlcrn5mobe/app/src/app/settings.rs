@@ -336,6 +336,13 @@ impl App {
             changed |= switch_row(
                 ui,
                 &p,
+                "Anthropic Fast Mode (2× custo)",
+                "Usa speed: \"fast\" em modelos Claude Opus compatíveis na API oficial (até 2,5× mais rápido na geração, com custo 2× por token).",
+                &mut s.anthropic_fast,
+            );
+            changed |= switch_row(
+                ui,
+                &p,
                 "Títulos automáticos",
                 "Gera um título curto para a conversa após a primeira resposta.",
                 &mut s.auto_titles,

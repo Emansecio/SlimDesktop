@@ -1142,6 +1142,17 @@ impl Host {
             }
             self.key.thinking = req.show_thinking;
         }
+        if self.key.anthropic_fast != req.anthropic_fast {
+            if commands
+                .send(UiCommand::SetAnthropicFast {
+                    fast: req.anthropic_fast,
+                })
+                .is_err()
+            {
+                return false;
+            }
+            self.key.anthropic_fast = req.anthropic_fast;
+        }
         let want = mode_of(req);
         if let Some(set) = self.modes.switch_for(want) {
             if commands.send(set).is_err() {
