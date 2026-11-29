@@ -40,7 +40,11 @@ impl Page {
     pub(super) fn push(&mut self, text: &str) {
         let half = self.limit() / 2;
         self.total = self.total.saturating_add(text.len());
-        let cut = crate::text_util::floor_char_boundary(text, half.saturating_sub(self.head.len()));
+        let cut = if self.tail.is_empty() {
+            crate::text_util::floor_char_boundary(text, half.saturating_sub(self.head.len()))
+        } else {
+            0
+        };
         self.head.push_str(&text[..cut]);
         self.tail.push_str(&text[cut..]);
         // Corta de vez em quando (não a cada página): o fim nunca passa de duas metades.
@@ -148,6 +152,9 @@ pub(super) struct State {
     /// Pedidos já respondidos, até o Slim confirmar.
     pub(super) answered: HashMap<String, Asked>,
     pub(super) end: Option<End>,
+    /// Identificação da execução que encerrou (para descartar `RunStarted` atrasado na fila de dados).
+    pub(super) ended_run_id: Option<u64>,
+    pub(super) ended_admission: Option<PromptAdmission>,
     /// Comandos para o Slim pedidos ao traduzir (páginas, mensagens em trânsito).
     pub(super) cmds: Vec<UiCommand>,
     /// O Slim ainda vai repetir o texto da mensagem que começou esta execução.
@@ -444,14 +451,19 @@ pub(super) fn page_done(st: &mut State, out: &mut Vec<AgentEvent>, page: Page, c
     }
 }
 
-/// Sem esperar mais: os fins de ferramenta saem com a prévia e o fim da execução segue.
-pub(super) fn flush_pages(st: &mut State, out: &mut Vec<AgentEvent>) {
+/// Sem esperar mais pelas páginas: os fins de ferramenta saem com a prévia.
+pub(super) fn flush_held_tools(st: &mut State, out: &mut Vec<AgentEvent>) {
     st.tools.pages.clear();
     let mut held: Vec<(String, (String, bool))> = st.tools.held.drain().collect();
     held.sort();
     for (call, (name, success)) in held {
         end_tool(st, out, call, name, success);
     }
+}
+
+/// Sem esperar mais: os fins de ferramenta saem com a prévia e o fim da execução segue.
+pub(super) fn flush_pages(st: &mut State, out: &mut Vec<AgentEvent>) {
+    flush_held_tools(st, out);
     if let Some((ev, _)) = st.tools.deferred.take() {
         project(ev, st, out);
     }
@@ -529,7 +541,8 @@ pub(super) fn complete(st: &mut State, out: &mut Vec<AgentEvent>, summary: Strin
 }
 
 pub(super) fn cancelled(st: &mut State, out: &mut Vec<AgentEvent>) {
-    flush_pages(st, out);
+    flush_held_tools(st, out);
+    st.tools.deferred = None;
     st.end = Some(End::Cancelled);
 }
 
@@ -734,7 +747,8 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             }
         }
         UiEvent::TodoChanged { items } => todo_step(st, out, &items),
-        UiEvent::RunCompleted { .. } | UiEvent::PromptRunCompleted { .. } => {
+        UiEvent::RunCompleted { run_id } => {
+            st.ended_run_id = Some(run_id);
             // Como o terminal: o fim com tarefas da lista ainda abertas não passa calado.
             let open = if st.compact { 0 } else { open_todos(st) };
             if open > 0 {
@@ -744,7 +758,20 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             }
             complete(st, out, done_summary(st));
         }
-        UiEvent::RunStopped { message, .. } | UiEvent::PromptRunStopped { message, .. } => {
+        UiEvent::PromptRunCompleted { admission, run_id } => {
+            st.ended_run_id = Some(run_id);
+            st.ended_admission = Some(admission);
+            // Como o terminal: o fim com tarefas da lista ainda abertas não passa calado.
+            let open = if st.compact { 0 } else { open_todos(st) };
+            if open > 0 {
+                out.push(AgentEvent::Raw(format!(
+                    "Execução encerrada; {open} tarefa(s) registrada(s) continuam pendentes."
+                )));
+            }
+            complete(st, out, done_summary(st));
+        }
+        UiEvent::RunStopped { run_id, message } => {
+            st.ended_run_id = Some(run_id);
             if message.contains("Provider safety filter refused")
                 || message.contains("Provider response was filtered")
             {
@@ -761,13 +788,54 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
                 );
             }
         }
-        UiEvent::RunCancelled { .. } | UiEvent::PromptRunCancelled { .. } => cancelled(st, out),
+        UiEvent::PromptRunStopped {
+            admission,
+            run_id,
+            message,
+        } => {
+            st.ended_run_id = Some(run_id);
+            st.ended_admission = Some(admission);
+            if message.contains("Provider safety filter refused")
+                || message.contains("Provider response was filtered")
+            {
+                fail(
+                    st,
+                    out,
+                    "O filtro de segurança deste modelo bloqueou a resposta com base no contexto da conversa. Troque para outro modelo ou compacte/inicie uma nova sessão — tentar de novo no mesmo modelo costuma bater no mesmo filtro e reescrever o cache à toa.".into(),
+                );
+            } else {
+                fail(
+                    st,
+                    out,
+                    format!("O Slim parou antes de concluir: {message}"),
+                );
+            }
+        }
+        UiEvent::RunCancelled { run_id } => {
+            st.ended_run_id = Some(run_id);
+            cancelled(st, out);
+        }
+        UiEvent::PromptRunCancelled { admission, run_id } => {
+            st.ended_run_id = Some(run_id);
+            st.ended_admission = Some(admission);
+            cancelled(st, out);
+        }
         UiEvent::FatalError { message, .. } => {
             st.dead = true;
             fail(st, out, message);
         }
-        UiEvent::RunFailed { message, .. } | UiEvent::PromptRunFailed { message, .. } => {
-            fail(st, out, message)
+        UiEvent::RunFailed { run_id, message } => {
+            st.ended_run_id = run_id;
+            fail(st, out, message);
+        }
+        UiEvent::PromptRunFailed {
+            admission,
+            run_id,
+            message,
+        } => {
+            st.ended_run_id = run_id;
+            st.ended_admission = Some(admission);
+            fail(st, out, message);
         }
         // A mensagem não chegou a rodar: o motivo é o erro dela. Ocupado com uma execução que
         // começou sozinho, o Slim recusa e a mensagem vai quando essa acabar.

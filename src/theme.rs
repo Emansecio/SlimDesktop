@@ -158,7 +158,7 @@ pub const DARK: Palette = Palette {
     dark: true,
     page: Color32::from_rgb(0x14, 0x14, 0x16),
     sidebar: Color32::from_rgb(0x10, 0x10, 0x12),
-    ink: Color32::from_rgb(0xf2, 0xf2, 0xf5),
+    ink: Color32::from_rgb(0xe6, 0xe6, 0xec),
     text2: rgba(0xf2, 0xf2, 0xf5, 0xb8),
     text3: rgba(0xf2, 0xf2, 0xf5, 0x8a),
     border: rgba(0xf2, 0xf2, 0xf5, 0x16),
@@ -172,9 +172,18 @@ pub const DARK: Palette = Palette {
     danger: Color32::from_rgb(0xcf, 0x7a, 0x72),
     warning: Color32::from_rgb(0xc4, 0xa4, 0x69),
     success: Color32::from_rgb(0x7d, 0xb8, 0x94),
-    code_bg: Color32::from_rgb(0x17, 0x17, 0x1a),
+    code_bg: Color32::from_rgb(0x1a, 0x1a, 0x1f),
     info: Color32::from_rgb(0x7a, 0xa5, 0xe8),
 };
+
+/// Cor de destaque forte para títulos e `**negrito**` no chat, abrindo folga tonal acima de `p.ink`.
+pub const fn strong_ink(p: &Palette) -> Color32 {
+    if p.dark {
+        Color32::from_rgb(0xf7, 0xf7, 0xfa)
+    } else {
+        Color32::from_rgb(0x09, 0x09, 0x0b)
+    }
+}
 
 pub const SIDEBAR_WIDTH: f32 = 296.0;
 pub const SIDEBAR_MIN: f32 = 240.0;
@@ -189,6 +198,9 @@ pub const PANEL_WIDTH: f32 = 520.0;
 pub const PANEL_MIN: f32 = 320.0;
 pub const CHAT_MIN: f32 = 420.0;
 pub const TRANSCRIPT_MAX: f32 = 760.0;
+/// Medida confortável de leitura para parágrafos, listas e citações (~70–78 caracteres/linha).
+/// Blocos de código e tabelas continuam aproveitando toda a largura de `TRANSCRIPT_MAX`.
+pub const PROSE_MAX: f32 = 680.0;
 /// Escala de raios: XXS para fios e barras finas, XS para teclas, caixas de marcar e código no
 /// meio do texto, S para peças miúdas (ícones, etiquetas), M para linhas, botões e campos, L para
 /// cartões, menus e avisos, XL para o campo de mensagem e as janelas. Peça dentro de peça usa o
@@ -366,9 +378,8 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     v.widgets.open.weak_bg_fill = p.highlight;
     v.popup_shadow = shadow_float(p);
     v.window_shadow = shadow_modal(p);
-    // Sem subpixel binning: evita rasterizar até 4 cópias do mesmo glifo por fração de pixel,
-    // cortando engasgos na primeira abertura de telas e reduzindo o aquecimento do atlas.
-    v.text_options.subpixel_binning = false;
+    // Subpixel binning ativo para kerning regular do Inter em telas 1× e escalas fracionárias.
+    v.text_options.subpixel_binning = true;
     ctx.set_visuals(v);
 
     let mut style = (*ctx.global_style()).clone();
@@ -407,10 +418,9 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     style
         .text_styles
         .insert(egui::TextStyle::Small, egui::FontId::proportional(FS_SMALL));
-    style.text_styles.insert(
-        egui::TextStyle::Heading,
-        egui::FontId::proportional(FS_PAGE),
-    );
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, medium(FS_PAGE));
     style
         .text_styles
         .insert(egui::TextStyle::Monospace, egui::FontId::monospace(MONO));
@@ -454,8 +464,8 @@ pub fn semibold(size: f32) -> egui::FontId {
 /// Letras que a interface mostra (ASCII, português acentuado e símbolos de uso frequente).
 const WARM_CHARS: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~áàâãéêíóôõúüçÁÀÂÃÉÊÍÓÔÕÚÇ…·—–•✓×→←↑↓⌘⇧⌥⌃°ºª";
 
-/// Os 8 tamanhos/pesos de texto mais usados na interface (mantém o aquecimento total abaixo de
-/// ~30 ms distribuídos em 8 quadros, cada passo bem abaixo do orçamento de 120 Hz).
+/// Os 12 tamanhos/pesos de texto mais usados na interface, distribuídos em 12 quadros para evitar
+/// engasgos na primeira exibição de chat, títulos, diálogos e configurações.
 fn warm_font(step: usize) -> Option<egui::FontId> {
     match step {
         0 => Some(egui::FontId::proportional(FS_UI)),
@@ -464,14 +474,18 @@ fn warm_font(step: usize) -> Option<egui::FontId> {
         3 => Some(medium(FS_SMALL)),
         4 => Some(egui::FontId::proportional(FS_CAPTION)),
         5 => Some(egui::FontId::proportional(FS_READ)),
-        6 => Some(egui::FontId::monospace(MONO)),
-        7 => Some(egui::FontId::monospace(MONO_SMALL)),
+        6 => Some(semibold(FS_READ)),
+        7 => Some(semibold(FS_TITLE)),
+        8 => Some(medium(FS_TITLE)),
+        9 => Some(medium(FS_PAGE)),
+        10 => Some(egui::FontId::monospace(MONO)),
+        11 => Some(egui::FontId::monospace(MONO_SMALL)),
         _ => None,
     }
 }
 
 /// Número de passos de `warm_glyphs`.
-pub const WARM_GLYPH_STEPS: usize = 8;
+pub const WARM_GLYPH_STEPS: usize = 12;
 
 /// Rasteriza de antemão, um tamanho por chamada, os glifos que a interface vai usar: sem isso,
 /// a primeira abertura de Configurações, paleta ou outra conversa paga a rasterização no meio
@@ -496,6 +510,16 @@ pub fn icons(size: f32) -> egui::FontId {
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
+    #[cfg(test)]
+    {
+        static CACHED: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
+        ctx.set_fonts(CACHED.get_or_init(build_fonts).clone());
+    }
+    #[cfg(not(test))]
+    ctx.set_fonts(build_fonts());
+}
+
+fn build_fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let mut add = |name: &str, bytes: &'static [u8]| {
         fonts
@@ -545,13 +569,14 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(FONT_SEMIBOLD.clone(), chain("inter-semibold"));
-    let mut mono = vec!["mono".to_string()];
+    let mut mono = vec!["mono".to_string(), "inter".to_string()];
+    mono.extend(symbols.clone());
     mono.extend(mono_defaults);
     fonts.families.insert(FontFamily::Monospace, mono);
     fonts
         .families
         .insert(FONT_ICONS.clone(), vec!["icons".into()]);
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 /// Escala de texto: seis tamanhos para o app inteiro.
@@ -608,11 +633,11 @@ pub const CHAT_COMFY: ChatDensity = ChatDensity {
     after_status: 4.0,
     after_card: 12.0,
     tool_row_h: ROW_DENSE,
-    md_block_gap: 8.0,
-    md_intro_list_gap: 0.0,
-    md_list_gap: 3.0,
-    md_heading_before: 4.0,
-    line_height: 1.5,
+    md_block_gap: 10.0,
+    md_intro_list_gap: 2.0,
+    md_list_gap: 6.0,
+    md_heading_before: 10.0,
+    line_height: 1.55,
 };
 
 pub const CHAT_COMPACT: ChatDensity = ChatDensity {
@@ -626,11 +651,11 @@ pub const CHAT_COMPACT: ChatDensity = ChatDensity {
     after_status: 2.0,
     after_card: 8.0,
     tool_row_h: ROW_DENSE - SPACE_XXS,
-    md_block_gap: 6.0,
-    md_intro_list_gap: 0.0,
-    md_list_gap: 2.0,
-    md_heading_before: 2.0,
-    line_height: 1.4,
+    md_block_gap: 7.0,
+    md_intro_list_gap: 1.0,
+    md_list_gap: 4.0,
+    md_heading_before: 6.0,
+    line_height: 1.45,
 };
 
 pub fn chat_density(compact: bool) -> ChatDensity {

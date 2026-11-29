@@ -45,10 +45,23 @@ impl App {
         ui.add_space(theme::SPACE_M);
 
         ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
-        if self.sidebar.open && has_projects {
-            self.search_field(ui);
+        let allowed = if self.sidebar.open && has_projects {
+            let mut allowed = self.search_shown();
+            let before_q = self.sidebar.query.clone();
+            let before_f = self.sidebar.filter;
+            let before_open = self.sidebar.open;
+            self.search_field(ui, allowed.as_ref().map(HashSet::len));
+            if self.sidebar.query != before_q
+                || self.sidebar.filter != before_f
+                || self.sidebar.open != before_open
+            {
+                allowed = self.search_shown();
+            }
             ui.add_space(theme::SPACE_M);
-        }
+            allowed
+        } else {
+            self.search_shown()
+        };
         // Com projetos, criar outro é o "+" do rótulo "Projetos"; sem nenhum, é a única ação viva.
         if !has_projects {
             if sidebar_action(ui, "▣", "Novo projeto", &p, false).clicked() {
@@ -62,7 +75,7 @@ impl App {
             .max_height(avail.max(80.0))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.sidebar_lists(ui);
+                self.sidebar_lists(ui, allowed);
             });
         scroll_fades(ui, &out, p.sidebar);
 
@@ -334,14 +347,20 @@ impl App {
         let memo = &mut self.sidebar.memo.1;
         let mut hits = HashSet::new();
         for s in &self.store.sessions {
-            let stamp = SearchStamp {
-                messages: s.messages.len(),
-                updated_ms: s.updated_ms,
-                title: s.title.clone(),
-            };
             let hit = match memo.get(&s.id) {
-                Some((was, m)) if *was == stamp => m.is_some(),
+                Some((was, m))
+                    if was.messages == s.messages.len()
+                        && was.updated_ms == s.updated_ms
+                        && was.title == s.title =>
+                {
+                    m.is_some()
+                }
                 _ => {
+                    let stamp = SearchStamp {
+                        messages: s.messages.len(),
+                        updated_ms: s.updated_ms,
+                        title: s.title.clone(),
+                    };
                     let m = store::session_match(s, q);
                     let hit = m.is_some();
                     memo.insert(s.id, (stamp, m));
@@ -395,9 +414,8 @@ impl App {
 
     /// Busca na sidebar: a própria linha "Buscar" vira o campo, com a contagem e o "×".
     /// Esc limpa o texto; com o campo vazio, fecha.
-    pub(in crate::app) fn search_field(&mut self, ui: &mut Ui) {
+    pub(in crate::app) fn search_field(&mut self, ui: &mut Ui, found: Option<usize>) {
         let p = self.theme.palette;
-        let found = self.search_shown().map(|s| s.len());
         let edit_id = Id::unique("sidebar-search");
         let focused = ui.memory(|m| m.has_focus(edit_id));
         let mut close = false;
@@ -495,11 +513,10 @@ impl App {
         self.sidebar.filter = None;
     }
 
-    pub(in crate::app) fn sidebar_lists(&mut self, ui: &mut Ui) {
+    pub(in crate::app) fn sidebar_lists(&mut self, ui: &mut Ui, allowed: Option<HashSet<u64>>) {
         let p = self.theme.palette;
         let q = self.sidebar.query.trim().to_lowercase();
         let now = store::now_ms();
-        let allowed = self.search_shown();
         let searching = allowed.is_some();
         let filtered = searching && self.sidebar.filter.is_some();
         let shown = |id: u64| allowed.as_ref().is_none_or(|h| h.contains(&id));
@@ -1103,10 +1120,11 @@ impl App {
     ) {
         let p = self.theme.palette;
         let id = sess.id;
-        let (title, at, unread, is_archived) = (
+        let (title, at, unread, is_pinned, is_archived) = (
             sess.title.as_str(),
             sess.updated_ms,
             sess.unread,
+            sess.pinned,
             sess.archived,
         );
         self.drawn.session_rows += 1;
@@ -1141,7 +1159,10 @@ impl App {
             return;
         }
         let running = self.busy(id);
-        let hovered = ui.rect_contains_pointer(row);
+        let archiving_now = self.archiving.contains_key(&id);
+        let hovered = ui.rect_contains_pointer(row)
+            && self.sidebar.drag_project.is_none()
+            && !archiving_now;
         let menu_id = Id::unique(("sess-menu", id));
         // Com o menu aberto a linha continua marcada: fica claro de qual sessão ele é.
         let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id) || resp.context_menu_opened();
@@ -1221,9 +1242,14 @@ impl App {
             )
         });
         let time_w = compact_time.as_ref().map_or(0.0, |g| g.size().x + 12.0);
-        let title_trail = if is_archived && hovered {
-            50.0
-        } else if !two && ht < 1.0 && time_w > 0.0 {
+        let hover_trail: f32 = if is_archived { 54.0 } else { 78.0 };
+        let title_trail = if ht > 0.0 {
+            if !two && ht < 1.0 {
+                hover_trail.max(time_w)
+            } else {
+                hover_trail
+            }
+        } else if !two && time_w > 0.0 {
             time_w.max(26.0)
         } else {
             26.0
@@ -1238,7 +1264,7 @@ impl App {
             search_mark(&p),
             row.right() - title_trail - x0,
         );
-        // À direita: trabalhando / não lida / tempo compacto (1 linha). Ao passar o mouse dá lugar ao "⋯".
+        // À direita: trabalhando / não lida / tempo compacto (1 linha). Ao passar o mouse dá lugar às ações rápidas.
         let ind = egui::pos2(row.right() - 14.0, title_y);
         if ht < 1.0 {
             if running {
@@ -1253,23 +1279,55 @@ impl App {
                 ui.painter().galley(at, g, p.text3.gamma_multiply(1.0 - ht));
             }
         }
-        let [dots, unarch] = edge_actions(egui::pos2(row.right(), title_y));
+        let [dots, arch, pin] = edge_actions_n::<3>(egui::pos2(row.right(), title_y));
         let mut open_menu = false;
-        let mut unarch_clicked = false;
+        let mut arch_clicked = false;
+        let mut pin_clicked = false;
         let mut dots_hot = false;
-        let mut unarch_hot = false;
+        let mut arch_hot = false;
+        let mut pin_hot = false;
         if hovered {
-            let r = ui
+            let r_dots = ui
                 .interact(dots, Id::unique(("sess-dots", id)), Sense::click())
                 .on_hover_text("Opções da sessão");
-            dots_hot = r.hovered();
-            open_menu = r.clicked();
-            if is_archived {
-                let ru = ui
-                    .interact(unarch, Id::unique(("sess-unarch", id)), Sense::click())
-                    .on_hover_text("Desarquivar");
-                unarch_hot = ru.hovered();
-                unarch_clicked = ru.clicked();
+            r_dots.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, "Opções da sessão")
+            });
+            dots_hot = r_dots.hovered();
+            open_menu = r_dots.clicked();
+
+            let arch_label = if is_archived {
+                "Desarquivar"
+            } else {
+                "Arquivar"
+            };
+            let arch_tip = if is_archived {
+                "Desarquivar (⌘⇧A)"
+            } else {
+                "Arquivar (⌘⇧A)"
+            };
+            let r_arch = ui
+                .interact(arch, Id::unique(("sess-arch", id)), Sense::click())
+                .on_hover_text(arch_tip);
+            r_arch.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, arch_label));
+            arch_hot = r_arch.hovered();
+            arch_clicked = r_arch.clicked();
+
+            if !is_archived {
+                let pin_label = if is_pinned { "Desafixar" } else { "Fixar" };
+                let pin_tip = if is_pinned {
+                    "Desafixar (⌘⇧P)"
+                } else {
+                    "Fixar (⌘⇧P)"
+                };
+                let r_pin = ui
+                    .interact(pin, Id::unique(("sess-pin", id)), Sense::click())
+                    .on_hover_text(pin_tip);
+                r_pin.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, pin_label)
+                });
+                pin_hot = r_pin.hovered();
+                pin_clicked = r_pin.clicked();
             }
         }
         if ht > 0.0 {
@@ -1283,16 +1341,26 @@ impl App {
                 "⋯",
                 (if dots_hot { p.ink } else { p.text2 }).gamma_multiply(ht),
             );
-            if is_archived {
-                if unarch_hot {
+            if arch_hot {
+                ui.painter()
+                    .rect_filled(arch, CornerRadius::same(theme::RADIUS_S), p.border);
+            }
+            paint_glyph(
+                ui.painter(),
+                arch,
+                "🗄",
+                (if arch_hot { p.ink } else { p.text2 }).gamma_multiply(ht),
+            );
+            if !is_archived {
+                if pin_hot {
                     ui.painter()
-                        .rect_filled(unarch, CornerRadius::same(theme::RADIUS_S), p.border);
+                        .rect_filled(pin, CornerRadius::same(theme::RADIUS_S), p.border);
                 }
                 paint_glyph(
                     ui.painter(),
-                    unarch,
-                    "🗄",
-                    (if unarch_hot { p.ink } else { p.text3 }).gamma_multiply(ht),
+                    pin,
+                    "📌",
+                    (if pin_hot || is_pinned { p.ink } else { p.text2 }).gamma_multiply(ht),
                 );
             }
         }
@@ -1348,13 +1416,16 @@ impl App {
                 row.right() - x - 30.0,
             );
         }
-        // O título inteiro só vira dica quando não coube na linha.
-        let resp = if title_cut {
+        // O título inteiro só vira dica quando não coube na linha e o ponteiro não está numa ação.
+        let action_hot = dots_hot || arch_hot || pin_hot;
+        let resp = if title_cut && !action_hot {
             resp.on_hover_text(title)
         } else {
             resp
         };
-        if unarch_clicked {
+        if pin_clicked {
+            self.toggle_pin(id);
+        } else if arch_clicked {
             self.toggle_archive(id);
         } else if resp.clicked() && !open_menu {
             self.select_session(id);
@@ -1484,7 +1555,11 @@ impl App {
 
     pub(in crate::app) fn rename_session(&mut self, id: u64) {
         if let Some(title) = self.store.session(id).map(|s| s.title.clone()) {
-            self.dlg.dialog = Some(Dialog::RenameSession { id, title });
+            self.dlg.dialog = Some(Dialog::RenameSession {
+                id,
+                title,
+                focus: true,
+            });
         }
     }
 
@@ -1503,6 +1578,9 @@ impl App {
         if s.archived {
             s.archived = false;
             self.mark_dirty();
+            return;
+        }
+        if self.archiving.contains_key(&id) {
             return;
         }
         // A linha encolhe primeiro (finish_archiving marca como arquivada no fim); com animações

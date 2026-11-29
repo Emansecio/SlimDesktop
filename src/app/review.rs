@@ -64,7 +64,7 @@ pub(super) struct DiffReviewCtx<'a> {
 pub(super) struct ReviewState {
     next_id: u64,
     comments: HashMap<u64, Vec<ReviewComment>>,
-    anchors: HashMap<u64, usize>,
+    anchors: HashMap<u64, Option<usize>>,
     pub editor: Option<ReviewEditor>,
     discard_confirm: Option<(u64, Instant)>,
     pending_jump: Option<ReviewJump>,
@@ -397,7 +397,7 @@ impl ReviewState {
                 if !captured.is_empty() {
                     c.lines = captured;
                 }
-                self.anchors.insert(id, end);
+                self.anchors.insert(id, Some(end));
             }
         } else {
             self.next_id += 1;
@@ -412,7 +412,7 @@ impl ReviewState {
                     lines: captured,
                     text: body,
                 });
-            self.anchors.insert(id, end);
+            self.anchors.insert(id, Some(end));
         }
         true
     }
@@ -528,6 +528,36 @@ impl ReviewState {
         }
     }
 
+    /// Resolve e atualiza os índices ancorados de todos os comentários deste arquivo uma única vez
+    /// por quadro, evitando varreduras O(N^2 * C) linha a linha.
+    pub(super) fn refresh_anchors(&mut self, ctx: &DiffReviewCtx<'_>) -> HashSet<usize> {
+        let mut anchored_lines = HashSet::new();
+        if let Some(ed) = self.editor.as_ref()
+            && ed.sid == ctx.sid
+            && ed.scope == ctx.scope
+            && ed.file == ctx.file
+        {
+            anchored_lines.insert(ed.end_idx);
+        }
+        let editing_id = self.editor.as_ref().and_then(|e| e.editing_id);
+        if let Some(list) = self.comments.get(&ctx.sid) {
+            for c in list {
+                if c.scope != ctx.scope || c.file != ctx.file {
+                    continue;
+                }
+                let hint = self.anchors.get(&c.id).copied().flatten();
+                let resolved = comment_anchor_idx(c, ctx.lines, hint);
+                self.anchors.insert(c.id, resolved);
+                if let Some(idx) = resolved
+                    && editing_id != Some(c.id)
+                {
+                    anchored_lines.insert(idx);
+                }
+            }
+        }
+        anchored_lines
+    }
+
     /// Renderiza comentários salvos ancorados em `idx` e o editor inline quando `end_idx == idx`.
     pub(super) fn show_after_line(
         &mut self,
@@ -545,8 +575,9 @@ impl ReviewState {
             .into_iter()
             .flatten()
             .filter(|c| c.scope == ctx.scope && c.file == ctx.file && editing_id != Some(c.id))
-            .filter(|c| {
-                comment_anchor_idx(c, ctx.lines, self.anchors.get(&c.id).copied()) == Some(idx)
+            .filter(|c| match self.anchors.get(&c.id).copied() {
+                Some(cached) => cached == Some(idx),
+                None => comment_anchor_idx(c, ctx.lines, None) == Some(idx),
             })
             .cloned()
             .collect();
@@ -593,7 +624,8 @@ impl ReviewState {
         }
         if let Some(c) = start_edit {
             let end =
-                comment_anchor_idx(&c, ctx.lines, self.anchors.get(&c.id).copied()).unwrap_or(idx);
+                comment_anchor_idx(&c, ctx.lines, self.anchors.get(&c.id).copied().flatten())
+                    .unwrap_or(idx);
             let start = end.saturating_sub(c.lines.len().saturating_sub(1));
             self.editor = Some(ReviewEditor {
                 sid: ctx.sid,
@@ -673,6 +705,7 @@ impl ReviewState {
                                         .font(FontId::proportional(theme::FS_SMALL))
                                         .hint_text(
                                             RichText::new("Escreva seu comentário de revisão…")
+                                                .font(FontId::proportional(theme::FS_SMALL))
                                                 .color(p.text3),
                                         ),
                                 );
@@ -792,7 +825,7 @@ impl App {
                                             Some(lbl) => format!("{} · {lbl}", c.file),
                                             None => c.file.clone(),
                                         };
-                                        let mono = FontId::monospace(theme::FS_CAPTION);
+                                        let mono = FontId::monospace(theme::MONO_SMALL);
                                         let shown_meta =
                                             fit_middle(ui.painter(), &meta, &mono, row_w - 16.0);
                                         paint_elided(
@@ -926,11 +959,7 @@ impl App {
             && self.ws.diff.file.as_deref() == Some(rel.as_str())
             && self.ws.diff.staged == staged;
         if !already {
-            self.show_file_diff(ctx, sid, &rel);
-            if staged {
-                self.ws.diff.staged = true;
-                self.load_diff(ctx, &proj, rel, true);
-            }
+            self.show_file_diff_mode(ctx, sid, &rel, staged);
         }
     }
 
@@ -1084,6 +1113,7 @@ mod tests {
                 text: "fn f()".into(),
                 raw_hunk: None,
                 highlights: vec![],
+                no_newline: false,
             },
             DiffLine {
                 kind: DiffKind::Del,
@@ -1092,6 +1122,7 @@ mod tests {
                 text: "let a = 1;".into(),
                 raw_hunk: None,
                 highlights: vec![],
+                no_newline: false,
             },
             DiffLine {
                 kind: DiffKind::Add,
@@ -1100,6 +1131,7 @@ mod tests {
                 text: "let b = 2;".into(),
                 raw_hunk: None,
                 highlights: vec![],
+                no_newline: false,
             },
             DiffLine {
                 kind: DiffKind::Same,
@@ -1108,6 +1140,7 @@ mod tests {
                 text: "return;".into(),
                 raw_hunk: None,
                 highlights: vec![],
+                no_newline: false,
             },
         ];
         let ctx = DiffReviewCtx {
@@ -1134,7 +1167,7 @@ mod tests {
             let saved = &st.comments[&7][0];
             assert_eq!(saved.lines.len(), 2);
             assert_eq!(
-                comment_anchor_idx(saved, &lines, st.anchors.get(&saved.id).copied()),
+                comment_anchor_idx(saved, &lines, st.anchors.get(&saved.id).copied().flatten()),
                 Some(2)
             );
             (saved.id, saved.lines.last().cloned())
@@ -1147,5 +1180,45 @@ mod tests {
         assert_eq!(st.take_jump("src/f.rs", false, &lines), Some(2));
         st.remove_comment(7, id);
         assert!(!st.has_inline_widgets(7, "changes:unstaged", "src/f.rs"));
+    }
+
+    #[test]
+    fn refresh_anchors_caches_none_for_unanchored_comments() {
+        let lines = vec![DiffLine {
+            kind: DiffKind::Add,
+            old: None,
+            new: Some(10),
+            text: "let x = 1;".into(),
+            raw_hunk: None,
+            highlights: vec![],
+            no_newline: false,
+        }];
+        let ctx = DiffReviewCtx {
+            sid: 9,
+            scope: "changes:unstaged",
+            file: "src/f.rs",
+            lines: &lines,
+        };
+        let mut st = ReviewState::default();
+        let comment = ReviewComment {
+            id: 42,
+            scope: "changes:unstaged".into(),
+            file: "src/f.rs".into(),
+            lines: vec![ReviewLine {
+                kind: DiffKind::Add,
+                old: None,
+                new: Some(999),
+                text: "linha_que_nao_existe_mais".into(),
+            }],
+            text: "comentario orfao".into(),
+        };
+        st.comments.insert(9, vec![comment]);
+        let anchored = st.refresh_anchors(&ctx);
+        assert!(anchored.is_empty());
+        assert_eq!(
+            st.anchors.get(&42),
+            Some(&None),
+            "comentário sem âncora deve ficar cacheado como Some(None) para evitar O(N) por frame"
+        );
     }
 }

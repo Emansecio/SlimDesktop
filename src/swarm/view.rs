@@ -116,15 +116,21 @@ pub fn graph(entries: &[Entry], roster: &Roster, upto: u64) -> Graph {
             plain_posts: 0,
         })
         .collect();
-    let mut edges: BTreeMap<(String, String), (u32, u32)> = BTreeMap::new();
+    let mut node_idx: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(nodes.len());
+    for (i, n) in nodes.iter().enumerate() {
+        node_idx.insert(n.name.clone(), i);
+    }
+    let mut edges: BTreeMap<(usize, usize), (u32, u32)> = BTreeMap::new();
     let (mut first, mut last, mut posts) = (0u64, 0u64, 0usize);
     for e in entries
         .iter()
         .filter(|e| e.kind == Kind::Post && e.n <= upto)
     {
-        let Some(node) = nodes.iter_mut().find(|n| n.name == e.from) else {
+        let Some(&from_i) = node_idx.get(&e.from) else {
             continue;
         };
+        let node = &mut nodes[from_i];
         node.posts += 1;
         if e.mentions.is_empty() {
             node.plain_posts += 1;
@@ -135,7 +141,10 @@ pub fn graph(entries: &[Entry], roster: &Roster, upto: u64) -> Graph {
         }
         last = e.at_ms;
         for m in &e.mentions {
-            let slot = edges.entry((e.from.clone(), m.to.clone())).or_default();
+            let Some(&to_i) = node_idx.get(&m.to) else {
+                continue;
+            };
+            let slot = edges.entry((from_i, to_i)).or_default();
             slot.0 += 1;
             if m.via == Via::All {
                 slot.1 += 1;
@@ -144,10 +153,9 @@ pub fn graph(entries: &[Entry], roster: &Roster, upto: u64) -> Graph {
     }
     let edges = edges
         .into_iter()
-        .filter(|((_, to), _)| nodes.iter().any(|n| &n.name == to))
-        .map(|((from, to), (count, all))| Edge {
-            from,
-            to,
+        .map(|((from_i, to_i), (count, all))| Edge {
+            from: nodes[from_i].name.clone(),
+            to: nodes[to_i].name.clone(),
             count,
             broadcast: all == count,
         })
@@ -181,7 +189,15 @@ pub fn replay_delay_ms(
     let base = if uniform {
         600.0
     } else {
-        let at = |n: u64| entries.iter().find(|e| e.n == n).map_or(0, |e| e.at_ms);
+        let at = |n: u64| {
+            entries
+                .binary_search_by_key(&n, |e| e.n)
+                .ok()
+                .map_or_else(
+                    || entries.iter().find(|e| e.n == n).map_or(0, |e| e.at_ms),
+                    |idx| entries[idx].at_ms,
+                )
+        };
         match (points.get(i), points.get(i + 1)) {
             (Some(a), Some(b)) => {
                 (at(*b).saturating_sub(at(*a)) as f32 / 20.0).clamp(150.0, 3000.0)

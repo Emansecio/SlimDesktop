@@ -355,7 +355,7 @@ impl App {
 
         // Atualização em tempo real: observa alterações no disco (ex.: agente editando slim.toml) e eventos do motor.
         if self.mcp_ui.sync_realtime(workspace.as_deref()) {
-            crate::slim::reload_live_mcp(workspace.as_deref());
+            crate::slim::reload_live_mcp_async(workspace.clone());
         }
         // Mantém a verificação em tempo real viva enquanto a aba MCP estiver aberta (custo: 2-3 stat/350ms).
         if !self.mcp_ui.pulses.is_empty() {
@@ -440,6 +440,7 @@ impl App {
                         .clicked()
                         {
                             self.mcp_ui.global_only = true;
+                            self.mcp_ui.add_global = true;
                         }
                     });
                 }
@@ -941,8 +942,9 @@ impl App {
                             self.mcp_ui.reload(workspace.as_deref(), false);
                             let target_ws = (scope == McpScope::Project)
                                 .then_some(workspace.as_deref())
-                                .flatten();
-                            crate::slim::reload_live_mcp(target_ws);
+                                .flatten()
+                                .map(Path::to_path_buf);
+                            crate::slim::reload_live_mcp_async(target_ws);
                             let state = if enabled { "ativado" } else { "desativado" };
                             self.toast(format!("MCP “{name}” {state}."));
                         }
@@ -962,8 +964,9 @@ impl App {
                             self.mcp_ui.reload(workspace.as_deref(), false);
                             let target_ws = (scope == McpScope::Project)
                                 .then_some(workspace.as_deref())
-                                .flatten();
-                            crate::slim::reload_live_mcp(target_ws);
+                                .flatten()
+                                .map(Path::to_path_buf);
+                            crate::slim::reload_live_mcp_async(target_ws);
                             self.toast(format!("MCP “{name}” removido."));
                         }
                         Err(err) => {
@@ -977,7 +980,7 @@ impl App {
                         match mcp_set_project_trust(ws, trusted) {
                             Ok(()) => {
                                 self.mcp_ui.reload(Some(ws), true);
-                                crate::slim::reload_live_mcp(Some(ws));
+                                crate::slim::notify_project_trust_changed(ws);
                                 self.toast("Projeto marcado como confiável para MCP.");
                             }
                             Err(err) => self.mcp_ui.action_error = Some(err),
@@ -997,6 +1000,7 @@ impl App {
                 McpAct::SubmitAdd => {
                     let name = self.mcp_ui.add_name.trim().to_string();
                     let raw = self.mcp_ui.add_target.trim().to_string();
+                    let save_global = self.mcp_ui.add_global || workspace.is_none();
                     let parsed = if self.mcp_ui.add_kind == 0 {
                         split_command_line(&raw).map(|(c, a)| (Some(c), a, None))
                     } else if raw.starts_with("http://") || raw.starts_with("https://") {
@@ -1011,14 +1015,14 @@ impl App {
                             cmd,
                             args,
                             url,
-                            self.mcp_ui.add_global,
+                            save_global,
                         )
                     }) {
                         Ok(_) => {
-                            let scope_ws = if self.mcp_ui.add_global {
+                            let scope_ws = if save_global {
                                 None
                             } else {
-                                workspace.as_deref()
+                                workspace.clone()
                             };
                             self.mcp_ui.add_open = false;
                             self.mcp_ui.add_name.clear();
@@ -1026,7 +1030,7 @@ impl App {
                             self.mcp_ui.add_error = None;
                             self.mcp_ui.pulses.insert(name.clone(), Instant::now());
                             self.mcp_ui.reload(workspace.as_deref(), false);
-                            crate::slim::reload_live_mcp(scope_ws);
+                            crate::slim::reload_live_mcp_async(scope_ws);
                             self.toast(format!("Servidor MCP “{name}” adicionado."));
                         }
                         Err(err) => self.mcp_ui.add_error = Some(err),
@@ -1111,13 +1115,23 @@ mod tests {
 
     #[test]
     fn chrome_devtools_mcp_bootstraps_globally_once_and_fits_awareness_line() {
-        let tmp_cfg = std::env::temp_dir().join(format!(
-            "slim-desktop-mcp-bootstrap-{}.toml",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&tmp_cfg);
-        let prev = std::env::var_os("SLIM_CONFIG_FILE");
-        // SAFETY: teste isolado; restaura `SLIM_CONFIG_FILE` antes de sair.
+        struct EnvGuard {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.prev.take() {
+                    Some(v) => unsafe { std::env::set_var("SLIM_CONFIG_FILE", v) },
+                    None => unsafe { std::env::remove_var("SLIM_CONFIG_FILE") },
+                }
+            }
+        }
+        let dir = crate::util::TestDir::new("mcp-bootstrap");
+        let tmp_cfg = dir.path().join("slim.toml");
+        let _env = EnvGuard {
+            prev: std::env::var_os("SLIM_CONFIG_FILE"),
+        };
+        // SAFETY: teste isolado; `EnvGuard` restaura `SLIM_CONFIG_FILE` mesmo em caso de panic.
         unsafe { std::env::set_var("SLIM_CONFIG_FILE", &tmp_cfg) };
 
         let mut settings = crate::store::Settings::default();
@@ -1161,11 +1175,5 @@ mod tests {
                 .iter()
                 .any(|e| e.name == CHROME_DEVTOOLS_MCP_NAME)
         );
-
-        match prev {
-            Some(v) => unsafe { std::env::set_var("SLIM_CONFIG_FILE", v) },
-            None => unsafe { std::env::remove_var("SLIM_CONFIG_FILE") },
-        }
-        let _ = std::fs::remove_file(&tmp_cfg);
     }
 }

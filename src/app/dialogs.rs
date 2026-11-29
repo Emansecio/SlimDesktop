@@ -263,14 +263,24 @@ impl App {
                                             if let Some(h) = self.runs.remove(&s.id) {
                                                 h.stop();
                                             }
+                                            if let Some((h, _)) = self.closing.remove(&s.id) {
+                                                h.stop();
+                                            }
                                             self.waiting.remove(&s.id);
                                             self.activity.remove(&s.id);
+                                            self.stopping.remove(&s.id);
                                             self.paused.remove(&s.id);
+                                            self.asks.remove(&s.id);
+                                            self.recover.remove(&s.id);
+                                            self.live_tail.remove(&s.id);
+                                            self.watch.remove(&s.id);
+                                            self.always.retain(|(sid, _)| *sid != s.id);
                                             if let Some(sess) = s.agent_session.take() {
-                                                let cwd = s.cwd.clone().filter(|_| s.swarm.is_some()).unwrap_or_else(|| old.clone());
+                                                let cwd = s.cwd.clone().filter(|_| s.swarm.is_some() || s.work.is_some()).unwrap_or_else(|| old.clone());
                                                 crate::slim::close_engine(&cwd, &sess);
                                             }
                                             s.agent_session_kind = None;
+                                            s.rev = s.rev.wrapping_add(1);
                                         }
                                     }
                                     self.ws.project = None;
@@ -293,7 +303,7 @@ impl App {
                             }
                         });
                     }
-                    Dialog::RenameSession { id, title } => {
+                    Dialog::RenameSession { id, title, focus } => {
                         ui.label(RichText::new("Renomear sessão").font(theme::medium(theme::FS_TITLE)));
                         if let Some(name) = self.store.session(*id).and_then(|s| self.store.project(s.project_id)).map(|pr| pr.name.clone()) {
                             ui.horizontal(|ui| {
@@ -304,7 +314,10 @@ impl App {
                             });
                         }
                         ui.add_space(theme::SPACE_L);
-                        text_field(ui, title, "Título da sessão").request_focus();
+                        let resp = text_field(ui, title, "Título da sessão");
+                        if std::mem::take(focus) {
+                            resp.request_focus();
+                        }
                         ui.add_space(theme::SPACE_XL);
                         button_row(ui, |ui| {
                             let enter = ui.input(|i| i.key_pressed(Key::Enter));
@@ -343,7 +356,7 @@ impl App {
                         button_row(ui, |ui| {
                             if Btn::new("Remover", Kind::Danger).show(ui, &p).clicked() {
                                 let sids: Vec<u64> = self.store.sessions.iter().filter(|s| s.project_id == *id).map(|s| s.id).collect();
-                                for s in sids {
+                                for &s in &sids {
                                     self.drop_runs(s);
                                     self.swarm_session_deleted(s);
                                     self.clear_session_reviews(s);
@@ -351,6 +364,22 @@ impl App {
                                     self.clear_session_assist(s);
                                 }
                                 self.store.remove_project(*id);
+                                self.term.sessions.remove(id);
+                                self.term.active.remove(id);
+                                self.term.errors.remove(id);
+                                self.ws_saved.remove(id);
+                                self.project_drafts.remove(id);
+                                if (self.view_key == Some(None) && self.view_project == Some(*id))
+                                    || matches!(self.view_key, Some(Some(sid)) if sids.contains(&sid))
+                                {
+                                    self.composer.clear();
+                                    self.comp.attachments.clear();
+                                    self.view_key = None;
+                                    self.view_project = None;
+                                }
+                                if self.ws.project == Some(*id) {
+                                    self.ws = WsState::default();
+                                }
                                 if self.draft_project == Some(*id) {
                                     self.draft_project = None;
                                 }
@@ -391,6 +420,11 @@ impl App {
                                 self.clear_session_reviews(*id);
                                 self.cleanup_session_lane(*id);
                                 self.clear_session_assist(*id);
+                                if self.view_key == Some(Some(*id)) {
+                                    self.composer.clear();
+                                    self.comp.attachments.clear();
+                                    self.view_key = None;
+                                }
                                 self.store.remove_session(*id);
                                 self.mark_dirty();
                                 keep = false;
@@ -497,51 +531,84 @@ impl App {
                         let shown = error.clone();
                         footer(ui, &p, &shown, |ui| {
                             if Btn::new("Voltar", Kind::Primary).show(ui, &p).clicked() {
-                                let info = self
-                                    .store
-                                    .session(*sid)
-                                    .and_then(|s| Some((self.run_cwd(s)?, s.agent_session.clone()?)));
-                                match info {
-                                    Some((cwd, agent_sid)) => {
-                                        match crate::slim::rewind_turn(&cwd, &agent_sid, *first_seq, *restore_files) {
-                                            Ok((child_id, draft_prompt, summary)) => {
-                                                if let Some(s) = self.store.session_mut(*sid) {
-                                                    s.agent_session = Some(child_id);
-                                                    let cut = (*msg_idx).min(s.messages.len());
-                                                    s.messages.truncate(cut);
-                                                    s.rev += 1;
+                                if self.busy(*sid) || self.closing.contains_key(sid) {
+                                    *error = "Aguarde a execução em andamento terminar antes de voltar o turno.".to_string();
+                                } else {
+                                    let info = self
+                                        .store
+                                        .session(*sid)
+                                        .and_then(|s| Some((self.run_cwd(s)?, s.agent_session.clone()?)));
+                                    match info {
+                                        Some((cwd, agent_sid)) => {
+                                            match crate::slim::rewind_turn(&cwd, &agent_sid, *first_seq, *restore_files) {
+                                                Ok((child_id, draft_prompt, summary)) => {
+                                                    if let Some(h) = self.runs.remove(sid) {
+                                                        h.stop();
+                                                    }
+                                                    if let Some((h, _)) = self.closing.remove(sid) {
+                                                        h.stop();
+                                                    }
+                                                    self.waiting.remove(sid);
+                                                    self.activity.remove(sid);
+                                                    self.stopping.remove(sid);
+                                                    self.paused.remove(sid);
+                                                    self.asks.remove(sid);
+                                                    self.recover.remove(sid);
+                                                    self.live_tail.remove(sid);
+                                                    self.watch.remove(sid);
+                                                    self.always.retain(|(s, _)| *s != *sid);
+                                                    let mut cut = *msg_idx;
+                                                    if let Some(s) = self.store.session_mut(*sid) {
+                                                        s.agent_session = Some(child_id);
+                                                        cut = (*msg_idx).min(s.messages.len());
+                                                        s.messages.truncate(cut);
+                                                        s.spend_msg_offset = s.spend_msg_offset.min(cut);
+                                                        s.rev += 1;
+                                                    }
+                                                    self.tool_facts.retain(|&(s, idx), _| s != *sid || idx < cut);
+                                                    self.codemode_summaries.retain(|&(s, idx), _| s != *sid || idx < cut);
+                                                    self.work_group_cache.retain(|&(s, start, len, _, _, _), _| {
+                                                        s != *sid || start.saturating_add(len) <= cut
+                                                    });
+                                                    self.auto_open.retain(|&(s, idx)| s != *sid || idx < cut);
+                                                    self.auto_closed.retain(|&(s, idx)| s != *sid || idx < cut);
+                                                    self.user_toggled_work.retain(|&(s, idx)| s != *sid || idx < cut);
+                                                    self.clear_session_reviews_from(*sid, cut);
+                                                    self.tcache.user_heights.retain(|(s, _), _| *s != *sid);
+                                                    self.tcache.turn_layout.remove(sid);
+                                                    if self.tcache.stream_md.as_ref().is_some_and(|s| s.sid == *sid && s.msg_idx >= cut) {
+                                                        self.tcache.stream_md = None;
+                                                    }
+                                                    self.composer = draft_prompt;
+                                                    self.mark_dirty();
+                                                    if let Some(sum) = summary {
+                                                        self.ws.changes.at = None;
+                                                        self.ws.tree.all_files_stale = true;
+                                                        self.ws.tree.dir_cache.clear();
+                                                        self.ws.preview.stamp = None;
+                                                        self.toast_with(
+                                                            format!(
+                                                                "Turno e disco restaurados ({} restaurado(s), {} removido(s)).",
+                                                                sum.restored_files.len(),
+                                                                sum.removed_files.len()
+                                                            ),
+                                                            ToastIcon::Ok,
+                                                            None,
+                                                        );
+                                                    } else {
+                                                        self.toast_with(
+                                                            "Conversa restaurada para o turno selecionado.",
+                                                            ToastIcon::Ok,
+                                                            None,
+                                                        );
+                                                    }
+                                                    keep = false;
                                                 }
-                                                self.tcache.user_heights.retain(|(s, _), _| *s != *sid);
-                                                self.tcache.turn_layout.remove(sid);
-                                                self.composer = draft_prompt;
-                                                self.mark_dirty();
-                                                if let Some(sum) = summary {
-                                                    self.ws.changes.at = None;
-                                                    self.ws.tree.all_files_stale = true;
-                                                    self.ws.tree.dir_cache.clear();
-                                                    self.ws.preview.stamp = None;
-                                                    self.toast_with(
-                                                        format!(
-                                                            "Turno e disco restaurados ({} restaurado(s), {} removido(s)).",
-                                                            sum.restored_files.len(),
-                                                            sum.removed_files.len()
-                                                        ),
-                                                        ToastIcon::Ok,
-                                                        None,
-                                                    );
-                                                } else {
-                                                    self.toast_with(
-                                                        "Conversa restaurada para o turno selecionado.",
-                                                        ToastIcon::Ok,
-                                                        None,
-                                                    );
-                                                }
-                                                keep = false;
+                                                Err(err) => *error = err,
                                             }
-                                            Err(err) => *error = err,
                                         }
+                                        None => *error = "Sessão do Slim indisponível.".to_string(),
                                     }
-                                    None => *error = "Sessão do Slim indisponível.".to_string(),
                                 }
                             }
                             if Btn::new("Cancelar", Kind::Secondary).show(ui, &p).clicked() {

@@ -231,7 +231,6 @@ fn main() {
                     if bootstrapped {
                         app.mark_dirty();
                     }
-                    app.prewarm_selected();
                     Box::new(Shell::new(app, None))
                 }
                 Mode::Screenshot { out } => {

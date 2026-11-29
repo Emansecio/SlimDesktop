@@ -33,8 +33,11 @@ struct LoadedImage {
     image: Option<egui::ColorImage>,
 }
 
+const MAX_FULL_TEXTURES: usize = 3;
+
 pub struct ImageEngine {
     textures: HashMap<CacheKey, Option<(TextureHandle, [usize; 2])>>,
+    full_order: std::collections::VecDeque<CacheKey>,
     inflight: HashSet<CacheKey>,
     tx: Sender<LoadedImage>,
     rx: Receiver<LoadedImage>,
@@ -45,6 +48,7 @@ impl ImageEngine {
         let (tx, rx) = mpsc::channel();
         Self {
             textures: HashMap::new(),
+            full_order: std::collections::VecDeque::new(),
             inflight: HashSet::new(),
             tx,
             rx,
@@ -54,7 +58,12 @@ impl ImageEngine {
     /// Recebe imagens recém-decodificadas pela thread de fundo e envia para a GPU (`TextureHandle`).
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(done) = self.rx.try_recv() {
-            self.inflight.remove(&done.key);
+            // Se `invalidate_prefix` removeu a chave enquanto decodificava, descarta o resultado
+            // sem subir textura órfã para a GPU.
+            if !self.inflight.remove(&done.key) {
+                continue;
+            }
+            let is_full = !done.key.thumb;
             let entry = done.image.map(|img| {
                 let size = img.size;
                 let name = format!(
@@ -64,7 +73,17 @@ impl ImageEngine {
                 let tex = ctx.load_texture(name, img, TextureOptions::LINEAR);
                 (tex, size)
             });
-            self.textures.insert(done.key, entry);
+            let key = done.key;
+            self.textures.insert(key.clone(), entry);
+            if is_full {
+                self.full_order.retain(|k| k != &key);
+                self.full_order.push_back(key);
+                while self.full_order.len() > MAX_FULL_TEXTURES {
+                    if let Some(old) = self.full_order.pop_front() {
+                        self.textures.remove(&old);
+                    }
+                }
+            }
         }
     }
 
@@ -72,6 +91,7 @@ impl ImageEngine {
         let matches =
             |s: &str| s == prefix || s.strip_prefix(prefix).is_some_and(|r| r.starts_with(':'));
         self.textures.retain(|k, _| !matches(&k.source_id));
+        self.full_order.retain(|k| !matches(&k.source_id));
         self.inflight.retain(|k| !matches(&k.source_id));
     }
 

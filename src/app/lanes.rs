@@ -22,13 +22,15 @@ struct ForecastEntry {
     state: ForecastState,
 }
 
-type ForecastMsg = (u64, u64, Result<MergeForecast, String>);
+type ForecastMsg = (u64, u64, u64, Result<MergeForecast, String>);
 
 #[derive(Default)]
 pub(super) struct LaneUiState {
     forecasts: HashMap<u64, ForecastEntry>,
     ch: bg::BgQueue<ForecastMsg>,
     in_flight: HashSet<(u64, u64)>,
+    next_seq: u64,
+    latest_seq: HashMap<u64, u64>,
     /// Confirmação em 2 cliques para descartar a sessão isolada.
     discard_confirm: Option<u64>,
 }
@@ -55,8 +57,11 @@ impl App {
 
     /// Drena resultados prontos de `forecast_merge` em segundo plano.
     pub(super) fn poll_lanes(&mut self) {
-        for (sid, stamp, res) in self.lanes.ch.drain() {
+        for (sid, stamp, seq, res) in self.lanes.ch.drain() {
             self.lanes.in_flight.remove(&(sid, stamp));
+            if self.lanes.latest_seq.get(&sid).copied() != Some(seq) {
+                continue;
+            }
             let state = match res {
                 Ok(f) => ForecastState::Ready(f),
                 Err(e) => ForecastState::Error(e),
@@ -74,6 +79,12 @@ impl App {
 
     pub(super) fn lanes_busy(&self) -> bool {
         !self.lanes.in_flight.is_empty()
+    }
+
+    fn clear_lane_forecast(&mut self, sid: u64) {
+        self.lanes.forecasts.remove(&sid);
+        self.lanes.latest_seq.remove(&sid);
+        self.lanes.in_flight.retain(|(s, _)| *s != sid);
     }
 
     /// Cria um worktree isolado para uma sessão já existente e aponta `s.work` e `s.cwd` para ele.
@@ -100,7 +111,7 @@ impl App {
             s.work = Some(work);
             s.cwd = Some(cwd);
         }
-        self.lanes.forecasts.remove(&sid);
+        self.clear_lane_forecast(sid);
         self.reset_ws_for_lane_switch(sid);
         self.mark_dirty();
         Ok(branch)
@@ -166,8 +177,13 @@ impl App {
             self.store.sessions.iter().any(|o| {
                 o.id != sid && o.project_id == pid && o.swarm.is_none() && self.busy(o.id)
             });
-        let has_uncommitted =
-            !other_busy && workspace::git_status(&proj_path).is_some_and(|c| !c.is_empty());
+        let has_uncommitted = if other_busy {
+            false
+        } else if self.ws.dir.as_deref() == Some(proj_path.as_path()) && self.ws.changes.loaded {
+            self.ws.changes.changes.as_ref().is_some_and(|c| !c.is_empty())
+        } else {
+            workspace::git_status(&proj_path).is_some_and(|c| !c.is_empty())
+        };
         if !other_busy && !has_uncommitted {
             return;
         }
@@ -251,6 +267,9 @@ impl App {
             Some(e) => e.stamp != stamp || e.at.elapsed() >= FORECAST_TTL,
         };
         if needs_refresh && !self.lanes.in_flight.contains(&(sid, stamp)) {
+            self.lanes.next_seq = self.lanes.next_seq.wrapping_add(1);
+            let seq = self.lanes.next_seq;
+            self.lanes.latest_seq.insert(sid, seq);
             self.lanes.in_flight.insert((sid, stamp));
             self.lanes.forecasts.entry(sid).or_insert(ForecastEntry {
                 stamp,
@@ -260,13 +279,24 @@ impl App {
             let tx = self.lanes.ch.sender();
             let proj_path = proj.path.clone();
             let w_bg = w.clone();
-            let _ = std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name("lane-forecast".into())
                 .spawn(move || {
                     let res = worktree::forecast_merge(&proj_path, &w_bg);
-                    let _ = tx.send((sid, stamp, res));
+                    let _ = tx.send((sid, stamp, seq, res));
                     crate::agent::wake();
-                });
+                })
+            {
+                self.lanes.in_flight.remove(&(sid, stamp));
+                self.lanes.forecasts.insert(
+                    sid,
+                    ForecastEntry {
+                        stamp,
+                        at: Instant::now(),
+                        state: ForecastState::Error(format!("Falha ao prever merge: {err}")),
+                    },
+                );
+            }
         }
 
         let p = self.theme.palette;
@@ -441,7 +471,7 @@ impl App {
         let head = match worktree::land(&proj.path, &mut w, &snap.head) {
             Ok(h) => h,
             Err(e) => {
-                self.lanes.forecasts.remove(&sid);
+                self.clear_lane_forecast(sid);
                 self.toast_error(format!("Não consegui integrar: {e}"));
                 return;
             }
@@ -452,7 +482,7 @@ impl App {
             s.work = None;
             s.cwd = None;
         }
-        self.lanes.forecasts.remove(&sid);
+        self.clear_lane_forecast(sid);
         self.reset_ws_for_lane_switch(sid);
         self.mark_dirty();
         match remove_err {
@@ -490,7 +520,7 @@ impl App {
             s.work = None;
             s.cwd = None;
         }
-        self.lanes.forecasts.remove(&sid);
+        self.clear_lane_forecast(sid);
         self.reset_ws_for_lane_switch(sid);
         self.mark_dirty();
         self.toast_with(
@@ -502,7 +532,7 @@ impl App {
 
     /// Limpa o worktree isolado de uma sessão quando ela é apagada (`DeleteSession`).
     pub(super) fn cleanup_session_lane(&mut self, sid: u64) {
-        self.lanes.forecasts.remove(&sid);
+        self.clear_lane_forecast(sid);
         if self.lanes.discard_confirm == Some(sid) {
             self.lanes.discard_confirm = None;
         }

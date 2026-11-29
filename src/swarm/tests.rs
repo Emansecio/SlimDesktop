@@ -5834,3 +5834,100 @@ fn stagnation_detector_flags_repeated_posts_and_verifier_ping_pong_once() {
         .count();
     assert_eq!(ping_notes, 1, "must detect 3-cycle verifier ping-pong exactly once");
 }
+
+#[test]
+fn roster_fresh_name_handles_max_len_and_u64_max() {
+    let max_numbered = "aaaaaaaaaaaaaaaaaaaaaa-9"; // 24 chars exatos
+    assert_eq!(max_numbered.len(), 24);
+    let u64_max_name = "a-18446744073709551615";
+    let entries = numbered(vec![
+        ctl(Control::Add {
+            member: spec(max_numbered, Role::Worker, COORDINATOR),
+        }),
+        ctl(Control::Add {
+            member: spec(u64_max_name, Role::Worker, COORDINATOR),
+        }),
+    ]);
+    let r = Roster::rebuild(&entries);
+
+    let next = r.fresh_name(max_numbered);
+    assert!(next.len() <= 24, "nome gerado excedeu 24 chars: {next}");
+    assert_ne!(next, max_numbered);
+    assert!(check_name(&next).is_ok());
+
+    let next_overflow = r.fresh_name(u64_max_name);
+    assert!(next_overflow.len() <= 24);
+    assert_ne!(next_overflow, u64_max_name);
+    assert!(check_name(&next_overflow).is_ok());
+}
+
+#[test]
+fn board_read_from_skips_oversized_line_without_looping() {
+    let dir = Tmp::new();
+    let board = Board::at(dir.path());
+    // Grava uma linha corrompida maior que 4 MiB seguida de uma entrada válida.
+    let mut big = "x".repeat(4 * 1024 * 1024 + 1024);
+    big.push('\n');
+    std::fs::write(board.path(), big).unwrap();
+    board
+        .append(Entry::post("alice", "mensagem valida depois do lixo", vec![]))
+        .unwrap();
+
+    let mut offset = 0;
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        let batch = board.read_from(offset).unwrap();
+        seen.extend(batch.entries);
+        if batch.offset == offset {
+            break;
+        }
+        offset = batch.offset;
+    }
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].text, "mensagem valida depois do lixo");
+}
+
+#[test]
+fn check_bootstrap_allows_intra_batch_with_and_rejects_duplicate_groups() {
+    use super::tools::MemberTools;
+    use serde_json::json;
+
+    let dir = Tmp::new();
+    let board = Board::at(dir.path());
+    board
+        .append(Entry::control(
+            APP,
+            Control::Add {
+                member: spec(COORDINATOR, Role::Coordinator, APP),
+            },
+        ))
+        .unwrap();
+
+    let mut coord = MemberTools::open(dir.path().to_path_buf(), COORDINATOR);
+
+    // 1) Referência `with` a um membro declarado antes no mesmo bootstrap deve ser aceita.
+    let ok = coord.validate_team_call(&json!({
+        "action": "bootstrap",
+        "members": [
+            {"name": "backend", "role": "worker", "brief": "Implement API."},
+            {"name": "tester", "role": "verifier", "with": "backend", "brief": "Verify API."}
+        ]
+    }));
+    assert!(
+        ok.is_ok(),
+        "bootstrap deve permitir `with` apontando para membro anterior do mesmo lote: {ok:?}"
+    );
+
+    // 2) Colisão entre nome simples e prefixo de grupo no mesmo bootstrap deve ser rejeitada.
+    let dup = coord.validate_team_call(&json!({
+        "action": "bootstrap",
+        "members": [
+            {"name": "worker", "role": "worker", "brief": "Solo."},
+            {"name": "worker", "count": 2, "role": "worker", "brief": "Group."}
+        ]
+    }));
+    assert!(
+        dup.is_err(),
+        "bootstrap deve rejeitar colisão de nome com prefixo de grupo no mesmo lote"
+    );
+}

@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SCROLLBACK_LINES: usize = 5_000;
-const TERM_FONT_SIZE: f32 = 12.5;
 const MIN_COLS: u16 = 20;
 const MIN_ROWS: u16 = 5;
 static NEXT_TERM_ID: AtomicU64 = AtomicU64::new(1);
@@ -26,8 +25,8 @@ pub struct TerminalSession {
     pub shell_name: String,
     parser: Arc<Mutex<vt100::Parser>>,
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+    writer_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     exited: Arc<AtomicBool>,
     rows: u16,
     cols: u16,
@@ -73,9 +72,35 @@ struct GridKey {
     cell_h: u32,
 }
 
+fn kill_and_reap_child(mut child: Box<dyn portable_pty::Child + Send + Sync>) {
+    #[cfg(unix)]
+    if let Some(pid) = child.process_id()
+        && pid > 0
+    {
+        // Encerra o grupo de processos do shell (netos como vite/cargo watch) para que o lado
+        // slave do PTY feche e a thread leitora encerre sem vazar.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGHUP);
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("slim-pty-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        self.writer_tx = None;
+        if let Some(child) = self.child.take() {
+            kill_and_reap_child(child);
+        }
     }
 }
 
@@ -118,15 +143,26 @@ impl TerminalSession {
             .map_err(|e| format!("Não consegui iniciar {shell}: {e}"))?;
         // Fecha o lado slave no processo pai para receber EOF limpo quando o shell encerrar.
         drop(pair.slave);
+        let mut child_guard = Some(child);
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("Não consegui ler do PTY: {e}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("Não consegui escrever no PTY: {e}"))?;
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(c) = child_guard.take() {
+                    kill_and_reap_child(c);
+                }
+                return Err(format!("Não consegui ler do PTY: {e}"));
+            }
+        };
+        let mut writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(e) => {
+                if let Some(c) = child_guard.take() {
+                    kill_and_reap_child(c);
+                }
+                return Err(format!("Não consegui escrever no PTY: {e}"));
+            }
+        };
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)));
         let exited = Arc::new(AtomicBool::new(false));
@@ -136,7 +172,7 @@ impl TerminalSession {
         let visible = Arc::new(AtomicBool::new(true));
         let (generation_bg, visible_bg) = (Arc::clone(&generation), Arc::clone(&visible));
 
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name(format!("slim-pty-{shell_name}"))
             .spawn(move || {
                 let mut buf = [0u8; 8192];
@@ -161,7 +197,31 @@ impl TerminalSession {
                     }
                 }
             })
-            .map_err(|e| format!("Não consegui iniciar a thread do terminal: {e}"))?;
+        {
+            if let Some(c) = child_guard.take() {
+                kill_and_reap_child(c);
+            }
+            return Err(format!("Não consegui iniciar a thread do terminal: {e}"));
+        }
+
+        let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(128);
+        if let Err(e) = std::thread::Builder::new()
+            .name(format!("slim-pty-w-{shell_name}"))
+            .spawn(move || {
+                while let Ok(bytes) = writer_rx.recv() {
+                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+        {
+            if let Some(c) = child_guard.take() {
+                kill_and_reap_child(c);
+            }
+            return Err(format!(
+                "Não consegui iniciar a thread de escrita do terminal: {e}"
+            ));
+        }
 
         Ok(Self {
             id: NEXT_TERM_ID.fetch_add(1, Ordering::Relaxed),
@@ -169,8 +229,8 @@ impl TerminalSession {
             shell_name,
             parser,
             master: pair.master,
-            writer,
-            child,
+            writer_tx: Some(writer_tx),
+            child: child_guard,
             exited,
             rows,
             cols,
@@ -229,8 +289,9 @@ impl TerminalSession {
         if self.scroll_offset > 0 {
             self.reset_scroll();
         }
-        let _ = self.writer.write_all(bytes);
-        let _ = self.writer.flush();
+        if let Some(tx) = &self.writer_tx {
+            let _ = tx.try_send(bytes.to_vec());
+        }
     }
 
     pub fn queue_text(&mut self, text: String) {
@@ -368,14 +429,14 @@ pub fn show_terminal(
         ),
     );
 
-    let mono = FontId::monospace(TERM_FONT_SIZE);
+    let mono = FontId::monospace(theme::MONO);
     let cell_w = ui
         .painter()
         .layout_no_wrap("M".to_owned(), mono.clone(), fg_default)
         .size()
         .x
         .max(6.0);
-    let cell_h = (TERM_FONT_SIZE * 1.45).round().max(14.0);
+    let cell_h = (theme::MONO * 1.45).round().max(14.0);
     let cols = ((canvas.width() / cell_w).floor() as u16).max(MIN_COLS);
     let rows = ((canvas.height() / cell_h).floor() as u16).max(MIN_ROWS);
     session.resize(rows, cols);

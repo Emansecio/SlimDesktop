@@ -170,37 +170,47 @@ const OPENER: &str = if cfg!(target_os = "macos") {
     "xdg-open"
 };
 
-pub fn open_url(url: &str) -> bool {
-    if !is_web_url(url) {
-        return false;
-    }
-    std::process::Command::new(OPENER)
-        .arg(url)
+fn spawn_detached(mut cmd: std::process::Command) -> bool {
+    match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .is_ok()
+    {
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new()
+                .name("slim-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn open_url(url: &str) -> bool {
+    if !is_web_url(url) {
+        return false;
+    }
+    let mut cmd = std::process::Command::new(OPENER);
+    cmd.arg(url);
+    spawn_detached(cmd)
 }
 
 pub fn open_in_file_manager(path: &Path) {
-    let _ = std::process::Command::new(OPENER)
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let mut cmd = std::process::Command::new(OPENER);
+    cmd.arg(path);
+    let _ = spawn_detached(cmd);
 }
 
 pub fn reveal_in_finder(path: &Path) {
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open")
-        .arg("-R")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    {
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg("-R").arg(path);
+        let _ = spawn_detached(cmd);
+    }
     #[cfg(not(target_os = "macos"))]
     open_in_file_manager(path.parent().unwrap_or(path));
 }

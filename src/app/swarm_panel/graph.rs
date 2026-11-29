@@ -982,16 +982,19 @@ impl App {
                                 p.text2.lerp_to_gamma(p.ink, h),
                                 r.width() - 8.0,
                             );
-                            let tip = if !roster {
-                                serde_json::to_string_pretty(&e.entries[i])
-                                    .map(|pretty| {
-                                        format!("{pretty}\n\nClique para copiar esta linha")
-                                    })
-                                    .unwrap_or_else(|_| "Clique para copiar esta linha".into())
-                            } else {
-                                "Clique para copiar esta linha".into()
-                            };
-                            if resp.on_hover_text(tip).clicked() {
+                            let resp = resp.on_hover_ui(|ui| {
+                                if !roster
+                                    && let Ok(pretty) =
+                                        serde_json::to_string_pretty(&e.entries[i])
+                                {
+                                    ui.label(format!(
+                                        "{pretty}\n\nClique para copiar esta linha"
+                                    ));
+                                } else {
+                                    ui.label("Clique para copiar esta linha");
+                                }
+                            });
+                            if resp.clicked() {
                                 ui.ctx().copy_text(line);
                                 copied = true;
                             }

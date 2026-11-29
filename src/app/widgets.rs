@@ -349,14 +349,17 @@ pub(in crate::app) fn composer_layout_job(
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
+    let line_h = Some(font.size * theme::PROSE_LINE);
     let base = TextFormat {
         font_id: font.clone(),
         color: p.ink,
+        line_height: line_h,
         ..Default::default()
     };
     let token = TextFormat {
         font_id: font.clone(),
         color: p.ink,
+        line_height: line_h,
         background: p.hover.gamma_multiply(1.8),
         underline: Stroke::new(1.0, p.border_strong),
         ..Default::default()
@@ -2532,7 +2535,7 @@ pub(in crate::app) struct Saver {
 }
 
 impl Saver {
-    pub(in crate::app) fn start(path: PathBuf) -> Self {
+    pub(in crate::app) fn start(path: PathBuf, mut saved_revs: HashMap<u64, u64>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<SaveTask>();
         let (err_tx, errors) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -2540,7 +2543,6 @@ impl Saver {
             .spawn(move || {
                 // Reaproveita o buffer, o mapa de revisões e o hash do cabeçalho já gravados em disco.
                 let mut buf = Vec::with_capacity(4096);
-                let mut saved_revs = HashMap::new();
                 let mut last_header_hash = None;
                 while let Ok(mut task) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
@@ -2770,7 +2772,7 @@ pub(in crate::app) fn todo_items(name: &str, input: &str) -> Option<Vec<(String,
 }
 
 /// Quantas letras da resposta mostrar no próximo quadro: um ritmo mínimo constante que acelera
-/// quando o texto que chegou fica para trás (alcança o atraso em cerca de 0,12 s).
+/// quando o texto que chegou fica para trás (alcança o atraso em cerca de 0,05 s).
 pub(in crate::app) fn reveal_step(shown: f32, total: usize, dt: f32) -> f32 {
     let total = total as f32;
     if shown >= total {
@@ -2785,16 +2787,77 @@ pub(in crate::app) fn initial_reveal_step(total: usize) -> f32 {
     reveal_step(0.0, total, 1.0 / 60.0).max(4.min(total) as f32)
 }
 
-/// Tira do fim um começo de cerca de código ainda incompleto ("`" ou "``" sozinhos na última
-/// linha), que apareceria como texto por um instante antes de virar bloco.
-pub(in crate::app) fn trim_partial_fence(text: &str) -> &str {
-    let start = text.rfind('\n').map_or(0, |n| n + 1);
-    let last = text[start..].trim();
-    if !last.is_empty() && last.len() < 3 && last.chars().all(|c| c == '`') {
-        &text[..start]
-    } else {
-        text
+/// Tira do fim tokens de Markdown incompletos na janela de revelação do streaming (cerca parcial,
+/// `#` sem título, link `[texto](url` sem fecho, ou `**`/`~~`/`` ` `` solto no fim) para não
+/// piscar sintaxe crua por alguns quadros.
+pub(in crate::app) fn sanitize_streaming_tail(text: &str) -> &str {
+    // Descobre se estamos dentro de uma cerca de código aberta.
+    let mut open_fence: Option<(u8, usize)> = None;
+    let mut last_line_start = 0usize;
+    let mut pos = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        last_line_start = pos;
+        pos += chunk.len();
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        let t = line.trim_start();
+        if let Some((fch, flen, finfo)) = parse_fence(t) {
+            match open_fence {
+                Some((och, olen)) => {
+                    if fch == och && flen >= olen && finfo.trim().is_empty() {
+                        open_fence = None;
+                    }
+                }
+                None => {
+                    if fch != b'`' || !finfo.contains('`') {
+                        open_fence = Some((fch, flen));
+                    }
+                }
+            }
+        }
     }
+    if text.ends_with('\n') {
+        return text;
+    }
+    let last_raw = &text[last_line_start..];
+    let last = last_raw.trim();
+    if let Some((och, olen)) = open_fence {
+        // Dentro de cerca aberta: só esconde começo parcial da cerca de fechamento.
+        if !last.is_empty() && last.len() < olen && last.bytes().all(|b| b == och) {
+            return &text[..last_line_start];
+        }
+        return text;
+    }
+    // Fora de cerca: esconde começo parcial de cerca (` `` `, `~~`) ou título vazio (`###`).
+    if !last.is_empty()
+        && last.len() < 3
+        && (last.chars().all(|c| c == '`') || last.chars().all(|c| c == '~'))
+    {
+        return &text[..last_line_start];
+    }
+    if !last.is_empty() && last.len() <= 6 && last.chars().all(|c| c == '#') {
+        return &text[..last_line_start];
+    }
+    // Link incompleto `[rótulo](https://...` na última linha: segura até o `)` chegar.
+    if let Some(mid_rel) = last_raw.rfind("](")
+        && !last_raw[mid_rel + 2..].contains(')')
+        && let Some(open_rel) = last_raw[..mid_rel].rfind('[')
+    {
+        return &text[..last_line_start + open_rel];
+    }
+    // Delimitador inline recém-aberto colado no fim (`text **` / `text ~~` / `text \``).
+    for delim in ["***", "**", "~~", "`"] {
+        if let Some(before) = text.strip_suffix(delim) {
+            let prev_ws = before.is_empty()
+                || before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{'));
+            if prev_ws {
+                return before;
+            }
+        }
+    }
+    text
 }
 
 /// Primeira letra em minúscula ("Editando app.rs" → "editando app.rs").
@@ -2853,7 +2916,13 @@ pub(in crate::app) fn todo_rows(ui: &mut Ui, p: &Palette, items: &[(String, Todo
 
 /// Ritmo mínimo da resposta chegando (letras por segundo) e quanto do atraso some por segundo.
 pub(in crate::app) const REVEAL_MIN_CPS: f32 = 180.0;
-pub(in crate::app) const REVEAL_CATCH_UP: f32 = 14.0;
+pub(in crate::app) const REVEAL_CATCH_UP: f32 = 36.0;
+/// Piso de opacidade durante a revelação de streaming: evita texto invisível no primeiro quadro.
+pub(in crate::app) const STREAM_FADE_FLOOR: f32 = 0.45;
+
+pub(in crate::app) fn stream_fade_opacity(progress: f32) -> f32 {
+    STREAM_FADE_FLOOR + (1.0 - STREAM_FADE_FLOOR) * progress.clamp(0.0, 1.0)
+}
 
 /// As três opções do seletor de tema, com os ícones.
 pub(in crate::app) fn theme_items(
@@ -2946,12 +3015,19 @@ pub(in crate::app) fn section_toggle(
     resp
 }
 
-/// As duas colunas de ação na ponta direita das linhas da sidebar: a da borda (o menu) e a do
-/// lado (a ação direta). As mesmas no rótulo "Projetos", nos projetos e nas sessões.
-pub(in crate::app) fn edge_actions(right_center: egui::Pos2) -> [egui::Rect; 2] {
-    [14.0, 38.0].map(|dx| {
+/// Colunas de ação na ponta direita das linhas da sidebar, da borda para dentro:
+/// índice 0 = menu (`dx = 14`), índice 1 = ação ao lado (`dx = 38`), índice 2 = próxima (`dx = 62`).
+pub(in crate::app) fn edge_actions_n<const N: usize>(right_center: egui::Pos2) -> [egui::Rect; N] {
+    std::array::from_fn(|i| {
+        let dx = 14.0 + i as f32 * 24.0;
         egui::Rect::from_center_size(right_center - Vec2::new(dx, 0.0), Vec2::splat(22.0))
     })
+}
+
+/// As duas colunas de ação na ponta direita das linhas da sidebar: a da borda (o menu) e a do
+/// lado (a ação direta). As mesmas no rótulo "Projetos" e nos projetos.
+pub(in crate::app) fn edge_actions(right_center: egui::Pos2) -> [egui::Rect; 2] {
+    edge_actions_n::<2>(right_center)
 }
 
 /// As ordens da lista de projetos, com o ícone e o nome de cada uma no menu.
@@ -3077,7 +3153,11 @@ pub(in crate::app) fn folder_field(
                 .desired_width(f32::INFINITY)
                 .margin(pad)
                 .font(egui::TextStyle::Monospace)
-                .hint_text("Escolha a pasta ou cole o caminho dela"),
+                .hint_text(
+                    RichText::new("Escolha a pasta ou cole o caminho dela")
+                        .font(FontId::monospace(theme::MONO))
+                        .color(p.text3),
+                ),
         )
         .rect;
     paint_icon(
@@ -4782,13 +4862,21 @@ pub(in crate::app) const CARET_BLINK_HZ: f64 = 0.9;
 /// Últimos `max_chars` caracteres do raciocínio em streaming, alinhados a uma quebra de palavra.
 pub(in crate::app) fn thinking_tail(text: &str, max_chars: usize) -> (String, bool) {
     let trimmed = text.trim();
-    let total = trimmed.chars().count();
-    if total <= max_chars {
-        return (trimmed.to_string(), false);
-    }
-    let skip = total - max_chars;
-    let byte = trimmed.char_indices().nth(skip).map_or(0, |(b, _)| b);
-    let slice = &trimmed[byte..];
+    let slice = if max_chars == 0 {
+        if trimmed.is_empty() {
+            return (String::new(), false);
+        }
+        trimmed
+    } else {
+        let mut rev = trimmed.char_indices().rev();
+        let Some((start_byte, _)) = rev.nth(max_chars - 1) else {
+            return (trimmed.to_string(), false);
+        };
+        if rev.next().is_none() {
+            return (trimmed.to_string(), false);
+        }
+        &trimmed[start_byte..]
+    };
     let aligned = slice
         .find(char::is_whitespace)
         .map_or(slice, |ws| slice[ws..].trim_start());
@@ -5454,22 +5542,24 @@ pub(in crate::app) fn smart_step_groups(
             _ => None,
         }
     };
-    let run_len = |start: usize, take: &mut dyn FnMut(&str, &str, ToolKind) -> bool| -> usize {
-        let mut len = 0;
-        while start + len < steps.len() {
-            if codemode_children(steps, start + len) > 0 {
-                break;
+    let run_len =
+        |start: usize, take: &mut dyn FnMut(usize, &str, &str, ToolKind) -> bool| -> usize {
+            let mut len = 0;
+            while start + len < steps.len() {
+                let idx = start + len;
+                if codemode_children(steps, idx) > 0 {
+                    break;
+                }
+                let Some((n2, i2, k2)) = finished_ok(idx) else {
+                    break;
+                };
+                if !take(idx, n2, i2, k2) {
+                    break;
+                }
+                len += 1;
             }
-            let Some((n2, i2, k2)) = finished_ok(start + len) else {
-                break;
-            };
-            if !take(n2, i2, k2) {
-                break;
-            }
-            len += 1;
-        }
-        len
-    };
+            len
+        };
     let mut out = Vec::new();
     let mut k = 0;
     while k < steps.len() {
@@ -5495,9 +5585,9 @@ pub(in crate::app) fn smart_step_groups(
         if kind == ToolKind::Edit
             && let Some(file) = single_file_of(k, name, input)
         {
-            let len = 1 + run_len(k + 1, &mut |n2, i2, k2| {
+            let len = 1 + run_len(k + 1, &mut |idx, n2, i2, k2| {
                 k2 == ToolKind::Edit
-                    && single_file_of(k + 1, n2, i2).as_deref() == Some(file.as_str())
+                    && single_file_of(idx, n2, i2).as_deref() == Some(file.as_str())
             });
             if len >= 2 {
                 out.push((k, SmartGroup::SameFileEdit { len, file }));
@@ -5508,7 +5598,7 @@ pub(in crate::app) fn smart_step_groups(
         // 2. Sequência mista ou homogênea de exploração (≥2 leituras/buscas/análises).
         if kind.is_explore() {
             let (mut reads, mut searches, mut analyses) = (0, 0, 0);
-            let len = run_len(k, &mut |_, _, k2| {
+            let len = run_len(k, &mut |_, _, _, k2| {
                 if !k2.is_explore() {
                     return false;
                 }
@@ -5535,7 +5625,7 @@ pub(in crate::app) fn smart_step_groups(
             }
         }
         // 3. Sequência homogênea de outros passos (≥2).
-        let len = 1 + run_len(k + 1, &mut |n2, _, k2| {
+        let len = 1 + run_len(k + 1, &mut |_, n2, _, k2| {
             k2 != ToolKind::CodeMode && k2 == kind && (kind != ToolKind::Other || n2 == name)
         });
         if len >= 2 {
@@ -5778,7 +5868,7 @@ pub(in crate::app) fn fold_cut(blocks: &[MdBlock]) -> usize {
     let second_head = blocks
         .iter()
         .enumerate()
-        .filter(|(_, b)| matches!(b, MdBlock::Heading(_)))
+        .filter(|(_, b)| matches!(b, MdBlock::Heading { .. }))
         .nth(1)
         .map(|(k, _)| k);
     second_head.unwrap_or(6).clamp(1, 6).min(blocks.len())
@@ -6342,7 +6432,11 @@ pub(in crate::app) fn ws_filter_box(
                 let resp = ui.add(
                     TextEdit::singleline(query)
                         .id(id)
-                        .hint_text(RichText::new(hint).color(p.text3))
+                        .hint_text(
+                            RichText::new(hint)
+                                .font(FontId::proportional(theme::FS_SMALL))
+                                .color(p.text3),
+                        )
                         .frame(egui::Frame::NONE)
                         .desired_width((ui.available_width() - clear_w).max(40.0))
                         .min_size(Vec2::new(0.0, 26.0))
@@ -6964,20 +7058,67 @@ pub(in crate::app) fn spinner_inline(ui: &mut Ui, p: &Palette) {
     spinner(ui, r.center(), 5.0, p.accent);
 }
 
-/// Bloco de código. Com `copy: Some(lang)` ganha uma faixa no alto com a linguagem e o botão de
-/// copiar; `None` desenha só o código (onde já há outro botão de copiar, como na saída das
-/// ferramentas). Linhas longas rolam na horizontal em vez de quebrar; blocos muito longos recolhem.
+/// Bloco de código. Com `copy: Some(lang)` ganha uma faixa no alto com o arquivo/linguagem e
+/// botões; `None` desenha só o código (onde já há outro botão de copiar, como na saída das
+/// ferramentas). Linhas longas rolam na horizontal em vez de quebrar; blocos longos recolhem após
+/// o fim do streaming.
 pub(in crate::app) fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p: &Palette) {
+    code_block_with_id(ui, text, copy, p, ui.next_auto_id(), false);
+}
+
+fn paint_code_label(
+    ui: &mut Ui,
+    job: egui::text::LayoutJob,
+    wrap: bool,
+    p: &Palette,
+    streaming: bool,
+) -> egui::Response {
+    let galley = ui.painter().layout_job(job);
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let label = if wrap {
+        egui::Label::new(galley.clone()).wrap().selectable(true)
+    } else {
+        egui::Label::new(galley.clone()).extend().selectable(true)
+    };
+    let resp = ui.add(label);
+    let at = resp.rect.min.to_vec2();
+    if streaming && ui.data(|d| d.get_temp::<Option<egui::Rect>>(caret_sink_id()).is_some()) {
+        let end_cursor = galley.end();
+        let caret_local = galley.pos_from_cursor(end_cursor);
+        ui.data_mut(|d| d.insert_temp(caret_sink_id(), Some(caret_local.translate(at))));
+    }
+    if let Some(q) = ui.data(|d| d.get_temp::<String>(find_highlight_id())) {
+        let mark = search_mark(p);
+        let shapes: Vec<egui::Shape> = find_match_rects(&galley, &q)
+            .into_iter()
+            .map(|r| {
+                egui::Shape::rect_filled(r.translate(at), CornerRadius::same(theme::RADIUS_XS), mark)
+            })
+            .collect();
+        if !shapes.is_empty() {
+            ui.painter().set(slot, egui::Shape::Vec(shapes));
+        }
+    }
+    resp
+}
+
+pub(in crate::app) fn code_block_with_id(
+    ui: &mut Ui,
+    text: &str,
+    copy: Option<&str>,
+    p: &Palette,
+    base_id: Id,
+    streaming: bool,
+) {
     const COLLAPSE_AT: usize = 28;
     const PREVIEW_LINES: usize = 20;
     // "```rust:src/app.rs" (ou só "```src/app.rs"): a linguagem e o arquivo de onde o trecho veio.
     let (lang, file) = code_info(copy.unwrap_or(""));
-    let base_id = ui.next_auto_id();
     let wrap_id = base_id.with("quebra-linhas");
     let exp_id = base_id.with("expandido");
     let wrap = ui.data(|d| d.get_temp::<bool>(wrap_id)).unwrap_or(false);
     let total_lines = text.lines().count();
-    let can_fold = total_lines > COLLAPSE_AT;
+    let can_fold = !streaming && total_lines > COLLAPSE_AT;
     let mut expanded = ui.data(|d| d.get_temp::<bool>(exp_id)).unwrap_or(false);
     let shown_text: std::borrow::Cow<'_, str> = if can_fold && !expanded {
         let mut end = 0usize;
@@ -6991,10 +7132,9 @@ pub(in crate::app) fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p:
     } else {
         std::borrow::Cow::Borrowed(text)
     };
-    // Trecho curto: sem barra; os mesmos botões flutuam no canto ao passar o mouse.
-    let bare = copy.is_some() && total_lines <= CODE_BARE_LINES;
-    // Os botões do bloco, da direita para a esquerda, na barra ou flutuando. `room` é a largura
-    // que as linhas têm: a quebra só aparece quando alguma não cabe (ou já está quebrando).
+    // Trecho curto concluído: sem barra; os mesmos botões flutuam no canto ao passar o mouse.
+    // Durante o streaming, mostra barra logo para evitar salto de 28px na linha 3.
+    let bare = !streaming && copy.is_some() && total_lines <= CODE_BARE_LINES;
     let actions = |slot: &mut Ui, room: f32| {
         if bar_icon(slot, "⧉", "Copiar", p).clicked() {
             slot.ctx().copy_text(text.to_owned());
@@ -7006,7 +7146,7 @@ pub(in crate::app) fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p:
             .unwrap_or(0);
         let cell = cached_mono_cell(
             slot.painter(),
-            FontId::monospace(theme::FS_SMALL),
+            FontId::monospace(theme::MONO),
             slot.ctx().pixels_per_point().to_bits(),
             slot.ctx().zoom_factor().to_bits(),
         );
@@ -7036,23 +7176,38 @@ pub(in crate::app) fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p:
             slot.data_mut(|d| d.insert_temp(file_request_id(), f.to_string()));
         }
     };
+    let bar_fill = p.surface.lerp_to_gamma(p.raised, 0.35);
     let block = block_frame(ui, p, |ui| {
         if copy.is_some() && !bare {
             let (bar, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), CODE_BAR_H), Sense::hover());
+            ui.painter().rect_filled(
+                bar,
+                CornerRadius {
+                    nw: theme::BLOCK_RADIUS.saturating_sub(1),
+                    ne: theme::BLOCK_RADIUS.saturating_sub(1),
+                    sw: 0,
+                    se: 0,
+                },
+                bar_fill,
+            );
             ui.painter().hline(
                 bar.x_range(),
                 bar.bottom() - 0.5,
                 Stroke::new(1.0, p.border),
             );
             let name = if lang.is_empty() { "código" } else { lang };
-            let name = format!("{name} · {total_lines} linhas");
+            let title = match file {
+                Some(f) if !lang.is_empty() => format!("{f} · {name} · {total_lines} linhas"),
+                Some(f) => format!("{f} · {total_lines} linhas"),
+                None => format!("{name} · {total_lines} linhas"),
+            };
             ui.painter().text(
                 bar.left_center() + Vec2::new(BLOCK_PAD, 0.0),
                 egui::Align2::LEFT_CENTER,
-                name,
+                title,
                 FontId::proportional(theme::FS_CAPTION),
-                p.text3,
+                p.text2,
             );
             let mut slot = ui.new_child(
                 egui::UiBuilder::new()
@@ -7063,56 +7218,73 @@ pub(in crate::app) fn code_block(ui: &mut Ui, text: &str, copy: Option<&str>, p:
             actions(&mut slot, bar.width());
         }
         let mut job = code_job(&shown_text, lang, p);
-        // Bloco da resposta com 5 linhas ou mais: números numa calha à esquerda, fora da rolagem
-        // de lado e da seleção (copiar leva só o código). Quebrando linhas, a contagem não alinha.
         let rows = shown_text.lines().count();
+        let body_top = ui.cursor().top();
         if wrap {
             egui::Frame::new()
                 .inner_margin(BLOCK_MARGIN)
                 .show(ui, |ui| {
                     job.wrap.max_width = ui.available_width();
-                    ui.add(egui::Label::new(job).wrap().selectable(true));
+                    paint_code_label(ui, job, true, p, streaming);
                 });
         } else if copy.is_some() && rows >= CODE_NUMBERS_FROM {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                egui::Frame::new()
+                let gutter_r = egui::Frame::new()
                     .inner_margin(Margin {
-                        right: 0,
+                        right: 10,
                         ..BLOCK_MARGIN
                     })
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(line_numbers(rows))
-                                    .font(FontId::monospace(theme::FS_SMALL))
-                                    .color(p.text3.gamma_multiply(0.7)),
-                            )
-                            .selectable(false),
-                        );
-                    });
-                egui::ScrollArea::horizontal()
+                        let num_fmt = egui::TextFormat {
+                            font_id: FontId::monospace(theme::MONO),
+                            color: p.text3.gamma_multiply(0.7),
+                            line_height: Some(theme::MONO * 1.48),
+                            ..Default::default()
+                        };
+                        let num_job =
+                            egui::text::LayoutJob::single_section(line_numbers(rows), num_fmt);
+                        ui.add(egui::Label::new(num_job).selectable(false));
+                    })
+                    .response
+                    .rect;
+                ui.painter().vline(
+                    gutter_r.right() - 0.5,
+                    gutter_r.y_range(),
+                    Stroke::new(1.0, p.border.gamma_multiply(0.7)),
+                );
+                let out = egui::ScrollArea::horizontal()
                     .id_salt(base_id.with("h"))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         egui::Frame::new()
                             .inner_margin(BLOCK_MARGIN)
                             .show(ui, |ui| {
-                                ui.add(egui::Label::new(job).extend().selectable(true))
+                                paint_code_label(ui, job, false, p, streaming);
                             });
                     });
+                scroll_fades_x(ui, &out, p.code_bg);
             });
         } else {
-            egui::ScrollArea::horizontal()
+            let out = egui::ScrollArea::horizontal()
                 .id_salt(base_id.with("h"))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     egui::Frame::new()
                         .inner_margin(BLOCK_MARGIN)
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(job).extend().selectable(true))
+                            paint_code_label(ui, job, false, p, streaming);
                         });
                 });
+            scroll_fades_x(ui, &out, p.code_bg);
+        }
+        let body_bottom = ui.cursor().top();
+        if can_fold && !expanded && body_bottom - body_top > 36.0 {
+            let fade_r = egui::Rect::from_min_max(
+                egui::pos2(ui.min_rect().left() + 1.0, body_bottom - 28.0),
+                egui::pos2(ui.min_rect().right() - 1.0, body_bottom),
+            );
+            paint_fade(ui.painter(), fade_r, p.code_bg, false);
         }
         if can_fold {
             let (foot, _) =
@@ -7196,7 +7368,7 @@ pub(in crate::app) fn shell_command(lang: &str, text: &str) -> Option<String> {
 }
 
 /// Altura da barra dos blocos (código, saída) e da faixa dos botões que flutuam nos blocos sem barra.
-pub(in crate::app) const CODE_BAR_H: f32 = 24.0;
+pub(in crate::app) const CODE_BAR_H: f32 = 28.0;
 /// Até quantas linhas um bloco de código fica sem barra.
 pub(in crate::app) const CODE_BARE_LINES: usize = 2;
 /// Respiro do texto dentro dos blocos da conversa (código, saída): dos lados (o mesmo recuo do
@@ -7233,10 +7405,14 @@ pub(in crate::app) enum Tok {
     Str,
     Comment,
     Number,
-    /// Tipo: nome com inicial maiúscula e os primitivos (famílias do C e Python).
+    /// Tipo: nome com inicial maiúscula e os primitivos (famílias do C e Python), além de chaves JSON.
     Type,
     /// Função chamada (`nome(`, `macro!(`) e, no shell, o comando de cada linha.
     Func,
+    /// Linhas adicionadas, removidas e cabeçalhos de hunk em blocos `diff`/`patch`.
+    Add,
+    Del,
+    Hunk,
 }
 
 /// Primitivos que leem como tipo nas famílias do C.
@@ -7320,6 +7496,32 @@ pub(in crate::app) fn code_tokens(lang: &str, code: &str) -> Vec<(std::ops::Rang
         "values", "where",
     ];
     let lang = lang.trim().to_ascii_lowercase();
+    if matches!(lang.as_str(), "diff" | "patch") {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        for chunk in code.split_inclusive('\n') {
+            let line = chunk.trim_end_matches(['\r', '\n']);
+            let end = pos + line.len();
+            let tok = if line.starts_with("@@") || line.starts_with("diff ") {
+                Some(Tok::Hunk)
+            } else if line.starts_with("+++") || line.starts_with("---") || line.starts_with("index ") {
+                Some(Tok::Comment)
+            } else if line.starts_with('+') {
+                Some(Tok::Add)
+            } else if line.starts_with('-') {
+                Some(Tok::Del)
+            } else {
+                None
+            };
+            if let Some(t) = tok
+                && end > pos
+            {
+                out.push((pos..end, t));
+            }
+            pos += chunk.len();
+        }
+        return out;
+    }
     // (comentário de linha, tem /* */, aspas, palavras-chave, a inicial maiúscula é tipo)
     let (line, block, quotes, words, typed): (&str, bool, &str, &[&str], bool) =
         match lang.as_str() {
@@ -7335,6 +7537,12 @@ pub(in crate::app) fn code_tokens(lang: &str, code: &str) -> Vec<(std::ops::Rang
             _ => return Vec::new(),
         };
     let shell = matches!(lang.as_str(), "sh" | "bash" | "zsh" | "shell" | "console");
+    let is_json = matches!(lang.as_str(), "json" | "jsonc");
+    let is_py = matches!(lang.as_str(), "py" | "python");
+    let is_js = matches!(
+        lang.as_str(),
+        "js" | "javascript" | "jsx" | "ts" | "typescript" | "tsx"
+    );
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let b = code.as_bytes();
     // No shell, a palavra que abre um comando: no começo da linha (depois do "$ " do prompt) ou
@@ -7368,14 +7576,38 @@ pub(in crate::app) fn code_tokens(lang: &str, code: &str) -> Vec<(std::ops::Rang
             Tok::Comment
         } else if quotes.as_bytes().contains(&b[i]) {
             let q = b[i];
-            i += 1;
-            while i < b.len() && b[i] != q && b[i] != b'\n' {
-                i += if b[i] == b'\\' { 2 } else { 1 };
-            }
-            if b.get(i) == Some(&q) {
+            if is_py
+                && (q == b'"' || q == b'\'')
+                && b.get(i + 1) == Some(&q)
+                && b.get(i + 2) == Some(&q)
+            {
+                let triple = if q == b'"' { "\"\"\"" } else { "'''" };
+                i += 3;
+                i += code[i..].find(triple).map_or(b.len() - i, |k| k + 3);
+                Tok::Str
+            } else {
+                let multiline = is_js && q == b'`';
                 i += 1;
+                while i < b.len() && b[i] != q && (multiline || b[i] != b'\n') {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                if b.get(i) == Some(&q) {
+                    i += 1;
+                }
+                if is_json && q == b'"' {
+                    let mut j = i.min(b.len());
+                    while j < b.len() && matches!(b[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if b.get(j) == Some(&b':') {
+                        Tok::Type
+                    } else {
+                        Tok::Str
+                    }
+                } else {
+                    Tok::Str
+                }
             }
-            Tok::Str
         } else if ident(b[i]) {
             let number = b[i].is_ascii_digit();
             while i < b.len()
@@ -7429,6 +7661,9 @@ pub(in crate::app) fn tok_color(tok: Tok, p: &Palette) -> Color32 {
         Tok::Number => syn.number,
         Tok::Type => syn.ty,
         Tok::Func => syn.func,
+        Tok::Add => p.success,
+        Tok::Del => p.danger,
+        Tok::Hunk => p.info,
     }
 }
 
@@ -7438,22 +7673,25 @@ pub(in crate::app) fn cached_mono_cell(
     ppp_bits: u32,
     zoom_bits: u32,
 ) -> f32 {
+    let key = (font.size.to_bits(), ppp_bits, zoom_bits);
     std::thread_local! {
-        static CELL: std::cell::RefCell<Option<((u32, u32), f32)>> = const { std::cell::RefCell::new(None) };
+        static CELL: std::cell::RefCell<HashMap<(u32, u32, u32), f32>> =
+            std::cell::RefCell::new(HashMap::new());
     }
     CELL.with(|c| {
-        let mut slot = c.borrow_mut();
-        if let Some((k, w)) = *slot
-            && k == (ppp_bits, zoom_bits)
-        {
+        let mut map = c.borrow_mut();
+        if let Some(&w) = map.get(&key) {
             return w;
+        }
+        if map.len() >= 16 {
+            map.clear();
         }
         let w = painter
             .layout_no_wrap("0".repeat(10), font, Color32::PLACEHOLDER)
             .size()
             .x
             / 10.0;
-        *slot = Some(((ppp_bits, zoom_bits), w));
+        map.insert(key, w);
         w
     })
 }
@@ -7480,7 +7718,7 @@ pub(in crate::app) fn code_job(text: &str, lang: &str, p: &Palette) -> egui::tex
     }) {
         return hit;
     }
-    let job = code_job_sized(text, lang, p, theme::FS_SMALL, p.ink);
+    let job = code_job_sized(text, lang, p, theme::MONO, p.ink);
     CACHE.with(|c| {
         let [new, old] = &mut *c.borrow_mut();
         if new.len() >= 128 {
@@ -7621,7 +7859,7 @@ pub(in crate::app) fn notify_system(title: &str, body: &str) {
     // Nos testes nada aparece na tela de quem está usando o computador.
     #[cfg(all(target_os = "macos", not(test)))]
     {
-        let _ = std::process::Command::new("osascript")
+        if let Ok(mut child) = std::process::Command::new("osascript")
             .args([
                 "-e",
                 "on run argv",
@@ -7635,17 +7873,75 @@ pub(in crate::app) fn notify_system(title: &str, body: &str) {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            let _ = std::thread::Builder::new()
+                .name("slim-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
     }
     #[cfg(any(not(target_os = "macos"), test))]
     let _ = (title, body);
+}
+
+/// Alinhamento de coluna em tabela Markdown (`:---`, `:---:`, `---:`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::app) enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Tipo de destaque GFM em citação (`> [!NOTE]`, `> [!WARNING]`, etc.).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::app) enum CalloutKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl CalloutKind {
+    fn parse(line: &str) -> Option<(Self, &str)> {
+        let t = line.trim();
+        for (tag, kind) in [
+            ("[!NOTE]", Self::Note),
+            ("[!TIP]", Self::Tip),
+            ("[!IMPORTANT]", Self::Important),
+            ("[!WARNING]", Self::Warning),
+            ("[!CAUTION]", Self::Caution),
+        ] {
+            if let Some(rest) = t.strip_prefix(tag)
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                return Some((kind, rest.trim()));
+            }
+        }
+        None
+    }
+
+    fn meta(self, p: &Palette) -> (&'static str, &'static str, Color32) {
+        match self {
+            Self::Note => ("i", "Nota", p.info),
+            Self::Tip => ("✦", "Dica", p.success),
+            Self::Important => ("!", "Importante", p.accent),
+            Self::Warning => ("⚠", "Atenção", p.warning),
+            Self::Caution => ("✕", "Cuidado", p.danger),
+        }
+    }
 }
 
 /// Bloco de Markdown que o app sabe mostrar.
 #[derive(Debug, PartialEq, Hash)]
 pub(in crate::app) enum MdBlock {
     Para(String),
-    Heading(String),
+    Heading {
+        level: u8,
+        text: String,
+    },
     /// Item de lista: nível (recuo), marcador ("•" ou "3.") e texto, com as linhas de continuação.
     Item {
         level: usize,
@@ -7658,35 +7954,52 @@ pub(in crate::app) enum MdBlock {
         done: bool,
         text: String,
     },
-    Quote(String),
+    Quote {
+        callout: Option<CalloutKind>,
+        text: String,
+    },
     Code {
         lang: String,
         text: String,
     },
-    /// Linha divisória (`---`, `***`).
+    /// Linha divisória (`---`, `***`, `- - -`).
     Rule,
     /// Tabela em Markdown (`| a | b |`).
     Table {
         rows: Vec<Vec<String>>,
         header: bool,
+        align: Vec<TableAlign>,
     },
 }
 
 pub(in crate::app) fn is_md_rule(t: &str) -> bool {
-    let t = t.trim_end();
-    t.len() >= 3
-        && (t.chars().all(|c| c == '-')
-            || t.chars().all(|c| c == '*')
-            || t.chars().all(|c| c == '_'))
+    let t = t.trim();
+    let Some(first) = t.chars().next() else {
+        return false;
+    };
+    if !matches!(first, '-' | '*' | '_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for ch in t.chars() {
+        if ch == first {
+            count += 1;
+        } else if ch != ' ' && ch != '\t' {
+            return false;
+        }
+    }
+    count >= 3
 }
 
 pub(in crate::app) fn check_marker(t: &str) -> Option<(bool, &str)> {
-    for prefix in ["- [ ] ", "* [ ] "] {
+    for prefix in ["- [ ] ", "* [ ] ", "+ [ ] "] {
         if let Some(rest) = t.strip_prefix(prefix) {
             return Some((false, rest));
         }
     }
-    for prefix in ["- [x] ", "- [X] ", "* [x] ", "* [X] "] {
+    for prefix in [
+        "- [x] ", "- [X] ", "* [x] ", "* [X] ", "+ [x] ", "+ [X] ",
+    ] {
         if let Some(rest) = t.strip_prefix(prefix) {
             return Some((true, rest));
         }
@@ -7694,24 +8007,137 @@ pub(in crate::app) fn check_marker(t: &str) -> Option<(bool, &str)> {
     None
 }
 
-pub(in crate::app) fn parse_table_row(t: &str) -> Option<Vec<String>> {
+/// Divide uma linha de tabela respeitando `\|` escapado e `|` dentro de código inline (`` `a | b` ``).
+fn split_table_cells(t: &str, require_outer_pipes: bool) -> Option<Vec<String>> {
     let t = t.trim();
-    if !(t.starts_with('|') && t.ends_with('|') && t.len() >= 3) {
+    if require_outer_pipes && !(t.starts_with('|') && t.ends_with('|') && t.len() >= 3) {
         return None;
     }
-    Some(
-        t[1..t.len() - 1]
-            .split('|')
-            .map(|c| c.trim().to_string())
-            .collect(),
-    )
+    if !t.contains('|') {
+        return None;
+    }
+    let inner = t
+        .strip_prefix('|')
+        .unwrap_or(t)
+        .strip_suffix('|')
+        .unwrap_or_else(|| t.strip_prefix('|').unwrap_or(t));
+    // Se terminou com `\|` escapado, o `|` pertence à última célula (não era pipe externo).
+    let inner = if t.ends_with("\\|") {
+        t.strip_prefix('|').unwrap_or(t)
+    } else {
+        inner
+    };
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'|') {
+            cur.push('|');
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let mut n = 0usize;
+            while i + n < bytes.len() && bytes[i + n] == b'`' {
+                n += 1;
+            }
+            if let Some(close) = find_backtick_close(&inner[i + n..], n) {
+                cur.push_str(&inner[i..i + n + close + n]);
+                i += n + close + n;
+                continue;
+            }
+            cur.push_str(&inner[i..i + n]);
+            i += n;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        let ch = inner[i..].chars().next().unwrap_or(' ');
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+    cells.push(cur.trim().to_string());
+    if cells.len() < 2 && !require_outer_pipes {
+        return None;
+    }
+    Some(cells)
 }
 
-pub(in crate::app) fn is_table_sep(cells: &[String]) -> bool {
-    !cells.is_empty()
-        && cells
-            .iter()
-            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+pub(in crate::app) fn parse_table_row(t: &str) -> Option<Vec<String>> {
+    split_table_cells(t, true)
+}
+
+pub(in crate::app) fn parse_table_sep(cells: &[String]) -> Option<Vec<TableAlign>> {
+    if cells.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for c in cells {
+        let s = c.trim();
+        if s.is_empty()
+            || !s.contains('-')
+            || !s.chars().all(|ch| matches!(ch, '-' | ':'))
+        {
+            return None;
+        }
+        let left = s.starts_with(':');
+        let right = s.ends_with(':');
+        let align = match (left, right) {
+            (true, true) => TableAlign::Center,
+            (false, true) => TableAlign::Right,
+            _ => TableAlign::Left,
+        };
+        aligns.push(align);
+    }
+    Some(aligns)
+}
+
+/// Detecta cerca de código (3+ crases ou 3+ tils). Retorna `(caractere, quantidade, info)`.
+fn parse_fence(t: &str) -> Option<(u8, usize, &str)> {
+    let b = t.as_bytes();
+    let ch = *b.first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let count = b.iter().take_while(|&&x| x == ch).count();
+    if count < 3 {
+        return None;
+    }
+    Some((ch, count, &t[count..]))
+}
+
+/// Calcula o nível de recuo de uma lista expandindo `\t` para 4 colunas.
+fn indent_level(line: &str) -> usize {
+    let mut cols = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => cols += 1,
+            b'\t' => cols += 4,
+            _ => break,
+        }
+    }
+    (cols / 2).min(3)
+}
+
+/// Detecta títulos `# ` até `###### ` (removendo `#` opcionais de fechamento no fim).
+fn parse_heading(t: &str) -> Option<(u8, &str)> {
+    let level = t.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let rest = t[level..].strip_prefix(' ')?;
+    let cleaned = rest.trim_end();
+    let cleaned = cleaned
+        .strip_suffix(|c: char| c == '#')
+        .map(|s| s.trim_end_matches('#'))
+        .filter(|s| s.ends_with(' ') || s.is_empty())
+        .map_or(cleaned, str::trim_end);
+    Some((level as u8, cleaned))
 }
 
 /// Marcador de lista no começo da linha (sem o recuo): "- ", "* ", "+ ", "1. " ou "1) ".
@@ -7731,28 +8157,45 @@ pub(in crate::app) fn list_marker(t: &str) -> Option<(String, &str)> {
     None
 }
 
-/// Separa o texto em blocos: parágrafos, títulos, itens de lista, checkboxes, citações, tabelas,
-/// divisores e código.
+/// Separa o texto em blocos: parágrafos, títulos (H1–H6), itens de lista, checkboxes, citações
+/// (com callouts GFM), tabelas (com alinhamento), divisores e código (cercas N-árias e `~~~`).
 pub(in crate::app) fn md_blocks(text: &str) -> Vec<MdBlock> {
     let mut out = Vec::new();
     let mut cur: Option<MdBlock> = None;
-    let mut code: Option<(String, String)> = None;
-    for line in text.lines() {
+    // (caractere da cerca, largura da cerca, linguagem/arquivo, corpo)
+    let mut code: Option<(u8, usize, String, String)> = None;
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, &line) in lines.iter().enumerate() {
         let t = line.trim_start();
-        if let Some(fence) = t.strip_prefix("```") {
-            match code.take() {
-                Some((lang, body)) => out.push(MdBlock::Code {
-                    lang,
-                    text: body.trim_end().to_string(),
-                }),
+        if let Some((fch, flen, finfo)) = parse_fence(t) {
+            match &mut code {
+                Some((open_ch, open_len, _, _)) => {
+                    if fch == *open_ch && flen >= *open_len && finfo.trim().is_empty() {
+                        let (_, _, lang, body) = code.take().unwrap();
+                        out.push(MdBlock::Code {
+                            lang,
+                            text: body.trim_end().to_string(),
+                        });
+                        continue;
+                    }
+                    // Cerca interna (ex.: ``` dentro de ````): segue como conteúdo do código.
+                }
                 None => {
-                    out.extend(cur.take());
-                    code = Some((fence.trim().chars().take(24).collect(), String::new()));
+                    // Cerca com backticks não pode ter backtick no info string (CommonMark).
+                    if fch != b'`' || !finfo.contains('`') {
+                        out.extend(cur.take());
+                        code = Some((
+                            fch,
+                            flen,
+                            finfo.trim().chars().take(48).collect(),
+                            String::new(),
+                        ));
+                        continue;
+                    }
                 }
             }
-            continue;
         }
-        if let Some((_, body)) = &mut code {
+        if let Some((_, _, _, body)) = &mut code {
             body.push_str(line);
             body.push('\n');
             continue;
@@ -7766,11 +8209,32 @@ pub(in crate::app) fn md_blocks(text: &str) -> Vec<MdBlock> {
             out.push(MdBlock::Rule);
             continue;
         }
-        if let Some(cells) = parse_table_row(t) {
+        let in_table = matches!(cur, Some(MdBlock::Table { .. }));
+        let table_cells = parse_table_row(t).or_else(|| {
+            if in_table {
+                split_table_cells(t, false)
+            } else {
+                // Tabela sem pipes externos (`Col A | Col B` seguido por `--- | ---`).
+                let next_t = lines.get(idx + 1).map(|l| l.trim_start())?;
+                let next_cells = split_table_cells(next_t, false)?;
+                parse_table_sep(&next_cells)?;
+                split_table_cells(t, false)
+            }
+        });
+        if let Some(cells) = table_cells {
             match &mut cur {
-                Some(MdBlock::Table { rows, header }) => {
-                    if rows.len() == 1 && !*header && is_table_sep(&cells) {
-                        *header = true;
+                Some(MdBlock::Table {
+                    rows,
+                    header,
+                    align,
+                }) => {
+                    if rows.len() == 1 && !*header {
+                        if let Some(al) = parse_table_sep(&cells) {
+                            *header = true;
+                            *align = al;
+                        } else {
+                            rows.push(cells);
+                        }
                     } else {
                         rows.push(cells);
                     }
@@ -7780,37 +8244,49 @@ pub(in crate::app) fn md_blocks(text: &str) -> Vec<MdBlock> {
                     cur = Some(MdBlock::Table {
                         rows: vec![cells],
                         header: false,
+                        align: Vec::new(),
                     });
                 }
             }
             continue;
         }
-        if let Some(h) = t
-            .strip_prefix("### ")
-            .or_else(|| t.strip_prefix("## "))
-            .or_else(|| t.strip_prefix("# "))
-        {
+        if let Some((level, h)) = parse_heading(t) {
             out.extend(cur.take());
-            out.push(MdBlock::Heading(h.replace("**", "")));
+            out.push(MdBlock::Heading {
+                level,
+                text: h.to_string(),
+            });
             continue;
         }
         if let Some(q) = t.strip_prefix('>') {
             let q = q.strip_prefix(' ').unwrap_or(q);
             match &mut cur {
-                Some(MdBlock::Quote(acc)) => {
-                    acc.push('\n');
+                Some(MdBlock::Quote { text: acc, .. }) => {
+                    if !acc.is_empty() {
+                        acc.push('\n');
+                    }
                     acc.push_str(q);
                 }
                 _ => {
                     out.extend(cur.take());
-                    cur = Some(MdBlock::Quote(q.to_string()));
+                    if let Some((kind, rest)) = CalloutKind::parse(q) {
+                        cur = Some(MdBlock::Quote {
+                            callout: Some(kind),
+                            text: rest.to_string(),
+                        });
+                    } else {
+                        cur = Some(MdBlock::Quote {
+                            callout: None,
+                            text: q.to_string(),
+                        });
+                    }
                 }
             }
             continue;
         }
         if let Some((done, rest)) = check_marker(t) {
             out.extend(cur.take());
-            let level = ((line.len() - t.len()) / 2).min(3);
+            let level = indent_level(line);
             cur = Some(MdBlock::Check {
                 level,
                 done,
@@ -7820,7 +8296,7 @@ pub(in crate::app) fn md_blocks(text: &str) -> Vec<MdBlock> {
         }
         if let Some((marker, rest)) = list_marker(t) {
             out.extend(cur.take());
-            let level = ((line.len() - t.len()) / 2).min(3);
+            let level = indent_level(line);
             cur = Some(MdBlock::Item {
                 level,
                 marker,
@@ -7834,8 +8310,10 @@ pub(in crate::app) fn md_blocks(text: &str) -> Vec<MdBlock> {
                 text.push(' ');
                 text.push_str(t);
             }
-            Some(MdBlock::Quote(acc)) => {
-                acc.push(' ');
+            Some(MdBlock::Quote { text: acc, .. }) => {
+                if !acc.is_empty() {
+                    acc.push(' ');
+                }
                 acc.push_str(t);
             }
             Some(MdBlock::Para(acc)) => {
@@ -7850,7 +8328,7 @@ pub(in crate::app) fn md_blocks(text: &str) -> Vec<MdBlock> {
     }
     // Bloco aberto e ainda sem fecho (a resposta está chegando): já é código, mesmo vazio, para
     // não aparecer como texto e pular para bloco quando o fecho chegar.
-    if let Some((lang, body)) = code {
+    if let Some((_, _, lang, body)) = code {
         out.push(MdBlock::Code {
             lang,
             text: body.trim_end().to_string(),
@@ -7883,16 +8361,27 @@ pub(in crate::app) fn md_blocks_cached(
 /// Encontra o maior prefixo de `body` encerrado em linha em branco fora de cerca de código,
 /// seguro para parse incremental durante o streaming sem alterar os blocos seguintes.
 pub(in crate::app) fn find_stable_md_split(body: &str) -> usize {
-    let mut in_code = false;
+    let mut open_fence: Option<(u8, usize)> = None;
     let mut pos = 0usize;
     let mut last_split = 0usize;
     for chunk in body.split_inclusive('\n') {
         pos += chunk.len();
         let line = chunk.trim_end_matches(['\r', '\n']);
         let t = line.trim_start();
-        if t.starts_with("```") {
-            in_code = !in_code;
-        } else if !in_code && t.is_empty() && chunk.ends_with('\n') {
+        if let Some((fch, flen, finfo)) = parse_fence(t) {
+            match open_fence {
+                Some((och, olen)) => {
+                    if fch == och && flen >= olen && finfo.trim().is_empty() {
+                        open_fence = None;
+                    }
+                }
+                None => {
+                    if fch != b'`' || !finfo.contains('`') {
+                        open_fence = Some((fch, flen));
+                    }
+                }
+            }
+        } else if open_fence.is_none() && t.is_empty() && chunk.ends_with('\n') {
             last_split = pos;
         }
     }
@@ -7901,7 +8390,7 @@ pub(in crate::app) fn find_stable_md_split(body: &str) -> usize {
 
 /// Igual a `find_stable_md_split(body)`, mas só relê a partir de `stable`, um corte já devolvido
 /// para um prefixo idêntico de `body`: ele fica no começo de linha e fora de cerca de código,
-/// então a varredura do resto começa com `in_code = false`. O custo por frame passa a ser O(Δ).
+/// então a varredura do resto começa com `open_fence = None`. O custo por frame passa a ser O(Δ).
 pub(in crate::app) fn find_stable_md_split_from(body: &str, stable: usize) -> usize {
     stable + find_stable_md_split(&body[stable..])
 }
@@ -7910,8 +8399,9 @@ pub(in crate::app) fn block_sig(b: &MdBlock) -> u64 {
     crate::util::hash_of(b)
 }
 
-/// Texto do agente com o básico de Markdown: títulos, listas (com recuo nas linhas que quebram),
-/// checkboxes, citações, tabelas, divisores, blocos de código, `código`, **negrito**, *itálico* e links.
+/// Texto do agente com Markdown: títulos (H1–H6), listas alinhadas, checkboxes, citações e
+/// callouts GFM, tabelas com Markdown inline, divisores, blocos de código, `código`, **negrito**,
+/// *itálico*, ~~tachado~~ e links.
 pub(in crate::app) fn markdown_lite_cached_styled(
     ui: &mut Ui,
     text: &str,
@@ -7939,10 +8429,7 @@ pub(in crate::app) fn markdown_lite_blocks(ui: &mut Ui, blocks: &[MdBlock], p: &
     );
 }
 
-/// Corpo, entrelinha e ritmo vertical de um texto em Markdown. O ritmo vem da densidade do chat
-/// e se soma ao `item_spacing.y` do egui: no confortável, 14 entre blocos distintos, 6 entre um
-/// parágrafo que introduz lista e seus itens, 3 entre itens de lista (eles leem como um bloco
-/// só, mais perto da entrelinha que do vão entre parágrafos) e 18 antes de um título.
+/// Corpo, entrelinha e ritmo vertical de um texto em Markdown.
 #[derive(Clone, Copy)]
 pub(in crate::app) struct MdStyle {
     pub(in crate::app) size: f32,
@@ -7951,6 +8438,7 @@ pub(in crate::app) struct MdStyle {
     pub(in crate::app) intro_list_gap: f32,
     pub(in crate::app) list_gap: f32,
     pub(in crate::app) heading_before: f32,
+    pub(in crate::app) streaming: bool,
 }
 
 impl MdStyle {
@@ -7962,8 +8450,166 @@ impl MdStyle {
             intro_list_gap: den.md_intro_list_gap,
             list_gap: den.md_list_gap,
             heading_before: den.md_heading_before,
+            streaming: false,
         }
     }
+}
+
+/// Reconstrói em Markdown uma seção começando no título `start` até o próximo título de nível
+/// igual ou mais alto, para o botão rápido de copiar seção.
+fn section_markdown(blocks: &[MdBlock], start: usize) -> String {
+    let Some(MdBlock::Heading { level, .. }) = blocks.get(start) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for (idx, b) in blocks.iter().enumerate().skip(start) {
+        if idx > start
+            && let MdBlock::Heading { level: next_lv, .. } = b
+            && next_lv <= level
+        {
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        match b {
+            MdBlock::Para(t) => out.push_str(t),
+            MdBlock::Heading { level: lv, text } => {
+                for _ in 0..*lv {
+                    out.push('#');
+                }
+                out.push(' ');
+                out.push_str(text);
+            }
+            MdBlock::Item {
+                level: lv,
+                marker,
+                text,
+            } => {
+                for _ in 0..(*lv * 2) {
+                    out.push(' ');
+                }
+                if marker == "•" {
+                    out.push_str("- ");
+                } else {
+                    out.push_str(marker);
+                    out.push(' ');
+                }
+                out.push_str(text);
+            }
+            MdBlock::Check {
+                level: lv,
+                done,
+                text,
+            } => {
+                for _ in 0..(*lv * 2) {
+                    out.push(' ');
+                }
+                out.push_str(if *done { "- [x] " } else { "- [ ] " });
+                out.push_str(text);
+            }
+            MdBlock::Quote { callout, text } => {
+                if let Some(c) = callout {
+                    let tag = match c {
+                        CalloutKind::Note => "[!NOTE]",
+                        CalloutKind::Tip => "[!TIP]",
+                        CalloutKind::Important => "[!IMPORTANT]",
+                        CalloutKind::Warning => "[!WARNING]",
+                        CalloutKind::Caution => "[!CAUTION]",
+                    };
+                    out.push_str("> ");
+                    out.push_str(tag);
+                    if !text.is_empty() {
+                        out.push('\n');
+                    }
+                }
+                for (li, l) in text.lines().enumerate() {
+                    if li > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str("> ");
+                    out.push_str(l);
+                }
+            }
+            MdBlock::Code { lang, text } => {
+                out.push_str("```");
+                out.push_str(lang);
+                out.push('\n');
+                out.push_str(text);
+                out.push_str("\n```");
+            }
+            MdBlock::Rule => out.push_str("---"),
+            MdBlock::Table {
+                rows,
+                header,
+                align,
+            } => {
+                for (ri, row) in rows.iter().enumerate() {
+                    if ri > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str("| ");
+                    out.push_str(&row.join(" | "));
+                    out.push_str(" |");
+                    if *header && ri == 0 {
+                        out.push('\n');
+                        out.push('|');
+                        for ci in 0..row.len() {
+                            let sep = match align.get(ci).copied().unwrap_or(TableAlign::Left) {
+                                TableAlign::Left => " --- |",
+                                TableAlign::Center => " :---: |",
+                                TableAlign::Right => " ---: |",
+                            };
+                            out.push_str(sep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Calcula uma largura uniforme para a coluna do marcador numa sequência contígua de itens
+/// numerados no mesmo nível (evita que o texto pule para a direita ao passar de `9.` para `10.`).
+fn ordered_marker_width(
+    blocks: &[MdBlock],
+    k: usize,
+    level: usize,
+    ui: &Ui,
+    font: &FontId,
+) -> f32 {
+    let mut max_digits = 0usize;
+    // Olha para trás e para frente na sequência contígua de itens.
+    let mut lo = k;
+    while lo > 0 && matches!(blocks[lo - 1], MdBlock::Item { .. } | MdBlock::Check { .. }) {
+        lo -= 1;
+    }
+    let mut hi = k + 1;
+    while hi < blocks.len() && matches!(blocks[hi], MdBlock::Item { .. } | MdBlock::Check { .. }) {
+        hi += 1;
+    }
+    for b in &blocks[lo..hi] {
+        if let MdBlock::Item {
+            level: lv, marker, ..
+        } = b
+            && *lv == level
+            && marker != "•"
+        {
+            max_digits = max_digits.max(marker.len());
+        }
+    }
+    let sample = match max_digits {
+        0..=2 => "8.",
+        3 => "88.",
+        _ => "888.",
+    };
+    ui.painter()
+        .layout_no_wrap(sample.to_owned(), font.clone(), Color32::PLACEHOLDER)
+        .size()
+        .x
+        .max(14.0)
+        + 8.0
 }
 
 pub(in crate::app) fn markdown_lite_blocks_styled(
@@ -7976,11 +8622,11 @@ pub(in crate::app) fn markdown_lite_blocks_styled(
 ) {
     // Depois do último bloco, nada: quem desenha a mensagem decide o que vem embaixo.
     let MdStyle { size, line_h, .. } = style;
-    type BlockHeightsKey = (u64, u32, u32, u32, u32, u32, u32);
+    type BlockHeightsKey = (u64, u32, u32, u32, u32, u32, u32, u8);
     std::thread_local! {
         static BLOCK_HEIGHTS: std::cell::RefCell<HashMap<BlockHeightsKey, f32>> = std::cell::RefCell::new(HashMap::new());
     }
-    let large = blocks.len() > 24;
+    let large = blocks.len() > 24 && !style.streaming;
     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
     let zoom_bits = ui.ctx().zoom_factor().to_bits();
     let spacing_y = ui.spacing().item_spacing.y;
@@ -7999,7 +8645,7 @@ pub(in crate::app) fn markdown_lite_blocks_styled(
         let is_last = k + 1 == blocks.len() && next_block.is_none();
         let gap = if is_last { 0.0 } else { style.block_gap };
         let trailing_space = match b {
-            MdBlock::Heading(_) => 0.0,
+            MdBlock::Heading { .. } => 0.0,
             MdBlock::Check { .. } | MdBlock::Item { .. } => {
                 if next_is_item {
                     style.list_gap - spacing_y
@@ -8012,10 +8658,27 @@ pub(in crate::app) fn markdown_lite_blocks_styled(
             _ => gap,
         };
         let avail_w = ui.available_width();
+        let prose_w = if size >= theme::FS_READ {
+            avail_w.min(theme::PROSE_MAX)
+        } else {
+            avail_w
+        };
         let avail_bits = avail_w.to_bits();
+        let code_id = ui.scope_id().with(("md-code", k_global));
+        let code_flags = if matches!(b, MdBlock::Code { .. }) {
+            let w = ui
+                .data(|d| d.get_temp::<bool>(code_id.with("quebra-linhas")))
+                .unwrap_or(false);
+            let e = ui
+                .data(|d| d.get_temp::<bool>(code_id.with("expandido")))
+                .unwrap_or(false);
+            u8::from(w) | (u8::from(e) << 1)
+        } else {
+            0
+        };
         let block_key = large
             .then(|| {
-                if matches!(b, MdBlock::Heading(_)) {
+                if matches!(b, MdBlock::Heading { .. }) {
                     return None;
                 }
                 Some((
@@ -8026,6 +8689,7 @@ pub(in crate::app) fn markdown_lite_blocks_styled(
                     spacing_bits,
                     size_bits,
                     lh_bits,
+                    code_flags,
                 ))
             })
             .flatten();
@@ -8046,15 +8710,85 @@ pub(in crate::app) fn markdown_lite_blocks_styled(
         let y0 = ui.cursor().top();
         match b {
             MdBlock::Para(t) => {
-                md_text_sized(ui, t.trim_end(), p, p.ink, size, line_h);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(prose_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        md_text_sized(ui, t.trim_end(), p, p.ink, size, line_h);
+                    },
+                );
             }
-            MdBlock::Heading(h) => {
+            MdBlock::Heading { level, text } => {
                 if k_global > 0 {
-                    ui.add_space(style.heading_before);
+                    let mult = match level {
+                        1 => 1.6,
+                        2 => 1.2,
+                        3 => 0.85,
+                        _ => 0.65,
+                    };
+                    ui.add_space(style.heading_before * mult);
                 }
+                let h_size = if size >= theme::FS_READ {
+                    match level {
+                        1 => theme::FS_PAGE,
+                        2 => 17.5,
+                        3 => 15.5,
+                        _ => theme::FS_READ,
+                    }
+                } else {
+                    match level {
+                        1 => size + 2.5,
+                        2 => size + 1.5,
+                        _ => size + 0.5,
+                    }
+                };
+                let h_color = if *level >= 4 {
+                    p.ink
+                } else {
+                    theme::strong_ink(p)
+                };
+                let can_copy_sec = !style.streaming && *level <= 2 && blocks.len() > 1;
+                let text_w = if can_copy_sec {
+                    (prose_w - 28.0).max(80.0)
+                } else {
+                    prose_w
+                };
                 let r = ui
-                    .label(RichText::new(h).font(theme::semibold(theme::FS_TITLE)))
-                    .rect;
+                    .allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| md_text_styled_ext(ui, text, p, h_color, h_size, 1.3, true),
+                    )
+                    .inner;
+                if can_copy_sec {
+                    let row_band = egui::Rect::from_min_max(
+                        egui::pos2(r.left(), r.top()),
+                        egui::pos2(r.left() + prose_w, r.bottom()),
+                    );
+                    if ui.rect_contains_pointer(row_band.expand(4.0)) {
+                        let btn_r = egui::Rect::from_min_size(
+                            egui::pos2(r.left() + prose_w - 22.0, r.center().y - 11.0),
+                            Vec2::splat(22.0),
+                        );
+                        let mut slot = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(btn_r)
+                                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                        );
+                        if bar_icon(&mut slot, "⧉", "Copiar esta seção", p).clicked() {
+                            slot.ctx().copy_text(section_markdown(blocks, k));
+                        }
+                    }
+                }
+                if *level == 1 && size >= theme::FS_READ {
+                    ui.add_space(3.0);
+                    let (hr, _) = ui.allocate_exact_size(Vec2::new(prose_w, 1.0), Sense::hover());
+                    ui.painter().hline(
+                        hr.x_range(),
+                        hr.center().y,
+                        Stroke::new(1.0, p.border.gamma_multiply(0.85)),
+                    );
+                }
                 // Quem desenha uma resposta longa recolhe onde fica cada título (o índice no alto).
                 ui.data_mut(|d| {
                     if let Some(mut tops) = d.get_temp::<Vec<f32>>(heading_sink_id()) {
@@ -8064,58 +8798,70 @@ pub(in crate::app) fn markdown_lite_blocks_styled(
                 });
             }
             MdBlock::Code { lang, text } => {
-                code_block(ui, text, Some(lang), p);
+                code_block_with_id(ui, text, Some(lang), p, code_id, style.streaming && is_last);
             }
             MdBlock::Rule => {
-                ui.add_space(theme::SPACE_XS);
+                ui.add_space(theme::SPACE_S);
                 let (r, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                ui.painter()
-                    .hline(r.x_range(), r.center().y, Stroke::new(1.0, p.border));
+                    ui.allocate_exact_size(Vec2::new(prose_w, 1.0), Sense::hover());
+                ui.painter().hline(
+                    r.x_range(),
+                    r.center().y,
+                    Stroke::new(1.0, p.border_strong.gamma_multiply(0.55)),
+                );
+                ui.add_space(theme::SPACE_XS);
             }
             MdBlock::Check { level, done, text } => {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(*level as f32 * 20.0 + 4.0);
-                    let (r, _) =
-                        ui.allocate_exact_size(Vec2::new(22.0, size * line_h), Sense::hover());
-                    let box_r = egui::Rect::from_center_size(
-                        r.left_center() + Vec2::new(7.0, 0.0),
-                        Vec2::splat(13.0),
-                    );
-                    if *done {
-                        ui.painter().rect_filled(
-                            box_r,
-                            CornerRadius::same(theme::RADIUS_XS),
-                            p.accent,
-                        );
-                        paint_icon(
-                            ui.painter(),
-                            box_r.center(),
-                            "✓",
-                            10.0,
-                            if p.dark { p.page } else { Color32::WHITE },
-                        );
-                    } else {
-                        ui.painter().rect_stroke(
-                            box_r,
-                            CornerRadius::same(theme::RADIUS_XS),
-                            Stroke::new(1.2, p.border_strong),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width());
-                        md_text_sized(
-                            ui,
-                            text,
-                            p,
-                            if *done { p.text2 } else { p.ink },
-                            size,
-                            line_h,
-                        );
-                    });
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(prose_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(*level as f32 * 20.0 + 4.0);
+                            let (r, _) = ui.allocate_exact_size(
+                                Vec2::new(22.0, size * line_h),
+                                Sense::hover(),
+                            );
+                            let box_r = egui::Rect::from_center_size(
+                                r.left_center() + Vec2::new(7.0, 0.0),
+                                Vec2::splat(13.0),
+                            );
+                            if *done {
+                                ui.painter().rect_filled(
+                                    box_r,
+                                    CornerRadius::same(theme::RADIUS_XS),
+                                    p.success,
+                                );
+                                paint_icon(
+                                    ui.painter(),
+                                    box_r.center(),
+                                    "✓",
+                                    10.0,
+                                    if p.dark { p.page } else { Color32::WHITE },
+                                );
+                            } else {
+                                ui.painter().rect_stroke(
+                                    box_r,
+                                    CornerRadius::same(theme::RADIUS_XS),
+                                    Stroke::new(1.2, p.border_strong),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width());
+                                md_text_sized(
+                                    ui,
+                                    text,
+                                    p,
+                                    if *done { p.text2 } else { p.ink },
+                                    size,
+                                    line_h,
+                                );
+                            });
+                        });
+                    },
+                );
             }
             MdBlock::Item {
                 level,
@@ -8123,97 +8869,234 @@ pub(in crate::app) fn markdown_lite_blocks_styled(
                 text,
             } => {
                 // O marcador fica numa coluna própria: as linhas que quebram alinham com o texto.
+                let is_bullet = marker == "•";
                 let font = FontId::proportional(size);
-                let mark_w = ui
-                    .painter()
-                    .layout_no_wrap(marker.clone(), font.clone(), Color32::PLACEHOLDER)
-                    .size()
-                    .x
-                    .max(8.0)
-                    + 8.0;
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(*level as f32 * 20.0 + 4.0);
-                    let (r, _) =
-                        ui.allocate_exact_size(Vec2::new(mark_w, size * line_h), Sense::hover());
-                    ui.painter().text(
-                        r.left_center(),
-                        egui::Align2::LEFT_CENTER,
-                        marker,
-                        font,
-                        p.text2,
-                    );
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width());
-                        md_text_sized(ui, text, p, p.ink, size, line_h);
-                    });
-                });
-            }
-            MdBlock::Quote(t) => {
-                let r = ui
-                    .horizontal_top(|ui| {
-                        ui.add_space(theme::SPACE_XL);
-                        ui.vertical(|ui| {
-                            ui.set_width(ui.available_width());
-                            md_text_sized(ui, t, p, p.text2, size, line_h);
+                let mark_w = if is_bullet {
+                    16.0
+                } else {
+                    ordered_marker_width(blocks, k, *level, ui, &font)
+                };
+                let shown_marker = if is_bullet {
+                    match level {
+                        0 => "•",
+                        1 => "◦",
+                        _ => "▪",
+                    }
+                } else {
+                    marker.as_str()
+                };
+                ui.allocate_ui_with_layout(
+                    Vec2::new(prose_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(*level as f32 * 20.0 + 4.0);
+                            let (r, _) = ui.allocate_exact_size(
+                                Vec2::new(mark_w, size * line_h),
+                                Sense::hover(),
+                            );
+                            if is_bullet {
+                                ui.painter().text(
+                                    r.left_center(),
+                                    egui::Align2::LEFT_CENTER,
+                                    shown_marker,
+                                    font,
+                                    p.text3,
+                                );
+                            } else {
+                                ui.painter().text(
+                                    egui::pos2(r.right() - 8.0, r.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    shown_marker,
+                                    font,
+                                    p.text2,
+                                );
+                            }
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width());
+                                md_text_sized(ui, text, p, p.ink, size, line_h);
+                            });
                         });
-                    })
-                    .response
-                    .rect;
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(r.left() + 2.0, r.top() + 3.0),
-                        egui::pos2(r.left() + 5.0, r.bottom() - 3.0),
-                    ),
-                    CornerRadius::same(theme::RADIUS_XXS),
-                    p.border_strong,
+                    },
                 );
             }
-            MdBlock::Table { rows, header } => {
+            MdBlock::Quote { callout, text } => {
+                let (bar_c, fill_c, border_c, header) = match callout {
+                    Some(kind) => {
+                        let (icon, label, accent) = kind.meta(p);
+                        (
+                            accent,
+                            p.page.lerp_to_gamma(accent, if p.dark { 0.09 } else { 0.06 }),
+                            accent.gamma_multiply(0.24),
+                            Some((icon, label, accent)),
+                        )
+                    }
+                    None => (p.border_strong, p.surface, p.border.gamma_multiply(0.6), None),
+                };
+                let r = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(prose_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            egui::Frame::new()
+                                .fill(fill_c)
+                                .stroke(Stroke::new(1.0, border_c))
+                                .corner_radius(CornerRadius::same(theme::RADIUS_S))
+                                .inner_margin(Margin {
+                                    left: 15,
+                                    right: 12,
+                                    top: 8,
+                                    bottom: 8,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width((prose_w - 27.0).max(80.0));
+                                    if let Some((icon, label, accent)) = header {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.label(
+                                                RichText::new(icon)
+                                                    .font(theme::semibold(theme::FS_SMALL))
+                                                    .color(accent),
+                                            );
+                                            ui.label(
+                                                RichText::new(label)
+                                                    .font(theme::semibold(theme::FS_SMALL))
+                                                    .color(accent),
+                                            );
+                                        });
+                                        if !text.is_empty() {
+                                            ui.add_space(3.0);
+                                        }
+                                    }
+                                    if !text.is_empty() {
+                                        let body_c = if callout.is_some() { p.ink } else { p.text2 };
+                                        md_text_sized(ui, text, p, body_c, size, line_h);
+                                    }
+                                })
+                                .response
+                                .rect
+                        },
+                    )
+                    .inner;
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(r.left() + 1.0, r.top() + 3.0),
+                        egui::pos2(r.left() + 4.0, r.bottom() - 3.0),
+                    ),
+                    CornerRadius::same(theme::RADIUS_XXS),
+                    bar_c,
+                );
+            }
+            MdBlock::Table {
+                rows,
+                header,
+                align,
+            } => {
                 let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
                 if cols > 0 {
+                    let col_max_w =
+                        ((avail_w - 24.0) / cols.min(4) as f32).clamp(110.0, 320.0);
+                    let head_bg = p.surface.lerp_to_gamma(p.raised, 0.45);
+                    let stripe_bg = p.code_bg.lerp_to_gamma(p.surface, 0.55);
                     egui::Frame::new()
                         .fill(p.code_bg)
                         .stroke(Stroke::new(1.0, p.border))
                         .corner_radius(CornerRadius::same(theme::BLOCK_RADIUS))
                         .show(ui, |ui| {
-                            egui::ScrollArea::horizontal()
+                            let scroll_out = egui::ScrollArea::horizontal()
                                 .id_salt(("md-table", k_global))
-                                .auto_shrink([false, true])
+                                .auto_shrink([true, true])
                                 .show(ui, |ui| {
-                                    egui::Grid::new(("md-grid", k_global))
+                                    let mut row_bottoms: Vec<(f32, bool)> =
+                                        Vec::with_capacity(rows.len());
+                                    let grid_r = egui::Grid::new(("md-grid", k_global))
                                         .num_columns(cols)
-                                        .spacing(Vec2::new(16.0, 6.0))
+                                        .spacing(Vec2::ZERO)
                                         .show(ui, |ui| {
                                             for (ri, row) in rows.iter().enumerate() {
                                                 let is_head = *header && ri == 0;
+                                                let row_fill = if is_head {
+                                                    head_bg
+                                                } else if ri % 2 == 0 {
+                                                    stripe_bg
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                };
+                                                let mut max_bottom = ui.cursor().top();
                                                 for ci in 0..cols {
                                                     let cell = row
                                                         .get(ci)
                                                         .map(String::as_str)
                                                         .unwrap_or("");
-                                                    let rt = if is_head {
-                                                        RichText::new(cell)
-                                                            .font(theme::medium(theme::FS_SMALL))
-                                                            .color(p.ink)
-                                                    } else {
-                                                        RichText::new(cell)
-                                                            .size(theme::FS_SMALL)
-                                                            .color(p.text2)
+                                                    let col_align = align
+                                                        .get(ci)
+                                                        .copied()
+                                                        .unwrap_or(TableAlign::Left);
+                                                    let cell_layout = match col_align {
+                                                        TableAlign::Left => {
+                                                            Layout::top_down(Align::LEFT)
+                                                        }
+                                                        TableAlign::Center => {
+                                                            Layout::top_down(Align::Center)
+                                                        }
+                                                        TableAlign::Right => {
+                                                            Layout::top_down(Align::RIGHT)
+                                                        }
                                                     };
-                                                    egui::Frame::NONE
-                                                        .inner_margin(Margin::symmetric(10, 5))
+                                                    let cell_r = egui::Frame::new()
+                                                        .fill(row_fill)
+                                                        .inner_margin(Margin::symmetric(
+                                                            12,
+                                                            if is_head { 7 } else { 6 },
+                                                        ))
                                                         .show(ui, |ui| {
-                                                            ui.add(
-                                                                egui::Label::new(rt)
-                                                                    .selectable(true),
-                                                            );
-                                                        });
+                                                            ui.set_max_width(col_max_w);
+                                                            ui.with_layout(cell_layout, |ui| {
+                                                                if is_head {
+                                                                    md_text_styled_ext(
+                                                                        ui,
+                                                                        cell,
+                                                                        p,
+                                                                        theme::strong_ink(p),
+                                                                        theme::FS_SMALL,
+                                                                        1.35,
+                                                                        true,
+                                                                    );
+                                                                } else {
+                                                                    md_text_sized(
+                                                                        ui,
+                                                                        cell,
+                                                                        p,
+                                                                        p.ink,
+                                                                        theme::FS_SMALL,
+                                                                        1.4,
+                                                                    );
+                                                                }
+                                                            });
+                                                        })
+                                                        .response
+                                                        .rect;
+                                                    max_bottom = max_bottom.max(cell_r.bottom());
+                                                }
+                                                if ri + 1 < rows.len() {
+                                                    row_bottoms.push((max_bottom, is_head));
                                                 }
                                                 ui.end_row();
                                             }
-                                        });
+                                        })
+                                        .response
+                                        .rect;
+                                    for (y, is_head) in row_bottoms {
+                                        let stroke = if is_head {
+                                            Stroke::new(1.0, p.border_strong.gamma_multiply(0.65))
+                                        } else {
+                                            Stroke::new(1.0, p.border.gamma_multiply(0.55))
+                                        };
+                                        ui.painter().hline(grid_r.x_range(), y, stroke);
+                                    }
                                 });
+                            scroll_fades_x(ui, &scroll_out, p.code_bg);
                         });
                 }
             }
@@ -8251,7 +9134,14 @@ pub(in crate::app) fn caret_sink_id() -> Id {
 
 /// Um parágrafo com marcação no meio do texto. Os links abrem no navegador (só http, https e mailto).
 pub(in crate::app) fn md_text(ui: &mut Ui, text: &str, p: &Palette, color: Color32) {
-    md_text_sized(ui, text, p, color, theme::FS_READ, 1.5);
+    md_text_sized(
+        ui,
+        text,
+        p,
+        color,
+        theme::FS_READ,
+        theme::CHAT_COMFY.line_height,
+    );
 }
 
 pub(in crate::app) fn md_text_sized(
@@ -8262,6 +9152,18 @@ pub(in crate::app) fn md_text_sized(
     size: f32,
     line_h: f32,
 ) {
+    md_text_styled_ext(ui, text, p, color, size, line_h, false);
+}
+
+pub(in crate::app) fn md_text_styled_ext(
+    ui: &mut Ui,
+    text: &str,
+    p: &Palette,
+    color: Color32,
+    size: f32,
+    line_h: f32,
+    semibold_base: bool,
+) -> egui::Rect {
     // Nunca cachear Arc<Galley> entre quadros: o atlas de fontes pode realocar texturas e invalidar UVs.
     // Cacheamos o LayoutJob (o egui memoiza a Galley) e revalidamos code_rects via Weak<Galley>.
     type Entry = (
@@ -8271,7 +9173,7 @@ pub(in crate::app) fn md_text_sized(
         std::sync::Weak<egui::Galley>,
         Vec<egui::Rect>,
     );
-    type Cache = HashMap<(u64, usize, u32, [u8; 4], u64, u32, u32, u32, u32), Entry>;
+    type Cache = HashMap<(u64, usize, u32, [u8; 4], u64, u32, u32, u32, u32, bool), Entry>;
     std::thread_local! {
         static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(HashMap::new());
     }
@@ -8286,6 +9188,7 @@ pub(in crate::app) fn md_text_sized(
         ui.ctx().zoom_factor().to_bits(),
         size.to_bits(),
         line_h.to_bits(),
+        semibold_base,
     );
     let cached = CACHE.with(|c| {
         c.borrow()
@@ -8315,7 +9218,8 @@ pub(in crate::app) fn md_text_sized(
             (galley, links, code_rects)
         }
         None => {
-            let (mut job, links) = inline_job_styled(text, p, size, line_h, color);
+            let (mut job, links) =
+                inline_job_styled_ext(text, p, size, line_h, color, semibold_base);
             job.wrap.max_width = avail_w;
             let galley = ui.painter().layout_job(job.clone());
             let code_rects = inline_code_rects(&galley);
@@ -8346,18 +9250,30 @@ pub(in crate::app) fn md_text_sized(
     // O fundo do `código` e dos trechos buscados vão por baixo do texto, com cantos arredondados.
     let slot = ui.painter().add(egui::Shape::Noop);
     let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
-    let at = resp.rect.min.to_vec2();
+    let rect = resp.rect;
+    let at = rect.min.to_vec2();
     // Se o streaming pediu a posição do cursor, anota a extremidade do último glifo desta galley.
     if ui.data(|d| d.get_temp::<Option<egui::Rect>>(caret_sink_id()).is_some()) {
         let end_cursor = galley.end();
         let caret_local = galley.pos_from_cursor(end_cursor);
         ui.data_mut(|d| d.insert_temp(caret_sink_id(), Some(caret_local.translate(at))));
     }
-    let fill = p.page.lerp_to_gamma(p.highlight, 0.75);
+    let fill = if p.dark {
+        p.surface.lerp_to_gamma(p.raised, 0.48)
+    } else {
+        p.code_bg
+    };
+    let pill_stroke = Stroke::new(1.0, p.border.gamma_multiply(0.85));
     let mut shapes: Vec<egui::Shape> = code_rects
         .into_iter()
         .map(|r| {
-            egui::Shape::rect_filled(r.translate(at), CornerRadius::same(theme::RADIUS_XS), fill)
+            egui::Shape::Rect(egui::epaint::RectShape::new(
+                r.translate(at),
+                CornerRadius::same(theme::RADIUS_XS),
+                fill,
+                pill_stroke,
+                egui::StrokeKind::Inside,
+            ))
         })
         .collect();
     if let Some(q) = ui.data(|d| d.get_temp::<String>(find_highlight_id())) {
@@ -8368,12 +9284,14 @@ pub(in crate::app) fn md_text_sized(
     }
     ui.painter().set(slot, egui::Shape::Vec(shapes));
     if links.is_empty() {
-        return;
+        return rect;
     }
-    let Some(pos) = resp.hover_pos() else { return };
+    let Some(pos) = resp.hover_pos() else {
+        return rect;
+    };
     let local = pos - at;
     if !galley.rect.expand(4.0).contains(local) {
-        return;
+        return rect;
     }
     let ci = galley.cursor_from_pos(local.to_vec2()).index.0;
     if let Some((range, url)) = links
@@ -8382,38 +9300,53 @@ pub(in crate::app) fn md_text_sized(
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         let clicked = resp.clicked();
+        let mono_sz = if size < theme::FS_READ {
+            theme::MONO_SMALL
+        } else {
+            theme::MONO
+        };
+        let a = galley.pos_from_cursor(egui::text::CCursor::new(range.start));
+        let b = galley.pos_from_cursor(egui::text::CCursor::new(range.end));
         // Caminho de arquivo no `código`: abre no painel do projeto (quem desenha a conversa atende).
         if let Some(file) = url.strip_prefix(FILE_LINK) {
-            // O sublinhado aparece agora (com o caminho numa linha só; quebrado, basta a mãozinha).
-            let a = galley.pos_from_cursor(egui::text::CCursor::new(range.start));
-            let b = galley.pos_from_cursor(egui::text::CCursor::new(range.end));
             if (a.center().y - b.center().y).abs() < 1.0 {
-                let y = at.y + a.center().y + theme::MONO * 0.6;
+                let y = at.y + a.center().y + mono_sz * 0.56;
                 ui.painter().hline(
                     at.x + a.left()..=at.x + b.left(),
                     y,
-                    Stroke::new(1.0, p.text2),
+                    Stroke::new(1.0, p.info),
                 );
             }
             resp.on_hover_text(format!("Abrir {file} no painel"));
             if clicked {
                 ui.data_mut(|d| d.insert_temp(file_request_id(), file.to_string()));
             }
-            return;
+            return rect;
+        }
+        if (a.center().y - b.center().y).abs() < 1.0 {
+            let y = at.y + a.bottom() - 1.5;
+            ui.painter().hline(
+                at.x + a.left()..=at.x + b.left(),
+                y,
+                Stroke::new(1.2, p.info),
+            );
         }
         resp.on_hover_text(url);
         if clicked {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
         }
     }
+    rect
 }
 
-/// Estilo de um trecho do texto: negrito, itálico e, nos links, o endereço.
+/// Estilo de um trecho do texto: negrito, itálico, tachado, código inline e, nos links, o endereço.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::app) struct Span {
     pub(in crate::app) text: String,
     pub(in crate::app) bold: bool,
     pub(in crate::app) italic: bool,
+    pub(in crate::app) strike: bool,
+    pub(in crate::app) code: bool,
     pub(in crate::app) link: Option<String>,
 }
 
@@ -8426,71 +9359,507 @@ pub(in crate::app) fn safe_url(u: &str) -> Option<String> {
     ok.then(|| u.to_string())
 }
 
-/// Lê **negrito**, *itálico*, [texto](url) e endereços soltos (https://…) num trecho sem código.
-pub(in crate::app) fn inline_spans(seg: &str) -> Vec<Span> {
-    let mut out: Vec<Span> = Vec::new();
-    let (mut bold, mut italic) = (false, false);
+#[derive(Clone)]
+struct InlineState {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    link: Option<String>,
+}
+
+/// Verifica se existe delimitador duplo (`**`, `__`, `~~`) de fechamento à frente fora de crases.
+fn has_double_closer(after: &str, delim: &str, word_bound: bool) -> bool {
+    let bytes = after.as_bytes();
+    let d0 = delim.as_bytes()[0];
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1 + after[i + 1..].chars().next().map_or(0, char::len_utf8);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let mut n = 0;
+            while i + n < bytes.len() && bytes[i + n] == b'`' {
+                n += 1;
+            }
+            i += n;
+            if let Some(close) = find_backtick_close(&after[i..], n) {
+                i += close + n;
+            }
+            continue;
+        }
+        if after[i..].starts_with(delim) {
+            let prev_ws = after[..i]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace);
+            let next_alnum = after[i + delim.len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+            if !prev_ws && (!word_bound || !next_alnum) {
+                return true;
+            }
+            i += delim.len();
+            continue;
+        }
+        if bytes[i] == d0 {
+            i += 1;
+            continue;
+        }
+        i += after[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Verifica se existe delimitador simples (`*` ou `_`) de fechamento à frente fora de crases e duplos.
+fn has_single_closer(after: &str, ch: char, word_bound: bool) -> bool {
+    let bytes = after.as_bytes();
+    let bch = ch as u8;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1 + after[i + 1..].chars().next().map_or(0, char::len_utf8);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let mut n = 0;
+            while i + n < bytes.len() && bytes[i + n] == b'`' {
+                n += 1;
+            }
+            i += n;
+            if let Some(close) = find_backtick_close(&after[i..], n) {
+                i += close + n;
+            }
+            continue;
+        }
+        if bytes[i] == bch {
+            let mut run = 0;
+            while i + run < bytes.len() && bytes[i + run] == bch {
+                run += 1;
+            }
+            // Um par `**` puro abre/fecha negrito; já `***` fecha negrito + itálico (run == 1 ou 3).
+            if run == 1 || run == 3 {
+                let prev_ws = after[..i]
+                    .chars()
+                    .next_back()
+                    .is_none_or(char::is_whitespace);
+                let next_alnum = after[i + run..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
+                if !prev_ws && (!word_bound || !next_alnum) {
+                    return true;
+                }
+            }
+            i += run;
+            continue;
+        }
+        i += after[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Localiza a próxima sequência exata de `n` crases em `s` (não precedida nem seguida de crase).
+fn find_backtick_close(s: &str, n: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == n {
+                return Some(start);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Faz o parse de `[rótulo](url)` (ou `![alt](url)`) aceitando crases no rótulo e parênteses balanceados na URL.
+/// Retorna `(rótulo, url, bytes_consumidos)`.
+fn parse_md_link(rest: &str) -> Option<(&str, &str, usize)> {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    // Encontra o `]` correspondente respeitando escapes, crases e colchetes aninhados.
+    let mut i = 1usize;
+    let mut bracket_depth = 0usize;
+    let mut close_bracket = None;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1 + rest[i + 1..].chars().next().map_or(0, char::len_utf8);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let mut n = 0;
+            while i + n < bytes.len() && bytes[i + n] == b'`' {
+                n += 1;
+            }
+            i += n;
+            if let Some(c) = find_backtick_close(&rest[i..], n) {
+                i += c + n;
+            }
+            continue;
+        }
+        if bytes[i] == b'[' {
+            bracket_depth += 1;
+        } else if bytes[i] == b']' {
+            if bracket_depth == 0 {
+                close_bracket = Some(i);
+                break;
+            }
+            bracket_depth -= 1;
+        }
+        i += 1;
+    }
+    let mid = close_bracket?;
+    if rest.get(mid..mid + 2) != Some("](") {
+        return None;
+    }
+    // Encontra o `)` de fecho da URL balanceando parênteses internos (ex.: Wikipedia).
+    let url_start = mid + 2;
+    let mut j = url_start;
+    let mut paren_depth = 0usize;
+    let mut close_paren = None;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\\' && j + 1 < bytes.len() {
+            j += 1 + rest[j + 1..].chars().next().map_or(0, char::len_utf8);
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+        } else if b == b')' {
+            if paren_depth == 0 {
+                close_paren = Some(j);
+                break;
+            }
+            paren_depth -= 1;
+        } else if b.is_ascii_whitespace() {
+            break;
+        }
+        j += 1;
+    }
+    let end = close_paren?;
+    let label = &rest[1..mid];
+    let url = &rest[url_start..end];
+    if url.is_empty() {
+        return None;
+    }
+    Some((label, url, end + 1))
+}
+
+fn decode_html_inline(rest: &str) -> Option<(&'static str, usize)> {
+    if let Some(len) = [4usize, 5, 6].into_iter().find(|&l| {
+        rest.get(..l).is_some_and(|s| {
+            s.eq_ignore_ascii_case("<br>")
+                || s.eq_ignore_ascii_case("<br/>")
+                || s.eq_ignore_ascii_case("<br />")
+        })
+    }) {
+        return Some(("\n", len));
+    }
+    for (ent, rep) in [
+        ("&amp;", "&"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&nbsp;", " "),
+    ] {
+        if rest.starts_with(ent) {
+            return Some((rep, ent.len()));
+        }
+    }
+    None
+}
+
+fn parse_inline_into(seg: &str, mut state: InlineState, depth: u8, out: &mut Vec<Span>) {
     let mut buf = String::new();
-    let flush = |out: &mut Vec<Span>, buf: &mut String, bold: bool, italic: bool| {
+    let flush = |out: &mut Vec<Span>, buf: &mut String, st: &InlineState| {
         if !buf.is_empty() {
             out.push(Span {
                 text: std::mem::take(buf),
-                bold,
-                italic,
-                link: None,
+                bold: st.bold,
+                italic: st.italic,
+                strike: st.strike,
+                code: false,
+                link: st.link.clone(),
             });
         }
     };
-    let mut i = 0;
+    // Máscaras de lookahead negativo: quando um delimitador varre até o fim de `seg` sem encontrar
+    // fechamento, nenhuma ocorrência posterior na mesma string encontrará fechamento (evita O(N²)).
+    const NO_DBL_STAR: u8 = 1 << 0;
+    const NO_DBL_UNDER: u8 = 1 << 1;
+    const NO_DBL_TILDE: u8 = 1 << 2;
+    const NO_SGL_STAR: u8 = 1 << 3;
+    const NO_SGL_UNDER: u8 = 1 << 4;
+    let mut no_closer: u8 = 0;
+    let mut no_backtick_mask: u32 = 0;
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
     while i < seg.len() {
         let rest = &seg[i..];
-        if rest.starts_with("**") {
-            flush(&mut out, &mut buf, bold, italic);
-            bold = !bold;
+        let b0 = bytes[i];
+        // Escape com barra invertida antes de pontuação ASCII de Markdown.
+        if b0 == b'\\'
+            && let Some(&next_b) = bytes.get(i + 1)
+            && matches!(
+                next_b,
+                b'*' | b'_' | b'`' | b'~' | b'[' | b']' | b'(' | b')' | b'\\' | b'|' | b'!' | b'<' | b'>'
+            )
+        {
+            buf.push(next_b as char);
             i += 2;
             continue;
         }
+        // Código inline com 1 ou mais crases (`foo`, ``a ` b``).
+        if b0 == b'`' {
+            let mut n = 0usize;
+            while i + n < bytes.len() && bytes[i + n] == b'`' {
+                n += 1;
+            }
+            let after = &seg[i + n..];
+            let bt_bit = (n > 0 && n <= 32).then(|| 1u32 << (n - 1));
+            let known_missing = bt_bit.is_some_and(|bit| (no_backtick_mask & bit) != 0);
+            if !known_missing
+                && let Some(close) = find_backtick_close(after, n)
+            {
+                flush(out, &mut buf, &state);
+                let mut raw = &after[..close];
+                if raw.len() >= 2
+                    && raw.starts_with(' ')
+                    && raw.ends_with(' ')
+                    && raw.bytes().any(|b| b != b' ')
+                {
+                    raw = &raw[1..raw.len() - 1];
+                }
+                if !raw.is_empty() {
+                    out.push(Span {
+                        text: raw.to_string(),
+                        bold: state.bold,
+                        italic: state.italic,
+                        strike: state.strike,
+                        code: true,
+                        link: state.link.clone(),
+                    });
+                }
+                i += n + close + n;
+                continue;
+            }
+            if let Some(bit) = bt_bit {
+                no_backtick_mask |= bit;
+            }
+            for _ in 0..n {
+                buf.push('`');
+            }
+            i += n;
+            continue;
+        }
+        // HTML leve: `<br>`, `&amp;`, `&lt;`, `&gt;`, `&quot;`.
+        if (b0 == b'<' || b0 == b'&')
+            && let Some((rep, len)) = decode_html_inline(rest)
+        {
+            buf.push_str(rep);
+            i += len;
+            continue;
+        }
+        // Negrito `**`
+        if let Some(after) = rest.strip_prefix("**") {
+            let prev_ws = seg[..i]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace);
+            let opens = if !state.bold
+                && (no_closer & NO_DBL_STAR) == 0
+                && after.starts_with(|c: char| !c.is_whitespace())
+            {
+                if has_double_closer(after, "**", false) {
+                    true
+                } else {
+                    no_closer |= NO_DBL_STAR;
+                    false
+                }
+            } else {
+                false
+            };
+            let closes = state.bold && !prev_ws;
+            if closes || opens {
+                flush(out, &mut buf, &state);
+                state.bold = !state.bold;
+                i += 2;
+                continue;
+            }
+            buf.push_str("**");
+            i += 2;
+            continue;
+        }
+        // Negrito `__` (com proteção de palavra para não quebrar `__init__`).
+        if let Some(after) = rest.strip_prefix("__") {
+            let prev_ch = seg[..i].chars().next_back();
+            let next_ch = after.chars().next();
+            let opens = if !state.bold
+                && (no_closer & NO_DBL_UNDER) == 0
+                && !prev_ch.is_some_and(char::is_alphanumeric)
+                && next_ch.is_some_and(|c| !c.is_whitespace() && c != '_')
+            {
+                if has_double_closer(after, "__", true) {
+                    true
+                } else {
+                    no_closer |= NO_DBL_UNDER;
+                    false
+                }
+            } else {
+                false
+            };
+            let closes = state.bold
+                && !prev_ch.is_none_or(char::is_whitespace)
+                && !next_ch.is_some_and(char::is_alphanumeric);
+            if closes || opens {
+                flush(out, &mut buf, &state);
+                state.bold = !state.bold;
+                i += 2;
+                continue;
+            }
+            buf.push_str("__");
+            i += 2;
+            continue;
+        }
+        // Tachado `~~`
+        if let Some(after) = rest.strip_prefix("~~") {
+            let prev_ws = seg[..i]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace);
+            let opens = if !state.strike
+                && (no_closer & NO_DBL_TILDE) == 0
+                && after.starts_with(|c: char| !c.is_whitespace() && c != '~')
+            {
+                if has_double_closer(after, "~~", false) {
+                    true
+                } else {
+                    no_closer |= NO_DBL_TILDE;
+                    false
+                }
+            } else {
+                false
+            };
+            let closes = state.strike && !prev_ws;
+            if closes || opens {
+                flush(out, &mut buf, &state);
+                state.strike = !state.strike;
+                i += 2;
+                continue;
+            }
+            buf.push_str("~~");
+            i += 2;
+            continue;
+        }
+        // Itálico `*`
         if let Some(after) = rest.strip_prefix('*') {
-            // Itálico só com texto colado no asterisco e um asterisco que feche: "2 * 3" fica como está.
-            let opens = !italic
+            let prev_ws = seg[..i]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace);
+            let opens = if !state.italic
+                && (no_closer & NO_SGL_STAR) == 0
                 && after.starts_with(|c: char| !c.is_whitespace() && c != '*')
-                && after.contains('*');
-            if italic || opens {
-                flush(&mut out, &mut buf, bold, italic);
-                italic = !italic;
+            {
+                if has_single_closer(after, '*', false) {
+                    true
+                } else {
+                    no_closer |= NO_SGL_STAR;
+                    false
+                }
+            } else {
+                false
+            };
+            let closes = state.italic && !prev_ws;
+            if closes || opens {
+                flush(out, &mut buf, &state);
+                state.italic = !state.italic;
                 i += 1;
                 continue;
             }
         }
-        if rest.starts_with('[')
-            && let Some(mid) = rest.find("](")
-            && let Some(end) = rest[mid + 2..].find(')')
-            && let Some(url) = safe_url(&rest[mid + 2..mid + 2 + end])
-                .or_else(|| file_link_url(&rest[mid + 2..mid + 2 + end]))
-            && mid > 1
-        {
-            flush(&mut out, &mut buf, bold, italic);
-            out.push(Span {
-                text: rest[1..mid].to_string(),
-                bold,
-                italic,
-                link: Some(url),
-            });
-            i += mid + 3 + end;
-            continue;
+        // Itálico `_` (protege identificadores `snake_case`).
+        if let Some(after) = rest.strip_prefix('_') {
+            let prev_ch = seg[..i].chars().next_back();
+            let next_ch = after.chars().next();
+            let opens = if !state.italic
+                && (no_closer & NO_SGL_UNDER) == 0
+                && !prev_ch.is_some_and(char::is_alphanumeric)
+                && next_ch.is_some_and(|c| !c.is_whitespace() && c != '_')
+            {
+                if has_single_closer(after, '_', true) {
+                    true
+                } else {
+                    no_closer |= NO_SGL_UNDER;
+                    false
+                }
+            } else {
+                false
+            };
+            let closes = state.italic
+                && !prev_ch.is_none_or(char::is_whitespace)
+                && !next_ch.is_some_and(char::is_alphanumeric);
+            if closes || opens {
+                flush(out, &mut buf, &state);
+                state.italic = !state.italic;
+                i += 1;
+                continue;
+            }
         }
-        if (rest.starts_with("https://") || rest.starts_with("http://"))
+        // Imagem `![alt](url)` ou Link `[rótulo](url)` com sub-parse do rótulo.
+        if depth == 0 && state.link.is_none() && (b0 == b'[' || rest.starts_with("![")) {
+            let is_img = b0 == b'!';
+            let link_slice = if is_img { &rest[1..] } else { rest };
+            if let Some((label, raw_url, consumed)) = parse_md_link(link_slice)
+                && let Some(url) = safe_url(raw_url).or_else(|| file_link_url(raw_url))
+                && (!label.is_empty() || is_img)
+            {
+                flush(out, &mut buf, &state);
+                let inner_label = if label.is_empty() { "imagem" } else { label };
+                let child = InlineState {
+                    link: Some(url),
+                    ..state.clone()
+                };
+                parse_inline_into(inner_label, child, depth + 1, out);
+                i += consumed + usize::from(is_img);
+                continue;
+            }
+        }
+        // Autolink `https://...` / `http://...` com preservação de parênteses balanceados.
+        if state.link.is_none()
+            && (rest.starts_with("https://") || rest.starts_with("http://"))
             && (i == 0 || seg[..i].ends_with(|c: char| c.is_whitespace() || c == '('))
         {
-            let len = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
-            // Pontuação no fim fica fora do link ("veja https://x.com.").
-            let url = rest[..len].trim_end_matches(['.', ',', ';', ':', ')', '!', '?']);
+            let len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let mut url = rest[..len].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            while url.ends_with(')') {
+                let opens = url.bytes().filter(|&b| b == b'(').count();
+                let closes = url.bytes().filter(|&b| b == b')').count();
+                if closes > opens {
+                    url = &url[..url.len() - 1];
+                    url = url.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+                } else {
+                    break;
+                }
+            }
             if let Some(u) = safe_url(url) {
-                flush(&mut out, &mut buf, bold, italic);
+                flush(out, &mut buf, &state);
                 out.push(Span {
                     text: url.to_string(),
-                    bold,
-                    italic,
+                    bold: state.bold,
+                    italic: state.italic,
+                    strike: state.strike,
+                    code: false,
                     link: Some(u),
                 });
                 i += url.len();
@@ -8501,12 +9870,29 @@ pub(in crate::app) fn inline_spans(seg: &str) -> Vec<Span> {
         buf.push(ch);
         i += ch.len_utf8();
     }
-    flush(&mut out, &mut buf, bold, italic);
+    flush(out, &mut buf, &state);
+}
+
+/// Lê `código`, **negrito**, __negrito__, *itálico*, _itálico_, ~~tachado~~, [texto](url),
+/// escapes e endereços soltos (https://…) numa única passagem.
+pub(in crate::app) fn inline_spans(seg: &str) -> Vec<Span> {
+    let mut out = Vec::new();
+    parse_inline_into(
+        seg,
+        InlineState {
+            bold: false,
+            italic: false,
+            strike: false,
+            link: None,
+        },
+        0,
+        &mut out,
+    );
     out
 }
 
 /// Monta o texto com `código` em fonte fixa (o fundo vem de `inline_code_rects`), **negrito**,
-/// *itálico* e links. Devolve também onde está cada link, em índices de letra.
+/// *itálico*, ~~tachado~~ e links. Devolve também onde está cada link, em índices de letra.
 #[cfg(test)]
 pub(in crate::app) fn inline_job(
     text: &str,
@@ -8514,103 +9900,117 @@ pub(in crate::app) fn inline_job(
     size: f32,
     color: Color32,
 ) -> (egui::text::LayoutJob, Vec<(std::ops::Range<usize>, String)>) {
-    inline_job_styled(text, p, size, 1.5, color)
+    inline_job_styled_ext(text, p, size, theme::CHAT_COMFY.line_height, color, false)
 }
 
-pub(in crate::app) fn inline_job_styled(
+pub(in crate::app) fn inline_job_styled_ext(
     text: &str,
     p: &Palette,
     size: f32,
     line_h: f32,
     color: Color32,
+    semibold_base: bool,
 ) -> (egui::text::LayoutJob, Vec<(std::ops::Range<usize>, String)>) {
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
     let mut links = Vec::new();
-    let mut chars = 0;
+    let mut chars = 0usize;
+    let base_font = if semibold_base {
+        theme::semibold(size)
+    } else {
+        FontId::proportional(size)
+    };
     let normal = TextFormat {
-        font_id: FontId::proportional(size),
+        font_id: base_font,
         color,
         line_height: Some(size * line_h),
         ..Default::default()
     };
-    let strong = if p.dark {
-        Color32::WHITE
+    let strong = if color == p.ink {
+        theme::strong_ink(p)
     } else {
-        Color32::BLACK
+        color
     };
-    // Mono proporcional ao corpo (12,5 no corpo padrão, 12,0 na narração).
+    let bold_font = if size <= theme::FS_SMALL {
+        theme::medium(size)
+    } else {
+        theme::semibold(size)
+    };
     let mono_sz = if size < theme::FS_READ {
-        theme::MONO - 0.5
+        theme::MONO_SMALL
     } else {
         theme::MONO
     };
-    let code = TextFormat {
+    let code_base = TextFormat {
         font_id: FontId::monospace(mono_sz),
-        color: p.ink,
+        color: theme::strong_ink(p),
         line_height: Some(size * line_h),
+        valign: Align::Center,
         ..Default::default()
     };
-    let mut after_code = false;
-    let mut prev_hugging_open = false;
-    for (seg, is_code) in split_inline_code(text) {
-        // Respiro contido nos dois lados do código: limpa pontuação colada como `(` e `)`.
-        let pad = if is_code {
-            if prev_hugging_open {
-                CODE_PAD_X + 1.0
-            } else {
-                CODE_PAD_X + 1.5
+    let spans = inline_spans(text);
+    let mut prev_code = false;
+    let mut prev_last_char: Option<char> = None;
+    for sp in spans {
+        let first_char = sp.text.chars().next();
+        let pad = if sp.code {
+            match prev_last_char {
+                None => CODE_PAD_X,
+                Some(c) if c.is_whitespace() => CODE_PAD_X * 0.5,
+                Some('(' | '[' | '{' | '"' | '\'') => CODE_PAD_X + 0.5,
+                Some(_) => CODE_PAD_X + 1.0,
             }
-        } else if after_code {
-            let hugging_close = seg.starts_with([')', ']', '}', ',', '.', ':', ';', '!', '?']);
-            if hugging_close {
-                CODE_PAD_X + 1.0
-            } else {
-                CODE_PAD_X + 1.5
+        } else if prev_code {
+            match first_char {
+                None => 0.0,
+                Some(c) if c.is_whitespace() => CODE_PAD_X * 0.5,
+                Some(')' | ']' | '}' | ',' | '.' | ':' | ';' | '!' | '?') => CODE_PAD_X + 0.5,
+                Some(_) => CODE_PAD_X + 1.0,
             }
         } else {
             0.0
         };
-        after_code = is_code;
-        if is_code {
-            prev_hugging_open = false;
-            let n = seg.chars().count();
-            match file_ref(&seg) {
-                // Caminho de arquivo: abre no painel. O sublinhado só vem com o mouse em cima
-                // (`md_text`); parado, é código como os outros.
-                Some(path) => {
-                    links.push((chars..chars + n, format!("{FILE_LINK}{path}")));
-                    job.append(&seg, pad, code.clone());
-                }
-                None => job.append(&seg, pad, code.clone()),
+        let n = sp.text.chars().count();
+        if sp.code {
+            let mut f = code_base.clone();
+            if sp.strike {
+                f.strikethrough = Stroke::new(1.0, f.color.gamma_multiply(0.75));
             }
-            chars += n;
-            continue;
-        }
-        prev_hugging_open = seg.ends_with(['(', '[', '{', '"', '\'']);
-        for (k, sp) in inline_spans(&seg).into_iter().enumerate() {
+            if let Some(url) = sp.link {
+                f.color = p.info;
+                f.underline = Stroke::new(1.0, p.info.gamma_multiply(0.45));
+                links.push((chars..chars + n, url));
+            } else if let Some(path) = file_ref(&sp.text) {
+                f.underline = Stroke::new(1.0, p.info.gamma_multiply(0.35));
+                links.push((chars..chars + n, format!("{FILE_LINK}{path}")));
+            }
+            job.append(&sp.text, pad, f);
+        } else {
             let mut f = normal.clone();
             if sp.bold {
+                f.font_id = bold_font.clone();
                 f.color = strong;
             }
             f.italics = sp.italic;
-            if sp.link.is_some() {
-                f.color = p.accent;
-                f.underline = Stroke::new(1.0, p.accent.gamma_multiply(0.5));
+            if sp.strike {
+                f.strikethrough = Stroke::new(1.0, f.color.gamma_multiply(0.75));
             }
-            let n = sp.text.chars().count();
             if let Some(url) = sp.link {
+                f.color = p.info;
+                f.underline = Stroke::new(1.0, p.info.gamma_multiply(0.45));
                 links.push((chars..chars + n, url));
             }
-            job.append(&sp.text, if k == 0 { pad } else { 0.0 }, f);
-            chars += n;
+            job.append(&sp.text, pad, f);
         }
+        prev_code = sp.code;
+        prev_last_char = sp.text.chars().next_back();
+        chars += n;
     }
     (job, links)
 }
 
 /// Folga horizontal do fundo do código no meio do texto.
-pub(in crate::app) const CODE_PAD_X: f32 = 2.5;
+pub(in crate::app) const CODE_PAD_X: f32 = 3.0;
 
 /// Retângulos (relativos à galley) do fundo de cada trecho de código, linha a linha.
 pub(in crate::app) fn inline_code_rects(galley: &egui::Galley) -> Vec<egui::Rect> {
@@ -8635,7 +10035,7 @@ pub(in crate::app) fn inline_code_rects(galley: &egui::Galley) -> Vec<egui::Rect
         chars += len;
         byte = b;
     }
-    galley_span_rects(galley, &mono, Vec2::new(CODE_PAD_X, 1.0))
+    galley_span_rects(galley, &mono, Vec2::new(CODE_PAD_X, 1.5))
 }
 
 pub(in crate::app) fn find_match_rects(galley: &egui::Galley, q: &str) -> Vec<egui::Rect> {
@@ -8645,22 +10045,47 @@ pub(in crate::app) fn find_match_rects(galley: &egui::Galley, q: &str) -> Vec<eg
     }
     let text = &galley.job.text;
     let lower = text.to_lowercase();
-    if lower.len() != text.len() {
-        return Vec::new();
-    }
     let mut spans = Vec::new();
-    let (mut from, mut chars, mut last_b) = (0, 0, 0);
-    while let Some(rel) = lower[from..].find(&q) {
-        let start_b = from + rel;
-        let end_b = start_b + q.len();
-        if text.is_char_boundary(start_b) && text.is_char_boundary(end_b) {
-            chars += text[last_b..start_b].chars().count();
-            let len = text[start_b..end_b].chars().count();
-            spans.push(chars..chars + len);
-            chars += len;
-            last_b = end_b;
+    if lower.len() == text.len() {
+        let (mut from, mut chars, mut last_b) = (0, 0, 0);
+        while let Some(rel) = lower[from..].find(&q) {
+            let start_b = from + rel;
+            let end_b = start_b + q.len();
+            if text.is_char_boundary(start_b) && text.is_char_boundary(end_b) {
+                chars += text[last_b..start_b].chars().count();
+                let len = text[start_b..end_b].chars().count();
+                spans.push(chars..chars + len);
+                chars += len;
+                last_b = end_b;
+            }
+            from = end_b;
         }
-        from = end_b;
+    } else {
+        // Fallback seguro para Unicode onde `.to_lowercase()` altera o tamanho em bytes (ex.: `İ`, `ẞ`).
+        let mut lower_buf = String::with_capacity(lower.len());
+        let mut byte_to_char: Vec<(usize, usize)> = Vec::new();
+        for (ci, ch) in text.chars().enumerate() {
+            byte_to_char.push((lower_buf.len(), ci));
+            for lc in ch.to_lowercase() {
+                lower_buf.push(lc);
+            }
+        }
+        let total_chars = byte_to_char.len();
+        byte_to_char.push((lower_buf.len(), total_chars));
+        let mut from = 0usize;
+        while let Some(rel) = lower_buf[from..].find(&q) {
+            let start_b = from + rel;
+            let end_b = start_b + q.len();
+            let s_idx = byte_to_char.partition_point(|&(b, _)| b < start_b);
+            let e_idx = byte_to_char.partition_point(|&(b, _)| b < end_b);
+            if let (Some(&(_, sc)), Some(&(_, ec))) =
+                (byte_to_char.get(s_idx), byte_to_char.get(e_idx))
+                && ec > sc
+            {
+                spans.push(sc..ec);
+            }
+            from = end_b;
+        }
     }
     if spans.is_empty() {
         return Vec::new();
@@ -8700,26 +10125,6 @@ pub(in crate::app) fn galley_span_rects(
             out.push(r.expand2(pad));
         }
         ci += usize::from(placed.ends_with_newline);
-    }
-    out
-}
-
-/// Divide o texto em trechos normais e trechos entre crases.
-pub(in crate::app) fn split_inline_code(text: &str) -> Vec<(String, bool)> {
-    let parts: Vec<&str> = text.split('`').collect();
-    // Número ímpar de crases: a última fica como texto normal.
-    let balanced = parts.len() % 2 == 1;
-    let mut out = Vec::new();
-    for (k, part) in parts.iter().enumerate() {
-        let is_code = k % 2 == 1 && (balanced || k + 1 < parts.len());
-        if part.is_empty() {
-            continue;
-        }
-        if k % 2 == 1 && !is_code {
-            out.push((format!("`{part}"), false));
-        } else {
-            out.push((part.to_string(), is_code));
-        }
     }
     out
 }

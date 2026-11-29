@@ -580,20 +580,34 @@ impl Roster {
         if !self.is_taken(base) {
             return base.to_string();
         }
-        let (stem, from) = match mentions::split_group(base) {
-            Some((stem, k)) => (stem.to_string(), k.saturating_add(1)),
-            // Cabe o sufixo nos 24 caracteres.
-            None => (
-                base[..base.len().min(mentions::NAME_MAX - 4)]
-                    .trim_end_matches('-')
-                    .to_string(),
-                2,
-            ),
+        let (raw_stem, start) = match mentions::split_group(base) {
+            Some((stem, k)) => (stem, k.checked_add(1).unwrap_or(2)),
+            None => (base, 2),
         };
-        (from..)
-            .map(|i| format!("{stem}-{i}"))
-            .find(|n| n.len() <= mentions::NAME_MAX && !self.is_taken(n))
-            .unwrap_or_else(|| stem.clone())
+        for delta in 0..10_000u64 {
+            let Some(i) = start.checked_add(delta) else {
+                break;
+            };
+            let suffix = format!("-{i}");
+            let max_stem = mentions::NAME_MAX.saturating_sub(suffix.len());
+            if max_stem == 0 {
+                break;
+            }
+            let stem = raw_stem[..raw_stem.len().min(max_stem)].trim_end_matches('-');
+            if stem.is_empty() {
+                break;
+            }
+            let candidate = format!("{stem}{suffix}");
+            if candidate.len() <= mentions::NAME_MAX
+                && mentions::check_name(&candidate).is_ok()
+                && !self.is_taken(&candidate)
+            {
+                return candidate;
+            }
+        }
+        raw_stem[..raw_stem.len().min(mentions::NAME_MAX)]
+            .trim_end_matches('-')
+            .to_string()
     }
 
     /// Nomes de um grupo de `k` cópias: `base-1` … `base-k`, todos livres.

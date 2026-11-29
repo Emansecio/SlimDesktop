@@ -116,15 +116,29 @@ mod tests {
     }
 
     #[test]
-    fn prompts_after_thirty_seconds_only_when_watching() {
+    fn watchdog_prompt_and_postpone_lifecycle() {
+        // Avisa após 30 s apenas quando a pessoa está olhando.
         let mut w = Watch::new(0.0);
         run(&mut w, 1.0, 29.0, true);
         assert!(!w.prompt_open());
         assert_eq!(w.stall(29.0), 29.0);
         run(&mut w, 30.0, 40.0, false);
         assert!(!w.prompt_open(), "sem a pessoa olhando não avisa");
-        assert!(w.tick(41.0, true));
-        assert!(w.prompt_open());
+        assert!(w.tick(41.0, true) && w.prompt_open());
+
+        // Saída nova fecha o aviso.
+        w.beat(41.5);
+        assert!(!w.prompt_open());
+
+        // "Esperar" adia o próximo aviso por dois minutos.
+        let mut d = Watch::new(0.0);
+        run(&mut d, 1.0, 30.0, true);
+        assert!(d.prompt_open());
+        d.defer(30.0);
+        run(&mut d, 31.0, 149.0, true);
+        assert!(!d.prompt_open());
+        run(&mut d, 150.0, 150.0, true);
+        assert!(d.prompt_open());
     }
 
     #[test]
@@ -150,59 +164,26 @@ mod tests {
     }
 
     #[test]
-    fn due_follows_the_one_second_tick() {
+    fn watchdog_tick_and_clock_rules() {
+        // Ticks mais rápidos que 1 s são ignorados e `due` segue o passo de 1 s.
         let mut w = Watch::new(0.0);
         assert!(!w.due(0.5) && w.due(1.0));
+        assert!(!w.tick(0.5, true));
+        assert_eq!(w.last_tick, 0.0);
         w.tick(1.0, true);
         assert!(!w.due(1.9) && w.due(2.0));
-    }
 
-    #[test]
-    fn output_closes_the_prompt() {
-        let mut w = Watch::new(0.0);
-        run(&mut w, 1.0, 31.0, true);
-        assert!(w.prompt_open());
-        w.beat(31.5);
-        assert!(!w.prompt_open());
-    }
-
-    #[test]
-    fn wait_postpones_for_two_minutes() {
-        let mut w = Watch::new(0.0);
-        run(&mut w, 1.0, 30.0, true);
-        assert!(w.prompt_open());
-        w.defer(30.0);
-        run(&mut w, 31.0, 149.0, true);
-        assert!(!w.prompt_open());
-        run(&mut w, 150.0, 150.0, true);
-        assert!(w.prompt_open());
-    }
-
-    #[test]
-    fn clock_jump_is_not_counted() {
-        let mut w = Watch::new(0.0);
-        w.tick(1.0, true);
-        // Dormiu 10 min: ao acordar não está "parado há 10 min".
+        // Salto de relógio (sono de 10 min) não conta como parado; atraso de 9 s conta.
         w.tick(601.0, true);
         assert!(!w.prompt_open());
         assert!(w.stall(601.0) < 1.0 + f64::EPSILON);
-        // Um atraso de 9 s ainda conta.
         let mut v = Watch::new(0.0);
         v.tick(9.0, true);
         assert!((v.stall(9.0) - 9.0).abs() < 1e-9);
-    }
 
-    #[test]
-    fn works_with_any_clock_origin() {
-        let mut w = Watch::new(-100.0);
-        run(&mut w, -99.0, -70.0, true);
-        assert!(w.prompt_open());
-    }
-
-    #[test]
-    fn ticks_faster_than_a_second_are_ignored() {
-        let mut w = Watch::new(0.0);
-        assert!(!w.tick(0.5, true));
-        assert_eq!(w.last_tick, 0.0);
+        // Funciona com qualquer origem de relógio (inclusive negativa).
+        let mut neg = Watch::new(-100.0);
+        run(&mut neg, -99.0, -70.0, true);
+        assert!(neg.prompt_open());
     }
 }

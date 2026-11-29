@@ -70,6 +70,15 @@ pub fn synced_member_cursor(dir: &Path, member: &str) -> Option<u64> {
         .copied()
 }
 
+/// Remove o cursor em memória de um membro removido ou de todo um swarm (ex.: reinício de quadro).
+pub fn clear_member_cursor(dir: &Path, member: &str) {
+    lock(&SYNCED_CURSORS).remove(&(dir.to_path_buf(), member.to_string()));
+}
+
+pub fn clear_swarm_cursors(dir: &Path) {
+    lock(&SYNCED_CURSORS).retain(|(d, _), _| d != dir);
+}
+
 struct InProcessSwarmHandler {
     dir: PathBuf,
     member: String,
@@ -92,11 +101,16 @@ impl slim_cli::InProcessMcpToolHandler for InProcessSwarmHandler {
             let actor = self.member.clone();
             let tools = Arc::clone(&self.tools);
             return Box::pin(async move {
-                // Valida argumentos localmente antes de acordar o host.
-                {
-                    let mut guard = lock(&tools);
-                    guard.validate_team_call(&arguments)?;
-                }
+                // Valida argumentos em thread bloqueante para não prender workers do Tokio com
+                // mutex síncrono e leitura de disco (`refresh`).
+                let tools_validate = Arc::clone(&tools);
+                let args_validate = arguments.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = lock(&tools_validate);
+                    guard.validate_team_call(&args_validate)
+                })
+                .await
+                .map_err(|e| format!("swarm validation task failed: {e}"))??;
                 let (tx, rx) = oneshot::channel();
                 {
                     let mut queue = lock(&PENDING_RPCS);
@@ -117,9 +131,12 @@ impl slim_cli::InProcessMcpToolHandler for InProcessSwarmHandler {
                     .and_then(|r| {
                         r.map_err(|_| "Slim Desktop swarm hub closed before answering.".to_string())
                     })?;
-                // Sincroniza offset local depois que o host atualizou o quadro.
-                let mut guard = lock(&tools);
-                let _ = guard.sync_after_rpc();
+                // Sincroniza offset local em thread bloqueante depois que o host atualizou o quadro.
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mut guard = lock(&tools);
+                    let _ = guard.sync_after_rpc();
+                })
+                .await;
                 res
             });
         }

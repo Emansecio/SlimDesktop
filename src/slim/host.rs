@@ -41,99 +41,131 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
         return msg
             .refuse("Esta conversa ainda não tem uma sessão do Slim: mande uma mensagem antes.");
     };
-    let waits: Vec<Arc<DoneSignal>> = {
-        let mut pool = lock(&POOL);
-        let mine = |e: &HostEntry| e.cwd == base.cwd && e.session.as_deref() == Some(id.as_str());
-        // O motor vivo da conversa vem antes de um que ainda está fechando.
-        if let Some(e) = pool.values_mut().find(|e| e.tx.is_some() && mine(e)) {
-            if prewarm {
-                return;
-            }
-            let changed = e.config != config;
-            let live_model =
-                prompt && !serves_prompt(e, &key, config) && can_live_switch_model(e, &key, config);
-            if !prompt || serves_prompt(e, &key, config) || live_model {
-                if live_model {
-                    e.key.provider = key.provider.clone();
-                    e.key.model = key.model.clone();
-                    e.key.effort = key.effort.clone();
-                    e.key.thinking = key.thinking;
+    let has_live_model_cmd =
+        prompt && live_model_command(&key.provider, &key.model, &key.effort).is_some();
+    let canonical_cwd = canonical_path(&base.cwd);
+    let until = Instant::now() + HANDOFF_WAIT;
+    loop {
+        let waits: Vec<Arc<DoneSignal>> = {
+            let mut pool = lock(&POOL);
+            let mine = |e: &HostEntry| e.cwd == base.cwd && e.session.as_deref() == Some(id.as_str());
+            // O motor vivo da conversa vem antes de um que ainda está fechando.
+            if let Some(e) = pool.values_mut().find(|e| e.tx.is_some() && mine(e)) {
+                if prewarm {
+                    return;
                 }
-                if prompt && changed && e.refreshed != Some(config) {
-                    // O motor fica: o MCP relê a configuração já; o resto, quando ele reabrir.
-                    e.refreshed = Some(config);
-                    if let Some(c) = &e.commands {
-                        let _ = c.send(UiCommand::McpRefresh);
+                let changed = e.config != config;
+                let stale_cmd = matches!(msg, HostMsg::Command { base: Some(_), .. })
+                    && e.stale
+                    && e.jobs == 0
+                    && e.subagents == 0
+                    && !e.shell_notes;
+                let live_model = prompt
+                    && !serves_prompt(e, &key, config)
+                    && can_live_switch_model_with_cmd(e, &key, config, has_live_model_cmd);
+                if (!prompt && !stale_cmd) || serves_prompt(e, &key, config) || live_model {
+                    if prompt && changed && e.refreshed != Some(config) {
+                        // O motor fica: o MCP relê a configuração já; o resto, quando ele reabrir.
+                        e.refreshed = Some(config);
+                        if let Some(c) = &e.commands {
+                            let _ = c.send(UiCommand::McpRefresh);
+                        }
+                        if let Some(sub) = msg.sub() {
+                            sub.say(AgentEvent::Raw(if e.jobs > 0 {
+                                "O slim.toml mudou: o MCP desta conversa foi recarregado; o resto da configuração vale quando os comandos em segundo plano terminarem.".into()
+                            } else {
+                                "O slim.toml mudou: o MCP desta conversa foi recarregado; o resto da configuração vale a partir da próxima mensagem.".into()
+                            }));
+                        }
                     }
-                    if let Some(sub) = msg.sub() {
-                        sub.say(AgentEvent::Raw(if e.jobs > 0 {
-                            "O slim.toml mudou: o MCP desta conversa foi recarregado; o resto da configuração vale quando os comandos em segundo plano terminarem.".into()
+                    match send_host(e, msg) {
+                        Ok(()) => {
+                            if runs {
+                                e.idle_since = None;
+                            }
+                            return;
+                        }
+                        // O motor já tinha saído: a mensagem volta e abre outro.
+                        Err(m) => msg = *m,
+                    }
+                } else if let Some(sub) = msg.sub() {
+                    // Os jobs e a saída do `!` são do motor: somem com ele (no terminal o /model troca
+                    // no motor vivo).
+                    let why = if e.key != key {
+                        "A troca de modelo, esforço ou provedor reabriu o Slim desta conversa"
+                    } else if e.no_login {
+                        "O Slim desta conversa reabriu para usar o login do provedor"
+                    } else if e.stale && !keeps_old_key(e) {
+                        "A confiança ou configuração do projeto mudou e o Slim desta conversa reabriu com as novas definições"
+                    } else {
+                        "A chave de API do provedor mudou e o Slim desta conversa reabriu com a nova"
+                    };
+                    let n = e.jobs;
+                    if n > 0 {
+                        sub.say(AgentEvent::Raw(if n == 1 {
+                            format!("{why}: o comando em segundo plano que rodava foi encerrado.")
                         } else {
-                            "O slim.toml mudou: o MCP desta conversa foi recarregado; o resto da configuração vale a partir da próxima mensagem.".into()
+                            format!(
+                                "{why}: os {n} comandos em segundo plano que rodavam foram encerrados."
+                            )
                         }));
                     }
-                }
-                match send_host(e, msg) {
-                    Ok(()) => {
-                        if runs {
-                            e.idle_since = None;
-                        }
-                        return;
+                    if e.shell_notes {
+                        sub.say(AgentEvent::Raw(format!(
+                            "{why}: a saída do último !comando não vai junto desta mensagem."
+                        )));
                     }
-                    // O motor já tinha saído: a mensagem volta e abre outro.
-                    Err(m) => msg = *m,
                 }
-            } else if let Some(sub) = msg.sub() {
-                // Os jobs e a saída do `!` são do motor: somem com ele (no terminal o /model troca
-                // no motor vivo).
-                let why = if e.key != key {
-                    "A troca de modelo, esforço ou provedor reabriu o Slim desta conversa"
-                } else if e.no_login {
-                    "O Slim desta conversa reabriu para usar o login do provedor"
-                } else {
-                    "A chave de API do provedor mudou e o Slim desta conversa reabriu com a nova"
-                };
-                let n = e.jobs;
-                if n > 0 {
-                    sub.say(AgentEvent::Raw(if n == 1 {
-                        format!("{why}: o comando em segundo plano que rodava foi encerrado.")
-                    } else {
-                        format!(
-                            "{why}: os {n} comandos em segundo plano que rodavam foram encerrados."
-                        )
-                    }));
-                }
-                if e.shell_notes {
-                    sub.say(AgentEvent::Raw(format!(
-                        "{why}: a saída do último !comando não vai junto desta mensagem."
-                    )));
-                }
+                close_entry(e);
+                recount_jobs(&pool);
             }
-            close_entry(e);
-            recount_jobs(&pool);
+            let waits: Vec<Arc<DoneSignal>> = pool
+                .values()
+                .filter(|e| mine(e))
+                .map(|e| e.done.clone())
+                .collect();
+            if waits.is_empty() {
+                // Uma mudança de modo sem motor vale na próxima mensagem, que abre um no modo dela.
+                if matches!(msg, HostMsg::Mode(_)) {
+                    return;
+                }
+                // Reserva o slot atomicamente sob `POOL` para impedir que duas threads abram
+                // motores simultâneos sobre o mesmo arquivo de sessão.
+                let cold = if prompt { None } else { base.resume.take() };
+                let session = cold.clone().or_else(|| base.resume.clone());
+                let host_id = NEXT_HOST.fetch_add(1, Ordering::Relaxed);
+                let done = DoneSignal::new();
+                let (tx, msgs) = channel();
+                pool.insert(
+                    host_id,
+                    HostEntry {
+                        tx: Some(tx),
+                        key: key.clone(),
+                        cwd: base.cwd.clone(),
+                        canonical_cwd,
+                        session: session.clone(),
+                        config,
+                        done: done.clone(),
+                        ..HostEntry::default()
+                    },
+                );
+                drop(pool);
+                route(move || {
+                    run_reserved_host(host_id, done, msgs, base, msg, key, cold, session);
+                });
+                return;
+            }
+            waits
+        };
+        for done in &waits {
+            let _ = done.wait_timeout(until.saturating_duration_since(Instant::now()));
         }
-        pool.values()
-            .filter(|e| mine(e))
-            .map(|e| e.done.clone())
-            .collect()
-    };
-    let until = Instant::now() + HANDOFF_WAIT;
-    for done in &waits {
-        let _ = done.wait_timeout(until.saturating_duration_since(Instant::now()));
+        if waits.iter().any(|d| !d.is_done()) {
+            return msg.refuse(
+                "O motor anterior desta conversa ainda está fechando; mande de novo daqui a pouco.",
+            );
+        }
     }
-    if waits.iter().any(|d| !d.is_done()) {
-        return msg.refuse(
-            "O motor anterior desta conversa ainda está fechando; mande de novo daqui a pouco.",
-        );
-    }
-    // Uma mudança de modo sem motor vale na próxima mensagem, que abre um no modo dela.
-    if matches!(msg, HostMsg::Mode(_)) {
-        return;
-    }
-    // `/compact`, `!`, prewarm e os comandos sem motor: o novo abre sem mensagem e retoma a sessão
-    // pelo `ResumeSession` (assim o histórico já está carregado).
-    let cold = if prompt { None } else { base.resume.take() };
-    host(base, msg, key, config, cold);
 }
 
 /// Abre um motor para o que chegou primeiro e passa a ser o dono dele até ele fechar. `cold`: a
@@ -149,25 +181,55 @@ pub(super) fn host(
     let done = DoneSignal::new();
     let (tx, msgs) = channel();
     let session = cold.clone().or_else(|| req.resume.clone());
+    let canonical_cwd = canonical_path(&req.cwd);
     lock(&POOL).insert(
         id,
         HostEntry {
             tx: Some(tx),
             key: key.clone(),
             cwd: req.cwd.clone(),
+            canonical_cwd,
             session: session.clone(),
             config,
             done: done.clone(),
             ..HostEntry::default()
         },
     );
+    route(move || {
+        run_reserved_host(id, done, msgs, req, first, key, cold, session);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_reserved_host(
+    id: u64,
+    done: Arc<DoneSignal>,
+    msgs: Receiver<HostMsg>,
+    req: RunRequest,
+    first: HostMsg,
+    key: EngineKey,
+    cold: Option<String>,
+    session: Option<String>,
+) {
     match start_engine(&req) {
         Ok(engine) => {
             let commands = engine.channels.commands.clone();
             let wake = engine.channels.wake.clone();
-            if let Some(e) = lock(&POOL).get_mut(&id) {
-                e.commands = Some(commands);
-                e.wake = Some(wake);
+            let closed_early = {
+                let mut pool = lock(&POOL);
+                match pool.get_mut(&id) {
+                    Some(e) if e.tx.is_some() => {
+                        e.commands = Some(commands);
+                        e.wake = Some(wake);
+                        false
+                    }
+                    _ => true,
+                }
+            };
+            if closed_early {
+                first.refuse("O motor do Slim foi fechado antes de iniciar.");
+                retire(id, &msgs, done, Some(engine), VecDeque::new());
+                return;
             }
             let mut h = Host {
                 id,
@@ -182,6 +244,9 @@ pub(super) fn host(
                 next_prompt: 0,
                 next_shell: 0,
                 pending: VecDeque::new(),
+                peek_msg: Peek::Empty,
+                peek_ctrl: Peek::Empty,
+                peek_data: Peek::Empty,
                 jobs: 0,
                 memory: Memory::default(),
                 mcp_asked: false,
@@ -312,18 +377,36 @@ pub fn recover_session(cwd: &Path, session_id: &str, abandon: bool) -> Result<()
     }
 }
 
-pub(super) static LAST_UNDO_CHECKPOINT: Mutex<
-    Option<(PathBuf, slim_core::checkpoint::TurnCheckpoint)>,
-> = Mutex::new(None);
+pub(super) struct UndoCheckpointEntry {
+    pub(super) raw_root: PathBuf,
+    pub(super) canonical_root: PathBuf,
+    pub(super) cp: slim_core::checkpoint::TurnCheckpoint,
+}
 
-pub(super) fn same_workspace_root(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
+pub(super) static LAST_UNDO_CHECKPOINT: Mutex<Option<UndoCheckpointEntry>> = Mutex::new(None);
+static LAST_CANON_CWD: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+
+fn cached_canonical_cwd(cwd: &Path) -> PathBuf {
+    {
+        let cache = lock(&LAST_CANON_CWD);
+        if let Some((raw, canon)) = cache.as_ref()
+            && raw == cwd
+        {
+            return canon.clone();
+        }
     }
-    matches!(
-        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-        (Ok(ca), Ok(cb)) if ca == cb
-    )
+    let canon = canonical_path(cwd);
+    *lock(&LAST_CANON_CWD) = Some((cwd.to_path_buf(), canon.clone()));
+    canon
+}
+
+fn store_undo_checkpoint(cwd: &Path, cp: slim_core::checkpoint::TurnCheckpoint) {
+    let canonical_root = canonical_path(cwd);
+    *lock(&LAST_UNDO_CHECKPOINT) = Some(UndoCheckpointEntry {
+        raw_root: cwd.to_path_buf(),
+        canonical_root,
+        cp,
+    });
 }
 
 /// Turnos já finalizados desta sessão do Slim, em ordem cronológica, com
@@ -420,7 +503,7 @@ pub fn rewind_turn(
             match slim_core::checkpoint::restore_turn_checkpoint(cwd, &child_id, cp) {
                 Ok(summary) => {
                     if let Some(undo_cp) = summary.undo_checkpoint.clone() {
-                        *lock(&LAST_UNDO_CHECKPOINT) = Some((cwd.to_path_buf(), undo_cp));
+                        store_undo_checkpoint(cwd, undo_cp);
                     }
                     slim_core::checkpoint::prune_old_checkpoints(cwd, 40, 14);
                     Some(summary)
@@ -442,34 +525,49 @@ pub fn rewind_turn(
 }
 
 pub fn has_undo_rewind(cwd: &Path) -> bool {
-    lock(&LAST_UNDO_CHECKPOINT)
-        .as_ref()
-        .is_some_and(|(root, _)| same_workspace_root(root, cwd))
+    let target_canon = {
+        let guard = lock(&LAST_UNDO_CHECKPOINT);
+        let Some(entry) = guard.as_ref() else {
+            return false;
+        };
+        if entry.raw_root == cwd || entry.canonical_root == cwd {
+            return true;
+        }
+        entry.canonical_root.clone()
+    };
+    cached_canonical_cwd(cwd) == target_canon
 }
 
 pub fn undo_last_rewind(cwd: &Path) -> Result<slim_core::checkpoint::RestoreSummary, String> {
+    let cwd_canon = canonical_path(cwd);
     let entry = {
         let mut guard = lock(&LAST_UNDO_CHECKPOINT);
         match guard.take() {
-            Some((root, cp)) if same_workspace_root(&root, cwd) => Some((root, cp)),
+            Some(e)
+                if e.raw_root == cwd
+                    || e.canonical_root == cwd
+                    || e.canonical_root == cwd_canon =>
+            {
+                Some(e)
+            }
             other => {
                 *guard = other;
                 None
             }
         }
     };
-    let Some((root, cp)) = entry else {
+    let Some(entry) = entry else {
         return Err("Nenhum rewind recente no disco para desfazer neste projeto.".to_string());
     };
-    match slim_core::checkpoint::restore_turn_checkpoint(cwd, "undo", &cp) {
+    match slim_core::checkpoint::restore_turn_checkpoint(cwd, "undo", &entry.cp) {
         Ok(summary) => {
             if let Some(next_undo) = summary.undo_checkpoint.clone() {
-                *lock(&LAST_UNDO_CHECKPOINT) = Some((root, next_undo));
+                store_undo_checkpoint(&entry.raw_root, next_undo);
             }
             Ok(summary)
         }
         Err(err) => {
-            *lock(&LAST_UNDO_CHECKPOINT) = Some((root, cp));
+            *lock(&LAST_UNDO_CHECKPOINT) = Some(entry);
             Err(err)
         }
     }
@@ -486,8 +584,10 @@ pub(super) fn start_engine(req: &RunRequest) -> Result<Engine, String> {
         shared_mcp: crate::project_hub::shared_mcp(&req.cwd, stamp),
         shared_code_intelligence: crate::project_hub::shared_code_intelligence(
             &req.cwd,
+            stamp,
             trust_epoch,
         ),
+        external_code_intelligence_managed: true,
         ..Default::default()
     };
     if let Some(sw) = req.swarm.as_ref()
@@ -507,7 +607,10 @@ pub(super) fn start_engine(req: &RunRequest) -> Result<Engine, String> {
     ENGINES_STARTED.fetch_add(1, Ordering::Relaxed);
     Ok(Engine {
         channels,
+        #[cfg(not(test))]
         _runtime: runtime,
+        #[cfg(test)]
+        _runtime: Some(runtime),
     })
 }
 
@@ -539,10 +642,14 @@ pub(super) fn retire(
         recount_jobs(&pool);
     }
     done.mark_done();
-    for m in left {
-        if let Some(base) = m.base().cloned() {
-            route(move || open(base, m));
-        }
+    if !left.is_empty() {
+        route(move || {
+            for m in left {
+                if let Some(base) = m.base().cloned() {
+                    open(base, m);
+                }
+            }
+        });
     }
 }
 
@@ -572,6 +679,10 @@ pub(super) struct Host {
     next_shell: u64,
     /// Mensagens que chegaram com outra execução em curso: vão quando ela acabar.
     pending: VecDeque<HostMsg>,
+    /// Eventos e mensagens pré-lidos durante `wait_armed_timeout` (nunca descartados entre fases).
+    peek_msg: Peek<HostMsg>,
+    peek_ctrl: Peek<UiEvent>,
+    peek_data: Peek<UiEvent>,
     jobs: usize,
     memory: Memory,
     /// A pessoa pediu a lista dos servidores MCP (`/mcp`): a próxima vai para a conversa.
@@ -650,6 +761,8 @@ pub(super) struct Run {
     pub(super) cancel_sent: bool,
     /// Pedido de parada mandado antes de a execução começar (o Slim larga a preparação).
     pub(super) early_cancel: bool,
+    /// A parada estourou `STOP_GRACE` e desconectou a UI: novas mensagens não podem se juntar a ela.
+    pub(super) detached: bool,
 }
 
 impl Run {
@@ -664,6 +777,7 @@ impl Run {
             close_at: None,
             cancel_sent: false,
             early_cancel: false,
+            detached: false,
         }
     }
 }
@@ -671,39 +785,6 @@ impl Run {
 pub(super) enum Next {
     Idle,
     Close,
-}
-
-pub(super) enum Peek<T> {
-    Empty,
-    Item(T),
-    Closed,
-}
-
-impl<T> Peek<T> {
-    fn probe(&mut self, rx: &Receiver<T>) -> bool {
-        if !matches!(self, Peek::Empty) {
-            return true;
-        }
-        match rx.try_recv() {
-            Ok(v) => {
-                *self = Peek::Item(v);
-                true
-            }
-            Err(TryRecvError::Disconnected) => {
-                *self = Peek::Closed;
-                true
-            }
-            Err(TryRecvError::Empty) => false,
-        }
-    }
-
-    fn next(&mut self, rx: &Receiver<T>) -> Result<T, TryRecvError> {
-        match std::mem::replace(self, Peek::Empty) {
-            Peek::Item(v) => Ok(v),
-            Peek::Closed => Err(TryRecvError::Disconnected),
-            Peek::Empty => rx.try_recv(),
-        }
-    }
 }
 
 pub(super) fn coalesce_deltas(out: &mut Vec<AgentEvent>) {
@@ -797,10 +878,17 @@ impl Host {
             engine,
             msgs,
             done,
-            pending,
+            mut pending,
+            peek_msg,
             ..
         } = self;
+        if let Peek::Item(m) = peek_msg {
+            pending.push_front(m);
+        }
         clear_live_subagents(&cwd, session.as_deref());
+        if session.is_none() {
+            clear_live_context(&cwd, None);
+        }
         retire(id, &msgs, done, Some(engine), pending);
     }
 
@@ -823,22 +911,35 @@ impl Host {
         let until = Instant::now() + RESUME_WAIT;
         let mut restored: Option<Instant> = None;
         let mut held: Vec<String> = Vec::new();
-        let mut peek_ctrl = Peek::Empty;
-        let mut peek_data = Peek::Empty;
         loop {
+            loop {
+                match self.peek_msg.next(&self.msgs) {
+                    Ok(HostMsg::Shutdown) | Err(TryRecvError::Disconnected) => {
+                        return Err(LOST.into());
+                    }
+                    Ok(m) => self.pending.push_back(m),
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
             let ch = &self.engine.channels;
             let mut events: Vec<UiEvent> = Vec::new();
-            while let Ok(ev) = peek_ctrl.next(&ch.events) {
-                events.push(ev);
-            }
-            let dead = loop {
-                match peek_data.next(&ch.events_data) {
+            let mut dead = loop {
+                match self.peek_ctrl.next(&ch.events) {
                     Ok(ev) => events.push(ev),
                     Err(TryRecvError::Empty) => break false,
                     Err(TryRecvError::Disconnected) => break true,
                 }
             };
-            ch.lane_space.notify();
+            dead |= loop {
+                match self.peek_data.next(&ch.events_data) {
+                    Ok(ev) => events.push(ev),
+                    Err(TryRecvError::Empty) => break false,
+                    Err(TryRecvError::Disconnected) => break true,
+                }
+            };
+            if !events.is_empty() {
+                ch.lane_space.notify_waiter();
+            }
             let mut closed = false;
             for ev in events {
                 match resume_event(ev, id, restored.is_some()) {
@@ -884,8 +985,9 @@ impl Host {
             );
             if !wait_for.is_zero() {
                 let _ = self.engine.channels.wake.wait_armed_timeout(wait_for, || {
-                    peek_ctrl.probe(&self.engine.channels.events)
-                        || peek_data.probe(&self.engine.channels.events_data)
+                    self.peek_msg.probe(&self.msgs)
+                        || self.peek_ctrl.probe(&self.engine.channels.events)
+                        || self.peek_data.probe(&self.engine.channels.events_data)
                 });
             }
         }
@@ -1119,6 +1221,7 @@ impl Host {
         let commands = &self.engine.channels.commands;
         let want_model = req.model.trim();
         let want_effort = AgentKind::Slim.effort_for(&req.effort);
+        let mut key_changed = false;
         if (self.key.provider != req.provider
             || self.key.model != want_model
             || self.key.effort != want_effort)
@@ -1130,6 +1233,7 @@ impl Host {
             self.key.provider = req.provider.clone();
             self.key.model = want_model.to_string();
             self.key.effort = want_effort.to_string();
+            key_changed = true;
         }
         if self.key.thinking != req.show_thinking {
             if commands
@@ -1141,6 +1245,7 @@ impl Host {
                 return false;
             }
             self.key.thinking = req.show_thinking;
+            key_changed = true;
         }
         if self.key.anthropic_fast != req.anthropic_fast {
             if commands
@@ -1152,6 +1257,11 @@ impl Host {
                 return false;
             }
             self.key.anthropic_fast = req.anthropic_fast;
+            key_changed = true;
+        }
+        if key_changed {
+            let updated = self.key.clone();
+            self.entry(|e| e.key = updated);
         }
         let want = mode_of(req);
         if let Some(set) = self.modes.switch_for(want) {
@@ -1281,48 +1391,63 @@ impl Host {
     /// Motor parado: espera a próxima mensagem, acompanha os jobs, passa adiante os avisos e
     /// adota a execução que ele começar sozinho (um job terminou). `None`: fechar.
     fn idle(&mut self) -> Option<Run> {
-        let since = Instant::now();
-        mark_idle(self.id, since);
+        let mut since = Instant::now();
+        let mut marked_idle = false;
         // Um `SetMode` de antes da execução já foi confirmado nela ou recusado.
         self.modes.settled();
-        let mut peek_msg = Peek::Empty;
-        let mut peek_ctrl = Peek::Empty;
-        let mut peek_data = Peek::Empty;
         loop {
-            if let Some(m) = self.pending.pop_front() {
-                return self.begin(m, false);
+            // Sempre drena `self.msgs` primeiro: detecta `Shutdown`/`Disconnected` antes de
+            // disparar qualquer execução (ou marcar ocioso), responde comandos/modos e enfileira
+            // mensagens de execução em `self.pending`.
+            let mut answered_cmd = false;
+            loop {
+                match self.peek_msg.next(&self.msgs) {
+                    Ok(HostMsg::Shutdown) | Err(TryRecvError::Disconnected) => return None,
+                    Ok(m) => {
+                        if matches!(m, HostMsg::Command { .. }) {
+                            answered_cmd = true;
+                        }
+                        if let Some(m) = self.answer(m) {
+                            self.pending.push_back(m);
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
             }
-            let msg = match peek_msg.next(&self.msgs) {
-                Ok(m) => Some(m),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => return None,
-            };
-            // Comandos, prewarm e trocas de modo não começam execução: atendidos já.
-            let msg = msg.and_then(|m| self.answer(m));
-            // Antes de começar a mensagem: o motor pode ter acabado de começar uma execução sozinho.
-            let (start, dead) = self.idle_events(&mut peek_ctrl, &mut peek_data);
+            if answered_cmd {
+                since = Instant::now();
+                marked_idle = false;
+            }
+            // Antes de começar uma mensagem pendente (ou dormir): o motor pode ter acabado de
+            // começar uma execução sozinho ou ter caído.
+            let (start, dead) = self.idle_events();
             if let Some((st, out)) = start {
                 let mut run = self.adopt(st, out);
-                match msg {
-                    Some(HostMsg::Prompt { req, sub }) => self.join(&mut run, req, sub),
-                    Some(HostMsg::Shutdown) => {
-                        self.abort(&mut run);
-                        return None;
-                    }
-                    Some(m) => self.pending.push_back(m),
-                    None => {}
+                if matches!(self.pending.front(), Some(HostMsg::Prompt { .. }))
+                    && let Some(HostMsg::Prompt { req, sub }) = self.pending.pop_front()
+                {
+                    self.join(&mut run, req, sub);
                 }
                 return Some(run);
             }
-            if let Some(m) = msg {
-                if dead {
-                    self.pending.push_front(m);
-                    return None;
-                }
-                return self.begin(m, false);
-            }
             if dead {
                 return None;
+            }
+            if let Some(m) = self.pending.pop_front() {
+                return self.begin(m, false);
+            }
+            // Sem nada pendente: marca ocioso sob a trava de `POOL` apenas se `self.msgs`
+            // continuar vazio (evita auto-evicção quando `open()` acabou de entregar uma mensagem).
+            if !marked_idle {
+                since = Instant::now();
+                if !try_mark_idle(self.id, since, || self.peek_msg.probe(&self.msgs)) {
+                    continue;
+                }
+                marked_idle = true;
+                // `try_mark_idle` pode ter evictado este próprio motor (enviando `Shutdown`).
+                if self.peek_msg.probe(&self.msgs) {
+                    continue;
+                }
             }
             // A conversa quer outro modo (a troca chegou com o motor ocupado, ou o Slim recusou).
             if let Some(set) = self.modes.sync() {
@@ -1334,53 +1459,52 @@ impl Host {
             let leave = {
                 let mut pool = lock(&POOL);
                 match pool.get_mut(&self.id) {
-                    Some(e) if idle_expired(e, since) => match peek_msg.next(&self.msgs) {
-                        Ok(m) => Err(m),
+                    Some(e) if idle_expired(e, since) => match self.peek_msg.next(&self.msgs) {
+                        Ok(m) => {
+                            self.peek_msg = Peek::Item(m);
+                            false
+                        }
                         Err(_) => {
                             e.tx = None;
                             recount_jobs(&pool);
-                            Ok(true)
+                            true
                         }
                     },
                     Some(e) => {
                         wait = idle_wait(e, since, Instant::now());
-                        Ok(false)
+                        false
                     }
-                    None => Ok(true),
+                    None => true,
                 }
             };
-            match leave {
-                Ok(true) => return None,
-                Ok(false) => {}
-                // Fora da trava: atender pode mexer no conjunto dos motores.
-                Err(m) => {
-                    if let Some(m) = self.answer(m) {
-                        return self.begin(m, false);
-                    }
-                }
+            if leave {
+                return None;
+            }
+            if self.peek_msg.probe(&self.msgs) {
+                continue;
             }
             let _ = self.engine.channels.wake.wait_armed_timeout(wait, || {
-                peek_msg.probe(&self.msgs)
-                    || peek_ctrl.probe(&self.engine.channels.events)
-                    || peek_data.probe(&self.engine.channels.events_data)
+                self.peek_msg.probe(&self.msgs)
+                    || self.peek_ctrl.probe(&self.engine.channels.events)
+                    || self.peek_data.probe(&self.engine.channels.events_data)
             });
         }
     }
 
     /// Os eventos do motor parado. Devolve a execução que ele começou sozinho, se começou, e se
     /// ele caiu.
-    fn idle_events(
-        &mut self,
-        peek_ctrl: &mut Peek<UiEvent>,
-        peek_data: &mut Peek<UiEvent>,
-    ) -> (Option<(State, Vec<AgentEvent>)>, bool) {
+    fn idle_events(&mut self) -> (Option<(State, Vec<AgentEvent>)>, bool) {
         let ch = &self.engine.channels;
         let mut events: Vec<UiEvent> = Vec::new();
-        while let Ok(ev) = peek_ctrl.next(&ch.events) {
-            events.push(ev);
-        }
-        let dead = loop {
-            match peek_data.next(&ch.events_data) {
+        let mut dead = loop {
+            match self.peek_ctrl.next(&ch.events) {
+                Ok(ev) => events.push(ev),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
+        dead |= loop {
+            match self.peek_data.next(&ch.events_data) {
                 Ok(ev) => {
                     let started = matches!(
                         ev,
@@ -1396,7 +1520,9 @@ impl Host {
                 Err(TryRecvError::Disconnected) => break true,
             }
         };
-        ch.lane_space.notify();
+        if !events.is_empty() {
+            ch.lane_space.notify_waiter();
+        }
         let mut start = None;
         let mut forked = false;
         for ev in events {
@@ -1430,9 +1556,11 @@ impl Host {
                 }
                 UiEvent::Notification { message } => {
                     // A confiança no projeto mudou: o LSP só relê ao abrir, então o motor parado
-                    // fecha (a próxima mensagem abre outro), como o terminal pede para reiniciar.
+                    // fecha (a próxima mensagem abre outro) e a epoch de trust sobe para que o
+                    // hub reconstrua o manager com a nova decisão de confiança.
                     if TRUST_CHANGED.iter().any(|t| message.starts_with(t)) {
-                        self.entry(|e| e.stale = true);
+                        HUB_TRUST_EPOCH.fetch_add(1, Ordering::AcqRel);
+                        super::pool::mark_workspace_engines_stale(Some(&self.cwd));
                     }
                     self.notice(Notice::Text {
                         text: message,
@@ -1535,15 +1663,17 @@ impl Host {
 
     fn drive(&mut self, run: &mut Run) -> Next {
         let mut out = Vec::new();
-        let mut peek_msg = Peek::Empty;
-        let mut peek_ctl = Peek::Empty;
-        let mut peek_ctrl = Peek::Empty;
-        let mut peek_data = Peek::Empty;
         loop {
             loop {
-                match peek_msg.next(&self.msgs) {
+                match self.peek_msg.next(&self.msgs) {
                     Ok(HostMsg::Prompt { req, sub })
-                        if run.after.is_none() && run.sub.as_ref().is_none_or(|s| s.adopted) =>
+                        if run.after.is_none()
+                            && !run.detached
+                            && run.sub.as_ref().is_none_or(|s| s.adopted)
+                            && run.cancel_at.is_none()
+                            && !run.cancel_sent
+                            && !run.early_cancel
+                            && run.close_at.is_none() =>
                     {
                         self.join(run, req, sub)
                     }
@@ -1566,9 +1696,9 @@ impl Host {
             }
             // Some(true): fechar o motor; Some(false): só parar de encaminhar.
             let mut stop = None;
-            if let Some(sub) = &run.sub {
+            if let Some(sub) = run.sub.as_mut() {
                 loop {
-                    match peek_ctl.next(&sub.ctl) {
+                    match sub.peek_ctl.next(&sub.ctl) {
                         Ok(Ctl::Cancel) => {
                             run.cancel_at.get_or_insert_with(Instant::now);
                         }
@@ -1602,34 +1732,110 @@ impl Host {
             }
             let ch = &self.engine.channels;
             let mut dead = false;
-            while let Ok(ev) = peek_ctrl.next(&ch.events) {
-                project(ev, &mut run.st, &mut out);
-            }
-            while run.st.end.is_none() {
-                match peek_data.next(&ch.events_data) {
-                    Ok(ev) => project(ev, &mut run.st, &mut out),
+            let mut drained = false;
+            loop {
+                match self.peek_ctrl.next(&ch.events) {
+                    Ok(ev) => {
+                        drained = true;
+                        project(ev, &mut run.st, &mut out);
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         dead = true;
-                        if run.st.end.is_none() {
-                            fail(
-                                &mut run.st,
-                                &mut out,
-                                "O Slim encerrou sem concluir a resposta.".into(),
-                            );
-                        }
                         break;
                     }
                 }
             }
+            while run.st.end.is_none() && run.st.tools.deferred.is_none() {
+                match self.peek_data.next(&ch.events_data) {
+                    Ok(ev) => {
+                        drained = true;
+                        project(ev, &mut run.st, &mut out);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        dead = true;
+                        break;
+                    }
+                }
+            }
+            // Se o motor caiu ou a saída completa das ferramentas não chegou a tempo, libera as
+            // prévias e projeta o fim adiado antes de checar falha sintética ou drenar a cauda.
+            if dead
+                || run
+                    .st
+                    .tools
+                    .deferred
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() > PAGE_WAIT)
+            {
+                flush_pages(&mut run.st, &mut out);
+            }
+            if dead && run.st.end.is_none() {
+                fail(
+                    &mut run.st,
+                    &mut out,
+                    "O Slim encerrou sem concluir a resposta.".into(),
+                );
+            }
             if run.st.end.is_some() {
-                // O que o Slim devolve à fila no fim vem pela fila de controle, antes do fim.
-                while let Ok(ev) = peek_ctrl.next(&ch.events) {
-                    project(ev, &mut run.st, &mut out);
+                // Drena eventos de controle e de dados já enfileirados desta execução (como
+                // `QueuedUserAdded`, `JobsChanged`, `SubagentsChanged`) sem invadir a próxima.
+                loop {
+                    match self.peek_ctrl.next(&ch.events) {
+                        Ok(ev) => {
+                            drained = true;
+                            project(ev, &mut run.st, &mut out);
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            dead = true;
+                            break;
+                        }
+                    }
+                }
+                loop {
+                    match self.peek_data.next(&ch.events_data) {
+                        Ok(ev @ UiEvent::RunStarted { run_id, .. }) => {
+                            if run.st.ended_run_id == Some(run_id) {
+                                // `RunCancelled` na fila de controle ultrapassou o `RunStarted`
+                                // desta mesma execução na fila de dados; descarta em vez de guardar.
+                                drained = true;
+                            } else {
+                                self.peek_data = Peek::Item(ev);
+                                break;
+                            }
+                        }
+                        Ok(
+                            ev @ UiEvent::PromptRunStarted {
+                                admission, run_id, ..
+                            },
+                        ) => {
+                            if run.st.ended_run_id == Some(run_id)
+                                || run.st.ended_admission == Some(admission)
+                            {
+                                drained = true;
+                            } else {
+                                self.peek_data = Peek::Item(ev);
+                                break;
+                            }
+                        }
+                        Ok(ev) => {
+                            drained = true;
+                            project(ev, &mut run.st, &mut out);
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            dead = true;
+                            break;
+                        }
+                    }
                 }
             }
             // Libera quem estava esperando espaço nas filas do Slim.
-            ch.lane_space.notify();
+            if drained {
+                ch.lane_space.notify_waiter();
+            }
             for command in take_commands(&mut run.st) {
                 let _ = ch.commands.send(command);
             }
@@ -1649,16 +1855,6 @@ impl Host {
                     &mut out,
                     "O Slim não confirmou o modo e as imagens da mensagem a tempo.".into(),
                 );
-            }
-            // A saída completa das ferramentas não chegou a tempo: fica a prévia.
-            if run
-                .st
-                .tools
-                .deferred
-                .as_ref()
-                .is_some_and(|(_, at)| at.elapsed() > PAGE_WAIT)
-            {
-                flush_pages(&mut run.st, &mut out);
             }
             if let Some(s) = run.st.session.take() {
                 if self.forks(&s) {
@@ -1753,10 +1949,17 @@ impl Host {
             if let Some(end) = ended {
                 if !dead
                     && end != End::Cancelled
+                    && !run.detached
+                    && run.sub.is_some()
+                    && run.cancel_at.is_none()
                     && let Some(req) = run.after.take()
                 {
                     // Acabou a execução que o motor começou sozinho: agora a mensagem da pessoa.
                     run.queued = false;
+                    run.cancel_at = None;
+                    run.close_at = None;
+                    run.cancel_sent = false;
+                    run.early_cancel = false;
                     if self.send_prompt(&req, &mut run.st, &mut out) {
                         run.sent = Some(req);
                         continue;
@@ -1768,7 +1971,12 @@ impl Host {
                     self.finish(run, End::Failed);
                     return Next::Close;
                 }
-                self.finish(run, end);
+                let final_end = if run.cancel_at.is_some() {
+                    End::Cancelled
+                } else {
+                    end
+                };
+                self.finish(run, final_end);
                 // A mensagem falhou antes de o Slim criar a sessão: ninguém acha este motor (a
                 // próxima mensagem abre outro), então ele não fica parado à toa com MCP e LSP.
                 let orphan = self.session.is_none() && self.jobs == 0;
@@ -1780,6 +1988,12 @@ impl Host {
             }
             if let Some(at) = run.cancel_at {
                 let st = &mut run.st;
+                if st.tools.deferred.is_some() {
+                    // A execução já terminou no Slim e só aguarda páginas de ferramenta:
+                    // conclui localmente sem mandar `CancelRun` a uma execução autônoma seguinte.
+                    flush_pages(st, &mut out);
+                    continue;
+                }
                 if !st.running && st.shell.pending.is_none() {
                     if st.gate.take().is_some() {
                         // A mensagem nem foi ao Slim (esperava o modo e as imagens): para aqui.
@@ -1812,6 +2026,9 @@ impl Host {
                         requeue(run, &sub, false);
                         sub.finish(None);
                     }
+                    // A mensagem cancelada nunca deve disparar em segundo plano após `STOP_GRACE`.
+                    run.after = None;
+                    run.detached = true;
                     // Com jobs rodando, o motor fica por eles (no terminal a parada também não
                     // fecha o motor, os jobs nem o MCP): a execução segue sem ser mostrada até o
                     // Slim confirmar o fim, e uma mensagem nova espera por ela. Sem job, o motor
@@ -1860,14 +2077,91 @@ impl Host {
             };
             if !wait_for.is_zero() {
                 let _ = self.engine.channels.wake.wait_armed_timeout(wait_for, || {
-                    let ctl_ready = run.sub.as_ref().is_some_and(|s| peek_ctl.probe(&s.ctl));
-                    peek_msg.probe(&self.msgs)
+                    let ctl_ready = run
+                        .sub
+                        .as_mut()
+                        .is_some_and(|s| s.peek_ctl.probe(&s.ctl));
+                    self.peek_msg.probe(&self.msgs)
                         || ctl_ready
-                        || peek_ctrl.probe(&self.engine.channels.events)
-                        || peek_data.probe(&self.engine.channels.events_data)
+                        || self.peek_ctrl.probe(&self.engine.channels.events)
+                        || (run.st.tools.deferred.is_none()
+                            && self.peek_data.probe(&self.engine.channels.events_data))
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct FakeHostRig {
+    pub(super) host: Host,
+    pub(super) msgs_tx: Sender<HostMsg>,
+    pub(super) ctrl_tx: Sender<UiEvent>,
+    pub(super) data_tx: Sender<UiEvent>,
+    pub(super) cmds_rx: Receiver<UiCommand>,
+    pub(super) wake: WakeSignal,
+}
+
+#[cfg(test)]
+impl Host {
+    pub(super) fn fake_for_test(id: u64, cwd: PathBuf, session: Option<String>) -> FakeHostRig {
+        let (msgs_tx, msgs) = channel();
+        let (ctrl_tx, events) = channel();
+        let (data_tx, events_data) = channel();
+        let (commands, cmds_rx) = channel();
+        let wake = WakeSignal::new().unwrap();
+        let lane_space = WakeSignal::new().unwrap();
+        let done = DoneSignal::new();
+        let engine = Engine {
+            channels: UiChannels {
+                commands,
+                wake: wake.clone(),
+                lane_space,
+                events,
+                events_data,
+            },
+            _runtime: None,
+        };
+        let host = Host {
+            id,
+            engine,
+            msgs,
+            done,
+            cwd,
+            session,
+            key: EngineKey::default(),
+            modes: Modes::new(OperatingMode::Auto),
+            attached: Vec::new(),
+            next_prompt: 1,
+            next_shell: 1,
+            pending: VecDeque::new(),
+            peek_msg: Peek::Empty,
+            peek_ctrl: Peek::Empty,
+            peek_data: Peek::Empty,
+            jobs: 0,
+            memory: Memory::default(),
+            mcp_asked: false,
+        };
+        FakeHostRig {
+            host,
+            msgs_tx,
+            ctrl_tx,
+            data_tx,
+            cmds_rx,
+            wake,
+        }
+    }
+
+    pub(super) fn drive_for_test(&mut self, run: &mut Run) -> Next {
+        self.drive(run)
+    }
+
+    pub(super) fn peek_data_for_test(&mut self) -> Option<UiEvent> {
+        self.peek_data.next(&self.engine.channels.events_data).ok()
+    }
+
+    pub(super) fn pending_len_for_test(&self) -> usize {
+        self.pending.len()
     }
 }
 
@@ -1919,13 +2213,18 @@ pub(super) fn take_commands(st: &mut State) -> Vec<UiCommand> {
 /// Zera o que é de uma mensagem antes de mandar outra na mesma execução.
 pub(super) fn reset_for_prompt(st: &mut State) {
     st.end = None;
+    st.ended_run_id = None;
+    st.ended_admission = None;
     st.running = false;
     st.refused = None;
     st.ours = false;
     st.busy = false;
     st.gate = None;
     st.admission = None;
+    st.compact = false;
     st.shell.pending = None;
+    st.shell.ran = false;
+    st.shell.note = None;
     st.usage.cache_read = 0;
     st.usage.cache_write = 0;
     st.usage.last_compaction = None;

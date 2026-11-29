@@ -1,24 +1,6 @@
 use super::*;
+use crate::app::tests::{headless, input};
 use crate::swarm::board::Board;
-
-fn headless() -> egui::Context {
-    let ctx = egui::Context::default();
-    theme::install_fonts(&ctx);
-    theme::apply(&ctx, &theme::LIGHT);
-    ctx
-}
-
-fn input(time: f64, events: Vec<egui::Event>) -> egui::RawInput {
-    egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            Vec2::new(1440.0, 900.0),
-        )),
-        time: Some(time),
-        events,
-        ..Default::default()
-    }
-}
 
 fn demo(tag: &str, tab: &str) -> (App, String, PathBuf) {
     let root = std::env::temp_dir().join(format!(
@@ -389,9 +371,73 @@ fn deleting_an_agents_session_leaves_it_removed_on_the_panel() {
     close(app, root);
 }
 
-/// Mede o quadro com um Quadro de 10 000 posts aberto (o plano pede até 4 ms por quadro).
-/// Em release o teto vale; em debug só roda.
+/// Teste funcional rápido de virtualização, medição fatiada e busca no Quadro (roda sempre).
 #[test]
+fn a_board_of_hundreds_of_posts_measures_searches_and_virtualizes() {
+    let (mut app, id, root) = demo("virt", "board");
+    let dir = app.swarm.engines[&id].dir.clone();
+    let board = Board::at(&dir);
+    let roster = app.swarm.engines[&id].roster.clone();
+    let names = ["backend", "writer", "check", COORDINATOR];
+    for i in 0..240u32 {
+        let from = names[i as usize % names.len()];
+        let text = format!(
+            "@{} step {i}: checked `parse_line` in src/parser{i}.rs, see #{}. {}",
+            names[(i as usize + 1) % names.len()],
+            i / 2 + 1,
+            "The details go on for a while so the post wraps. ".repeat(i as usize % 3)
+        );
+        let mentions = crate::swarm::mentions::resolve(&text, from, &roster)
+            .unwrap()
+            .mentions;
+        board.append(Line::post(from, &text, mentions)).unwrap();
+    }
+    let mut e = app.swarm.engines.remove(&id).unwrap();
+    while e.entries.len() < 240 {
+        e.poll(&mut app).unwrap();
+    }
+    app.swarm.engines.insert(id.clone(), e);
+    let ctx = headless();
+    let mut t = 0.0_f64;
+    let mut step = |app: &mut App| {
+        t += 0.016;
+        let mut out = ctx.run_ui(input(t, Vec::new()), |ui| app.frame(ui));
+        out.textures_delta.clear();
+    };
+    let mut finish_measure = |app: &mut App| {
+        let total = app.swarm.engines[&id].entries.len();
+        for n in 0..200 {
+            step(app);
+            if app.swarm.ui.rows.done >= total {
+                step(app);
+                return;
+            }
+            assert!(n < 199, "medição fatiada não terminou");
+        }
+    };
+    finish_measure(&mut app);
+    let drawn = app.swarm.ui.drawn_rows;
+    assert!(
+        drawn > 0 && drawn < 80,
+        "virtualização do quadro deve desenhar apenas a janela visível (desenhou {drawn})"
+    );
+    app.swarm.ui.query = "parser120".into();
+    finish_measure(&mut app);
+    assert!(
+        app.swarm.ui.drawn_rows > 0 && app.swarm.ui.drawn_rows < 10,
+        "busca deve filtrar para poucos posts (desenhou {})",
+        app.swarm.ui.drawn_rows
+    );
+    app.swarm.ui.query.clear();
+    finish_measure(&mut app);
+    assert!(app.swarm.ui.drawn_rows > 0 && app.swarm.ui.drawn_rows < 80);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Mede o quadro com um Quadro de 10 000 posts aberto (o plano pede até 4 ms por quadro).
+/// Benchmark pesado de release: rode manualmente com `cargo test --release -- --ignored`.
+#[test]
+#[ignore]
 fn a_board_of_ten_thousand_posts_draws_within_the_frame_budget() {
     let (mut app, id, root) = demo("perf", "board");
     let dir = app.swarm.engines[&id].dir.clone();

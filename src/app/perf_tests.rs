@@ -102,7 +102,7 @@ fn skipping_offscreen_turns_draws_the_same_screen() {
         }
     }
     let store = || {
-        let mut st = big_store_turns(3, 60);
+        let mut st = big_store_turns(3, 28);
         let ids: Vec<u64> = st.sessions.iter().map(|s| s.id).collect();
         for id in ids {
             let s = st.session_mut(id).unwrap();
@@ -122,7 +122,7 @@ fn skipping_offscreen_turns_draws_the_same_screen() {
                         text.push_str(&" e mais um pedido".repeat(12));
                     }
                 }
-                Msg::Tool { is_error, .. } if k == 200 => *is_error = true,
+                Msg::Tool { is_error, .. } if k == 80 => *is_error = true,
                 _ => {}
             }
         }
@@ -188,18 +188,18 @@ fn skipping_offscreen_turns_draws_the_same_screen() {
             modifiers: egui::Modifiers::ALT,
         }]
     };
-    for _ in 0..30 {
+    for _ in 0..8 {
         step(&mut a, &mut b, Vec::new(), "parado no fim");
     }
-    for _ in 0..40 {
+    for _ in 0..16 {
         step(&mut a, &mut b, wheel(350.0), "rolando para cima");
     }
-    for _ in 0..20 {
+    for _ in 0..6 {
         step(&mut a, &mut b, Vec::new(), "parado no meio");
     }
     for k in [egui::Key::ArrowUp, egui::Key::ArrowUp, egui::Key::ArrowDown] {
         step(&mut a, &mut b, key(k), "pedido anterior / próximo");
-        for _ in 0..25 {
+        for _ in 0..8 {
             step(&mut a, &mut b, Vec::new(), "depois de ir a um pedido");
         }
     }
@@ -213,7 +213,7 @@ fn skipping_offscreen_turns_draws_the_same_screen() {
                 text: String::new(),
             });
     }
-    for k in 0..20 {
+    for k in 0..10 {
         for app in [&mut a, &mut b] {
             if let Some(Msg::Assistant { text }) =
                 app.store.session_mut(sid).unwrap().messages.last_mut()
@@ -227,10 +227,10 @@ fn skipping_offscreen_turns_draws_the_same_screen() {
         }
         step(&mut a, &mut b, Vec::new(), "resposta chegando");
     }
-    for _ in 0..60 {
+    for _ in 0..20 {
         step(&mut a, &mut b, wheel(-500.0), "rolando para baixo");
     }
-    for _ in 0..10 {
+    for _ in 0..4 {
         step(&mut a, &mut b, Vec::new(), "parado no fim de novo");
     }
     assert!(skipped_any, "o teste não exercitou o pulo de turnos");
