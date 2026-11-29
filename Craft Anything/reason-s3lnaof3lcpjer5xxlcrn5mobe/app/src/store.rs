@@ -94,6 +94,9 @@ pub struct Session {
     pub agent_session_kind: Option<AgentKind>,
     #[serde(default)]
     pub messages: Vec<Msg>,
+    /// Mensagens herdadas de um fork (não entram novamente na contagem de gasto desta sessão).
+    #[serde(default)]
+    pub spend_msg_offset: usize,
     #[serde(default)]
     pub unread: bool,
     #[serde(default)]
@@ -477,7 +480,9 @@ impl Store {
             .iter_mut()
             .filter(|s| moved.contains(&s.project_id))
         {
-            Arc::make_mut(s).model_override = None;
+            let s = Arc::make_mut(s);
+            s.model_override = None;
+            s.rev = s.rev.wrapping_add(1);
         }
         !moved.is_empty()
     }
@@ -971,8 +976,14 @@ pub fn load(path: &Path) -> (Store, LoadOutcome) {
                 (s, LoadOutcome::Loaded)
             }
             Err(_) => {
-                let backup = path.with_extension(format!("json.ilegivel-{}", now_ms()));
+                let ts = now_ms();
+                let backup = path.with_extension(format!("json.ilegivel-{ts}"));
                 let _ = std::fs::rename(path, &backup);
+                let sdir = sessions_dir(path);
+                if sdir.exists() {
+                    let sdir_backup = sdir.with_file_name(format!("sessions.ilegivel-{ts}"));
+                    let _ = std::fs::rename(&sdir, &sdir_backup);
+                }
                 (
                     Store {
                         version: 2,
@@ -1024,6 +1035,25 @@ pub fn save_sharded_with_header_hash(
         }
     }
 
+    // No primeiro salvamento desta instância (quando `last_header_hash` ainda é `None`), remove
+    // arquivos órfãos em `sessions/*.json` de sessões excluídas antes da primeira gravação.
+    if last_header_hash.is_none()
+        && let Ok(entries) = std::fs::read_dir(&dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Some(id) = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<u64>().ok())
+                && !active_ids.contains(&id)
+            {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+
     // Limpa arquivos de sessões removidas que já foram rastreadas.
     saved_revs.retain(|id, _| {
         if active_ids.contains(id) {
@@ -1065,6 +1095,7 @@ pub fn save(path: &Path, store: &Store) -> std::io::Result<()> {
 
 /// A parte de `save` que mexe no disco (pode rodar fora da tela).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
@@ -1077,8 +1108,21 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1493,33 +1537,31 @@ mod tests {
             AgentKind::Slim,
             Autonomy::Full,
         );
-        let payload = "x".repeat(8_000);
-        for k in 0..50 {
+        let payload = "x".repeat(256);
+        for k in 0..12 {
             let sid = st.add_session(pid);
             let s = st.session_mut(sid).unwrap();
             s.title = format!("Sessão {k}");
-            for _ in 0..20 {
+            for _ in 0..5 {
                 s.messages.push(Msg::Assistant {
                     text: payload.clone(),
                 });
             }
         }
-        let t0 = std::time::Instant::now();
         let snap = st.clone();
-        let elapsed = t0.elapsed();
+        assert_eq!(snap.sessions.len(), 12);
         assert!(
-            elapsed < std::time::Duration::from_millis(5),
-            "clone com Arc<Session> levou {elapsed:?}"
+            Arc::ptr_eq(&st.sessions[0], &snap.sessions[0]),
+            "clone do Store deve compartilhar Arc<Session> em O(1)"
         );
-        assert_eq!(snap.sessions.len(), 50);
 
         let d = TestDir::new("arc-roundtrip");
         let f = d.join("state.json");
         save(&f, &snap).unwrap();
         let (loaded, out) = load(&f);
         assert!(matches!(out, LoadOutcome::Loaded));
-        assert_eq!(loaded.sessions.len(), 50);
-        assert_eq!(loaded.sessions[0].messages.len(), 20);
+        assert_eq!(loaded.sessions.len(), 12);
+        assert_eq!(loaded.sessions[0].messages.len(), 5);
     }
 
     #[test]
@@ -1556,5 +1598,32 @@ mod tests {
         let (reloaded, _) = load(&f);
         assert_eq!(reloaded.sessions.len(), 1);
         assert_eq!(reloaded.sessions[0].title, "Alterada");
+    }
+
+    #[test]
+    fn load_recovery_backs_up_sessions_dir_alongside_corrupt_state() {
+        let d = TestDir::new("recover-sessions-backup");
+        let f = d.join("state.json");
+        let mut st = Store::default();
+        let pid = st.add_project("p", PathBuf::from("/p"), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        st.session_mut(sid).unwrap().title = "Importante".into();
+        save(&f, &st).unwrap();
+        assert!(d.join("sessions").join(format!("{sid}.json")).exists());
+
+        // Corrompe state.json e recarrega: o diretório sessions/ deve ser preservado em backup.
+        std::fs::write(&f, b"{corrompido").unwrap();
+        let (_recovered, out) = load(&f);
+        assert!(matches!(out, LoadOutcome::Recovered { .. }));
+        assert!(!d.join("sessions").exists(), "sessions/ original deve ter sido movido para backup");
+        let has_backup = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("sessions.ilegivel-")
+                    && e.path().join(format!("{sid}.json")).exists()
+            });
+        assert!(has_backup, "backup de sessions.ilegivel-* deve preservar os shards das sessões");
     }
 }

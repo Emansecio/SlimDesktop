@@ -137,10 +137,11 @@ pub use pool::{
     CacheDriftInfo, ContextTelemetry, JobView, Notice, SubagentPulse, background_shell,
     close_engine, compact_live, context_telemetry_snapshot, demo_jobs, demo_live_subagents,
     finished_jobs, has_live_engine, job_control, job_output, jobs, jobs_snapshot, live_mcp_action,
-    live_mcp_revision, live_mcp_servers, maybe_keep_alive, reload_live_mcp, retire_idle_engines,
+    live_mcp_revision, live_mcp_servers, maybe_keep_alive, notify_project_trust_changed,
+    reload_live_mcp_async, retire_idle_engines,
     running_jobs, set_mode, shutdown_engines, subagent_cancel, subagent_message, subagent_pause,
-    subagent_resume, subagents_pulse, subagents_snapshot, take_adopted, take_notices,
-    with_live_subagents,
+    subagent_resume, subagent_snapshot_by_id, subagents_pulse, subagents_snapshot, take_adopted,
+    take_notices, with_live_subagents,
 };
 pub(crate) use project::clip_ends;
 

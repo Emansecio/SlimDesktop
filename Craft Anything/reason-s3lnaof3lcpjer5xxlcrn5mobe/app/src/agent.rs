@@ -5,10 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 
 /// Quem acorda a tela quando um agente manda algo (sem ela ter de olhar de tempos em tempos).
 static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+/// Coalesce múltiplos `wake()` entre dois ciclos de `App::background()` em um único `request_repaint`.
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Define, uma vez, como acordar a tela (o app passa o `request_repaint` da janela).
 pub fn set_waker(f: impl Fn() + Send + Sync + 'static) {
@@ -17,9 +20,16 @@ pub fn set_waker(f: impl Fn() + Send + Sync + 'static) {
 
 /// Avisa a tela de que há eventos novos esperando.
 pub(crate) fn wake() {
-    if let Some(f) = WAKER.get() {
+    if let Some(f) = WAKER.get()
+        && !WAKE_PENDING.swap(true, Ordering::SeqCst)
+    {
         f();
     }
+}
+
+/// Limpa o sinal pendente antes de drenar os canais no início de `App::background()`.
+pub(crate) fn clear_wake() {
+    WAKE_PENDING.store(false, Ordering::SeqCst);
 }
 
 /// Tamanho máximo guardado de uma saída de ferramenta (evita sessões gigantes no disco).

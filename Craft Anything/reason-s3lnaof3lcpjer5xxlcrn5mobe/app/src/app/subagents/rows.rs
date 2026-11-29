@@ -101,6 +101,445 @@ pub(super) fn queue_note(sub: &SubagentInfo) -> Option<String> {
 
 use crate::fmt::{compact_secs, compact_tokens_short};
 
+/// Duração legível de um passo do subagente: omite `0 ms` (leituras instantâneas/cacheadas),
+/// mostra `ms` abaixo de 1 s e `fmt_ms` acima; passos rodando exibem tempo ao vivo a partir de 1 s.
+pub(super) fn subagent_step_duration(
+    step: &crate::slim::SubagentStep,
+    sub_elapsed_ms: u64,
+    sub_active: bool,
+) -> String {
+    if step.running {
+        if sub_active {
+            let live_ms = sub_elapsed_ms.saturating_sub(step.started_elapsed_ms);
+            if live_ms >= 1000 {
+                return fmt_ms(live_ms);
+            }
+        }
+        return String::new();
+    }
+    match step.duration_ms {
+        0 => String::new(),
+        1..=999 => format!("{} ms", step.duration_ms),
+        ms => fmt_ms(ms),
+    }
+}
+
+/// Verbo legível em PT-BR e alvo limpo de uma linha de passo do subagente.
+pub(super) fn subagent_step_parts(step: &crate::slim::SubagentStep) -> (&str, &str) {
+    let kind = ToolKind::from_name(&step.name);
+    let verb = if step.running {
+        kind.running_verb()
+    } else {
+        kind.verb()
+    }
+    .unwrap_or(&step.name);
+    let target = step.target.lines().next().unwrap_or("").trim();
+    (verb, target)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SubagentTimelineItem {
+    Single(usize),
+    ExploreGroup {
+        start: usize,
+        len: usize,
+        summary: String,
+    },
+}
+
+/// Agrupa sequências de 2+ passos concluídos e sem erro de exploração (`Read`/`Search`/`CodeIntel`)
+/// numa única linha resumida, mantendo passos em andamento, erros, edições e comandos visíveis.
+pub(super) fn group_subagent_steps(steps: &[crate::slim::SubagentStep]) -> Vec<SubagentTimelineItem> {
+    let is_foldable = |s: &crate::slim::SubagentStep| {
+        !s.running && !s.is_error && ToolKind::from_name(&s.name).is_explore()
+    };
+    let mut out = Vec::with_capacity(steps.len());
+    let mut i = 0;
+    while i < steps.len() {
+        if is_foldable(&steps[i]) {
+            let start = i;
+            let mut reads = 0usize;
+            let mut searches = 0usize;
+            let mut analyses = 0usize;
+            while i < steps.len() && is_foldable(&steps[i]) {
+                match ToolKind::from_name(&steps[i].name) {
+                    ToolKind::Read => reads += 1,
+                    ToolKind::Search => searches += 1,
+                    ToolKind::CodeIntel => analyses += 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            let len = i - start;
+            if len >= 2 {
+                let mut parts = Vec::new();
+                if reads > 0 {
+                    parts.push(format!("leu {}", plural(reads, "arquivo", "arquivos")));
+                }
+                if searches > 0 {
+                    parts.push(format!("fez {}", plural(searches, "busca", "buscas")));
+                }
+                if analyses > 0 {
+                    parts.push(format!("fez {}", plural(analyses, "análise", "análises")));
+                }
+                let summary = parts.join(" · ");
+                out.push(SubagentTimelineItem::ExploreGroup {
+                    start,
+                    len,
+                    summary,
+                });
+            } else {
+                out.push(SubagentTimelineItem::Single(start));
+            }
+        } else {
+            out.push(SubagentTimelineItem::Single(i));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Desenha uma única linha de passo do subagente (clicável se houver `preview`; mostra `preview`
+/// ao vivo inline enquanto o passo está rodando).
+pub(super) fn paint_subagent_step_row(
+    ui: &mut Ui,
+    id_salt: Id,
+    step: &crate::slim::SubagentStep,
+    sub: &SubagentInfo,
+    indent: f32,
+    p: &Palette,
+    reduce: bool,
+) {
+    let sub_elapsed_ms = sub.elapsed_ms;
+    let sub_active = sub.status.is_active();
+    let has_preview = !step.preview.trim().is_empty();
+    let open_id = id_salt.with(("step-open", &step.id));
+    let expanded = has_preview && ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let sense = if has_preview && !step.running {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), sense);
+    if has_preview && !step.running {
+        let h = anim(ui, open_id.with("h"), resp.hovered());
+        if h > 0.0 {
+            ui.painter().rect_filled(
+                r,
+                CornerRadius::same(theme::ROW_RADIUS),
+                p.hover.gamma_multiply(h),
+            );
+        }
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Mostrar prévia da saída")
+            .clicked()
+        {
+            ui.data_mut(|d| d.insert_temp(open_id, !expanded));
+        }
+    }
+    let ic_pos = egui::pos2(r.left() + 8.0 + indent, r.center().y);
+    if step.running {
+        if reduce {
+            ui.painter().circle_filled(ic_pos, 3.0, p.accent);
+        } else {
+            spinner(ui, ic_pos, 3.8, p.accent);
+        }
+    } else if step.is_error {
+        paint_icon(ui.painter(), ic_pos, "fail", 11.5, p.danger);
+    } else {
+        paint_icon(
+            ui.painter(),
+            ic_pos,
+            ToolKind::from_name(&step.name).icon(),
+            12.0,
+            p.text3,
+        );
+    }
+    let dur = subagent_step_duration(step, sub_elapsed_ms, sub_active);
+    let mut right_edge = r.right() - 4.0;
+    if has_preview && !step.running {
+        let chev_c = egui::pos2(right_edge - 6.0, r.center().y);
+        paint_chevron(
+            ui.painter(),
+            chev_c,
+            if expanded { 1.0 } else { 0.0 },
+            p.text3,
+        );
+        right_edge -= 14.0;
+    }
+    if !dur.is_empty() {
+        let dg = ui.painter().layout_no_wrap(
+            dur,
+            FontId::proportional(theme::FS_CAPTION),
+            p.text3,
+        );
+        right_edge -= dg.size().x;
+        ui.painter().galley(
+            egui::pos2(right_edge, r.center().y - dg.size().y / 2.0),
+            dg,
+            p.text3,
+        );
+        right_edge -= 8.0;
+    }
+    let (verb, target) = subagent_step_parts(step);
+    let text_x = r.left() + 22.0 + indent;
+    let avail = (right_edge - text_x).max(0.0);
+    let verb_color = if step.is_error {
+        p.danger
+    } else if step.running {
+        p.ink
+    } else {
+        p.text2
+    };
+    let verb_font = if step.running {
+        theme::medium(theme::FS_SMALL)
+    } else {
+        FontId::proportional(theme::FS_SMALL)
+    };
+    let vr = paint_elided(
+        ui.painter(),
+        egui::pos2(text_x, r.center().y),
+        verb,
+        verb_font,
+        verb_color,
+        avail,
+    );
+    if !target.is_empty() {
+        let target_x = vr.right() + 6.0;
+        let target_w = (right_edge - target_x).max(0.0);
+        if target_w > 16.0 {
+            paint_elided(
+                ui.painter(),
+                egui::pos2(target_x, r.center().y),
+                target,
+                FontId::proportional(theme::FS_SMALL),
+                if step.is_error { p.danger } else { p.text3 },
+                target_w,
+            );
+        }
+    }
+    if has_preview && (step.running || expanded) {
+        ui.horizontal(|ui| {
+            ui.add_space(22.0 + indent);
+            let fr = egui::Frame::new()
+                .fill(p.code_bg)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(theme::BLOCK_RADIUS))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(step.preview.trim())
+                                .font(FontId::monospace(theme::MONO_SMALL))
+                                .color(if step.is_error { p.danger } else { p.text3 }),
+                        )
+                        .wrap(),
+                    );
+                })
+                .response
+                .rect;
+            ui.painter().vline(
+                fr.left() + 1.5,
+                (fr.top() + 3.0)..=(fr.bottom() - 3.0),
+                Stroke::new(
+                    2.0,
+                    if step.running {
+                        p.accent.gamma_multiply(0.6)
+                    } else {
+                        p.border_strong
+                    },
+                ),
+            );
+        });
+    }
+}
+
+/// Desenha a linha do tempo agrupada dos passos de um subagente (reutilizada tanto na visão
+/// focada quanto ao expandir o subagente inline na conversa principal).
+pub(super) fn paint_subagent_steps_list(
+    ui: &mut Ui,
+    id_salt: Id,
+    sub: &SubagentInfo,
+    p: &Palette,
+    reduce: bool,
+) {
+    let items = group_subagent_steps(&sub.steps);
+    ui.spacing_mut().item_spacing.y = 3.0;
+    for item in items {
+        match item {
+            SubagentTimelineItem::Single(idx) => {
+                paint_subagent_step_row(
+                    ui,
+                    id_salt.with(idx),
+                    &sub.steps[idx],
+                    sub,
+                    0.0,
+                    p,
+                    reduce,
+                );
+            }
+            SubagentTimelineItem::ExploreGroup {
+                start,
+                len,
+                summary,
+            } => {
+                let gid = id_salt.with(("exp-grp", start));
+                let open = ui.data(|d| d.get_temp::<bool>(gid)).unwrap_or(false);
+                let open_anim = anim(ui, gid.with("anim"), open);
+                let (r, resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 22.0),
+                    Sense::click(),
+                );
+                let h = anim(ui, gid.with("hover"), resp.hovered());
+                if h > 0.0 {
+                    ui.painter().rect_filled(
+                        r,
+                        CornerRadius::same(theme::ROW_RADIUS),
+                        p.hover.gamma_multiply(h),
+                    );
+                }
+                paint_chevron(
+                    ui.painter(),
+                    egui::pos2(r.left() + 8.0, r.center().y),
+                    open_anim,
+                    p.text3.lerp_to_gamma(p.ink, h),
+                );
+                let label = format!("Explorou · {summary}");
+                paint_elided(
+                    ui.painter(),
+                    egui::pos2(r.left() + 22.0, r.center().y),
+                    &label,
+                    FontId::proportional(theme::FS_SMALL),
+                    p.text2.lerp_to_gamma(p.ink, h),
+                    (r.width() - 28.0).max(0.0),
+                );
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if open {
+                        "Recolher passos de exploração"
+                    } else {
+                        "Ver cada arquivo lido ou busca feita"
+                    })
+                    .clicked()
+                {
+                    ui.data_mut(|d| d.insert_temp(gid, !open));
+                }
+                if open {
+                    let top = ui.cursor().top();
+                    let mut bottom = top;
+                    for idx in start..start + len {
+                        paint_subagent_step_row(
+                            ui,
+                            id_salt.with(idx),
+                            &sub.steps[idx],
+                            sub,
+                            14.0,
+                            p,
+                            reduce,
+                        );
+                        bottom = ui.cursor().top();
+                    }
+                    if bottom > top + 4.0 {
+                        ui.painter().vline(
+                            r.left() + 8.0,
+                            (top + 2.0)..=(bottom - 4.0),
+                            Stroke::new(1.0, p.border),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bloco de raciocínio ao vivo do subagente (com shimmer e prévia `thinking_tail`, expansível
+/// para ler o pensamento inteiro).
+pub(super) fn paint_subagent_thinking(
+    ui: &mut Ui,
+    id_salt: Id,
+    sub: &SubagentInfo,
+    p: &Palette,
+    reduce: bool,
+) {
+    let thought = sub.live_thinking.trim();
+    if !sub.thinking && thought.is_empty() {
+        return;
+    }
+    let open_id = id_salt.with("think-open");
+    let expanded = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let can_expand = !thought.is_empty();
+    let header_resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            if sub.thinking && !reduce {
+                spinner(ui, ir.center(), 3.6, p.accent);
+            } else {
+                paint_icon(ui.painter(), ir.center(), "spark", 12.0, p.text3);
+            }
+            if sub.thinking {
+                shimmer(ui, "Pensando…", theme::FS_SMALL, p, reduce);
+            } else {
+                ui.label(
+                    RichText::new("Raciocínio")
+                        .size(theme::FS_SMALL)
+                        .color(p.text3),
+                );
+            }
+            if can_expand {
+                let lbl = if expanded { "ocultar" } else { "ver tudo" };
+                if text_link(ui, lbl, theme::FS_CAPTION, p).clicked() {
+                    ui.data_mut(|d| d.insert_temp(open_id, !expanded));
+                }
+            }
+        })
+        .response;
+    let _ = header_resp;
+    if !thought.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(20.0);
+            let body = if expanded {
+                thought.to_string()
+            } else {
+                thinking_tail(thought, 240).0
+            };
+            let fr = egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(theme::BLOCK_RADIUS))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(body)
+                                .size(theme::FS_SMALL)
+                                .color(if sub.thinking { p.text2 } else { p.text3 }),
+                        )
+                        .wrap()
+                        .selectable(expanded),
+                    );
+                })
+                .response
+                .rect;
+            ui.painter().vline(
+                fr.left() + 1.5,
+                (fr.top() + 4.0)..=(fr.bottom() - 4.0),
+                Stroke::new(
+                    2.0,
+                    if sub.thinking {
+                        p.accent.gamma_multiply(0.55)
+                    } else {
+                        p.border_strong
+                    },
+                ),
+            );
+        });
+    }
+}
+
 /// O que vai à direita do papel: o tempo enquanto roda; ao terminar, a duração ou, sem ela, os passos.
 pub(super) fn subagent_meta(sub: &SubagentInfo) -> String {
     if sub.status.is_active() || sub.elapsed_ms >= 1000 {

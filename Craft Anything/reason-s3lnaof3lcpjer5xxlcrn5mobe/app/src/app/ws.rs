@@ -126,14 +126,9 @@ impl App {
                         self.ws.preview.reload_at = None;
                     }
                     if has_swarm
-                        && ui
-                            .add(
-                                egui::Button::new(RichText::new("Swarm ⇄").size(theme::FS_CAPTION).color(p.text2))
-                                    .fill(p.raised)
-                                    .stroke(Stroke::new(1.0, p.border))
-                                    .corner_radius(CornerRadius::same(theme::RADIUS_S)),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        && Btn::new("Swarm ⇄", Kind::Secondary)
+                            .small()
+                            .show(ui, &p)
                             .on_hover_text("Voltar para o painel do Swarm")
                             .clicked()
                     {
@@ -224,8 +219,7 @@ impl App {
                 let mod_btn = ui.add(
                     egui::Button::new(
                         RichText::new("M")
-                            .monospace()
-                            .size(theme::FS_CAPTION)
+                            .font(FontId::monospace(theme::MONO_SMALL))
                             .color(if mod_on { p.warning } else { p.text3 }),
                     )
                     .min_size(Vec2::new(26.0, 26.0))
@@ -407,7 +401,8 @@ impl App {
         let Some(path) = self.ws.preview.file.clone() else {
             return;
         };
-        if let Some((decoded_path, bytes, maybe_img)) = self.ws.preview.image_rx.poll()
+        if let Some((img_gen, decoded_path, bytes, maybe_img)) = self.ws.preview.image_rx.poll()
+            && img_gen == self.ws.preview.image_gen
             && decoded_path == path
         {
             if let Some(img) = maybe_img {
@@ -420,6 +415,11 @@ impl App {
                 self.ws.preview.image = Some((tex, size));
                 self.ws.preview.lines = Ok(Vec::new());
                 self.ws.preview.meta = format!("{}×{}, {}", size[0], size[1], fmt_size(bytes));
+            } else {
+                self.ws.preview.image = None;
+                self.ws.preview.lines =
+                    Err("Não foi possível exibir esta imagem (formato inválido ou acima do limite).".into());
+                self.ws.preview.meta = fmt_size(bytes);
             }
         }
         if let Some(until) = self.ws.preview.highlight_until {
@@ -450,10 +450,12 @@ impl App {
             .is_some_and(|e| e.eq_ignore_ascii_case("png"))
         {
             self.ws.preview.stamp = new_stamp;
+            self.ws.preview.image_gen = self.ws.preview.image_gen.wrapping_add(1);
+            let img_gen = self.ws.preview.image_gen;
             let p_bg = path.clone();
             self.ws.preview.image_rx.spawn(ctx, move || {
                 let img = png_full(&p_bg);
-                (p_bg, bytes, img)
+                (img_gen, p_bg, bytes, img)
             });
             return;
         }
@@ -512,6 +514,8 @@ impl App {
             {
                 self.ws.preview.file = None;
                 self.ws.preview.image = None;
+                self.ws.preview.image_rx.clear();
+                self.ws.preview.image_gen = self.ws.preview.image_gen.wrapping_add(1);
                 return;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -599,8 +603,7 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(
                             RichText::new(&range_lbl)
-                                .monospace()
-                                .size(theme::FS_CAPTION)
+                                .font(FontId::monospace(theme::MONO_SMALL))
                                 .color(p.accent),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -649,8 +652,7 @@ impl App {
                                 .add(
                                     egui::Button::new(
                                         RichText::new(mention.as_str())
-                                            .monospace()
-                                            .size(theme::FS_CAPTION)
+                                            .font(FontId::monospace(theme::MONO_SMALL))
                                             .color(p.ink),
                                     )
                                     .fill(p.hover)
@@ -957,6 +959,22 @@ impl App {
     /// de novo a cada 4 s. Quando chega, atualiza as marcas da árvore e relê o diff aberto.
     pub(in crate::app) fn poll_changes(&mut self, ctx: &egui::Context, proj: &Project) {
         let ws_dir = self.active_workspace_dir(proj);
+        if let Some((dir, res)) = self.ws.changes.commit_rx.poll() {
+            match res {
+                Ok(summary) => {
+                    if dir == ws_dir {
+                        self.ws.changes.commit_msg.clear();
+                        self.ws.changes.at = None;
+                        self.ws.diff.file = None;
+                        self.ws.diff.diff = Ok(workspace::Diff::default());
+                        self.ws.tree.dir_cache.clear();
+                        self.ws.tree.all_files_stale = true;
+                    }
+                    self.toast_with(summary, ToastIcon::Ok, None);
+                }
+                Err(e) => self.toast_error(e),
+            }
+        }
         if let Some(got) = self.ws.changes.rx.poll_raw() {
             self.ws.changes.loaded = true;
             self.ws.changes.at = Some(Instant::now());
@@ -1033,6 +1051,8 @@ impl App {
         self.ws.preview.sel_anchor = None;
         self.ws.preview.sel_range = None;
         self.ws.preview.image = None;
+        self.ws.preview.image_rx.clear();
+        self.ws.preview.image_gen = self.ws.preview.image_gen.wrapping_add(1);
         if path
             .extension()
             .and_then(|e| e.to_str())
@@ -1041,10 +1061,11 @@ impl App {
             self.ws.preview.lines = Ok(Vec::new());
             self.ws.preview.meta = format!("Carregando imagem ({})…", fmt_size(bytes));
             self.ws.preview.file = Some(path.to_path_buf());
+            let img_gen = self.ws.preview.image_gen;
             let p_bg = path.to_path_buf();
             self.ws.preview.image_rx.spawn(ctx, move || {
                 let img = png_full(&p_bg);
-                (p_bg, bytes, img)
+                (img_gen, p_bg, bytes, img)
             });
             return;
         }
@@ -1470,15 +1491,21 @@ impl App {
                     .show(ui, |ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
-                            let can_commit = !this.ws.changes.commit_msg.trim().is_empty();
-                            let mut do_commit = ui
-                                .add_enabled_ui(can_commit, |ui| {
+                            let committing = this.ws.changes.commit_rx.is_busy();
+                            let can_commit =
+                                !committing && !this.ws.changes.commit_msg.trim().is_empty();
+                            let mut do_commit = if committing {
+                                spinner_inline(ui, &p);
+                                false
+                            } else {
+                                ui.add_enabled_ui(can_commit, |ui| {
                                     Btn::new("Commit", Kind::Primary)
                                         .small()
                                         .show(ui, &p)
                                         .clicked()
                                 })
-                                .inner;
+                                .inner
+                            };
                             if this.commit_draft_busy() {
                                 spinner_inline(ui, &p);
                             } else if ui
@@ -1497,29 +1524,28 @@ impl App {
                             }
                             let edit = ui.add(
                                 TextEdit::singleline(&mut this.ws.changes.commit_msg)
-                                    .hint_text(RichText::new("Mensagem do commit…").color(p.text3))
+                                    .hint_text(
+                                        RichText::new("Mensagem do commit…")
+                                            .font(FontId::proportional(theme::FS_SMALL))
+                                            .color(p.text3),
+                                    )
                                     .desired_width(ui.available_width())
                                     .frame(egui::Frame::NONE)
                                     .font(FontId::proportional(theme::FS_SMALL)),
                             );
-                            do_commit |= edit.has_focus()
+                            do_commit |= !committing
+                                && edit.has_focus()
                                 && !this.ws.changes.commit_msg.trim().is_empty()
                                 && ui.input_mut(|i| {
                                     i.consume_key(egui::Modifiers::COMMAND, Key::Enter)
                                 });
                             if do_commit {
-                                match workspace::git_commit(&ws_dir, &this.ws.changes.commit_msg) {
-                                    Ok(summary) => {
-                                        this.ws.changes.commit_msg.clear();
-                                        this.ws.changes.at = None;
-                                        this.ws.diff.file = None;
-                                        this.ws.diff.diff = Ok(workspace::Diff::default());
-                                        this.ws.tree.dir_cache.clear();
-                                        this.ws.tree.all_files_stale = true;
-                                        this.toast_with(summary, ToastIcon::Ok, None);
-                                    }
-                                    Err(e) => this.toast_error(e),
-                                }
+                                let dir = ws_dir.clone();
+                                let msg = this.ws.changes.commit_msg.clone();
+                                this.ws.changes.commit_rx.spawn(ui.ctx(), move || {
+                                    let res = workspace::git_commit(&dir, &msg);
+                                    (dir, res)
+                                });
                             }
                         });
                     });
@@ -1664,8 +1690,7 @@ impl App {
                             self.ws.diff.hunk_idx + 1,
                             hunk_indices.len()
                         ))
-                        .monospace()
-                        .size(theme::FS_CAPTION)
+                        .font(FontId::monospace(theme::MONO_SMALL))
                         .color(p.text3),
                     );
                 }
@@ -1684,14 +1709,12 @@ impl App {
                     {
                         ui.label(
                             RichText::new(format!("+{}", d.added))
-                                .monospace()
-                                .size(theme::FS_CAPTION)
+                                .font(FontId::monospace(theme::MONO_SMALL))
                                 .color(p.success),
                         );
                         ui.label(
                             RichText::new(format!("−{}", d.removed))
-                                .monospace()
-                                .size(theme::FS_CAPTION)
+                                .font(FontId::monospace(theme::MONO_SMALL))
                                 .color(p.danger),
                         );
                     }
@@ -1934,8 +1957,7 @@ impl App {
                             let chip = ui.add(
                                 egui::Button::new(
                                     RichText::new(format!("↗ {}", elide_chars(short, 28)))
-                                        .monospace()
-                                        .size(theme::FS_CAPTION)
+                                        .font(FontId::monospace(theme::MONO_SMALL))
                                         .color(p.info),
                                 )
                                 .fill(p.info.gamma_multiply(0.10))
@@ -2123,7 +2145,7 @@ impl App {
                     if window > 0 {
                         let pct = ((used as f64 / window as f64) * 100.0).min(100.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{:.0}% · {} / {}", pct, agent::int_br(used), agent::int_br(window))).monospace().size(theme::FS_CAPTION).color(p.text2));
+                            ui.label(RichText::new(format!("{:.0}% · {} / {}", pct, agent::int_br(used), agent::int_br(window))).font(FontId::monospace(theme::MONO_SMALL)).color(p.text2));
                         });
                     }
                 });
@@ -2175,7 +2197,7 @@ impl App {
                                 ui.painter().circle_filled(dot.center(), 3.5, color);
                                 ui.label(RichText::new(label).size(theme::FS_SMALL).color(p.text2));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(format!("{} ({:.0}%)", fmt_size(bytes), pct)).monospace().size(theme::FS_CAPTION).color(p.text3));
+                                    ui.label(RichText::new(format!("{} ({:.0}%)", fmt_size(bytes), pct)).font(FontId::monospace(theme::MONO_SMALL)).color(p.text3));
                                 });
                             });
                         }
@@ -2189,7 +2211,7 @@ impl App {
                     ui.label(RichText::new("Prompt cache").font(theme::medium(theme::FS_SMALL)).color(p.ink));
                     if let Some(hit_pct) = tel.as_ref().and_then(crate::slim::ContextTelemetry::cache_hit_pct) {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{hit_pct}% hit")).monospace().size(theme::FS_CAPTION).color(if hit_pct >= 60 { p.success } else { p.warning }));
+                            ui.label(RichText::new(format!("{hit_pct}% hit")).font(FontId::monospace(theme::MONO_SMALL)).color(if hit_pct >= 60 { p.success } else { p.warning }));
                         });
                     }
                 });
@@ -2281,8 +2303,7 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{}/{}", mem_entries.len(), slim_core::memory::MAX_MEMORY_ENTRIES))
-                                    .monospace()
-                                    .size(theme::FS_CAPTION)
+                                    .font(FontId::monospace(theme::MONO_SMALL))
                                     .color(p.text3),
                             );
                         });
@@ -2299,8 +2320,7 @@ impl App {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(
                                     RichText::new(format!("[{}]", entry.kind.label_pt()))
-                                        .monospace()
-                                        .size(theme::FS_CAPTION)
+                                        .font(FontId::monospace(theme::MONO_SMALL))
                                         .color(p.text3),
                                 );
                                 ui.add(
@@ -2639,6 +2659,19 @@ pub(in crate::app) fn diff_view(
                 mark_c,
             );
         };
+    let anchored_lines: HashSet<usize> = if has_widgets
+        && let Some((rev, sid, scope, file)) = review.as_mut()
+    {
+        let rctx = review::DiffReviewCtx {
+            sid: *sid,
+            scope,
+            file,
+            lines,
+        };
+        rev.refresh_anchors(&rctx)
+    } else {
+        HashSet::new()
+    };
     let mut act: Option<(usize, HunkAct)> = None;
     if wrap {
         if has_widgets {
@@ -2649,7 +2682,30 @@ pub(in crate::app) fn diff_view(
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let width = ui.available_width();
                 let text_w = (width - gutter - 16.0).max(60.0);
+                let clip = ui.clip_rect().expand(CODE_ROW_H * 4.0);
+                let h_id = Id::unique("diff-wrap-widget-heights");
+                let mut fh = crate::util::Fnv64::seeded(lines.len() as u64);
+                for l in lines {
+                    fh.u64(text_sig(&l.text) ^ (l.kind as u64));
+                }
+                let h_key = (lines.len(), fh.finish_u64(), text_w.to_bits(), digit.to_bits());
+                let mut cached_h: Vec<f32> = ui
+                    .data(|d| d.get_temp::<((usize, u64, u32, u32), Vec<f32>)>(h_id))
+                    .filter(|(k, _)| *k == h_key)
+                    .map(|(_, v)| v)
+                    .unwrap_or_else(|| vec![0.0; lines.len()]);
                 for (i, l) in lines.iter().enumerate() {
+                    let has_anchor = anchored_lines.contains(&i);
+                    let row_top = ui.cursor().top();
+                    let known_h = cached_h.get(i).copied().unwrap_or(0.0);
+                    if !has_anchor
+                        && scroll_to_line != Some(i)
+                        && known_h > 0.0
+                        && (row_top > clip.bottom() || row_top + known_h < clip.top())
+                    {
+                        ui.allocate_exact_size(Vec2::new(width, known_h), Sense::hover());
+                        continue;
+                    }
                     let (bg, ink) = match l.kind {
                         DiffKind::Add => (p.success.gamma_multiply(0.12), p.ink),
                         DiffKind::Del => (p.danger.gamma_multiply(0.12), p.ink),
@@ -2659,6 +2715,9 @@ pub(in crate::app) fn diff_view(
                     let job = review::diff_line_job(l, lang, p, theme::MONO, ink, text_w);
                     let galley = ui.painter().layout_job(job);
                     let row_h = (galley.size().y + 4.0).max(CODE_ROW_H);
+                    if let Some(slot) = cached_h.get_mut(i) {
+                        *slot = row_h;
+                    }
                     let (r, row_resp) =
                         ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
                     if scroll_to_line == Some(i) {
@@ -2705,6 +2764,7 @@ pub(in crate::app) fn diff_view(
                         rev.show_after_line(ui, p, &rctx, i, width);
                     }
                 }
+                ui.data_mut(|d| d.insert_temp(h_id, (h_key, cached_h)));
             });
             scroll_fades(ui, &out, p.sidebar);
             return act;
@@ -2802,7 +2862,17 @@ pub(in crate::app) fn diff_view(
         let out = sa.show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let width = ui.available_width();
+            let clip = ui.clip_rect().expand(CODE_ROW_H * 4.0);
             for (i, l) in lines.iter().enumerate() {
+                let has_anchor = anchored_lines.contains(&i);
+                let row_top = ui.cursor().top();
+                if !has_anchor
+                    && scroll_to_line != Some(i)
+                    && (row_top > clip.bottom() || row_top + CODE_ROW_H < clip.top())
+                {
+                    ui.allocate_exact_size(Vec2::new(width, CODE_ROW_H), Sense::hover());
+                    continue;
+                }
                 let (bg, ink) = match l.kind {
                     DiffKind::Add => (p.success.gamma_multiply(0.12), p.ink),
                     DiffKind::Del => (p.danger.gamma_multiply(0.12), p.ink),
@@ -3009,21 +3079,27 @@ pub(in crate::app) fn numbered_view(
                             {
                                 clicked = Some((i, shift_held));
                             }
-                            let mut job = if line.is_empty() || lang.is_empty() {
-                                egui::text::LayoutJob::simple(
+                            let job = if line.is_empty() || lang.is_empty() {
+                                let mut fmt = egui::TextFormat::simple(font.clone(), p.ink);
+                                fmt.line_height = Some(CODE_ROW_H);
+                                let mut j = egui::text::LayoutJob::single_section(
                                     if line.is_empty() {
                                         " ".into()
                                     } else {
                                         line.clone()
                                     },
-                                    font.clone(),
-                                    p.ink,
-                                    text_w,
-                                )
+                                    fmt,
+                                );
+                                j.wrap.max_width = text_w;
+                                j
                             } else {
-                                code_job_sized(line, lang, p, theme::MONO, p.ink)
+                                let mut j = code_job_sized(line, lang, p, theme::MONO, p.ink);
+                                for sec in &mut j.sections {
+                                    sec.format.line_height = Some(CODE_ROW_H);
+                                }
+                                j.wrap.max_width = text_w;
+                                j
                             };
-                            job.wrap.max_width = text_w;
                             ui.add(egui::Label::new(job).wrap());
                         })
                         .response
@@ -3133,7 +3209,12 @@ pub(in crate::app) fn code_job_sized(
     size: f32,
     default_ink: Color32,
 ) -> egui::text::LayoutJob {
-    let fmt = |color| egui::TextFormat::simple(FontId::monospace(size), color);
+    let fmt = |color| egui::TextFormat {
+        font_id: FontId::monospace(size),
+        color,
+        line_height: Some(size * 1.48),
+        ..Default::default()
+    };
     let mut job = egui::text::LayoutJob::default();
     let mut at = 0;
     for (r, tok) in code_tokens(lang, text) {

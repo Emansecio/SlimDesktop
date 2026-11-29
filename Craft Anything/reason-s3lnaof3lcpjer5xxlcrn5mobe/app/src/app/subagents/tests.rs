@@ -41,6 +41,8 @@ fn info(status: SubagentStatus) -> SubagentInfo {
         activity: String::new(),
         steps: Vec::new(),
         live_text: String::new(),
+        thinking: false,
+        live_thinking: String::new(),
         result: None,
         error: None,
         elapsed_ms: 0,
@@ -64,11 +66,12 @@ fn step(name: &str, target: &str, running: bool) -> crate::slim::SubagentStep {
         is_error: false,
         duration_ms: 0,
         preview: String::new(),
+        started_elapsed_ms: 0,
     }
 }
 
 #[test]
-fn subagent_now_line_describes_live_work() {
+fn subagent_now_line_covers_live_paused_queued_and_finished() {
     let mut s = info(SubagentStatus::Running);
     // Sem passo nem atividade: frase genérica.
     assert_eq!(subagent_now_line(&s).as_deref(), Some("Trabalhando…"));
@@ -91,14 +94,8 @@ fn subagent_now_line_describes_live_work() {
     s.queued_messages = 2;
     assert_eq!(subagent_now_line(&s).as_deref(), Some("Rodando"));
     assert_eq!(queue_note(&s).as_deref(), Some("2 na fila"));
-    s.status = SubagentStatus::Completed;
-    assert_eq!(queue_note(&s), None, "terminado não tem fila");
-}
-
-#[test]
-fn subagent_now_line_for_paused_queued_and_finished() {
-    let mut s = info(SubagentStatus::Paused);
-    s.steps = vec![step("read", "a.rs", true)];
+    // Pausado, na fila e encerrados.
+    s.status = SubagentStatus::Paused;
     assert_eq!(subagent_now_line(&s).as_deref(), Some("Pausado"));
     s.status = SubagentStatus::Queued;
     assert_eq!(subagent_now_line(&s).as_deref(), Some("Aguardando vaga"));
@@ -108,6 +105,7 @@ fn subagent_now_line_for_paused_queued_and_finished() {
         SubagentStatus::Failed,
     ] {
         s.status = done;
+        assert_eq!(queue_note(&s), None, "terminado não tem fila");
         assert_eq!(
             subagent_now_line(&s),
             None,
@@ -275,7 +273,7 @@ fn a_new_engine_shows_its_finished_subagents() {
     set(vec![info(SubagentStatus::Completed)]);
     app.dismiss_finished_subagents(sid);
     assert!(
-        app.subagents_part(sid).is_none(),
+        app.subagents_part(sid, false).is_none(),
         "o concluído dispensado sai do chip"
     );
     // O motor fechou e outro abriu: a lista zera e o primeiro subagente dele repete o id.
@@ -283,7 +281,7 @@ fn a_new_engine_shows_its_finished_subagents() {
     app.dismiss_finished_subagents(sid);
     set(vec![info(SubagentStatus::Failed)]);
     assert!(
-        app.subagents_part(sid).is_some(),
+        app.subagents_part(sid, false).is_some(),
         "o que falhou no motor novo aparece"
     );
     set(Vec::new());
@@ -423,4 +421,83 @@ fn completed_tone_settles_from_green_to_neutral() {
     assert_eq!(subagent_tone(SubagentStatus::Completed, 1.0, &p), p.text3);
     assert_eq!(subagent_tone(SubagentStatus::Paused, 0.0, &p), p.warning);
     assert_eq!(subagent_tone(SubagentStatus::Failed, 1.0, &p), p.danger);
+}
+
+#[test]
+fn subagent_step_duration_hides_zero_and_formats_ms_and_live_running() {
+    let mut s = step("read", "a.rs", false);
+    s.duration_ms = 0;
+    assert_eq!(subagent_step_duration(&s, 5_000, true), "");
+    s.duration_ms = 42;
+    assert_eq!(subagent_step_duration(&s, 5_000, true), "42 ms");
+    s.duration_ms = 1_460;
+    assert_eq!(subagent_step_duration(&s, 5_000, true), "1,5 s");
+
+    let mut running = step("bash", "cargo test", true);
+    running.started_elapsed_ms = 2_000;
+    assert_eq!(subagent_step_duration(&running, 2_400, true), "");
+    assert_eq!(subagent_step_duration(&running, 4_500, true), "2,5 s");
+}
+
+#[test]
+fn group_subagent_steps_folds_completed_exploration_and_keeps_live_and_actions() {
+    let mut err_read = step("read", "missing.rs", false);
+    err_read.is_error = true;
+    let steps = vec![
+        step("read", "a.rs", false),
+        step("read", "b.rs", false),
+        step("search", "auth", false),
+        step("patch", "a.rs", false),
+        err_read,
+        step("read", "c.rs", true),
+    ];
+    let grouped = group_subagent_steps(&steps);
+    assert_eq!(
+        grouped,
+        vec![
+            SubagentTimelineItem::ExploreGroup {
+                start: 0,
+                len: 3,
+                summary: "leu 2 arquivos · fez 1 busca".into(),
+            },
+            SubagentTimelineItem::Single(3),
+            SubagentTimelineItem::Single(4),
+            SubagentTimelineItem::Single(5),
+        ]
+    );
+}
+
+#[test]
+fn subagent_now_line_and_inline_helpers_surface_thinking_and_clean_labels() {
+    let mut s = info(SubagentStatus::Running);
+    s.id = "sub-2".into();
+    s.role = "Auditar sessão".into();
+    s.thinking = true;
+    s.live_thinking = "conferindo o ciclo de vida dos tokens".into();
+    let now = subagent_now_line(&s).unwrap();
+    assert!(now.starts_with("Pensando · "));
+    assert!(now.contains("ciclo de vida"));
+
+    assert_eq!(
+        subagent_tool_label("subagent", r#"{"role":"Auditar sessão","prompt":"..."}"#, true),
+        Some(("Subagente", "Auditar sessão".into()))
+    );
+    assert_eq!(
+        subagent_tool_label("subagent_control", r#"{"action":"wait","id":"sub-2"}"#, true),
+        Some(("Aguardando subagentes", "sub-2".into()))
+    );
+
+    let list = vec![s.clone()];
+    assert_eq!(
+        match_tool_subagent(
+            r#"{"role":"Auditar sessão"}"#,
+            Some("[subagent sub-2 · Auditar sessão · 2 passos · 900 ms]\nok"),
+            &list
+        )
+        .map(|x| x.id.as_str()),
+        Some("sub-2")
+    );
+    let (meta, body) = split_subagent_output("[subagent sub-2 · Auditar · 3 passos]\n## Achados\n- item");
+    assert_eq!(meta, Some("sub-2 · Auditar · 3 passos"));
+    assert_eq!(body, "## Achados\n- item");
 }

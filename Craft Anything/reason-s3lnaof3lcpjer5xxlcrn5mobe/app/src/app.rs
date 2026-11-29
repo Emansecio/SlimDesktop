@@ -119,6 +119,7 @@ pub(in crate::app) enum Dialog {
     RenameSession {
         id: u64,
         title: String,
+        focus: bool,
     },
     RemoveProject {
         id: u64,
@@ -180,7 +181,7 @@ pub struct Drawn {
 }
 
 pub(in crate::app) type DiffReadResult = (String, bool, Result<workspace::Diff, String>);
-pub(in crate::app) type PngDecodeResult = (PathBuf, u64, Option<egui::ColorImage>);
+pub(in crate::app) type PngDecodeResult = (u64, PathBuf, u64, Option<egui::ColorImage>);
 pub(in crate::app) type WorkGroupKey = (u64, usize, usize, bool, bool, usize);
 pub(in crate::app) type WorkGroupValue = (
     u64,
@@ -202,6 +203,7 @@ pub(in crate::app) struct FilePreview {
     pub(in crate::app) image: Option<(egui::TextureHandle, [usize; 2])>,
     /// Decodificação assíncrona de PNG fora da thread da UI.
     pub(in crate::app) image_rx: bg::BgSlot<PngDecodeResult>,
+    pub(in crate::app) image_gen: u64,
     /// Auto-reload do arquivo aberto: `(modified, len)` e linhas destacadas após mudança em disco.
     pub(in crate::app) stamp: Option<(std::time::SystemTime, u64)>,
     pub(in crate::app) reload_at: Option<Instant>,
@@ -220,6 +222,7 @@ impl Default for FilePreview {
             meta: String::new(),
             image: None,
             image_rx: bg::BgSlot::default(),
+            image_gen: 0,
             stamp: None,
             reload_at: None,
             changed_lines: HashSet::new(),
@@ -273,6 +276,8 @@ pub(in crate::app) struct ChangesView {
     pub(in crate::app) session_only: bool,
     /// Mensagem de commit inline na aba Mudanças.
     pub(in crate::app) commit_msg: String,
+    /// Commit git em andamento fora da thread da UI (hooks/assinatura não travam o app).
+    pub(in crate::app) commit_rx: bg::BgSlot<(PathBuf, Result<String, String>)>,
     /// Confirmação de descarte por arquivo em 2 cliques.
     pub(in crate::app) discard_confirm: Option<String>,
 }
@@ -376,6 +381,8 @@ pub(in crate::app) struct SaveState {
     pub(in crate::app) state_path: Option<PathBuf>,
     pub(in crate::app) dirty: bool,
     pub(in crate::app) last_save: Instant,
+    /// Revisões já existentes em disco ao abrir o app (evita regravar todas as sessões no 1º save).
+    pub(in crate::app) initial_revs: HashMap<u64, u64>,
     /// Quem grava o arquivo fora da tela (criado no primeiro salvamento).
     pub(in crate::app) saver: Option<Saver>,
     /// O último salvamento falhou: a nova tentativa espera a próxima volta natural, sem acordar
@@ -384,11 +391,12 @@ pub(in crate::app) struct SaveState {
 }
 
 impl SaveState {
-    pub(in crate::app) fn new(state_path: Option<PathBuf>) -> Self {
+    pub(in crate::app) fn new(state_path: Option<PathBuf>, initial_revs: HashMap<u64, u64>) -> Self {
         Self {
             state_path,
             dirty: false,
             last_save: Instant::now(),
+            initial_revs,
             saver: None,
             failed: false,
         }
@@ -560,9 +568,12 @@ pub(in crate::app) struct ComposerState {
     pub(in crate::app) cmd_menu_rect: Option<egui::Rect>,
     /// Arquivos do projeto para o "@" (pasta, quando foram lidos, caminhos) e a leitura em andamento.
     pub(in crate::app) files_index: Option<(PathBuf, Instant, std::sync::Arc<Vec<String>>)>,
+    pub(in crate::app) files_gen: u64,
     pub(in crate::app) files_rx: bg::BgSlot<(PathBuf, Vec<String>)>,
-    /// A última busca do "@" (lista, busca, resultado), para não refiltrar a cada quadro.
-    pub(in crate::app) mention_hits: (usize, String, Vec<String>),
+    /// A última busca do "@" (geração da lista, busca, resultado), para não refiltrar a cada quadro.
+    pub(in crate::app) mention_hits: (u64, String, Vec<String>),
+    /// Focar o campo de mensagem no próximo quadro (ex.: "Continuar em sessão nova").
+    pub(in crate::app) focus: bool,
     /// Skills do projeto para o menu "/": a pasta, quando foram lidas e a lista (nome, descrição).
     pub(in crate::app) skills_index: Option<(PathBuf, Instant, SkillsList)>,
     pub(in crate::app) skills_rx: Option<SkillsRx>,
@@ -598,10 +609,11 @@ pub struct App {
     /// O que se tira da entrada de cada passo (lida uma vez, não a cada quadro), por (sessão, índice).
     pub(in crate::app) tool_facts: HashMap<(u64, usize), std::sync::Arc<ToolFacts>>,
     /// Cache de resumo e estatísticas de grupos `SmartGroup::CodeMode` por `(sid, idx)`.
-    pub(in crate::app) codemode_summaries:
-        HashMap<(u64, usize), ((usize, usize), String, Option<(usize, usize)>)>,
+    pub(in crate::app) codemode_summaries: HashMap<(u64, usize), CodeModeSummaryEntry>,
     /// Cache de grupos semânticos de passos por turno (`work_group`) para evitar recomputar por frame.
     pub(in crate::app) work_group_cache: HashMap<WorkGroupKey, WorkGroupValue>,
+    /// Cache de `plan_visible` por sessão (`sid -> (sess.rev, visible)`) para evitar `serde_json` a 60 Hz.
+    pub(in crate::app) plan_visible_cache: HashMap<u64, (u64, bool)>,
     pub(in crate::app) ws: WsState,
     /// Estado preservado do painel lateral por id de projeto.
     pub(in crate::app) ws_saved: HashMap<u64, WsState>,
@@ -620,6 +632,8 @@ pub struct App {
     pub(in crate::app) close_confirmed: bool,
     /// O que o agente faz agora ("Conectando ao provedor"), por sessão: passa, não é salvo.
     pub(in crate::app) activity: HashMap<u64, String>,
+    /// Sessões com parada solicitada aguardando o motor encerrar: feedback imediato na tela.
+    pub(in crate::app) stopping: HashSet<u64>,
     /// As últimas linhas do comando que roda agora (o progresso do Slim), por sessão: passa, não é salvo.
     pub(in crate::app) live_tail: HashMap<u64, Vec<String>>,
     /// Conversa aberta e onde começam as mensagens que a pessoa ainda não tinha visto nela.
@@ -645,8 +659,12 @@ pub struct App {
     pub(in crate::app) clock0: Instant,
     /// Transição de página: qual tela está aberta e desde quando (tempo do egui, em s).
     pub(in crate::app) view_key: Option<Option<u64>>,
+    /// Projeto associado à tela de nova sessão quando `selected_session == None`.
+    pub(in crate::app) view_project: Option<u64>,
     /// Texto e anexos que ficaram no campo de cada sessão (`None`: tela de nova sessão) ao sair dela.
     pub(in crate::app) drafts: HashMap<Option<u64>, (String, Vec<String>)>,
+    /// Rascunhos da tela de nova sessão isolados por projeto (impede vazar anexos entre projetos).
+    pub(in crate::app) project_drafts: HashMap<u64, (String, Vec<String>)>,
     pub(in crate::app) view_since: f64,
     /// O painel ao lado da conversa mostra o swarm (senão, o projeto), e desde quando (tempo do
     /// egui): a troca esmaece a entrada.
@@ -861,6 +879,8 @@ pub(in crate::app) struct TurnKey {
     pub(in crate::app) today: i64,
 }
 
+pub(in crate::app) type CodeModeSummaryEntry = ((usize, usize), String, Option<(usize, usize)>);
+
 /// Os turnos de uma conversa como o transcript os mediu. Com a conversa parada (`rev` igual),
 /// conferir isto custa O(1); o desenho passa só pelos turnos perto da tela.
 #[derive(Debug, Default)]
@@ -869,6 +889,7 @@ pub(in crate::app) struct TurnLayout {
     pub(in crate::app) len: usize,
     pub(in crate::app) key: TurnKey,
     pub(in crate::app) busy: bool,
+    pub(in crate::app) force_full: bool,
     pub(in crate::app) segs: Vec<TurnSeg>,
     /// Mensagens da pessoa e respostas do agente (o botão "ir para o fim" conta as novas).
     pub(in crate::app) talk: usize,
@@ -882,8 +903,10 @@ impl TurnLayout {
     /// Durante streaming (`busy`), reprocessa apenas o último turno em O(1) sobre o histórico.
     pub(in crate::app) fn sync(&mut self, msgs: &[Msg], rev: u64, key: TurnKey, busy: bool) {
         let fresh = self.segs.is_empty() && !msgs.is_empty();
-        if fresh || self.rev != rev || self.len != msgs.len() {
+        let forced = std::mem::take(&mut self.force_full);
+        if fresh || forced || self.rev != rev || self.len != msgs.len() {
             let can_incremental = !fresh
+                && !forced
                 && busy
                 && self.busy
                 && msgs.len() >= self.len

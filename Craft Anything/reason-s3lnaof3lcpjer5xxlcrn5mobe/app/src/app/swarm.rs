@@ -288,6 +288,13 @@ impl App {
         for (id, e) in swarms.iter_mut() {
             if touched.contains(id) || e.roster.active().any(|m| self.busy(m.spec.session_id)) {
                 let _ = e.poll(self);
+                // Se o último agente terminou neste ciclo e `poll` não acordou ninguém, agenda o
+                // vigia de silêncio imediatamente em vez de dormir sem próximo repaint.
+                if !e.roster.active().any(|m| self.busy(m.spec.session_id))
+                    && let Some(wait) = e.idle_tick(self, now)
+                {
+                    quiet = Some(quiet.map_or(wait, |q| q.min(wait)));
+                }
             } else if let Some(wait) = e.idle_tick(self, now) {
                 quiet = Some(quiet.map_or(wait, |q| q.min(wait)));
             }
@@ -367,13 +374,25 @@ impl App {
         let active = e.roster.active().count();
         let stopped = e.meta.stopped.then(|| e.meta.stop_reason.clone());
         let done = !e.meta.stopped && e.is_done();
-        let (working_count, needs_count) = e.roster.active().fold((0usize, 0usize), |(w, n), m| {
+        let mut working_count = 0usize;
+        let mut needs_count = 0usize;
+        let mut calls: Vec<String> = Vec::new();
+        for m in e.roster.active() {
             match e.state(&m.spec.name, self) {
-                crate::swarm::engine::State::Working => (w + 1, n),
-                crate::swarm::engine::State::NeedsYou => (w, n + 1),
-                _ => (w, n),
+                crate::swarm::engine::State::Working => working_count += 1,
+                crate::swarm::engine::State::NeedsYou => {
+                    needs_count += 1;
+                    calls.push(format!("@{} precisa de você", m.spec.name));
+                }
+                crate::swarm::engine::State::Stuck => {
+                    calls.push(format!("@{} parece travado", m.spec.name));
+                }
+                crate::swarm::engine::State::Failed => {
+                    calls.push(format!("o último turno de @{} falhou", m.spec.name));
+                }
+                _ => {}
             }
-        });
+        }
         let land_count = e.lands_asked().len();
         let live = !e.meta.stopped && (working_count > 0 || needs_count > 0);
         let tokens = e.tokens(self);
@@ -388,7 +407,8 @@ impl App {
             String::new()
         };
         let agents = plural(active, "agente", "agentes");
-        let used = e.budget_used(self).filter(|_| !e.meta.stopped);
+        let used = (!e.meta.stopped && budget_tokens > 0)
+            .then(|| weighted as f64 / budget_tokens as f64);
         let near = used.is_some_and(|u| u >= crate::swarm::engine::BUDGET_WARN);
         let meta = if near {
             format!("{agents} · {} · perto do teto", fmt_tokens(tokens))
@@ -422,22 +442,6 @@ impl App {
             format!("{agents} · {} tokens", agent::int_br(tokens))
         };
         let swarm_name = title.clone();
-        let calls: Vec<String> = e
-            .roster
-            .active()
-            .filter_map(|m| match e.state(&m.spec.name, self) {
-                crate::swarm::engine::State::NeedsYou => {
-                    Some(format!("@{} precisa de você", m.spec.name))
-                }
-                crate::swarm::engine::State::Stuck => {
-                    Some(format!("@{} parece travado", m.spec.name))
-                }
-                crate::swarm::engine::State::Failed => {
-                    Some(format!("o último turno de @{} falhou", m.spec.name))
-                }
-                _ => None,
-            })
-            .collect();
         let panel_open = self.swarm_panel_shown();
         let pending_total = needs_count + land_count;
         let mut stop = false;
@@ -736,16 +740,20 @@ impl Host for App {
             if proj_agent != AgentKind::Slim {
                 return Err("fork requires the native Slim engine".into());
             }
-            if self.busy(src_sid) {
-                return Err(
-                    "cannot fork while the source member is waiting for a turn to finish".into(),
-                );
-            }
             let src = self
                 .store
                 .session(src_sid)
                 .ok_or("the member to fork from is gone")?
                 .clone();
+            let self_fork = src
+                .swarm
+                .as_ref()
+                .is_some_and(|l| l.member == spec.created_by);
+            if !self_fork && self.busy(src_sid) {
+                return Err(
+                    "cannot fork while the source member is waiting for a turn to finish".into(),
+                );
+            }
             let src_agent_id = match (&src.agent_session, src.agent_session_kind) {
                 (Some(id), Some(AgentKind::Slim)) if !id.is_empty() => id.clone(),
                 _ => return Err(
@@ -822,6 +830,7 @@ impl Host for App {
         if let Some((child_agent_id, _, src_model, src_messages)) = forked {
             s.agent_session = Some(child_agent_id);
             s.agent_session_kind = Some(AgentKind::Slim);
+            s.spend_msg_offset = src_messages.len();
             s.messages = src_messages;
             s.model_override = if spec.model.is_empty() {
                 src_model.or(coord_model)

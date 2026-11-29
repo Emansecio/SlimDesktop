@@ -119,13 +119,21 @@ pub(super) fn live_effort_for(
             levels.is_empty() || levels.contains(&eff.id())
         } else {
             match provider {
-                "anthropic" => matches!(
-                    eff,
-                    ReasoningEffort::Low
-                        | ReasoningEffort::Medium
-                        | ReasoningEffort::High
-                        | ReasoningEffort::Max
-                ),
+                "anthropic" => {
+                    let levels = sp::claude_reasoning_levels(model);
+                    if levels.is_empty() {
+                        matches!(
+                            eff,
+                            ReasoningEffort::Low
+                                | ReasoningEffort::Medium
+                                | ReasoningEffort::High
+                                | ReasoningEffort::XHigh
+                                | ReasoningEffort::Max
+                        )
+                    } else {
+                        levels.contains(&eff.id())
+                    }
+                }
                 "openai-codex" => {
                     sp::codex_model(model).is_none_or(|m| m.reasoning_levels.contains(&eff.id()))
                 }
@@ -254,7 +262,12 @@ pub(super) fn live_model_command(provider: &str, model: &str, effort: &str) -> O
     })
 }
 
-pub(super) fn can_live_switch_model(e: &HostEntry, key: &EngineKey, config: ConfigStamp) -> bool {
+pub(super) fn can_live_switch_model_with_cmd(
+    e: &HostEntry,
+    key: &EngineKey,
+    config: ConfigStamp,
+    has_live_model_cmd: bool,
+) -> bool {
     let target_changed =
         e.key.provider != key.provider || e.key.model != key.model || e.key.effort != key.effort;
     let thinking_changed = e.key.thinking != key.thinking;
@@ -263,6 +276,12 @@ pub(super) fn can_live_switch_model(e: &HostEntry, key: &EngineKey, config: Conf
         && (target_changed || thinking_changed || fast_changed)
         && !e.no_login
         && !keeps_old_key(e)
-        && (e.config == config || e.jobs > 0 || e.shell_notes)
-        && (!target_changed || live_model_command(&key.provider, &key.model, &key.effort).is_some())
+        && ((e.config == config && !e.stale) || e.jobs > 0 || e.subagents > 0 || e.shell_notes)
+        && (!target_changed || has_live_model_cmd)
+}
+
+#[cfg(test)]
+pub(super) fn can_live_switch_model(e: &HostEntry, key: &EngineKey, config: ConfigStamp) -> bool {
+    let has_live_model_cmd = live_model_command(&key.provider, &key.model, &key.effort).is_some();
+    can_live_switch_model_with_cmd(e, key, config, has_live_model_cmd)
 }

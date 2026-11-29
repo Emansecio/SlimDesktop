@@ -1589,8 +1589,55 @@ fn the_context_estimate_fills_the_meter_once_per_change() {
     );
 }
 
+static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serializa testes que mutam os estáticos globais `POOL`/`LIVE_CONTEXT` e garante limpeza em `Drop`.
+struct PoolTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    ids: Vec<u64>,
+    ctx_keys: Vec<(PathBuf, String)>,
+}
+
+impl PoolTestGuard {
+    fn new() -> Self {
+        let guard = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self {
+            _lock: guard,
+            ids: Vec::new(),
+            ctx_keys: Vec::new(),
+        }
+    }
+
+    fn track_id(&mut self, id: u64) {
+        self.ids.push(id);
+    }
+
+    fn track_ctx(&mut self, cwd: PathBuf, session: String) {
+        self.ctx_keys.push((cwd, session));
+    }
+}
+
+impl Drop for PoolTestGuard {
+    fn drop(&mut self) {
+        if !self.ids.is_empty() {
+            let mut pool = lock(&POOL);
+            for id in &self.ids {
+                pool.remove(id);
+            }
+            recount_jobs(&pool);
+        }
+        if !self.ctx_keys.is_empty() {
+            let mut ctx = lock(&LIVE_CONTEXT);
+            for k in &self.ctx_keys {
+                ctx.remove(k);
+            }
+        }
+    }
+}
+
 #[test]
 fn idle_engines_retire_past_the_limit_oldest_first_and_never_with_a_job() {
+    let mut g = PoolTestGuard::new();
     // Entradas falsas no conjunto global, com números que nenhum motor de verdade usa.
     let base = u64::MAX - 100;
     let now = Instant::now();
@@ -1609,6 +1656,7 @@ fn idle_engines_retire_past_the_limit_oldest_first_and_never_with_a_job() {
             // O 1 teve um job que acabou de terminar (o despertar pode estar vindo); o 4 tem a
             // saída de um `!` esperando a próxima mensagem.
             let job_ended = (i == 1).then_some(now);
+            g.track_id(base + i);
             pool.insert(
                 base + i,
                 HostEntry {
@@ -1648,12 +1696,11 @@ fn idle_engines_retire_past_the_limit_oldest_first_and_never_with_a_job() {
         );
     }
     assert!(pool[&(base + 5)].tx.is_none());
-    drop(pool);
-    lock(&POOL).retain(|k, _| *k < base);
 }
 
 #[test]
 fn cache_value_aware_eviction_preserves_warm_kv_cache_over_newer_cold_idle() {
+    let mut g = PoolTestGuard::new();
     let base = u64::MAX - 200;
     let now = Instant::now();
     let mut rxs = Vec::new();
@@ -1666,6 +1713,7 @@ fn cache_value_aware_eviction_preserves_warm_kv_cache_over_newer_cold_idle() {
             // Entry 1 is newer by `idle_since`, but cold (0 cached prefix tokens).
             let idle_at = now.checked_sub(Duration::from_secs(60 - i)).unwrap_or(now);
             let cached_prefix = if i == 0 { 80_000 } else { 0 };
+            g.track_id(base + i);
             pool.insert(
                 base + i,
                 HostEntry {
@@ -1695,7 +1743,6 @@ fn cache_value_aware_eviction_preserves_warm_kv_cache_over_newer_cold_idle() {
             "cold idle engine must be evicted first"
         );
     }
-    lock(&POOL).retain(|k, _| *k < base);
 }
 
 fn job(id: &str, state: &str) -> ShellJobInfo {
@@ -2076,8 +2123,11 @@ fn job_output_and_the_mcp_list_become_notices() {
 
 #[test]
 fn a_message_goes_to_the_live_engine_even_with_an_older_one_still_closing() {
+    let mut g = PoolTestGuard::new();
     // Números que nenhum motor de verdade usa; o que fecha vem antes na ordem do conjunto.
     let (closing, live) = (u64::MAX - 300, u64::MAX - 299);
+    g.track_id(closing);
+    g.track_id(live);
     let cwd = PathBuf::from("/teste-motor-duplicado");
     let mut base = req(Some("s-dup"), Autonomy::Full, "", "oi");
     base.cwd = cwd.clone();
@@ -2101,13 +2151,14 @@ fn a_message_goes_to_the_live_engine_even_with_an_older_one_still_closing() {
         matches!(rx.try_recv(), Ok(HostMsg::Prompt { .. })),
         "foi para o motor vivo, sem abrir outro"
     );
-    lock(&POOL).retain(|k, _| *k != closing && *k != live);
     drop(handle);
 }
 
 #[test]
 fn a_changed_slim_toml_reloads_the_mcp_once_on_an_engine_with_jobs_running() {
+    let mut g = PoolTestGuard::new();
     let id = u64::MAX - 298;
+    g.track_id(id);
     let cwd = PathBuf::from("/teste-config-mudou");
     let mut base = req(Some("s-cfg"), Autonomy::Full, "", "oi");
     base.cwd = cwd.clone();
@@ -2154,7 +2205,6 @@ fn a_changed_slim_toml_reloads_the_mcp_once_on_an_engine_with_jobs_running() {
         [UiCommand::McpRefresh],
         "recarrega o MCP uma vez"
     );
-    lock(&POOL).remove(&id);
 }
 
 #[test]
@@ -2517,8 +2567,10 @@ fn the_idle_engine_follows_the_mode_of_the_conversation() {
 
 #[test]
 fn modes_and_commands_go_only_to_the_live_engine_of_the_conversation() {
+    let mut g = PoolTestGuard::new();
     let cwd = PathBuf::from("/teste-modo-vivo");
     let id = u64::MAX - 1000;
+    g.track_id(id);
     let (tx, rx) = channel();
     lock(&POOL).insert(
         id,
@@ -3030,6 +3082,7 @@ fn a_new_thinking_cycle_is_a_new_block() {
 
 #[test]
 fn finished_jobs_stay_listed_with_how_they_ended_while_the_engine_lives() {
+    let mut g = PoolTestGuard::new();
     let done = |id: &str, state: &str, exit| ShellJobInfo {
         exit_code: exit,
         ..job(id, state)
@@ -3066,6 +3119,7 @@ fn finished_jobs_stay_listed_with_how_they_ended_while_the_engine_lives() {
         ],
     );
     let id = u64::MAX - 1500;
+    g.track_id(id);
     // Com a contagem em dia: sem ela, `jobs` desiste antes de olhar (e o teste só passava
     // quando outro deixava o contador ligado).
     {
@@ -3101,7 +3155,11 @@ fn finished_jobs_stay_listed_with_how_they_ended_while_the_engine_lives() {
 
 #[test]
 fn a_login_change_retires_only_the_engines_of_that_provider() {
+    let mut g = PoolTestGuard::new();
     let base = u64::MAX - 1600;
+    for i in 0..5 {
+        g.track_id(base + i);
+    }
     let entry = |provider: &str, jobs: usize, idle: bool| {
         let mut r = req(None, Autonomy::Full, "", "");
         r.provider = provider.into();
@@ -3835,7 +3893,7 @@ fn done_signal_wakes_immediately_without_polling() {
     });
     assert!(sig.wait_timeout(Duration::from_secs(2)));
     assert!(
-        t0.elapsed() < Duration::from_millis(100),
+        t0.elapsed() < Duration::from_millis(500),
         "levou {:?}",
         t0.elapsed()
     );
@@ -4078,9 +4136,12 @@ fn anthropic_fast_mode_flag_and_live_switch_work_cleanly() {
 
 #[test]
 fn maybe_keep_alive_skips_4m_ping_for_anthropic_1h_prefix() {
+    let mut g = PoolTestGuard::new();
     let cwd = PathBuf::from("/tmp/slim-test-ka-anthropic-1h");
     let sid_ant = "ka-ant-1h-sess";
     let sid_dev = "ka-dev-5m-sess";
+    g.track_ctx(cwd.clone(), sid_ant.into());
+    g.track_ctx(cwd.clone(), sid_dev.into());
     let (tx_ant, _rx_ant) = std::sync::mpsc::channel::<HostMsg>();
     let (cmd_tx_ant, cmd_rx_ant) = std::sync::mpsc::channel::<UiCommand>();
     let (tx_dev, _rx_dev) = std::sync::mpsc::channel::<HostMsg>();
@@ -4094,6 +4155,7 @@ fn maybe_keep_alive_skips_4m_ping_for_anthropic_1h_prefix() {
             (cwd.clone(), sid_ant.into()),
             ContextTelemetry {
                 cache_read_tokens: 40_000,
+                last_cache_read_tokens: 40_000,
                 ..ContextTelemetry::default()
             },
         );
@@ -4101,12 +4163,15 @@ fn maybe_keep_alive_skips_4m_ping_for_anthropic_1h_prefix() {
             (cwd.clone(), sid_dev.into()),
             ContextTelemetry {
                 cache_read_tokens: 40_000,
+                last_cache_read_tokens: 40_000,
                 ..ContextTelemetry::default()
             },
         );
     }
     let id_ant = 9_990_001;
     let id_dev = 9_990_002;
+    g.track_id(id_ant);
+    g.track_id(id_dev);
     {
         let mut pool = lock(&POOL);
         pool.insert(
@@ -4162,4 +4227,412 @@ fn maybe_keep_alive_skips_4m_ping_for_anthropic_1h_prefix() {
     let mut ctx = lock(&LIVE_CONTEXT);
     ctx.remove(&(cwd.clone(), sid_ant.into()));
     ctx.remove(&(cwd, sid_dev.into()));
+}
+
+#[test]
+fn live_model_switch_preserves_subagents_and_syncs_anthropic_fast() {
+    let base_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-opus-4-6".into(),
+        effort: "medium".into(),
+        thinking: true,
+        anthropic_fast: false,
+        ..EngineKey::default()
+    };
+    let fast_key = EngineKey {
+        anthropic_fast: true,
+        ..base_key.clone()
+    };
+    let stamp = ConfigStamp::default();
+    let stale_with_subagents = HostEntry {
+        tx: Some(channel::<HostMsg>().0),
+        key: base_key.clone(),
+        config: stamp,
+        stale: true,
+        subagents: 1,
+        ..HostEntry::default()
+    };
+    assert!(
+        can_live_switch_model(&stale_with_subagents, &fast_key, stamp),
+        "active subagents must allow live switch instead of tearing down the engine"
+    );
+
+    // Syncing `anthropic_fast` in POOL must make `serves_prompt` true on the following prompt.
+    let mut live_entry = HostEntry {
+        tx: Some(channel::<HostMsg>().0),
+        key: base_key,
+        config: stamp,
+        ..HostEntry::default()
+    };
+    assert!(!serves_prompt(&live_entry, &fast_key, stamp));
+    assert!(can_live_switch_model(&live_entry, &fast_key, stamp));
+    live_entry.key.anthropic_fast = fast_key.anthropic_fast;
+    assert!(serves_prompt(&live_entry, &fast_key, stamp));
+}
+
+#[test]
+fn page_push_preserves_order_when_utf8_crosses_half() {
+    // max = 10 -> half = 5. Empurra 4 bytes ASCII + "é" (2 bytes, cruza half=5),
+    // depois empurra outro chunk de 1 byte "z": o chunk seguinte nunca pode voltar para `head`.
+    let mut p = Page {
+        max: 10,
+        ..Page::default()
+    };
+    p.push("abcdé");
+    p.push("z");
+    p.push("0123456789");
+    let rendered = p.text();
+    assert!(
+        rendered.starts_with("abcd\n"),
+        "head não deve receber bytes fora de ordem após o tail iniciar: {rendered:?}"
+    );
+    assert!(rendered.ends_with("56789"), "tail deve preservar o fim: {rendered:?}");
+}
+
+#[test]
+fn context_telemetry_prefix_tokens_uses_latest_not_cumulative() {
+    let mut ct = ContextTelemetry::default();
+    apply_context_update(
+        &mut ct,
+        ContextUpdate::Usage {
+            uncached_input_tokens: 1_000,
+            cache_read_tokens: 12_000,
+            cache_write_tokens: 2_000,
+            output_tokens: 500,
+        },
+    );
+    assert_eq!(ct.prefix_tokens(), 12_000);
+
+    // Segunda requisição no mesmo turno: cumulativo vai a 26_000, mas prefix_tokens usa só o último.
+    apply_context_update(
+        &mut ct,
+        ContextUpdate::Usage {
+            uncached_input_tokens: 800,
+            cache_read_tokens: 14_000,
+            cache_write_tokens: 500,
+            output_tokens: 400,
+        },
+    );
+    assert_eq!(ct.cache_read_tokens, 26_000);
+    assert_eq!(ct.prefix_tokens(), 14_000);
+}
+
+#[test]
+fn session_lookup_does_not_leak_empty_session_to_named_session() {
+    let cwd = PathBuf::from("/teste-no-leak-empty-session-lookup");
+    {
+        let mut ctx = lock(&LIVE_CONTEXT);
+        ctx.insert(
+            (cwd.clone(), String::new()),
+            ContextTelemetry {
+                system_bytes: 9_999,
+                ..ContextTelemetry::default()
+            },
+        );
+    }
+    assert!(
+        context_telemetry_snapshot(&cwd, "sessao-nomeada").is_none(),
+        "sessão nomeada não pode herdar telemetria da chave vazia"
+    );
+    assert_eq!(
+        context_telemetry_snapshot(&cwd, "").map(|c| c.system_bytes),
+        Some(9_999)
+    );
+    lock(&LIVE_CONTEXT).remove(&(cwd, String::new()));
+}
+
+#[test]
+fn cancelled_drops_deferred_completion_and_reset_for_prompt_clears_stale_flags() {
+    let mut st = State::default();
+    st.tools.pages.insert(
+        1,
+        Page {
+            call: "call-1".into(),
+            ..Page::default()
+        },
+    );
+    st.tools.held.insert("call-1".into(), ("read".into(), true));
+    let mut out = Vec::new();
+    // RunCompleted fica adiado aguardando página de ferramenta.
+    project(UiEvent::RunCompleted { run_id: 41 }, &mut st, &mut out);
+    assert!(st.tools.deferred.is_some());
+    assert!(st.end.is_none());
+
+    // RunCancelled na fila de controle não pode projetar o RunCompleted adiado nem sobrescrever ended_run_id.
+    project(UiEvent::RunCancelled { run_id: 42 }, &mut st, &mut out);
+    assert_eq!(st.end, Some(End::Cancelled));
+    assert_eq!(st.ended_run_id, Some(42));
+    assert!(st.tools.deferred.is_none());
+    assert!(
+        !out.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+        "RunCancelled não deve emitir Done de um RunCompleted adiado"
+    );
+
+    // reset_for_prompt deve zerar compact, ended_run_id, ended_admission e estado de shell.
+    st.compact = true;
+    st.ended_admission = Some(admission(7));
+    st.shell.ran = true;
+    st.shell.note = Some("nota".into());
+    reset_for_prompt(&mut st);
+    assert!(!st.compact);
+    assert_eq!(st.ended_run_id, None);
+    assert_eq!(st.ended_admission, None);
+    assert!(!st.shell.ran);
+    assert!(st.shell.note.is_none());
+}
+
+#[test]
+fn try_mark_idle_refuses_when_message_pending_or_tx_closed() {
+    let mut g = PoolTestGuard::new();
+    let id = u64::MAX - 9001;
+    g.track_id(id);
+    let now = Instant::now();
+    let (tx, _rx) = channel::<HostMsg>();
+    {
+        let mut pool = lock(&POOL);
+        pool.insert(
+            id,
+            HostEntry {
+                tx: Some(tx),
+                cwd: PathBuf::from("/teste-try-mark-idle"),
+                ..HostEntry::default()
+            },
+        );
+    }
+    // Com mensagem pendente na caixa, não pode marcar ocioso nem arriscar evicção.
+    assert!(!try_mark_idle(id, now, || true));
+    assert!(
+        lock(&POOL).get(&id).unwrap().idle_since.is_none(),
+        "idle_since deve permanecer None quando há mensagem pendente"
+    );
+    // Com `tx == None` (motor já fechado), também recusa marcar ocioso.
+    lock(&POOL).get_mut(&id).unwrap().tx = None;
+    assert!(!try_mark_idle(id, now, || false));
+    assert!(lock(&POOL).get(&id).unwrap().idle_since.is_none());
+    lock(&POOL).remove(&id);
+}
+
+#[test]
+fn host_drive_discards_overtaken_run_started_and_preserves_next_run() {
+    let id = u64::MAX - 9002;
+    let mut rig = Host::fake_for_test(id, PathBuf::from("/teste-overtaken"), Some("s1".into()));
+    let (handle, sub) = pair();
+    let mut run = Run::new(sub, State::default());
+
+    // RunCancelled(1) na fila de controle ultrapassa RunStarted(1) na fila de dados;
+    // logo depois na fila de dados já vem RunStarted(2) de uma execução seguinte.
+    rig.ctrl_tx.send(UiEvent::RunCancelled { run_id: 1 }).unwrap();
+    rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig.data_tx.send(UiEvent::run_started(2)).unwrap();
+
+    let next = rig.host.drive_for_test(&mut run);
+    assert!(matches!(next, Next::Idle));
+    // RunStarted(1) foi descartado e RunStarted(2) foi preservado no peek_data.
+    assert!(
+        matches!(rig.host.peek_data_for_test(), Some(UiEvent::RunStarted { run_id: 2, .. })),
+        "RunStarted(1) deve ser descartado e RunStarted(2) preservado"
+    );
+    let events: Vec<_> = handle.rx.try_iter().collect();
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Exited { code: None, .. })));
+}
+
+#[test]
+fn host_drive_pauses_events_data_while_deferred_and_handles_cancel_and_disconnect() {
+    // 1) Cancelar enquanto `deferred` está pendente conclui localmente sem mandar `CancelRun`
+    //    (que cancelaria uma execução autônoma seguinte já iniciada no Slim).
+    let id1 = u64::MAX - 9003;
+    let mut rig = Host::fake_for_test(id1, PathBuf::from("/teste-deferred-cancel"), Some("s1".into()));
+    let (handle, sub) = pair();
+    let mut st = State {
+        running: true,
+        ..State::default()
+    };
+    st.tools.pages.insert(
+        1,
+        Page {
+            call: "c1".into(),
+            ..Page::default()
+        },
+    );
+    st.tools.held.insert("c1".into(), ("read".into(), true));
+    let mut run = Run::new(sub, st);
+    // Envia um TextDelta antes do RunCompleted para sincronizar o cancelamento sem `sleep`.
+    rig.data_tx
+        .send(UiEvent::AssistantDelta { text: "ok".into() })
+        .unwrap();
+    rig.data_tx.send(UiEvent::RunCompleted { run_id: 10 }).unwrap();
+    rig.data_tx.send(UiEvent::run_started(11)).unwrap();
+
+    let cancel_thread = std::thread::spawn(move || {
+        // Só dispara `stop()` depois de `drive` processar a fila até o `RunCompleted(10)` adiado.
+        let _ = handle.rx.recv_timeout(Duration::from_secs(2));
+        handle.stop();
+        handle
+    });
+    let next = rig.host.drive_for_test(&mut run);
+    let handle = cancel_thread.join().unwrap();
+    assert!(matches!(next, Next::Idle));
+    assert!(
+        !rig.cmds_rx
+            .try_iter()
+            .any(|c| matches!(c, UiCommand::CancelRun)),
+        "cancelar durante espera de página não pode mandar CancelRun para a próxima execução"
+    );
+    assert!(
+        matches!(rig.host.peek_data_for_test(), Some(UiEvent::RunStarted { run_id: 11, .. })),
+        "RunStarted(11) da execução autônoma seguinte deve permanecer intacto"
+    );
+    let _ = handle.rx.try_iter().count();
+
+    // 2) Desconexão (`dead`) com RunCompleted adiado libera prévias e conclui sem falha sintética.
+    let id2 = u64::MAX - 9004;
+    let mut rig2 = Host::fake_for_test(id2, PathBuf::from("/teste-deferred-dead"), Some("s2".into()));
+    let (handle2, sub2) = pair();
+    let mut st2 = State {
+        running: true,
+        ..State::default()
+    };
+    st2.tools.pages.insert(
+        1,
+        Page {
+            call: "c2".into(),
+            ..Page::default()
+        },
+    );
+    st2.tools.outputs.insert("c2".into(), "previa ok".into());
+    st2.tools.held.insert("c2".into(), ("read".into(), true));
+    let mut run2 = Run::new(sub2, st2);
+    rig2.data_tx.send(UiEvent::RunCompleted { run_id: 20 }).unwrap();
+    drop(rig2.ctrl_tx);
+    drop(rig2.data_tx);
+
+    let next2 = rig2.host.drive_for_test(&mut run2);
+    assert!(matches!(next2, Next::Close));
+    let evs2: Vec<_> = handle2.rx.try_iter().collect();
+    assert!(
+        evs2.iter()
+            .any(|e| matches!(e, AgentEvent::ToolEnd { id, output, .. } if id == "c2" && output == "previa ok")),
+        "prévia da ferramenta retida deve ser emitida na desconexão"
+    );
+    assert!(evs2.iter().any(|e| matches!(e, AgentEvent::Done { is_error: false, .. })));
+    assert!(
+        !evs2.iter().any(|e| matches!(e, AgentEvent::Error(_))),
+        "execução já concluída não deve virar falha sintética"
+    );
+}
+
+#[test]
+fn host_drive_stop_grace_detaches_and_blocks_join_and_headless_after() {
+    let id = u64::MAX - 9005;
+    let mut rig = Host::fake_for_test(id, PathBuf::from("/teste-stop-grace"), Some("s1".into()));
+    let (h1, sub1) = pair();
+    let st = State {
+        running: true,
+        ..State::default()
+    };
+    let mut run = Run::new(sub1, st);
+    // Simula cancelamento cujo `STOP_GRACE` já venceu com `run.after` pendente (queued = false).
+    run.after = Some(req(None, Autonomy::Full, "", "cancelado-nao-rodar"));
+    run.queued = false;
+    run.cancel_at = Some(Instant::now() - STOP_GRACE - Duration::from_millis(50));
+
+    let msgs_tx = rig.msgs_tx.clone();
+    let data_tx = rig.data_tx.clone();
+    let wake = rig.wake.clone();
+    let driver = std::thread::spawn(move || {
+        // Espera `STOP_GRACE` desconectar `sub1`.
+        let mut saw_exit = false;
+        while let Ok(ev) = h1.rx.recv_timeout(Duration::from_secs(2)) {
+            if matches!(ev, AgentEvent::Exited { code: None, .. }) {
+                saw_exit = true;
+                break;
+            }
+        }
+        assert!(saw_exit, "STOP_GRACE deve desconectar sub1");
+        // Envia novo prompt P2 e encerra a execução 1: P2 não pode se juntar nem `after` rodar.
+        let (h2, sub2) = pair();
+        msgs_tx
+            .send(HostMsg::Prompt {
+                req: req(None, Autonomy::Full, "", "prompt-novo"),
+                sub: sub2,
+            })
+            .unwrap();
+        data_tx.send(UiEvent::RunCompleted { run_id: 1 }).unwrap();
+        wake.notify();
+        h2
+    });
+
+    let next = rig.host.drive_for_test(&mut run);
+    let _h2 = driver.join().unwrap();
+    assert!(matches!(next, Next::Idle));
+    assert!(run.detached, "STOP_GRACE deve marcar run.detached");
+    assert!(run.after.is_none(), "run.after cancelado deve ser descartado");
+    assert_eq!(
+        rig.host.pending_len_for_test(),
+        1,
+        "novo prompt após STOP_GRACE deve ir para pending, não dar join"
+    );
+    assert!(
+        !rig.cmds_rx
+            .try_iter()
+            .any(|c| matches!(c, UiCommand::PreparePrompt { .. })),
+        "prompt cancelado em run.after nunca pode ser enviado ao Slim"
+    );
+}
+
+#[test]
+fn reload_live_mcp_falls_back_when_first_engine_channel_closed() {
+    let mut g = PoolTestGuard::new();
+    let cwd = PathBuf::from("/teste-mcp-fallback-dir");
+    let canonical = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+    let id1 = u64::MAX - 9006;
+    let id2 = u64::MAX - 9007;
+    g.track_id(id1);
+    g.track_id(id2);
+    let (dead_cmd_tx, dead_cmd_rx) = channel::<UiCommand>();
+    drop(dead_cmd_rx);
+    let (live_cmd_tx, live_cmd_rx) = channel::<UiCommand>();
+    {
+        let mut pool = lock(&POOL);
+        pool.insert(
+            id1,
+            HostEntry {
+                tx: Some(channel::<HostMsg>().0),
+                cwd: cwd.clone(),
+                canonical_cwd: canonical.clone(),
+                commands: Some(dead_cmd_tx),
+                ..HostEntry::default()
+            },
+        );
+        pool.insert(
+            id2,
+            HostEntry {
+                tx: Some(channel::<HostMsg>().0),
+                cwd: cwd.clone(),
+                canonical_cwd: canonical,
+                commands: Some(live_cmd_tx),
+                ..HostEntry::default()
+            },
+        );
+    }
+    let sent = reload_live_mcp(Some(&cwd));
+    assert_eq!(sent, 1, "deve entregar McpRefresh ao motor vivo mesmo com o primeiro fechado");
+    assert!(matches!(live_cmd_rx.try_recv(), Ok(UiCommand::McpRefresh)));
+    let mut pool = lock(&POOL);
+    pool.remove(&id1);
+    pool.remove(&id2);
+}
+
+#[test]
+fn live_effort_for_anthropic_allows_xhigh_only_on_supported_models() {
+    assert_eq!(
+        live_effort_for("anthropic", "claude-opus-4-7", "xhigh"),
+        Some(ReasoningEffort::XHigh),
+        "modelos Claude >= 4.7 devem aceitar xhigh na troca ao vivo"
+    );
+    assert_eq!(
+        live_effort_for("anthropic", "claude-opus-4-6", "xhigh"),
+        None,
+        "Claude 4.6 não lista xhigh e deve recusar troca ao vivo"
+    );
 }

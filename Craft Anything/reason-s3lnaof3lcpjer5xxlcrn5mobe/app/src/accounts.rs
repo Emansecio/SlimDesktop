@@ -1171,7 +1171,9 @@ impl Accounts {
             while let Ok(ev) = ch.events_data.try_recv() {
                 events.push(ev);
             }
-            ch.lane_space.notify();
+            if !events.is_empty() {
+                ch.lane_space.notify_waiter();
+            }
         }
         for ev in events {
             self.apply(ev);

@@ -239,14 +239,26 @@ impl Board {
         (&mut f).take(want).read_to_end(&mut buf)?;
         // Só até a última quebra de linha: uma escrita ainda em andamento fica para depois.
         let Some(end) = buf.iter().rposition(|b| *b == b'\n') else {
-            // Uma "linha" maior que a leitura inteira é lixo: pula-a.
+            // Uma "linha" maior que a leitura inteira é lixo: avança até a próxima quebra de linha
+            // para que o próximo `read_from` encontre `\n` antes de `offset` e não reinicie em loop.
             if want == READ_MAX {
-                return Ok(Batch {
-                    offset: offset + want,
-                    skipped: 1,
-                    restarted,
-                    ..Batch::default()
-                });
+                let mut pos = offset + want;
+                let mut probe = vec![0u8; 64 * 1024];
+                while pos < len {
+                    let n = f.read(&mut probe)?;
+                    if n == 0 {
+                        break;
+                    }
+                    if let Some(nl) = probe[..n].iter().position(|b| *b == b'\n') {
+                        return Ok(Batch {
+                            offset: pos + nl as u64 + 1,
+                            skipped: 1,
+                            restarted,
+                            ..Batch::default()
+                        });
+                    }
+                    pos += n as u64;
+                }
             }
             return Ok(Batch {
                 offset,

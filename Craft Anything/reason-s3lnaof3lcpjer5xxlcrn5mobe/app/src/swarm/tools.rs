@@ -66,19 +66,27 @@ impl MemberTools {
     }
 
     fn refresh(&mut self) -> Result<(), String> {
-        let batch = self
-            .board
-            .read_from(self.offset)
-            .map_err(|e| format!("could not read the board: {e}"))?;
-        if batch.restarted {
-            self.entries.clear();
-            self.roster = Roster::default();
+        loop {
+            let before = self.offset;
+            let batch = self
+                .board
+                .read_from(self.offset)
+                .map_err(|e| format!("could not read the board: {e}"))?;
+            if batch.restarted {
+                self.entries.clear();
+                self.roster = Roster::default();
+                self.cursor = 0;
+                super::inprocess::clear_swarm_cursors(&self.dir);
+            }
+            for e in &batch.entries {
+                self.roster.apply(e);
+            }
+            self.entries.extend(batch.entries);
+            self.offset = batch.offset;
+            if self.offset == before {
+                break;
+            }
         }
-        for e in &batch.entries {
-            self.roster.apply(e);
-        }
-        self.entries.extend(batch.entries);
-        self.offset = batch.offset;
         self.cursor = self.cursor.max(cursors::effective(&self.dir, &self.me));
         Ok(())
     }
@@ -403,10 +411,18 @@ impl MemberTools {
             .ok_or("bootstrap needs a non-empty `members` list")?;
         let mut seen_names: Vec<String> = Vec::new();
         for spec in members {
-            let names = self.check_add_inner(spec, &pending_channels)?;
+            let names = self.check_add_inner(spec, &pending_channels, &seen_names)?;
             for n in names {
                 if seen_names.contains(&n) {
                     return Err(format!("duplicate member name @{n} in bootstrap"));
+                }
+                if seen_names.iter().any(|prev| {
+                    mentions::split_group(prev).is_some_and(|(stem, _)| stem == n)
+                        || mentions::split_group(&n).is_some_and(|(stem, _)| stem == prev)
+                }) {
+                    return Err(format!(
+                        "member name @{n} conflicts with a group prefix already in this bootstrap"
+                    ));
                 }
                 seen_names.push(n);
             }
@@ -415,13 +431,14 @@ impl MemberTools {
     }
 
     fn check_add(&self, args: &Value) -> Result<(), String> {
-        self.check_add_inner(args, &[]).map(|_| ())
+        self.check_add_inner(args, &[], &[]).map(|_| ())
     }
 
     fn check_add_inner(
         &self,
         args: &Value,
         pending_channels: &[String],
+        pending_members: &[String],
     ) -> Result<Vec<String>, String> {
         let name = str_arg(args, "name")?;
         let brief = str_arg(args, "brief")?;
@@ -434,8 +451,13 @@ impl MemberTools {
                 brief.len()
             ));
         }
-        let parsed =
-            super::engine::ParsedAdd::parse(args, &self.roster, &self.me, pending_channels)?;
+        let parsed = super::engine::ParsedAdd::parse(
+            args,
+            &self.roster,
+            &self.me,
+            pending_channels,
+            pending_members,
+        )?;
         let names = parsed.names(&self.roster, name)?;
         // O limite de agentes é do app; aqui só nomes e permissão.
         self.roster

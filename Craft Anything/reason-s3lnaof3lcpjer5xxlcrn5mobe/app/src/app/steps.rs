@@ -280,25 +280,31 @@ impl App {
         } else {
             0
         };
-        // Cache por (sessão, início, quantidade de passos, estado ativo/plano, hidden) + assinatura rápida do bloco.
-        let last_sig: u64 = steps.last().map_or(0, |m| match m {
-            Msg::Tool {
-                name,
-                input,
-                output,
-                is_error,
-                ended_ms,
-                ..
-            } => {
-                ((name.len() as u64) << 40)
-                    ^ ((input.len() as u64) << 24)
-                    ^ ((output.as_deref().map_or(0, str::len) as u64) << 8)
-                    ^ (u64::from(*is_error) << 1)
-                    ^ u64::from(*ended_ms != 0)
+        // Cache por (sessão, início, quantidade de passos, estado ativo/plano, hidden) + assinatura rápida de todos os passos do bloco.
+        let mut h = crate::util::Fnv64::new();
+        for m in steps {
+            match m {
+                Msg::Tool {
+                    name,
+                    input,
+                    output,
+                    is_error,
+                    ended_ms,
+                    ..
+                } => {
+                    h.u64(
+                        ((name.len() as u64) << 40)
+                            ^ ((input.len() as u64) << 24)
+                            ^ ((output.as_deref().map_or(0, str::len) as u64) << 8)
+                            ^ (u64::from(*is_error) << 1)
+                            ^ u64::from(*ended_ms != 0),
+                    );
+                }
+                Msg::Thinking { .. } => h.u64(1),
+                _ => h.u64(0),
             }
-            Msg::Thinking { text, .. } => text.len() as u64,
-            _ => 0,
-        });
+        }
+        let last_sig: u64 = h.finish_u64();
         let wg_key: super::WorkGroupKey = (sid, start, steps.len(), active, plan_visible, hidden);
         let (hidden_mask, groups, hidden_summary) =
             if let Some((sig, hm, grp, hsum)) = self.work_group_cache.get(&wg_key)
@@ -407,6 +413,17 @@ impl App {
                     let ruler = n >= 3 && max_ms >= 2000;
                     let share_of = |d: u64| if ruler { d as f32 / max_ms as f32 } else { 0.0 };
                     let tail = if active { self.live_tail.get(&sid).cloned().unwrap_or_default() } else { Vec::new() };
+                    let has_subagent_step = steps.iter().any(|m| {
+                        matches!(m, Msg::Tool { name, .. } if ToolKind::from_name(name) == ToolKind::Subagent)
+                    });
+                    let live_subagents = if has_subagent_step {
+                        self.session_subagents(sid)
+                    } else {
+                        Vec::new()
+                    };
+                    if live_subagents.iter().any(|s| s.status == crate::slim::SubagentStatus::Running) {
+                        ui.ctx().request_repaint_after(Duration::from_secs(1));
+                    }
                     let idle = !self.busy(sid);
                     let last_tool = steps.iter().rposition(|m| matches!(m, Msg::Tool { .. }));
                     for (k, m) in steps.iter().enumerate().take(drawn).skip(hidden) {
@@ -782,20 +799,38 @@ impl App {
                                 let facts = self.facts(sid, start + k, name, input);
                                 let todos = &facts.todos;
                                 let is_cm = kind == ToolKind::CodeMode;
-                                let cm_label = if is_cm { codemode_script_label(input) } else { None };
-                                let mut target = match (todos, &cm_label) {
-                                    (Some(items), _) => format!("{} de {} feitas", items.iter().filter(|(_, s)| *s == TodoState::Done).count(), items.len()),
-                                    (None, Some(lbl)) => lbl.clone(),
-                                    (None, None) => elide_chars(&facts.summary, 80),
+                                let is_sub = kind == ToolKind::Subagent;
+                                let matched_sub = if is_sub {
+                                    subagents::match_tool_subagent(
+                                        input,
+                                        output.as_deref(),
+                                        &live_subagents,
+                                    )
+                                } else {
+                                    None
                                 };
-                                let disp_verb: &str = if is_cm {
+                                let sub_label = if is_sub {
+                                    subagents::subagent_tool_label(name, input, running)
+                                } else {
+                                    None
+                                };
+                                let cm_label = if is_cm { codemode_script_label(input) } else { None };
+                                let mut target = match (todos, &cm_label, &sub_label) {
+                                    (Some(items), _, _) => format!("{} de {} feitas", items.iter().filter(|(_, s)| *s == TodoState::Done).count(), items.len()),
+                                    (None, Some(lbl), _) => lbl.clone(),
+                                    (None, None, Some((_, lbl))) => lbl.clone(),
+                                    (None, None, None) => elide_chars(&facts.summary, 80),
+                                };
+                                let disp_verb: &str = if let Some((v, _)) = &sub_label {
+                                    v
+                                } else if is_cm {
                                     if running { "Executando" } else { "Programa" }
                                 } else if running {
                                     kind.running_verb().unwrap_or(name)
                                 } else {
                                     kind.verb().unwrap_or(name)
                                 };
-                                if running {
+                                if running && !target.is_empty() {
                                     target.push('…');
                                 }
                                 let since = |at: u64| if at > 0 { now.saturating_sub(at) as f32 / 1000.0 } else { f32::MAX };
@@ -805,6 +840,9 @@ impl App {
                                     ui.ctx().request_repaint();
                                 }
                                 let note = match output {
+                                    _ if is_sub => matched_sub
+                                        .map(subagents::subagent_inline_note)
+                                        .filter(|s| !s.is_empty()),
                                     Some(o) if !*is_error && kind == ToolKind::Search => search_hits(o).map(|n| if n == 0 { "nada encontrado".to_string() } else { plural(n, "resultado", "resultados") }),
                                     Some(o) if !*is_error && is_cm => program_note(o),
                                     _ => None,
@@ -990,6 +1028,17 @@ impl App {
                                                 }
                                             } else if is_cm {
                                                 copied |= codemode_box(ui, &p, (Id::unique(("cm-in", sid, start + k)), Id::unique(("saida", sid, start + k))), input, codemode_result(output.as_deref(), *is_error));
+                                            } else if is_sub {
+                                                self.inline_subagent_step_body(
+                                                    ui,
+                                                    sid,
+                                                    Id::unique(("sub-inline", sid, start + k)),
+                                                    matched_sub,
+                                                    name,
+                                                    input,
+                                                    output.as_deref(),
+                                                    *is_error,
+                                                );
                                             } else {
                                                 tool_input_view(ui, input, &p);
                                                 if let Some(o) = output
@@ -1058,14 +1107,72 @@ impl App {
                                         } else {
                                             (text.trim().to_owned(), false)
                                         };
-                                        let wrap_w = ui.available_width() - if took_w > 0.0 { took_w + 20.0 } else { 10.0 };
-                                        let galley = ui.painter().layout_job(egui::text::LayoutJob::simple(preview, FontId::proportional(theme::FS_SMALL), p.text3, wrap_w.max(80.0)));
-                                        let row_h = galley.rows.first().map_or(galley.size().y, |r| r.rect().height());
-                                        // Ainda chegando: só o fim do texto; o clique mostra tudo.
+                                        let wrap_w = (ui.available_width()
+                                            - if took_w > 0.0 { took_w + 20.0 } else { 10.0 })
+                                        .max(80.0);
+                                        // Ainda chegando: só o fim do texto; expandido ou concluído, formata em Markdown.
                                         if open || !truncated {
-                                            let resp = ui.add(egui::Label::new(galley).selectable(true));
-                                            first_row = resp.rect.top() + row_h / 2.0;
+                                            let think_pal = Palette { ink: p.text2, ..p };
+                                            let think_md = MdStyle::of(
+                                                &den,
+                                                theme::FS_SMALL,
+                                                theme::PROSE_LINE,
+                                            );
+                                            let r = egui::Frame::NONE
+                                                .inner_margin(Margin {
+                                                    left: 10,
+                                                    right: 0,
+                                                    top: 1,
+                                                    bottom: 1,
+                                                })
+                                                .show(ui, |ui| {
+                                                    ui.set_width((wrap_w - 10.0).max(60.0));
+                                                    type ThinkMdCache =
+                                                        HashMap<u64, (String, std::sync::Arc<[MdBlock]>)>;
+                                                    std::thread_local! {
+                                                        static THINK_MD: std::cell::RefCell<ThinkMdCache> =
+                                                            std::cell::RefCell::new(HashMap::new());
+                                                    }
+                                                    THINK_MD.with(|cache| {
+                                                        let mut map = cache.borrow_mut();
+                                                        if map.len() >= 64 {
+                                                            map.clear();
+                                                        }
+                                                        markdown_lite_cached_styled(
+                                                            ui,
+                                                            &preview,
+                                                            &think_pal,
+                                                            &mut map,
+                                                            think_md,
+                                                        );
+                                                    });
+                                                })
+                                                .response
+                                                .rect;
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(r.left() + 1.0, r.top() + 2.0),
+                                                    egui::pos2(r.left() + 3.0, r.bottom() - 2.0),
+                                                ),
+                                                CornerRadius::same(theme::RADIUS_XXS),
+                                                p.border_strong.gamma_multiply(0.75),
+                                            );
+                                            first_row = r.top() + (theme::FS_SMALL * theme::PROSE_LINE) * 0.5;
                                         } else {
+                                            let mut fmt = egui::TextFormat::simple(
+                                                FontId::proportional(theme::FS_SMALL),
+                                                p.text3,
+                                            );
+                                            fmt.line_height =
+                                                Some(theme::FS_SMALL * theme::PROSE_LINE);
+                                            let mut job =
+                                                egui::text::LayoutJob::single_section(preview, fmt);
+                                            job.wrap.max_width = wrap_w;
+                                            let galley = ui.painter().layout_job(job);
+                                            let row_h = galley
+                                                .rows
+                                                .first()
+                                                .map_or(galley.size().y, |r| r.rect().height());
                                             let slot = ui.painter().add(egui::Shape::Noop);
                                             let resp = ui.add(egui::Label::new(galley).selectable(false).sense(Sense::click()));
                                             first_row = resp.rect.top() + row_h / 2.0;
@@ -1235,6 +1342,16 @@ impl App {
 
     /// Abre a aba Mudanças do painel com o diff do arquivo (o caminho como o agente escreveu).
     pub(in crate::app) fn show_file_diff(&mut self, ctx: &egui::Context, sid: u64, file: &str) {
+        self.show_file_diff_mode(ctx, sid, file, false);
+    }
+
+    pub(in crate::app) fn show_file_diff_mode(
+        &mut self,
+        ctx: &egui::Context,
+        sid: u64,
+        file: &str,
+        staged: bool,
+    ) {
         let Some(proj) = self
             .store
             .session(sid)
@@ -1254,10 +1371,10 @@ impl App {
         self.store.settings.show_workspace = true;
         self.ws.tab = Some(WsTab::Changes);
         self.ws.changes.at = None;
-        self.ws.diff.staged = false;
+        self.ws.diff.staged = staged;
         self.ws.diff.diff = Ok(workspace::Diff::default());
         self.ws.diff.file = Some(rel.clone());
-        self.load_diff(ctx, &proj, rel, false);
+        self.load_diff(ctx, &proj, rel, staged);
         self.mark_dirty();
     }
 
@@ -1947,6 +2064,7 @@ pub(in crate::app) fn diff_line(kind: workspace::DiffKind, text: &str) -> worksp
         text: text.to_string(),
         raw_hunk: None,
         highlights: Vec::new(),
+        no_newline: false,
     }
 }
 
@@ -2089,11 +2207,32 @@ pub(in crate::app) fn inline_diff(
                     open_panel = true;
                 }
             }
+            let anchored_lines: HashSet<usize> = if has_widgets
+                && let (Some((rev, sid, scope)), Some(f)) = (review.as_mut(), file)
+            {
+                let rctx = review::DiffReviewCtx {
+                    sid: *sid,
+                    scope,
+                    file: f,
+                    lines,
+                };
+                rev.refresh_anchors(&rctx)
+            } else {
+                HashSet::new()
+            };
             let paint_lines = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.add_space(theme::SPACE_XS);
                 let width = ui.available_width();
+                let clip = ui.clip_rect().expand(ROW_H * 2.0);
                 for (idx, l) in lines.iter().enumerate() {
+                    let row_top = ui.cursor().top();
+                    if (!has_widgets || !anchored_lines.contains(&idx))
+                        && (row_top > clip.bottom() || row_top + ROW_H < clip.top())
+                    {
+                        ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
+                        continue;
+                    }
                     let (bg, mark, ink) = match l.kind {
                         DiffKind::Add => (p.success.gamma_multiply(0.12), "+", p.ink),
                         DiffKind::Del => (p.danger.gamma_multiply(0.12), "−", p.ink),
@@ -2405,13 +2544,12 @@ pub(in crate::app) fn output_section(
         }
     }
     let job = match lang.filter(|l| !l.is_empty()) {
-        Some(l) => code_job(text, l, p),
-        None => egui::text::LayoutJob::simple(
-            text.to_owned(),
-            FontId::monospace(theme::MONO_SMALL),
-            p.ink,
-            f32::INFINITY,
-        ),
+        Some(l) => code_job_sized(text, l, p, theme::MONO_SMALL, p.ink),
+        None => {
+            let mut fmt = egui::TextFormat::simple(FontId::monospace(theme::MONO_SMALL), p.ink);
+            fmt.line_height = Some(theme::MONO_SMALL * 1.48);
+            egui::text::LayoutJob::single_section(text.to_owned(), fmt)
+        }
     };
     let paint_body = |ui: &mut Ui, mut job: egui::text::LayoutJob| {
         egui::Frame::new()

@@ -215,7 +215,8 @@ impl App {
                             Some(Msg::User { text, .. }) => minimap::first_line_preview(text, 90),
                             _ => String::new(),
                         };
-                        let is_find_hit = find_hits_slice.iter().any(|&h| h >= start && h < end);
+                        let pos = find_hits_slice.partition_point(|&h| h < start);
+                        let is_find_hit = find_hits_slice.get(pos).is_some_and(|&h| h < end);
                         entries.push(minimap::MinimapEntry {
                             y_frac: (y_acc / est_total).clamp(0.0, 1.0),
                             edited: seg.edited,
@@ -518,6 +519,7 @@ impl App {
                         self.dlg.dialog = Some(Dialog::RenameSession {
                             id,
                             title: title.clone(),
+                            focus: true,
                         });
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1105,7 +1107,37 @@ impl App {
         let running = sid.is_some_and(|s| self.busy(s));
         let pid = self.selected_project_id();
         let edit_id = composer_id();
+        if std::mem::take(&mut self.comp.focus) {
+            ui.memory_mut(|m| m.request_focus(edit_id));
+        }
         let has_focus = ui.memory(|m| m.has_focus(edit_id));
+        let ime_id = edit_id.with("ime-preedit");
+        let mut ime_preedit = ui.data(|d| d.get_temp::<bool>(ime_id)).unwrap_or(false);
+        let mut ime_event_now = false;
+        ui.input(|i| {
+            for e in &i.events {
+                if let egui::Event::Ime(ev) = e {
+                    #[allow(deprecated)]
+                    match ev {
+                        egui::ImeEvent::Preedit { text, .. } => {
+                            ime_event_now = true;
+                            ime_preedit = !text.is_empty();
+                        }
+                        egui::ImeEvent::Commit(_) => {
+                            ime_event_now = true;
+                            ime_preedit = false;
+                        }
+                        egui::ImeEvent::Disabled => ime_preedit = false,
+                        _ => {}
+                    }
+                }
+            }
+        });
+        if !has_focus {
+            ime_preedit = false;
+        }
+        ui.data_mut(|d| d.insert_temp(ime_id, ime_preedit));
+        let ime_active = ime_preedit || ime_event_now;
         // Pré-aquece as skills do projeto em segundo plano assim que o campo ganha foco: ao digitar "/"
         // a lista já está pronta na memória, sem pausa nem salto de altura.
         if has_focus && let Some(pid) = pid {
@@ -1124,12 +1156,14 @@ impl App {
         if let Some(m) = &menu {
             // Com linhas para escolher, ↑ ↓ andam por elas e Enter puro (ou Tab) escolhe em vez de enviar.
             // Shift+Enter nunca é capturado aqui, para continuar quebrando linha normalmente.
-            let up = rows > 0 && consume_exact_key(ui, egui::Modifiers::NONE, Key::ArrowUp);
-            let down = rows > 0 && consume_exact_key(ui, egui::Modifiers::NONE, Key::ArrowDown);
-            let pick = rows > 0
+            let up = !ime_active && rows > 0 && consume_exact_key(ui, egui::Modifiers::NONE, Key::ArrowUp);
+            let down =
+                !ime_active && rows > 0 && consume_exact_key(ui, egui::Modifiers::NONE, Key::ArrowDown);
+            let pick = !ime_active
+                && rows > 0
                 && (consume_exact_key(ui, egui::Modifiers::NONE, Key::Enter)
                     || consume_exact_key(ui, egui::Modifiers::NONE, Key::Tab));
-            let esc = consume_exact_key(ui, egui::Modifiers::NONE, Key::Escape);
+            let esc = !ime_active && consume_exact_key(ui, egui::Modifiers::NONE, Key::Escape);
             self.comp.cmd_nav.begin(up, down, false);
             if m.key() != self.comp.cmd_seen {
                 self.comp.cmd_seen = m.key();
@@ -1146,12 +1180,17 @@ impl App {
         }
         // ⌥ Enter com o agente trabalhando: manda agora, sem esperar ele acabar (como no terminal).
         let mut steer_now = has_focus
+            && !ime_active
             && rows == 0
             && running
             && consume_exact_key(ui, egui::Modifiers::ALT, Key::Enter);
         // Enter puro envia; Shift+Enter passa direto para o TextEdit::multiline e insere quebra de linha.
         let mut send = false;
-        if has_focus && rows == 0 && consume_exact_key(ui, egui::Modifiers::NONE, Key::Enter) {
+        if has_focus
+            && !ime_active
+            && rows == 0
+            && consume_exact_key(ui, egui::Modifiers::NONE, Key::Enter)
+        {
             if sid.is_some_and(|s| self.awaits_subagents(s)) {
                 steer_now = true;
             } else {
@@ -1235,7 +1274,7 @@ impl App {
                     ui.add(
                         TextEdit::multiline(text)
                             .id(edit_id)
-                            .hint_text(RichText::new(hint).color(p.text3))
+                            .hint_text(RichText::new(hint).font(font.clone()).color(p.text3))
                             .frame(egui::Frame::NONE.inner_margin(Margin { left: inset as i8, right: 4, top: 0, bottom: 0 }))
                             .desired_rows(rows)
                             .desired_width(width)
@@ -1245,6 +1284,11 @@ impl App {
                             .layouter(&mut layouter),
                     )
                 };
+                if !self.comp.attach_thumbs.is_empty() {
+                    self.comp
+                        .attach_thumbs
+                        .retain(|k, _| self.comp.attachments.iter().any(|a| a == k));
+                }
                 eased_height(ui, Id::unique(("composer-anim", sid)), |ui| {
                     if one_line {
                         ui.horizontal(|ui| {
@@ -1275,9 +1319,6 @@ impl App {
                                     ui.label(RichText::new("O agente vai paralelizar esta tarefa com até 6 subagentes avulsos nesta conversa.").size(theme::FS_SMALL).color(p.text2));
                                 });
                             });
-                        }
-                        if !self.comp.attach_thumbs.is_empty() {
-                            self.comp.attach_thumbs.retain(|k, _| self.comp.attachments.iter().any(|a| a == k));
                         }
                         if !self.comp.attachments.is_empty() {
                             egui::Frame::NONE.inner_margin(Margin { left: TEXT_INSET as i8, right: 0, top: 0, bottom: 10 }).show(ui, |ui| {
@@ -1611,6 +1652,7 @@ impl App {
             return Some(std::sync::Arc::new(Vec::new()));
         }
         if let Some((d, files)) = self.comp.files_rx.poll() {
+            self.comp.files_gen = self.comp.files_gen.wrapping_add(1);
             self.comp.files_index = Some((d, Instant::now(), std::sync::Arc::new(files)));
         }
         let fresh = self
@@ -1637,7 +1679,10 @@ impl App {
         files: &std::sync::Arc<Vec<String>>,
         q: &str,
     ) -> Vec<String> {
-        let key = std::sync::Arc::as_ptr(files) as usize;
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let key = self.comp.files_gen;
         if self.comp.mention_hits.0 != key || self.comp.mention_hits.1 != q {
             self.comp.mention_hits = (
                 key,
@@ -1967,7 +2012,7 @@ impl App {
             return;
         }
         let can_compact = self.slim_session(sid).is_some();
-        let running = self.runs.contains_key(&sid);
+        let running = self.busy(sid) || self.closing.contains_key(&sid);
         let p = self.theme.palette;
         let mut fresh = false;
         let mut compact_now = false;
@@ -2151,7 +2196,7 @@ impl App {
         }
         self.handoffs.insert(new, bundle);
         self.select_session(new);
-        self.dlg.focus_key = true;
+        self.comp.focus = true;
         self.mark_dirty();
     }
 
@@ -2189,7 +2234,7 @@ impl App {
         let open = self.tray_open.get(&sid).copied().unwrap_or(held);
         let plan = self.plan_part(ui, sid, open == Some(TrayPart::Plan));
         let queue = self.queue_chip(sid);
-        let subs = self.subagents_part(sid);
+        let subs = self.subagents_part(sid, open == Some(TrayPart::Subagents));
         let jobs = self.jobs_part(sid);
         let chips = [
             plan.as_ref().map(|x| &x.0),
@@ -2258,8 +2303,8 @@ impl App {
                 self.tray_open
                     .insert(sid, (open != Some(part)).then_some(part));
             }
-            (Some((TrayPart::Subagents, ChipPick::Clear)), Some((_, visible)), _) => {
-                self.dismiss_subagents(sid, visible)
+            (Some((TrayPart::Subagents, ChipPick::Clear)), Some(_), _) => {
+                self.dismiss_finished_subagents(sid)
             }
             (Some((TrayPart::Jobs, ChipPick::Clear)), _, Some((_, part))) => {
                 self.dismiss_done_jobs(sid, part)
@@ -2466,7 +2511,14 @@ impl App {
     ) -> bool {
         let p = self.theme.palette;
         if running {
-            if round_button(ui, "■", "Parar o agente", &p, true).clicked()
+            let stopping = sid.is_some_and(|s| self.stopping.contains(&s));
+            let tip = if stopping {
+                "Parando o agente…"
+            } else {
+                "Parar o agente"
+            };
+            if round_button(ui, "■", tip, &p, !stopping).clicked()
+                && !stopping
                 && let Some(s) = sid
             {
                 self.stop(s);

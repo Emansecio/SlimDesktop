@@ -22,7 +22,9 @@ cd "$root"
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 [ -n "$version" ] || { echo "não achei a versão no Cargo.toml" >&2; exit 1; }
+build_version="${SLIM_DESKTOP_BUILD_VERSION:-$version.$(date +%Y%m%d%H%M%S)}"
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 cargo build --release
 
 work="$(mktemp -d)"
@@ -54,9 +56,10 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleExecutable</key><string>$BIN</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
-  <key>CFBundleVersion</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$build_version</string>
   <key>CFBundleDevelopmentRegion</key><string>pt-BR</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
@@ -78,9 +81,21 @@ if [ "$install" = 1 ]; then
   if [ -e "$target" ]; then
     current="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$target/Contents/Info.plist" 2>/dev/null || true)"
     [ "$current" = "$BUNDLE_ID" ] || { echo "$target existe e não é deste app; não mexi" >&2; exit 1; }
-    rm -rf "$target"
   fi
-  ditto "$app" "$target"
+  # Copia primeiro para um caminho irmão no mesmo volume e só troca depois que o `ditto` termina.
+  staged="$dest/.$APP_NAME.app.staging.$$"
+  backup="$dest/.$APP_NAME.app.prev.$$"
+  rm -rf "$staged" "$backup"
+  trap 'rm -rf "$work" "$staged"' EXIT
+  ditto "$app" "$staged"
+  if [ -e "$target" ]; then
+    mv "$target" "$backup"
+  fi
+  if ! mv "$staged" "$target"; then
+    [ -e "$backup" ] && mv "$backup" "$target"
+    exit 1
+  fi
+  rm -rf "$backup"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target"
   echo "instalado: $target"
 fi

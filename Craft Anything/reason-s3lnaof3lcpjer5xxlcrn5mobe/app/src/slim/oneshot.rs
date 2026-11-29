@@ -73,6 +73,10 @@ pub fn run_oneshot(
         .map_err(format_provider_error);
     }
 
+    let account_id = auth.account_id.or_else(|| {
+        (req.provider == slim_core::provider::ProviderKind::Anthropic && auth.oauth)
+            .then(String::new)
+    });
     let provider_req = slim_cli::ProviderRequest {
         prompt: req.prompt,
         mode: req.mode,
@@ -80,7 +84,7 @@ pub fn run_oneshot(
         endpoint,
         model: req.model,
         api_key: auth.api_key,
-        account_id: auth.account_id,
+        account_id,
         timeout: req.timeout,
     };
 

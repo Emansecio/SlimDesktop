@@ -102,6 +102,7 @@ pub struct Change {
 pub(crate) fn git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
+        .args(["-c", "core.quotepath=false"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     cmd
@@ -325,6 +326,8 @@ pub struct DiffLine {
     pub raw_hunk: Option<String>,
     /// Intervalos de bytes em `text` (sempre em fronteiras UTF-8 válidas) alterados dentro da linha.
     pub highlights: Vec<std::ops::Range<usize>>,
+    /// Indica que a linha no diff original não termina com `\n` (`\ No newline at end of file`).
+    pub no_newline: bool,
 }
 
 /// Diff já lido: as linhas e quantas foram adicionadas e removidas.
@@ -363,10 +366,19 @@ pub fn parse_diff(text: &str) -> Option<Diff> {
                 text: ctx.trim().to_string(),
                 raw_hunk: Some(line.to_string()),
                 highlights: Vec::new(),
+                no_newline: false,
             });
             continue;
         }
-        if !in_hunk || line.starts_with('\\') {
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with('\\') {
+            if let Some(last) = d.lines.last_mut()
+                && last.kind != DiffKind::Hunk
+            {
+                last.no_newline = true;
+            }
             continue;
         }
         let (kind, body) = match line.chars().next() {
@@ -399,6 +411,7 @@ pub fn parse_diff(text: &str) -> Option<Diff> {
             text: body.to_string(),
             raw_hunk: None,
             highlights: Vec::new(),
+            no_newline: false,
         });
     }
     if !in_hunk {
@@ -586,6 +599,9 @@ pub fn build_hunk_patch(file: &str, lines: &[DiffLine], hunk_start_idx: usize) -
                 patch.push_str(&l.text);
                 patch.push('\n');
             }
+        }
+        if l.no_newline {
+            patch.push_str("\\ No newline at end of file\n");
         }
     }
     Some(patch)
@@ -869,7 +885,8 @@ mod tests {
                 new: None,
                 text: "fn main()".into(),
                 raw_hunk: Some("@@ -10,3 +10,4 @@ fn main()".into()),
-                highlights: Vec::new()
+                highlights: Vec::new(),
+                no_newline: false,
             }
         );
         let nums: Vec<(Option<u32>, Option<u32>)> =
@@ -1010,37 +1027,44 @@ mod tests {
     }
 
     #[test]
-    fn word_diff_highlights_single_word_rename() {
-        let d =
-            parse_diff("@@ -1,1 +1,1 @@\n-let count = items.len();\n+let total = items.len();\n")
-                .unwrap();
-        assert_eq!(hl_slices(&d.lines[1]), vec!["count"]);
-        assert_eq!(hl_slices(&d.lines[2]), vec!["total"]);
-    }
-
-    #[test]
-    fn word_diff_handles_multi_token_edits_and_merges_whitespace_gaps() {
-        let d = parse_diff("@@ -1,1 +1,1 @@\n-fn run(alpha: u32, beta: u32) -> bool {\n+fn run(gamma: u32, delta: i64) -> bool {\n").unwrap();
-        assert_eq!(hl_slices(&d.lines[1]), vec!["alpha", "beta", "u32"]);
-        assert_eq!(hl_slices(&d.lines[2]), vec!["gamma", "delta", "i64"]);
-
-        let merged = parse_diff("@@ -1,1 +1,1 @@\n-const MSG: &str = \"hello old world today\";\n+const MSG: &str = \"hello brand new world today\";\n").unwrap();
-        assert_eq!(hl_slices(&merged.lines[1]), vec!["old"]);
-        assert_eq!(hl_slices(&merged.lines[2]), vec!["brand new"]);
-    }
-
-    #[test]
-    fn word_diff_suppresses_rewritten_lines_over_threshold() {
-        let d = parse_diff("@@ -1,1 +1,1 @@\n-fn calcular_imposto(valor: f64) -> f64 { valor * 0.15 }\n+println!(\"arquivo salvo com sucesso\");\n").unwrap();
-        assert!(d.lines[1].highlights.is_empty());
-        assert!(d.lines[2].highlights.is_empty());
-    }
-
-    #[test]
-    fn word_diff_preserves_utf8_boundaries_for_accented_text() {
-        let d = parse_diff("@@ -1,1 +1,1 @@\n-let título = \"ação inicial na revisão\";\n+let título = \"edição final na revisão\";\n").unwrap();
-        assert_eq!(hl_slices(&d.lines[1]), vec!["ação inicial"]);
-        assert_eq!(hl_slices(&d.lines[2]), vec!["edição final"]);
+    fn word_diff_highlights_single_hunk_cases() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            // Renomeação de palavra única
+            (
+                "@@ -1,1 +1,1 @@\n-let count = items.len();\n+let total = items.len();\n",
+                &["count"],
+                &["total"],
+            ),
+            // Múltiplos tokens alterados
+            (
+                "@@ -1,1 +1,1 @@\n-fn run(alpha: u32, beta: u32) -> bool {\n+fn run(gamma: u32, delta: i64) -> bool {\n",
+                &["alpha", "beta", "u32"],
+                &["gamma", "delta", "i64"],
+            ),
+            // Mesclagem de espaços entre tokens alterados
+            (
+                "@@ -1,1 +1,1 @@\n-const MSG: &str = \"hello old world today\";\n+const MSG: &str = \"hello brand new world today\";\n",
+                &["old"],
+                &["brand new"],
+            ),
+            // Reescrita completa acima do limite suprime highlights
+            (
+                "@@ -1,1 +1,1 @@\n-fn calcular_imposto(valor: f64) -> f64 { valor * 0.15 }\n+println!(\"arquivo salvo com sucesso\");\n",
+                &[],
+                &[],
+            ),
+            // Fronteiras UTF-8 em texto acentuado
+            (
+                "@@ -1,1 +1,1 @@\n-let título = \"ação inicial na revisão\";\n+let título = \"edição final na revisão\";\n",
+                &["ação inicial"],
+                &["edição final"],
+            ),
+        ];
+        for (diff, want_del, want_add) in cases {
+            let d = parse_diff(diff).unwrap();
+            assert_eq!(hl_slices(&d.lines[1]), *want_del, "del: {diff}");
+            assert_eq!(hl_slices(&d.lines[2]), *want_add, "add: {diff}");
+        }
     }
 
     #[test]
@@ -1067,5 +1091,30 @@ mod tests {
         // Hunk 2: Err/falhou -> Ok/passou.
         assert_eq!(hl_slices(&d.lines[8]), vec!["Err", "falhou"]);
         assert_eq!(hl_slices(&d.lines[9]), vec!["Ok", "passou"]);
+    }
+
+    #[test]
+    fn parse_diff_and_hunk_patch_preserve_no_newline_marker() {
+        let raw = "\
+@@ -1,2 +1,2 @@
+ linha1
+-sem_quebra_antiga
+\\ No newline at end of file
++sem_quebra_nova
+\\ No newline at end of file
+";
+        let d = parse_diff(raw).unwrap();
+        assert_eq!(d.lines.len(), 4);
+        assert!(d.lines[2].no_newline);
+        assert!(d.lines[3].no_newline);
+        let patch = build_hunk_patch("arq.txt", &d.lines, 0).unwrap();
+        assert!(
+            patch.contains("-sem_quebra_antiga\n\\ No newline at end of file\n"),
+            "patch perdeu marcador na linha removida:\n{patch}"
+        );
+        assert!(
+            patch.contains("+sem_quebra_nova\n\\ No newline at end of file\n"),
+            "patch perdeu marcador na linha adicionada:\n{patch}"
+        );
     }
 }

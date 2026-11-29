@@ -33,12 +33,12 @@ pub(super) struct Density {
 pub(super) const COMFY: Density = Density {
     head: 30.0,
     gap: 6.0,
-    line: 1.45,
+    line: theme::CHAT_COMFY.line_height,
 };
 pub(super) const COMPACT: Density = Density {
     head: 24.0,
     gap: 2.0,
-    line: 1.3,
+    line: theme::CHAT_COMPACT.line_height,
 };
 
 pub(super) fn density(compact: bool) -> Density {
@@ -259,11 +259,18 @@ pub(super) fn paint_plate(
         .next()
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_default();
+    let fs = if r.height() >= 28.0 {
+        theme::FS_READ
+    } else if r.height() >= 20.0 {
+        theme::FS_CAPTION
+    } else {
+        theme::FS_CAPTION - 1.5
+    };
     painter.text(
         r.center(),
         egui::Align2::CENTER_CENTER,
         initial,
-        theme::medium(r.height() * 0.5),
+        theme::medium(fs),
         ink,
     );
     if let Some(s) = state {
@@ -405,19 +412,15 @@ pub(super) fn find_on_line(b: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
 
 /// Texto exibido de uma linha do Quadro: posts estruturados do narrador (`goal:/front:...`)
 /// viram uma frase limpa em vez de despejar sintaxe crua no meio da conversa.
-pub(super) fn board_display_text<'a>(
+pub(super) fn board_display_text_from_view<'a>(
     e: &'a Line,
-    is_narrator: bool,
+    parsed: Option<&view::View>,
     searching: bool,
 ) -> std::borrow::Cow<'a, str> {
-    if is_narrator
-        && !searching
-        && e.kind == LineKind::Post
-        && let Some(v) = view::parse_view(&e.text, e.n)
-    {
+    if !searching && let Some(v) = parsed {
         let mut parts = Vec::new();
         if !v.phase.is_empty() {
-            parts.push(v.phase);
+            parts.push(v.phase.clone());
         }
         if !v.fronts.is_empty() {
             parts.push(plural(v.fronts.len(), "frente", "frentes"));
@@ -425,11 +428,22 @@ pub(super) fn board_display_text<'a>(
         let detail = if parts.is_empty() {
             String::new()
         } else {
-            format!(" — {}", parts.join(", "))
+            format!(" · {}", parts.join(", "))
         };
         return std::borrow::Cow::Owned(format!("Resumo atualizado{detail}."));
     }
     std::borrow::Cow::Borrowed(&e.text)
+}
+
+pub(super) fn board_display_text<'a>(
+    e: &'a Line,
+    is_narrator: bool,
+    searching: bool,
+) -> std::borrow::Cow<'a, str> {
+    let parsed = (is_narrator && !searching && e.kind == LineKind::Post)
+        .then(|| view::parse_view(&e.text, e.n))
+        .flatten();
+    board_display_text_from_view(e, parsed.as_ref(), searching)
 }
 
 impl BoardRows {
@@ -740,7 +754,11 @@ pub(super) fn search_box(
                     }))
                     .desired_width(f32::INFINITY)
                     .font(FontId::proportional(theme::FS_SMALL))
-                    .hint_text(RichText::new(hint).color(p.text3)),
+                    .hint_text(
+                        RichText::new(hint)
+                            .font(FontId::proportional(theme::FS_SMALL))
+                            .color(p.text3),
+                    ),
             )
         });
     let r = out.response.rect;

@@ -76,10 +76,160 @@ pub(super) fn subagent_now_line(sub: &SubagentInfo) -> Option<String> {
                     format!("{verb} {target}")
                 }
             }
+            None if sub.thinking => {
+                let thought = sub.live_thinking.trim();
+                if thought.is_empty() {
+                    "Pensando…".to_string()
+                } else {
+                    let (tail, _) = thinking_tail(thought, 72);
+                    let snippet = tail.strip_prefix("… ").unwrap_or(&tail).replace('\n', " ");
+                    format!("Pensando · {snippet}")
+                }
+            }
+            None if !sub.live_text.trim().is_empty() && sub.result.is_none() => {
+                "Escrevendo resposta…".to_string()
+            }
             None => match sub.activity.lines().map(str::trim).find(|l| !l.is_empty()) {
                 Some(line) => line.to_string(),
                 None => "Trabalhando…".to_string(),
             },
         },
     })
+}
+
+/// Extrai o ID de subagente (ex.: `sub-1`) do JSON de entrada ou do cabeçalho da saída.
+fn extract_subagent_id(input: &str, output: Option<&str>) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(input)
+        && let Some(id) = v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    let out = output?;
+    // Formatos emitidos por `slim-core`: `[subagent sub-1 · ...]` ou `Subagente sub-1 ...`.
+    if let Some(rest) = out.trim_start().strip_prefix("[subagent ")
+        && let Some(id) = rest.split_whitespace().next()
+    {
+        return Some(id.trim_end_matches(']').to_owned());
+    }
+    if let Some(rest) = out.trim_start().strip_prefix("Subagente ")
+        && let Some(id) = rest.split_whitespace().next()
+        && id.starts_with("sub-")
+    {
+        return Some(id.trim_end_matches(['.', ',', ':']).to_owned());
+    }
+    None
+}
+
+/// Associa um passo `subagent` / `subagent_control` do histórico ao seu `SubagentInfo` vivo.
+pub(in crate::app) fn match_tool_subagent<'a>(
+    input: &str,
+    output: Option<&str>,
+    live: &'a [SubagentInfo],
+) -> Option<&'a SubagentInfo> {
+    if live.is_empty() {
+        return None;
+    }
+    if let Some(id) = extract_subagent_id(input, output)
+        && let Some(found) = live.iter().find(|s| s.id == id)
+    {
+        return Some(found);
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(input)
+        && let Some(role) = v
+            .get("role")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Some(found) = live
+            .iter()
+            .rev()
+            .find(|s| s.role.trim().eq_ignore_ascii_case(role))
+    {
+        return Some(found);
+    }
+    None
+}
+
+/// Verbo e alvo limpos em PT-BR para chamadas `subagent` / `subagent_control` na conversa pai.
+pub(in crate::app) fn subagent_tool_label(
+    name: &str,
+    input: &str,
+    running: bool,
+) -> Option<(&'static str, String)> {
+    let v: serde_json::Value = serde_json::from_str(input).ok()?;
+    if name.eq_ignore_ascii_case("subagent_control") {
+        let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
+        let id = v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let verb = match (action, running) {
+            ("wait", true) => "Aguardando subagentes",
+            ("wait", false) => "Aguardou subagentes",
+            ("status", true) => "Verificando subagentes",
+            ("status", false) => "Verificou subagentes",
+            ("pause", _) => "Pausou subagente",
+            ("resume", _) => "Retomou subagente",
+            ("message", _) => "Orientou subagente",
+            ("cancel", _) => "Cancelou subagente",
+            _ => return None,
+        };
+        return Some((verb, id));
+    }
+    if name.eq_ignore_ascii_case("subagent")
+        || name.eq_ignore_ascii_case("task")
+        || name.eq_ignore_ascii_case("agent")
+    {
+        let role = v
+            .get("role")
+            .or_else(|| v.get("description"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        return Some(("Subagente", elide_chars(role, 72)));
+    }
+    None
+}
+
+/// Nota curta exibida à direita da linha colapsada do subagente na conversa principal.
+pub(in crate::app) fn subagent_inline_note(sub: &SubagentInfo) -> String {
+    let steps = (!sub.steps.is_empty()).then(|| plural(sub.steps.len(), "passo", "passos"));
+    if let Some(now) = subagent_now_line(sub) {
+        let now_short = elide_chars(&now, 42);
+        match steps {
+            Some(st) => format!("{now_short} · {st}"),
+            None => now_short,
+        }
+    } else {
+        let label = match sub.status {
+            SubagentStatus::Completed => "Concluído",
+            SubagentStatus::Failed => "Falhou",
+            SubagentStatus::Cancelled => "Cancelado",
+            _ => "",
+        };
+        match (label.is_empty(), steps) {
+            (false, Some(st)) => format!("{label} · {st}"),
+            (false, None) => label.to_owned(),
+            (true, Some(st)) => st,
+            (true, None) => String::new(),
+        }
+    }
+}
+
+/// Separa o cabeçalho `[subagent sub-1 · ...]` do corpo Markdown retornado ao agente pai.
+pub(super) fn split_subagent_output(raw: &str) -> (Option<&str>, &str) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("[subagent ")
+        && let Some((head, body)) = rest.split_once('\n')
+        && let Some(meta) = head.strip_suffix(']')
+    {
+        return (Some(meta), body.trim());
+    }
+    (None, trimmed)
 }

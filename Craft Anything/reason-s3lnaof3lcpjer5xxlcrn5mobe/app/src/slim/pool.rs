@@ -28,7 +28,10 @@ impl EngineKey {
 /// runtime (pede o fim e espera a thread dele) e por último o arquivo do quadro.
 pub(super) struct Engine {
     pub(super) channels: UiChannels,
+    #[cfg(not(test))]
     pub(super) _runtime: slim_cli::TuiRuntimeHandle,
+    #[cfg(test)]
+    pub(super) _runtime: Option<slim_cli::TuiRuntimeHandle>,
 }
 
 /// O que se manda para o motor de uma conversa. `base`: o pedido com o modelo, o provedor e a
@@ -132,6 +135,8 @@ pub(super) struct HostEntry {
     pub(super) commands: Option<Sender<UiCommand>>,
     pub(super) key: EngineKey,
     pub(super) cwd: PathBuf,
+    /// `cwd` canonicalizado fora do lock do `POOL` para evitar `fs::canonicalize` sob lock.
+    pub(super) canonical_cwd: PathBuf,
     /// Sessão do Slim, quando ele já disse qual é.
     pub(super) session: Option<String>,
     /// Parado desde quando (`None`: trabalhando).
@@ -185,6 +190,14 @@ impl HostEntry {
             wake.notify();
         }
     }
+
+    pub(super) fn matches_canonical(&self, target: &Path) -> bool {
+        if !self.canonical_cwd.as_os_str().is_empty() {
+            self.canonical_cwd == target
+        } else {
+            canonical_path(&self.cwd) == target
+        }
+    }
 }
 
 /// O motor pode fechar sem perder nada: nenhum job ou subagente vivo, nenhum job que acabou de
@@ -205,7 +218,7 @@ pub(super) fn serves_prompt(e: &HostEntry, key: &EngineKey, config: ConfigStamp)
     e.key == *key
         && !e.no_login
         && !keeps_old_key(e)
-        && (e.config == config || e.jobs > 0 || e.subagents > 0 || e.shell_notes)
+        && ((e.config == config && !e.stale) || e.jobs > 0 || e.subagents > 0 || e.shell_notes)
 }
 
 /// O login do provedor do motor mudou e ele manda a chave de API que leu ao abrir (o login OAuth
@@ -329,7 +342,7 @@ pub(super) static LIVE_MCP: LazyLock<Mutex<HashMap<PathBuf, Vec<McpServerView>>>
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Revisão monotônica das atualizações ao vivo de MCP (para a aba Configurações → MCP notar na hora).
 pub(super) static LIVE_MCP_REV: AtomicU64 = AtomicU64::new(0);
-pub(super) type LiveSubagentsMap = HashMap<(PathBuf, String), Vec<SubagentInfo>>;
+pub(super) type LiveSubagentsMap = HashMap<(PathBuf, String), (Instant, Vec<SubagentInfo>)>;
 /// Estado em tempo real dos subagentes avulsos por `(pasta, id_da_sessao)`.
 pub(super) static LIVE_SUBAGENTS: LazyLock<Mutex<LiveSubagentsMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -356,6 +369,8 @@ pub struct ContextTelemetry {
     pub context_window_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    pub last_cache_read_tokens: u64,
+    pub last_cache_write_tokens: u64,
     pub uncached_input_tokens: u64,
     pub output_tokens: u64,
     pub last_compaction: Option<(u64, u64, u64)>,
@@ -364,6 +379,13 @@ pub struct ContextTelemetry {
 }
 
 impl ContextTelemetry {
+    /// Tamanho estimado do prefixo atual em cache (da última requisição, não o acumulado da sessão).
+    pub fn prefix_tokens(&self) -> u64 {
+        self.last_cache_read_tokens
+            .max(self.last_cache_write_tokens)
+            .max(self.estimated_tokens)
+    }
+
     /// Tokens efetivos ponderados por economia de KV-cache: `cache_read` pesa 0,1×,
     /// `cache_write` 1,25×, `uncached` 1× e `output` 4×.
     pub fn weighted_tokens(&self) -> u64 {
@@ -447,6 +469,8 @@ pub(super) fn apply_context_update(t: &mut ContextTelemetry, upd: ContextUpdate)
                 .saturating_add(uncached_input_tokens);
             t.cache_read_tokens = t.cache_read_tokens.saturating_add(cache_read_tokens);
             t.cache_write_tokens = t.cache_write_tokens.saturating_add(cache_write_tokens);
+            t.last_cache_read_tokens = cache_read_tokens;
+            t.last_cache_write_tokens = cache_write_tokens;
             t.output_tokens = t.output_tokens.saturating_add(output_tokens);
         }
         ContextUpdate::Drift(info) => {
@@ -455,6 +479,9 @@ pub(super) fn apply_context_update(t: &mut ContextTelemetry, upd: ContextUpdate)
         }
         ContextUpdate::Compacted(before, after, duration_ms) => {
             t.last_compaction = Some((before, after, duration_ms));
+            t.last_cache_read_tokens = 0;
+            t.last_cache_write_tokens = 0;
+            t.estimated_tokens = after;
             t.drift = None;
         }
     }
@@ -466,7 +493,6 @@ pub(super) fn session_lookup<'a, V>(
     session_id: &str,
 ) -> Option<&'a V> {
     map.get(&(cwd.to_path_buf(), session_id.to_string()))
-        .or_else(|| map.get(&(cwd.to_path_buf(), String::new())))
 }
 
 pub(super) fn promote_session_entry<V>(
@@ -503,10 +529,7 @@ pub(super) fn update_live_context(cwd: &Path, session: Option<&str>, updates: Ve
     for upd in updates {
         apply_context_update(entry, upd);
     }
-    let prefix_tokens = entry
-        .cache_read_tokens
-        .max(entry.cache_write_tokens)
-        .max(entry.estimated_tokens);
+    let prefix_tokens = entry.prefix_tokens();
     drop(map);
     if !session_str.is_empty() {
         let mut pool = lock(&POOL);
@@ -520,6 +543,12 @@ pub(super) fn update_live_context(cwd: &Path, session: Option<&str>, updates: Ve
         }
     }
     crate::agent::wake();
+}
+
+pub(super) fn clear_live_context(cwd: &Path, session: Option<&str>) {
+    let key = (cwd.to_path_buf(), session.unwrap_or("").to_string());
+    lock(&LIVE_CONTEXT).remove(&key);
+    lock(&KEEP_ALIVE_PROMOTED).remove(&key);
 }
 
 pub fn context_telemetry_snapshot(cwd: &Path, session_id: &str) -> Option<ContextTelemetry> {
@@ -536,9 +565,9 @@ pub(super) fn record_live_subagents(cwd: &Path, session: Option<&str>, list: Vec
     if list.is_empty() {
         map.remove(&key);
     } else {
-        map.insert(key, list);
+        map.insert(key, (Instant::now(), list));
     }
-    let total: usize = map.values().map(Vec::len).sum();
+    let total: usize = map.values().map(|(_, list)| list.len()).sum();
     SUBAGENTS_PRESENT.store(total, Ordering::Relaxed);
     drop(map);
     crate::agent::wake();
@@ -555,7 +584,7 @@ pub(super) fn clear_live_subagents(cwd: &Path, session: Option<&str>) {
     }
     removed |= map.remove(&(cwd.to_path_buf(), String::new())).is_some();
     if removed {
-        let total: usize = map.values().map(Vec::len).sum();
+        let total: usize = map.values().map(|(_, list)| list.len()).sum();
         SUBAGENTS_PRESENT.store(total, Ordering::Relaxed);
         drop(map);
         crate::agent::wake();
@@ -582,6 +611,7 @@ pub fn demo_jobs(cwd: &Path, session: &str, list: &[(&str, &str, u64, Option<i32
         };
     let (running, done): (Vec<_>, Vec<_>) =
         list.iter().enumerate().map(info).partition(running_job);
+    let canonical_cwd = canonical_path(cwd);
     let mut pool = lock(&POOL);
     let id = u64::MAX - 4000 - NEXT_HOST.fetch_add(1, Ordering::Relaxed);
     pool.insert(
@@ -589,6 +619,7 @@ pub fn demo_jobs(cwd: &Path, session: &str, list: &[(&str, &str, u64, Option<i32
         HostEntry {
             tx: Some(channel().0),
             cwd: cwd.to_path_buf(),
+            canonical_cwd,
             session: Some(session.to_string()),
             jobs: running.len(),
             job_list: running,
@@ -597,6 +628,13 @@ pub fn demo_jobs(cwd: &Path, session: &str, list: &[(&str, &str, u64, Option<i32
         },
     );
     recount_jobs(&pool);
+}
+
+fn advance_live_elapsed(sub: &mut SubagentInfo, captured_at: Instant) {
+    if sub.status == SubagentStatus::Running {
+        let extra = captured_at.elapsed().as_millis() as u64;
+        sub.elapsed_ms = sub.elapsed_ms.saturating_add(extra);
+    }
 }
 
 /// Lê os subagentes avulsos da conversa sem copiar a lista (zero-lock quando não há nenhum).
@@ -609,13 +647,45 @@ pub fn with_live_subagents<R>(
         return None;
     }
     let map = lock(&LIVE_SUBAGENTS);
-    let list = session_lookup(&map, cwd, session_id)?;
+    let (_, list) = session_lookup(&map, cwd, session_id)?;
     Some(read(list))
 }
 
-/// Fotografia em tempo real dos subagentes avulsos da conversa.
+/// Fotografia em tempo real dos subagentes avulsos da conversa, com `elapsed_ms` correndo
+/// ao vivo enquanto o subagente está `Running` (mesmo sem eventos intermediários).
 pub fn subagents_snapshot(cwd: &Path, session_id: &str) -> Vec<SubagentInfo> {
-    with_live_subagents(cwd, session_id, <[SubagentInfo]>::to_vec).unwrap_or_default()
+    if SUBAGENTS_PRESENT.load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    let map = lock(&LIVE_SUBAGENTS);
+    let Some((captured_at, list)) = session_lookup(&map, cwd, session_id) else {
+        return Vec::new();
+    };
+    let captured_at = *captured_at;
+    let mut out = list.clone();
+    drop(map);
+    for sub in &mut out {
+        advance_live_elapsed(sub, captured_at);
+    }
+    out
+}
+
+/// Busca um subagente específico por `id` com `elapsed_ms` atualizado ao vivo.
+pub fn subagent_snapshot_by_id(
+    cwd: &Path,
+    session_id: &str,
+    sub_id: &str,
+) -> Option<SubagentInfo> {
+    if SUBAGENTS_PRESENT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let map = lock(&LIVE_SUBAGENTS);
+    let (captured_at, list) = session_lookup(&map, cwd, session_id)?;
+    let captured_at = *captured_at;
+    let mut sub = list.iter().find(|s| s.id == sub_id)?.clone();
+    drop(map);
+    advance_live_elapsed(&mut sub, captured_at);
+    Some(sub)
 }
 
 /// Pulso dos subagentes de uma conversa: quantos trabalham, quantos esperam a pessoa e uma marca
@@ -655,6 +725,8 @@ impl SubagentPulse {
                     .hash(&mut h);
             }
             (
+                s.thinking,
+                s.live_thinking.len(),
                 s.live_text.len(),
                 s.input_tokens,
                 s.output_tokens,
@@ -783,48 +855,139 @@ pub fn has_live_engine(cwd: &Path) -> bool {
 
 pub(super) static HUB_TRUST_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-/// Pede recarga imediata do MCP em todos os motores vivos da pasta `cwd` (ou de todas as pastas,
-/// se `cwd` for `None`, como em mudanças globais). Motores que não estavam rodando jobs recebem
-/// o `McpRefresh` na hora para que os agentes passem a enxergar a alteração em tempo real.
-pub fn reload_live_mcp(cwd: Option<&Path>) -> usize {
-    let trust_epoch = HUB_TRUST_EPOCH
-        .fetch_add(1, Ordering::Relaxed)
-        .wrapping_add(1);
-    let hub_stamp = cwd
-        .map(config_stamp)
-        .map(config_stamp_u64)
-        .unwrap_or(trust_epoch);
-    let hub_reconciled = crate::project_hub::reconcile_mcp(cwd, hub_stamp);
-    let targets: Vec<(Sender<UiCommand>, Option<WakeSignal>)> = {
+pub(super) fn canonical_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Marca todos os motores vivos da pasta `cwd` (ou de todas as pastas, quando
+/// `None`) como obsoletos (`stale = true`) e acorda as threads ociosas para
+/// que reabram com a nova decisão de confiança / configuração `[lsp]`.
+pub(super) fn mark_workspace_engines_stale(cwd: Option<&Path>) {
+    let target = cwd.map(canonical_path);
+    let wakes: Vec<WakeSignal> = {
         let mut pool = lock(&POOL);
         let mut out = Vec::new();
         for e in pool.values_mut() {
-            if e.tx.is_some() && cwd.is_none_or(|c| e.cwd == c) {
-                if let Some(cmd) = e.commands.clone() {
-                    out.push((cmd, e.wake.clone()));
+            if e.tx.is_some()
+                && target
+                    .as_ref()
+                    .is_none_or(|t| e.matches_canonical(t))
+            {
+                e.stale = true;
+                if let Some(wake) = e.wake.clone() {
+                    out.push(wake);
                 }
-                e.config = config_stamp(&e.cwd);
             }
         }
         out
     };
-    if hub_reconciled > 0 {
-        // O hub compartilhado já reconciliou uma única vez; acorda as threads
-        // para refletir o novo revision sem disparar N reconciliações paralelas.
-        for (_, wake) in targets {
-            if let Some(w) = wake {
-                w.notify();
+    for wake in wakes {
+        wake.notify();
+    }
+}
+
+/// Chamado quando a confiança de um projeto muda pela UI: sobe a epoch de
+/// confiança, reconcilia o MCP e marca todos os motores vivos do projeto como
+/// obsoletos para que reabram com o novo `CodeIntelligenceHandle`.
+pub fn notify_project_trust_changed(cwd: &Path) -> usize {
+    let count = reload_live_mcp(Some(cwd));
+    mark_workspace_engines_stale(Some(cwd));
+    count
+}
+
+/// Dispara `reload_live_mcp` em background para não bloquear a thread da UI com
+/// reconciliação de servidores MCP e `stat` de disco.
+pub fn reload_live_mcp_async(cwd: Option<PathBuf>) {
+    route(move || {
+        let _ = reload_live_mcp(cwd.as_deref());
+        crate::agent::wake();
+    });
+}
+
+/// Pede recarga imediata do MCP em todos os motores vivos da pasta `cwd` (ou de todas as pastas,
+/// se `cwd` for `None`, como em mudanças globais). Motores que não estavam rodando jobs recebem
+/// o `McpRefresh` na hora para que os agentes passem a enxergar a alteração em tempo real.
+pub fn reload_live_mcp(cwd: Option<&Path>) -> usize {
+    HUB_TRUST_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let hub_reconciled =
+        crate::project_hub::reconcile_mcp(cwd, |dir| config_stamp_u64(config_stamp(dir)));
+    let filter = cwd.map(canonical_path);
+    struct MatchedEngine {
+        id: u64,
+        cwd: PathBuf,
+        canonical_cwd: PathBuf,
+        commands: Option<Sender<UiCommand>>,
+        wake: Option<WakeSignal>,
+    }
+    let matched: Vec<MatchedEngine> = {
+        let pool = lock(&POOL);
+        let mut out = Vec::new();
+        for (&id, e) in pool.iter() {
+            if e.tx.is_some()
+                && filter
+                    .as_ref()
+                    .is_none_or(|f| e.matches_canonical(f))
+            {
+                out.push(MatchedEngine {
+                    id,
+                    cwd: e.cwd.clone(),
+                    canonical_cwd: e.canonical_cwd.clone(),
+                    commands: e.commands.clone(),
+                    wake: e.wake.clone(),
+                });
             }
         }
-        return hub_reconciled;
+        out
+    };
+    // Calcula `config_stamp` fora do lock do `POOL` (evita `fs::metadata` sob lock).
+    let mut stamps: HashMap<PathBuf, ConfigStamp> = HashMap::new();
+    for entry in &matched {
+        stamps
+            .entry(entry.cwd.clone())
+            .or_insert_with(|| config_stamp(&entry.cwd));
     }
-    let mut sent = 0;
-    for (cmd, wake) in targets {
-        if cmd.send(UiCommand::McpRefresh).is_ok() {
-            sent += 1;
-            if let Some(w) = wake {
+    let mut sent = hub_reconciled.len();
+    if !matched.is_empty() {
+        let mut pool = lock(&POOL);
+        for entry in &matched {
+            let covered_by_hub = hub_reconciled.contains(&entry.canonical_cwd);
+            if let Some(e) = pool.get_mut(&entry.id)
+                && (covered_by_hub || entry.commands.is_some())
+                && let Some(&stamp) = stamps.get(&entry.cwd)
+            {
+                // Marca apenas `refreshed` (sem sobrescrever `e.config`): assim o
+                // MCP não dispara um segundo `McpRefresh` redundante, mas edits
+                // em `[lsp]` ou outras seções de `slim.toml` continuam reabrindo
+                // o motor quando ele ficar ocioso ou receber o próximo prompt.
+                e.refreshed = Some(stamp);
+            }
+        }
+    }
+    // Para diretórios já reconciliados no hub, envia `McpRefresh` a no máximo 1 motor vivo por
+    // `canonical_cwd` (evita N reconciliações paralelas mas garante que `LIVE_MCP` receba o
+    // `McpServersChanged` atualizado). Para diretórios fora do hub, envia a todos os motores vivos.
+    let mut refreshed_hub_dirs: HashSet<PathBuf> = HashSet::new();
+    for entry in matched {
+        let covered_by_hub = hub_reconciled.contains(&entry.canonical_cwd);
+        let should_send_refresh = if covered_by_hub {
+            entry.commands.is_some() && !refreshed_hub_dirs.contains(&entry.canonical_cwd)
+        } else {
+            true
+        };
+        if should_send_refresh
+            && let Some(cmd) = entry.commands
+            && cmd.send(UiCommand::McpRefresh).is_ok()
+        {
+            if covered_by_hub {
+                refreshed_hub_dirs.insert(entry.canonical_cwd);
+            } else {
+                sent += 1;
+            }
+            if let Some(w) = entry.wake {
                 w.notify();
             }
+        } else if let Some(w) = entry.wake {
+            w.notify();
         }
     }
     sent
@@ -896,11 +1059,19 @@ pub(super) fn eviction_rank(e: &HostEntry, now: Instant) -> (u8, u8, u8, u64, Op
 
 /// O motor `id` ficou parado: entra na conta dos ociosos e, passado o limite dinâmico
 /// (`MAX_IDLE + swarm_idle`, teto 20), fecha o motor ocioso de menor valor de cache.
-pub(super) fn mark_idle(id: u64, since: Instant) {
+/// Devolve `false` se `has_msg()` indicar que já há mensagem na fila (evita marcar ocioso ou
+/// auto-evictar um motor que acabou de receber trabalho).
+pub(super) fn try_mark_idle(id: u64, since: Instant, has_msg: impl FnOnce() -> bool) -> bool {
     const MAX_DYNAMIC_IDLE: usize = 20;
     let now = Instant::now();
     let mut pool = lock(&POOL);
+    if has_msg() {
+        return false;
+    }
     if let Some(e) = pool.get_mut(&id) {
+        if e.tx.is_none() {
+            return false;
+        }
         e.idle_since = Some(since);
         e.last_provider_activity = Some(since);
     }
@@ -927,6 +1098,12 @@ pub(super) fn mark_idle(id: u64, since: Instant) {
         }
     }
     recount_jobs(&pool);
+    true
+}
+
+#[cfg(test)]
+pub(super) fn mark_idle(id: u64, since: Instant) {
+    let _ = try_mark_idle(id, since, || false);
 }
 
 /// Guardião preditivo de TTL de KV-cache: quando a pessoa está ativa (ou com rascunho digitado),
@@ -952,13 +1129,8 @@ pub fn maybe_keep_alive(
     }
     let promoted =
         lock(&KEEP_ALIVE_PROMOTED).contains(&(cwd.to_path_buf(), session_id.to_string()));
-    let Some(tel) = context_telemetry_snapshot(cwd, session_id) else {
-        return None;
-    };
-    let prefix_tokens = tel
-        .cache_read_tokens
-        .max(tel.cache_write_tokens)
-        .max(tel.estimated_tokens);
+    let tel = context_telemetry_snapshot(cwd, session_id)?;
+    let prefix_tokens = tel.prefix_tokens();
     let min_tokens = if promoted {
         12_000
     } else {
@@ -974,9 +1146,10 @@ pub fn maybe_keep_alive(
         {
             continue;
         }
-        // Na API oficial da Anthropic, prefixos >= 32 KiB (~8k tokens) já recebem
-        // `ttl: "1h"` no system, anchor e tail: o ping de 4 min é redundante e
-        // desperdiça rate-limit/custo dentro do teto de 15 min de ociosidade.
+        // Na API oficial da Anthropic, prefixos >= 32 KiB (~8k tokens) recebem
+        // `ttl: "1h"` também no `cache_control` de topo (além de system, anchor
+        // e tail): o ping de 4 min é redundante e desperdiça rate-limit/custo
+        // dentro do teto de 15 min de ociosidade.
         if e.key.provider == "anthropic" && prefix_tokens >= ANTHROPIC_ONE_HOUR_TTL_MIN_TOKENS {
             continue;
         }
@@ -1031,11 +1204,11 @@ pub fn shutdown_engines(deadline: Instant) -> bool {
     for done in &waits {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || !done.wait_timeout(left) {
-            crate::project_hub::shutdown_all();
+            crate::project_hub::shutdown_all(deadline);
             return false;
         }
     }
-    crate::project_hub::shutdown_all();
+    crate::project_hub::shutdown_all(deadline);
     waits.iter().all(|d| d.is_done())
 }
 
@@ -1051,16 +1224,21 @@ pub fn running_jobs() -> usize {
         .sum()
 }
 
-/// Conversa apagada: fecha o motor dela, se houver (sem esperar).
+/// Conversa apagada: fecha o motor dela, se houver (sem esperar), e limpa telemetria em memória.
 pub fn close_engine(cwd: &Path, session_id: &str) {
-    let mut pool = lock(&POOL);
-    for e in pool
-        .values_mut()
-        .filter(|e| e.cwd == cwd && e.session.as_deref() == Some(session_id))
     {
-        close_entry(e);
+        let mut pool = lock(&POOL);
+        for e in pool
+            .values_mut()
+            .filter(|e| e.cwd == cwd && e.session.as_deref() == Some(session_id))
+        {
+            close_entry(e);
+        }
+        recount_jobs(&pool);
     }
-    recount_jobs(&pool);
+    if !session_id.is_empty() {
+        clear_live_context(cwd, Some(session_id));
+    }
 }
 
 /// A pessoa conectou ou desconectou o provedor `store_key`: os motores parados dele (e os que

@@ -444,7 +444,20 @@ pub fn forecast_merge(project: &Path, w: &Work) -> Result<MergeForecast, String>
             files: p.dirty,
         });
     }
-    let out = safe_git_cmd(&top)
+    let mut cmd = safe_git_cmd(&top);
+    if w.kind == Workspace::Clone {
+        let clone_objects = w.root.join(".git").join("objects");
+        let alt = match std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+            Some(prev) if !prev.is_empty() => {
+                let mut paths = std::env::split_paths(&prev).collect::<Vec<_>>();
+                paths.push(clone_objects);
+                std::env::join_paths(paths).unwrap_or(prev)
+            }
+            _ => clone_objects.into_os_string(),
+        };
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt);
+    }
+    let out = cmd
         .args([
             "merge-tree",
             "--write-tree",
@@ -607,12 +620,18 @@ mod tests {
             let r = Repo(td);
             let p = r.proj();
             g(&p, &["init", "-q", "-b", "main"]);
-            for (k, v) in [
-                ("user.name", "Pessoa"),
-                ("user.email", "pessoa@example.invalid"),
-                ("commit.gpgsign", "false"),
-            ] {
-                g(&p, &["config", k, v]);
+            // Grava config direto em `.git/config` em vez de 3 subprocessos `git config`.
+            {
+                use std::io::Write;
+                let mut cfg = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(p.join(".git/config"))
+                    .unwrap();
+                writeln!(
+                    cfg,
+                    "[user]\n\tname = Pessoa\n\temail = pessoa@example.invalid\n[commit]\n\tgpgsign = false"
+                )
+                .unwrap();
             }
             std::fs::write(p.join("src/a.txt"), "um\ndois\ntres\n").unwrap();
             std::fs::write(p.join("b.txt"), "b\n").unwrap();
@@ -1218,5 +1237,34 @@ mod tests {
         remove_under(&proj, &lanes_root, &w).unwrap();
         assert!(!w.root.exists());
         assert_eq!(g(&proj, &["branch", "--list", &branch]), "");
+    }
+
+    #[test]
+    fn forecast_merge_detects_conflict_in_clone_workspace() {
+        let r = Repo::new("forecast-clone-conflict");
+        let proj = r.proj();
+        let w = create(
+            &proj,
+            &r.dest("worker-clone"),
+            "swarm/s1/worker-clone",
+            Workspace::Clone,
+        )
+        .unwrap();
+        // Edita o mesmo arquivo no clone e no projeto principal para forçar conflito real.
+        std::fs::write(w.root.join("a.txt"), "versao-clone\n").unwrap();
+        snapshot(&w, "alteracao no clone").unwrap();
+        std::fs::write(proj.join("a.txt"), "versao-main\n").unwrap();
+        g(&proj, &["add", "a.txt"]);
+        g(&proj, &["commit", "-q", "-m", "alteracao na main"]);
+
+        match forecast_merge(&proj, &w).unwrap() {
+            MergeForecast::Conflict { files } => {
+                assert!(
+                    files.iter().any(|f| f == "a.txt"),
+                    "esperava conflito em a.txt, veio: {files:?}"
+                );
+            }
+            other => panic!("esperava MergeForecast::Conflict em Workspace::Clone, veio: {other:?}"),
+        }
     }
 }

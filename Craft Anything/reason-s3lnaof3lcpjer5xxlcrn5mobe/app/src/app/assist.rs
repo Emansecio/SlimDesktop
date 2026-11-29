@@ -385,6 +385,7 @@ enum AssistDone {
     Review {
         sid: u64,
         msg_idx: usize,
+        req_id: u64,
         res: Result<String, String>,
     },
 }
@@ -396,6 +397,7 @@ enum ReviewStatus {
 }
 
 struct TurnReview {
+    req_id: u64,
     provider_name: String,
     model: String,
     open: bool,
@@ -408,6 +410,7 @@ pub(super) struct AssistState {
     title_in_flight: HashSet<u64>,
     commit_draft: Option<(PathBuf, CancellationToken)>,
     reviews: HashMap<(u64, usize), TurnReview>,
+    next_review_id: u64,
 }
 
 fn collect_turn_diffs(dir: &Path, files: &[String]) -> String {
@@ -492,6 +495,9 @@ impl App {
                         .is_some_and(|(d, _)| d == &dir)
                     {
                         self.assist.commit_draft = None;
+                        if self.ws.dir.as_ref() != Some(&dir) {
+                            continue;
+                        }
                         match res {
                             Ok(raw) => match clean_commit(&raw) {
                                 Some(msg) => self.ws.changes.commit_msg = msg,
@@ -502,8 +508,14 @@ impl App {
                         }
                     }
                 }
-                AssistDone::Review { sid, msg_idx, res } => {
+                AssistDone::Review {
+                    sid,
+                    msg_idx,
+                    req_id,
+                    res,
+                } => {
                     if let Some(rev) = self.assist.reviews.get_mut(&(sid, msg_idx))
+                        && rev.req_id == req_id
                         && matches!(rev.status, ReviewStatus::Running(_))
                     {
                         rev.status = match res {
@@ -572,7 +584,7 @@ Pedido: {u_snip}\n\nResposta: {a_snip}"
         );
         let tx = self.assist.ch.sender();
         let kind = accounts::meta(prov).kind;
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("assist-title".into())
             .spawn(move || {
                 let res = run_oneshot(
@@ -591,7 +603,11 @@ Pedido: {u_snip}\n\nResposta: {a_snip}"
                 );
                 let _ = tx.send(AssistDone::Title { sid, res });
                 crate::agent::wake();
-            });
+            })
+            .is_err()
+        {
+            self.assist.title_in_flight.remove(&sid);
+        }
     }
 
     /// Gera sugestão de mensagem de commit a partir do stage atual e preenche `self.ws.changes.commit_msg`
@@ -626,7 +642,7 @@ Pedido: {u_snip}\n\nResposta: {a_snip}"
         self.assist.commit_draft = Some((dir.clone(), cancel.clone()));
         let tx = self.assist.ch.sender();
         let kind = accounts::meta(prov).kind;
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("assist-commit".into())
             .spawn(move || {
                 let res = collect_commit_context(&dir).and_then(|ctx| {
@@ -652,7 +668,11 @@ Responda apenas com a mensagem de commit, sem cercas de código nem explicaçõe
                 });
                 let _ = tx.send(AssistDone::CommitDraft { dir, res });
                 crate::agent::wake();
-            });
+            })
+        {
+            self.assist.commit_draft = None;
+            self.toast_error(format!("Não consegui iniciar sugestão de commit: {err}"));
+        }
     }
 
     /// Solicita revisão em modo somente leitura para o turno encerrado em `msg_idx`.
@@ -736,9 +756,12 @@ Responda apenas com a mensagem de commit, sem cercas de código nem explicaçõe
 
         let cancel = CancellationToken::new();
         let provider_name = accounts::meta(rev_prov).name.to_string();
+        self.assist.next_review_id = self.assist.next_review_id.wrapping_add(1);
+        let req_id = self.assist.next_review_id;
         self.assist.reviews.insert(
             (sid, msg_idx),
             TurnReview {
+                req_id,
                 provider_name,
                 model: rev_model.clone(),
                 open: true,
@@ -748,7 +771,7 @@ Responda apenas com a mensagem de commit, sem cercas de código nem explicaçõe
 
         let tx = self.assist.ch.sender();
         let kind = accounts::meta(rev_prov).kind;
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("assist-review".into())
             .spawn(move || {
                 let diffs = collect_turn_diffs(&cwd, &files);
@@ -767,9 +790,19 @@ Responda apenas com a mensagem de commit, sem cercas de código nem explicaçõe
                     },
                     cancel,
                 );
-                let _ = tx.send(AssistDone::Review { sid, msg_idx, res });
+                let _ = tx.send(AssistDone::Review {
+                    sid,
+                    msg_idx,
+                    req_id,
+                    res,
+                });
                 crate::agent::wake();
-            });
+            })
+            && let Some(rev) = self.assist.reviews.get_mut(&(sid, msg_idx))
+            && rev.req_id == req_id
+        {
+            rev.status = ReviewStatus::Error(format!("Não consegui iniciar a revisão: {err}"));
+        }
     }
 
     /// Pé recolhível do cartão de mudanças do turno, com o andamento ou os achados da revisão: um
@@ -889,16 +922,13 @@ Responda apenas com a mensagem de commit, sem cercas de código nem explicaçõe
 
                     if open {
                         if let Some(body) = &done_text {
+                            let den = theme::chat_density(self.store.settings.compact_chat);
                             markdown_lite_cached_styled(
                                 ui,
                                 body,
                                 &p,
                                 &mut self.tcache.md,
-                                MdStyle::of(
-                                    &theme::chat_density(self.store.settings.compact_chat),
-                                    theme::FS_SMALL,
-                                    1.45,
-                                ),
+                                MdStyle::of(&den, theme::FS_SMALL, den.line_height),
                             );
                         } else if let Some(err) = &err_text {
                             ui.label(RichText::new(err).size(theme::FS_SMALL).color(p.text2));
@@ -926,12 +956,16 @@ Responda apenas com a mensagem de commit, sem cercas de código nem explicaçõe
 
     pub(super) fn clear_session_assist(&mut self, sid: u64) {
         self.assist.title_in_flight.remove(&sid);
+        self.clear_session_reviews_from(sid, 0);
+    }
+
+    pub(super) fn clear_session_reviews_from(&mut self, sid: u64, cut: usize) {
         let keys: Vec<(u64, usize)> = self
             .assist
             .reviews
             .keys()
             .copied()
-            .filter(|&(s, _)| s == sid)
+            .filter(|&(s, idx)| s == sid && idx >= cut)
             .collect();
         for k in keys {
             if let Some(rev) = self.assist.reviews.remove(&k)

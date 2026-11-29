@@ -861,6 +861,10 @@ impl App {
                     }
                     continue;
                 }
+                let is_narrator = narrators.contains(&x.from);
+                let parsed_narrator_view = (is_narrator && x.kind == LineKind::Post)
+                    .then(|| view::parse_view(&x.text, x.n))
+                    .flatten();
                 if row.head {
                     let mid = y + d.head / 2.0 + 2.0;
                     let plate = egui::Rect::from_center_size(
@@ -977,9 +981,7 @@ impl App {
                             fold_toggle = Some(x.n);
                         }
                         room -= r.width() + 12.0;
-                    } else if member.is_some_and(|m| m.spec.role == Role::Narrator)
-                        && view::parse_view(&x.text, x.n).is_some()
-                    {
+                    } else if parsed_narrator_view.is_some() {
                         // Post estruturado do narrador: link discreto para abrir a aba Resumo.
                         let g = painter.layout_no_wrap(
                             "Ver resumo".into(),
@@ -1019,11 +1021,9 @@ impl App {
                     );
                     y += d.head;
                 }
-                let is_narrator_summary = !searching
-                    && narrators.contains(&x.from)
-                    && x.kind == LineKind::Post
-                    && view::parse_view(&x.text, x.n).is_some();
-                let shown_text = board_display_text(x, narrators.contains(&x.from), searching);
+                let is_narrator_summary = !searching && parsed_narrator_view.is_some();
+                let shown_text =
+                    board_display_text_from_view(x, parsed_narrator_view.as_ref(), searching);
                 let body_color = if note || is_narrator_summary {
                     p.text2
                 } else {

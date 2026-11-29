@@ -357,6 +357,7 @@ impl Engine {
             self.runtime.stagnation_head = 0;
             self.runtime.stagnation_floor = 0;
             self.runtime.stagnation_warned.clear();
+            super::inprocess::clear_swarm_cursors(&self.dir);
         }
         self.offset = batch.offset;
         for e in batch.entries {
@@ -446,6 +447,7 @@ impl Engine {
         self.runtime.silent.remove(name);
         self.runtime.failed.remove(name);
         self.runtime.forked.remove(name);
+        super::inprocess::clear_member_cursor(&self.dir, name);
     }
 
     /// O erro que encerrou o último turno de `name`, se ninguém o chamou de novo desde então.
@@ -1242,6 +1244,7 @@ impl Engine {
     /// Você escreveu direto para um agente: ele volta a trabalhar, sai da pausa e o swarm, se
     /// estava parado, retoma (com o teto mais alto, se tinha parado nele).
     pub fn user_message(&mut self, session: u64) {
+        let _ = self.read_new();
         let Some(name) = self.member_of(session).map(str::to_string) else {
             return;
         };
@@ -1297,7 +1300,11 @@ impl Engine {
         }
         if why == Stop::Tokens {
             for (name, session, ws, land_asked) in &active {
-                if *session > 0 && *ws != Workspace::Same && !land_asked {
+                if *session > 0
+                    && *ws != Workspace::Same
+                    && !land_asked
+                    && host.run_state(*session) == RunState::Waiting
+                {
                     let _ = host.work_snapshot(
                         *session,
                         &format!("swarm: budget-cap snapshot of @{name}"),
@@ -1389,6 +1396,7 @@ impl Engine {
     }
 
     /// Quanto do teto de tokens já foi gasto (0 a 1 ou mais); `None` sem teto.
+    #[cfg(test)]
     pub fn budget_used(&self, host: &dyn Host) -> Option<f64> {
         (self.meta.budget_tokens > 0)
             .then(|| self.weighted_tokens(host) as f64 / self.meta.budget_tokens as f64)
@@ -1538,6 +1546,7 @@ impl Engine {
         args: &Value,
         host: &mut dyn Host,
     ) -> Result<String, String> {
+        let _ = self.read_new();
         let res = self.dispatch_team(actor, args, host);
         let cursor = self.cursor_of(actor);
         let footer = format!(
@@ -1787,7 +1796,7 @@ impl Engine {
         if brief.trim().is_empty() {
             return Err("missing `brief`".into());
         }
-        let parsed = ParsedAdd::parse(args, &self.roster, actor, &[])?;
+        let parsed = ParsedAdd::parse(args, &self.roster, actor, &[], &[])?;
         let names = parsed.names(&self.roster, &base)?;
         let tasks = parsed.tasks.unwrap_or_default();
         let k = if parsed.n.is_some() || !tasks.is_empty() {
@@ -1897,12 +1906,17 @@ impl Engine {
         }
         let lazy =
             parsed.start == "on_mention" || args.get("lazy").and_then(Value::as_bool) == Some(true);
+        let raw_role_line = s("role_line");
+        let role_line = {
+            let cut = crate::text_util::floor_char_boundary(&raw_role_line, 256);
+            raw_role_line[..cut].to_string()
+        };
         let mut added = Vec::new();
         for (name, text) in names.iter().zip(briefs) {
             let mut spec = MemberSpec {
                 name: name.clone(),
                 role,
-                role_line: s("role_line"),
+                role_line: role_line.clone(),
                 session_id: 0,
                 agent,
                 model: model.clone(),
@@ -1922,15 +1936,38 @@ impl Engine {
                     ));
                 }
             };
-            self.append(Entry::control(APP, Control::Add { member: spec }))?;
+            let created_sid = spec.session_id;
+            if let Err(e) = self.append(Entry::control(APP, Control::Add { member: spec })) {
+                host.stop(created_sid);
+                if workspace != Workspace::Same {
+                    let _ = host.work_drop(created_sid);
+                }
+                if added.is_empty() {
+                    return Err(e);
+                }
+                return Err(format!(
+                    "{e}\n\nAlready added before this error (do not add them again): {}.",
+                    added.join(", ")
+                ));
+            }
             let mentions = mentions::resolve(&text, actor, &self.roster)
                 .map(|r| r.mentions)
                 .unwrap_or_default();
-            let post = self.append(Entry {
+            let post = match self.append(Entry {
                 brief_for: Some(name.clone()),
                 channel: channels.first().cloned(),
                 ..Entry::post(actor, &text, mentions)
-            })?;
+            }) {
+                Ok(post) => post,
+                Err(e) => {
+                    self.wake.park(name, self.roster.head);
+                    added.push(format!("@{name} (no brief)"));
+                    return Err(format!(
+                        "{e}\n\nAlready added before this error (do not add them again): {}.",
+                        added.join(", ")
+                    ));
+                }
+            };
             // Ainda não leu o brief: ele chega na primeira mensagem, com quem é o time.
             cursors::mark_read(&self.dir, name, post.n.saturating_sub(1));
             // Dorme a partir do próprio brief (que não o acorda): quem espera a primeira chamada
@@ -2304,19 +2341,48 @@ impl Engine {
             return Err(format!("@{name} has no active session to steer"));
         };
         let msg = format!("[Steering from @{actor}] {trimmed}");
-        if host.run_state(session) == RunState::Working && host.steer(session, &msg) {
+        let state = host.run_state(session);
+        if state == RunState::Working && host.steer(session, &msg) {
             // Sem `@` antes dos nomes para não acordar nem o autor nem o alvo após o steer.
             self.note(&format!("{actor} steered member {name} mid-turn."));
             Ok(format!("Steered @{name} mid-turn."))
         } else {
+            if self.roster.get(name).is_some_and(|m| m.paused) {
+                let _ = self.append(Entry::control(
+                    APP,
+                    Control::Resume {
+                        name: name.to_string(),
+                    },
+                ));
+            }
+            self.runtime.stuck.remove(name);
+            self.runtime.failed.remove(name);
             self.wake.unpark(name);
-            host.send(session, &msg);
+            let mut delivered = 0u64;
+            let payload = if state == RunState::Waiting
+                && let Some((intro, d)) = self.wake_prompt(name, self.roster.head, PUSH_MAX)
+            {
+                delivered = d;
+                format!("{intro}\n\n{msg}")
+            } else {
+                msg
+            };
+            host.send(session, &payload);
             if host.run_state(session) != RunState::Working {
                 self.wake.park(name, self.roster.head);
+            } else if delivered > 0 {
+                self.runtime.forked.remove(name);
+                cursors::mark_read(&self.dir, name, delivered);
             }
-            Ok(format!(
-                "@{name} was not mid-turn; delivered the instruction as its next message."
-            ))
+            if state == RunState::Waiting {
+                Ok(format!(
+                    "@{name} was not mid-turn; delivered the instruction as its next message."
+                ))
+            } else {
+                Ok(format!(
+                    "@{name} could not accept a mid-turn steer right now; queued the instruction for its next turn."
+                ))
+            }
         }
     }
 
@@ -2460,6 +2526,7 @@ impl<'a> ParsedAdd<'a> {
         roster: &Roster,
         actor: &str,
         pending_channels: &[String],
+        pending_members: &[String],
     ) -> Result<Self, String> {
         let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         let role = Role::parse(text("role"))?;
@@ -2491,7 +2558,10 @@ impl<'a> ParsedAdd<'a> {
         if workspace != Workspace::Same && !with.is_empty() {
             return Err("use `with` or `workspace`, not both".into());
         }
-        if !with.is_empty() && !roster.get(with).is_some_and(|m| !m.removed) {
+        if !with.is_empty()
+            && !roster.get(with).is_some_and(|m| !m.removed)
+            && !pending_members.iter().any(|p| p == with)
+        {
             return Err(format!(
                 "there is no active member named @{with}; check team status"
             ));

@@ -2,9 +2,17 @@ use super::*;
 
 impl App {
     pub fn new(store: Store, state_path: Option<PathBuf>, notice: Option<String>) -> Self {
+        // Só pré-semeia `initial_revs` para sessões intactas desde o carregamento (`rev == 0`);
+        // sessões migradas em `load()` (`rev > 0`) continuam sendo gravadas no primeiro save.
+        let initial_revs: HashMap<u64, u64> = store
+            .sessions
+            .iter()
+            .filter(|s| s.rev == 0)
+            .map(|s| (s.id, s.rev))
+            .collect();
         let mut a = App {
             store,
-            save: SaveState::new(state_path),
+            save: SaveState::new(state_path, initial_revs),
             composer: String::new(),
             draft_project: None,
             sidebar: SidebarSearch::default(),
@@ -18,6 +26,7 @@ impl App {
             tool_facts: HashMap::new(),
             codemode_summaries: HashMap::new(),
             work_group_cache: HashMap::new(),
+            plan_visible_cache: HashMap::new(),
             ws: WsState::default(),
             toasts: Vec::new(),
             theme: ThemeAnim::default(),
@@ -27,6 +36,7 @@ impl App {
             recover: HashMap::new(),
             close_confirmed: false,
             activity: HashMap::new(),
+            stopping: HashSet::new(),
             live_tail: HashMap::new(),
             new_from: None,
             paused: HashMap::new(),
@@ -42,7 +52,9 @@ impl App {
             watch: HashMap::new(),
             clock0: Instant::now(),
             view_key: None,
+            view_project: None,
             drafts: HashMap::new(),
+            project_drafts: HashMap::new(),
             view_since: 0.0,
             panel_swarm: false,
             panel_since: 0.0,
@@ -142,7 +154,8 @@ impl App {
         if map.len() >= SPEND_SESSIONS_MAX && !map.contains_key(&sid) {
             map.clear();
         }
-        map.entry(sid).or_default().sync(&s.messages, s.rev)
+        let start = s.spend_msg_offset.min(s.messages.len());
+        map.entry(sid).or_default().sync(&s.messages[start..], s.rev)
     }
 
     pub(in crate::app) fn sync_saved_queues(&mut self) {
@@ -154,7 +167,9 @@ impl App {
                 .into_iter()
                 .chain(self.queued.get(&s.id).into_iter().flatten());
             if !s.queued.iter().eq(want.clone()) {
-                std::sync::Arc::make_mut(s).queued = want.cloned().collect();
+                let s = std::sync::Arc::make_mut(s);
+                s.queued = want.cloned().collect();
+                s.rev = s.rev.wrapping_add(1);
                 changed = true;
             }
         }
@@ -235,11 +250,12 @@ impl App {
             return;
         };
         let snapshot = self.store.clone();
+        let initial_revs = std::mem::take(&mut self.save.initial_revs);
         // Sem a thread (não abriu ou caiu), serializa e grava aqui mesmo.
         if let Err(snapshot) = self
             .save
             .saver
-            .get_or_insert_with(|| Saver::start(path.clone()))
+            .get_or_insert_with(|| Saver::start(path.clone(), initial_revs))
             .write_store(snapshot)
             && let Err(e) = store::save(&path, &snapshot)
         {
@@ -394,9 +410,19 @@ impl App {
 
     pub fn new_session_in(&mut self, project_id: u64) {
         // Abre a tela de nova sessão; a sessão só nasce quando a primeira mensagem é enviada.
+        let prev_key = self.view_key.or(Some(self.store.selected_session));
+        let prev_proj = if prev_key == Some(None) {
+            self.view_project.or_else(|| self.selected_project_id())
+        } else {
+            self.view_project
+        };
         self.store.selected_session = None;
         self.draft_project = Some(project_id);
-        self.composer.clear();
+        if prev_key != Some(None) || prev_proj != Some(project_id) {
+            self.swap_draft_for(prev_key, prev_proj, None, Some(project_id));
+            self.view_key = Some(None);
+            self.view_project = Some(project_id);
+        }
     }
 
     pub fn create_project(
@@ -452,19 +478,46 @@ impl App {
 
     /// Ao trocar de sessão, o que estava no campo fica guardado com a sessão de onde se saiu e
     /// volta o rascunho da que abriu (assim nada vai para a conversa errada).
+    #[cfg(test)]
     pub(in crate::app) fn swap_draft(&mut self, from: Option<Option<u64>>, to: Option<u64>) {
+        self.swap_draft_for(from, self.view_project, to, self.draft_project);
+    }
+
+    fn swap_draft_for(
+        &mut self,
+        from: Option<Option<u64>>,
+        from_project: Option<u64>,
+        to: Option<u64>,
+        to_project: Option<u64>,
+    ) {
         if let Some(from) = from {
             let draft = (
                 std::mem::take(&mut self.composer),
                 std::mem::take(&mut self.comp.attachments),
             );
-            if draft.0.trim().is_empty() && draft.1.is_empty() {
-                self.drafts.remove(&from);
-            } else {
-                self.drafts.insert(from, draft);
+            let empty = draft.0.trim().is_empty() && draft.1.is_empty();
+            match (from, from_project) {
+                (None, Some(pid)) => {
+                    if empty {
+                        self.project_drafts.remove(&pid);
+                    } else {
+                        self.project_drafts.insert(pid, draft);
+                    }
+                }
+                _ => {
+                    if empty {
+                        self.drafts.remove(&from);
+                    } else {
+                        self.drafts.insert(from, draft);
+                    }
+                }
             }
         }
-        if let Some((text, files)) = self.drafts.remove(&to) {
+        let restored = match (to, to_project) {
+            (None, Some(pid)) => self.project_drafts.remove(&pid),
+            _ => self.drafts.remove(&to),
+        };
+        if let Some((text, files)) = restored {
             self.composer = text;
             self.comp.attachments = files;
         }
@@ -809,6 +862,10 @@ impl App {
     /// `/compact`: o motor da conversa resume o que ela tem até aqui (sem motor aberto, o Slim
     /// abre um que retoma a sessão). Conversa que ainda não tem sessão do Slim: avisa.
     pub(in crate::app) fn compact(&mut self, sid: u64, text: String, instructions: String) {
+        if self.busy(sid) || self.closing.contains_key(&sid) {
+            self.enqueue(sid, text);
+            return;
+        }
         self.push_command(sid, text);
         if self.slim_session(sid).is_none() {
             self.push_status(sid, "O Slim ainda não abriu uma sessão nesta conversa: mande uma mensagem e use o /compact depois.".into(), false);
@@ -832,6 +889,10 @@ impl App {
         background: bool,
         command: String,
     ) {
+        if !background && (self.busy(sid) || self.closing.contains_key(&sid)) {
+            self.enqueue(sid, text);
+            return;
+        }
         self.push_command(sid, text);
         let usage = if background {
             "Use !& COMANDO."
@@ -1528,11 +1589,39 @@ impl App {
     pub(in crate::app) fn drop_runs(&mut self, sid: u64) {
         self.stop(sid);
         self.runs.remove(&sid);
+        if let Some((h, _)) = self.closing.remove(&sid) {
+            h.stop();
+        }
         self.waiting.remove(&sid);
+        self.queued.remove(&sid);
         self.queue_held.remove(&sid);
         self.recover.remove(&sid);
         self.activity.remove(&sid);
+        self.stopping.remove(&sid);
         self.paused.remove(&sid);
+        self.watch.remove(&sid);
+        self.asks.remove(&sid);
+        self.live_tail.remove(&sid);
+        self.always.retain(|(s, _)| *s != sid);
+        self.drafts.remove(&Some(sid));
+        self.handoffs.remove(&sid);
+        self.mode_hints.remove(&sid);
+        self.pending_mode_marker.remove(&sid);
+        self.tray_open.remove(&sid);
+        self.chat_pinned.remove(&sid);
+        self.chat_scroll_prev.remove(&sid);
+        self.jobs_dismissed.remove(&sid);
+        self.jobs_show_done.remove(&sid);
+        self.plan_visible_cache.remove(&sid);
+        self.auto_open.retain(|(s, _)| *s != sid);
+        self.auto_closed.retain(|(s, _)| *s != sid);
+        self.user_toggled_work.retain(|(s, _)| *s != sid);
+        self.tool_facts.retain(|(s, _), _| *s != sid);
+        self.codemode_summaries.retain(|(s, _), _| *s != sid);
+        self.work_group_cache.retain(|k, _| k.0 != sid);
+        self.tcache.turn_layout.remove(&sid);
+        self.subagent_ui.dismissed.remove(&sid);
+        self.spend.borrow_mut().remove(&sid);
         if let Some(s) = self.store.session(sid)
             && let (Some(id), Some(cwd)) = (s.agent_session.clone(), self.run_cwd(s))
         {
@@ -1741,6 +1830,9 @@ impl App {
     pub fn stop(&mut self, sid: u64) {
         if let Some(h) = self.runs.get(&sid) {
             h.stop();
+            // Feedback imediato enquanto o motor encerra (pode levar até alguns segundos).
+            self.stopping.insert(sid);
+            self.activity.insert(sid, "Parando…".into());
             // Quem parou o agente não quer que ele volte sozinho: a fila (e o que o Slim devolver
             // dela) espera a pessoa mandar.
             self.queue_held.insert(sid);
@@ -1748,6 +1840,7 @@ impl App {
             if self.store.session(sid).is_some_and(|s| s.swarm.is_some()) {
                 self.swarm.halted.insert(sid);
             }
+            self.mark_dirty();
         }
         self.swarm.rings.remove(&sid);
     }
@@ -2032,12 +2125,12 @@ impl App {
         let now = self.now_s();
         self.take_adopted(now);
         self.take_notices();
-        let ids: Vec<u64> = self
-            .runs
-            .keys()
-            .chain(self.closing.keys())
-            .copied()
-            .collect();
+        let mut ids: Vec<u64> = self.runs.keys().copied().collect();
+        for &sid in self.closing.keys() {
+            if !self.runs.contains_key(&sid) {
+                ids.push(sid);
+            }
+        }
         let mut events = Vec::new();
         // Turnos que acabaram agora (o swarm decide se o agente dorme ou é acordado de novo) e
         // ferramentas de swarm concluídas (lê o quadro na hora sem esperar o próximo tick).
@@ -2096,7 +2189,9 @@ impl App {
                     {
                         push_tail(self.live_tail.entry(sid).or_default(), line);
                     }
-                    self.activity.insert(sid, a.clone());
+                    if !self.stopping.contains(&sid) {
+                        self.activity.insert(sid, a.clone());
+                    }
                     false
                 }
                 AgentEvent::ToolStart { .. } | AgentEvent::ToolEnd { .. } => {
@@ -2153,6 +2248,7 @@ impl App {
             let mut exited = false;
             let Some(s) = self.store.session_mut(sid) else {
                 self.runs.remove(&sid);
+                self.stopping.remove(&sid);
                 self.closing.remove(&sid);
                 continue;
             };
@@ -2215,6 +2311,9 @@ impl App {
                                 .rposition(|m| matches!(m, Msg::User { text: t, .. } if *t == text))
                         {
                             s.messages.remove(i);
+                            if let Some(layout) = self.tcache.turn_layout.get_mut(&sid) {
+                                layout.force_full = true;
+                            }
                         }
                         requeued.push(text);
                         continue;
@@ -2236,7 +2335,16 @@ impl App {
                     exited = true;
                     continue;
                 }
-                apply_event(s, ev, kind, &mut exited);
+                let mutated_idx = apply_event(s, ev, kind, &mut exited);
+                if let Some(idx) = mutated_idx
+                    && let Some(layout) = self.tcache.turn_layout.get_mut(&sid)
+                    && layout
+                        .segs
+                        .last()
+                        .is_some_and(|last| idx < last.start as usize)
+                {
+                    layout.force_full = true;
+                }
             }
             // Só o "há quanto tempo": o que o agente devolve não muda a ordem da lista.
             s.touch(store::now_ms());
@@ -2300,6 +2408,7 @@ impl App {
                 ended.push(sid);
                 self.asks.remove(&sid);
                 self.activity.remove(&sid);
+                self.stopping.remove(&sid);
                 self.paused.remove(&sid);
                 if !selected {
                     s.unread = true;
@@ -2453,9 +2562,21 @@ impl App {
 
         let p = self.theme.palette;
         let key = Some(self.store.selected_session);
-        if self.view_key != key {
-            self.swap_draft(self.view_key, self.store.selected_session);
+        let proj_key = self
+            .store
+            .selected_session
+            .is_none()
+            .then(|| self.selected_project_id())
+            .flatten();
+        if self.view_key != key || (self.store.selected_session.is_none() && self.view_project != proj_key) {
+            self.swap_draft_for(
+                self.view_key,
+                self.view_project,
+                self.store.selected_session,
+                proj_key,
+            );
             self.view_key = key;
+            self.view_project = proj_key;
             self.view_since = ctx.input(|i| i.time);
         }
         titlebar_drag(ui);
@@ -2778,6 +2899,9 @@ impl App {
     /// salvamento. O eframe chama isto (`eframe::App::logic`) antes de cada `frame` e também com
     /// a janela coberta ou minimizada, quando o `frame` não roda. Não pode pintar nem usar `Ui`.
     pub fn background(&mut self, ctx: &egui::Context) {
+        // Limpa antes de `pump()` para que qualquer evento que chegue durante ou após a
+        // drenagem volte a acordar a tela.
+        crate::agent::clear_wake();
         // Com a janela escondida só `raw.focused` e `viewport()` são atuais; o resto do input é
         // o do último quadro desenhado.
         let focused = ctx.input(|i| {
@@ -2887,7 +3011,9 @@ impl App {
             .queued
             .keys()
             .copied()
-            .filter(|s| !self.busy(*s) && !self.queue_held.contains(s))
+            .filter(|s| {
+                !self.busy(*s) && !self.closing.contains_key(s) && !self.queue_held.contains(s)
+            })
             .collect();
         for sid in ready {
             let Some(q) = self.queued.get_mut(&sid) else {
@@ -3164,7 +3290,8 @@ pub(in crate::app) fn apply_event(
     ev: AgentEvent,
     kind: Option<AgentKind>,
     finished: &mut bool,
-) {
+) -> Option<usize> {
+    let mut mutated_idx = None;
     match ev {
         AgentEvent::SessionId(id) => {
             s.agent_session = Some(id);
@@ -3207,7 +3334,7 @@ pub(in crate::app) fn apply_event(
                 })
             };
             if agent::is_todo_tool(&name) && last_todo() == Some(input.as_str()) {
-                return;
+                return None;
             }
             s.messages.push(Msg::Tool {
                 id,
@@ -3220,13 +3347,14 @@ pub(in crate::app) fn apply_event(
             })
         }
         AgentEvent::ToolInput { id, input } => {
-            if let Some(Msg::Tool { input: i, .. }) = s
+            if let Some(idx) = s
                 .messages
-                .iter_mut()
-                .rev()
-                .find(|m| matches!(m, Msg::Tool { id: tid, .. } if *tid == id))
+                .iter()
+                .rposition(|m| matches!(m, Msg::Tool { id: tid, .. } if *tid == id))
+                && let Some(Msg::Tool { input: i, .. }) = s.messages.get_mut(idx)
             {
                 *i = input;
+                mutated_idx = Some(idx);
             }
         }
         AgentEvent::Context { used, window } => s.context = (used, window),
@@ -3246,19 +3374,23 @@ pub(in crate::app) fn apply_event(
             let slot = match open {
                 Some(i) => Some(i),
                 // Fim vazio de um passo que não apareceu (a lista repetida acima): nada a mostrar.
-                None if output.is_empty() && !is_error => return,
+                None if output.is_empty() && !is_error => return None,
                 None => launched(),
             };
-            match slot.and_then(|i| s.messages.get_mut(i)) {
-                Some(Msg::Tool {
-                    output: o,
-                    is_error: e,
-                    ended_ms,
-                    ..
-                }) => {
+            match slot.and_then(|i| s.messages.get_mut(i).map(|m| (i, m))) {
+                Some((
+                    idx,
+                    Msg::Tool {
+                        output: o,
+                        is_error: e,
+                        ended_ms,
+                        ..
+                    },
+                )) => {
                     *o = Some(output);
                     *e = is_error;
                     *ended_ms = store::now_ms();
+                    mutated_idx = Some(idx);
                 }
                 _ => {
                     let t = store::now_ms();
@@ -3341,6 +3473,7 @@ pub(in crate::app) fn apply_event(
             }
         }
     }
+    mutated_idx
 }
 
 // ---------- peças visuais ----------

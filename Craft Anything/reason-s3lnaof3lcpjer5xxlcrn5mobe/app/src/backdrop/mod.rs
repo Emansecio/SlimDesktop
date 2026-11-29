@@ -656,7 +656,13 @@ impl BackdropState {
             return;
         }
         let mut jobs = Vec::new();
+        // Renderiza no máximo 2 miniaturas de shader por quadro para evitar compilar 18 programas
+        // GLSL e fazer 18 gl.read_pixels síncronos no mesmo frame.
+        const THUMBS_PER_FRAME: usize = 2;
         for spec in catalog::BUILTINS {
+            if jobs.len() >= THUMBS_PER_FRAME {
+                break;
+            }
             if let BackdropKind::Shader { frag, preview_time } = spec.kind
                 && !self.thumbs.ready.contains_key(&(spec.id, p.dark))
                 && !self.thumbs.failed.contains(&(spec.id, p.dark))

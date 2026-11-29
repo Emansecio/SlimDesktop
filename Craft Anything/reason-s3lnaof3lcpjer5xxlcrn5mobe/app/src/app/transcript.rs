@@ -56,21 +56,33 @@ impl App {
         let mut user_rects: Vec<egui::Rect> = Vec::new();
         self.drawn.messages = msgs.len();
         let running = self.busy(sid);
-        let plan_visible = self.runs.contains_key(&sid)
-            && msgs
-                .iter()
-                .rev()
-                .take_while(|m| !matches!(m, Msg::User { .. }))
-                .find_map(|m| match m {
-                    Msg::Tool { name, input, .. } => todo_items(name, input),
-                    _ => None,
-                })
-                .is_some_and(|items| items.iter().any(|(_, st)| *st != TodoState::Done));
+        let plan_visible = if self.runs.contains_key(&sid) {
+            if let Some(&(cached_rev, visible)) = self.plan_visible_cache.get(&sid)
+                && cached_rev == sess.rev
+            {
+                visible
+            } else {
+                let visible = msgs
+                    .iter()
+                    .rev()
+                    .take_while(|m| !matches!(m, Msg::User { .. }))
+                    .find_map(|m| match m {
+                        Msg::Tool { name, input, .. } => todo_items(name, input),
+                        _ => None,
+                    })
+                    .is_some_and(|items| items.iter().any(|(_, st)| *st != TodoState::Done));
+                self.plan_visible_cache.insert(sid, (sess.rev, visible));
+                visible
+            }
+        } else {
+            false
+        };
         let reduce = self.store.settings.reduce_motion;
         let now = store::now_ms();
         let mut edit = None;
         let mut rewind_req: Option<(usize, String)> = None;
         let can_rewind = !running
+            && !self.closing.contains_key(&sid)
             && self.store.session(sid).is_some_and(|s| {
                 s.agent_session.is_some() && s.agent_session_kind == Some(AgentKind::Slim)
             });
@@ -526,21 +538,15 @@ impl App {
                         ui.interact(bubble, Id::unique(("hora-msg", sid, i)), Sense::hover())
                             .on_hover_text(when);
                     }
-                    // Quem respondeu só ganha linha quando ela diz algo: outro modelo que não o da
-                    // sessão, ou o turno ainda em andamento. Fora isso a resposta vem logo embaixo.
-                    let names_model = !model.is_empty() && (live || *model != cur_model);
+                    // Cabeçalho estável do assistente quando há modelo no turno: evita salto de
+                    // layout ao encerrar a resposta e separa visualmente o pedido do usuário da
+                    // fala do agente.
+                    let names_model = !model.is_empty();
                     // As ações ficam ao lado do balão, sem linha própria; só numa coluna estreita
                     // demais para isso elas descem para a linha de baixo, que então existe sempre.
                     let origin = ui.cursor().min;
                     let floats = bubble.left() - origin.x >= MSG_ACTIONS_W + theme::SPACE_M;
-                    // A linha só anima onde pode mudar: no turno que termina com o modelo da sessão.
-                    let shown = if !floats || (names_model && !live) {
-                        1.0
-                    } else if model.is_empty() || reduce {
-                        0.0
-                    } else {
-                        anim(ui, Id::unique(("linha-modelo", sid, i)), names_model)
-                    };
+                    let shown = if !floats || names_model { 1.0 } else { 0.0 };
                     let row = egui::Rect::from_min_size(origin, Vec2::new(avail_w, MODEL_ROW_H));
                     let area = if floats {
                         // Na altura da última linha do balão (no meio dele, se for de uma linha só).
@@ -678,16 +684,8 @@ impl App {
                     } else {
                         p
                     };
-                    let font_sz = if narration {
-                        theme::FS_UI
-                    } else {
-                        theme::FS_READ
-                    };
-                    let line_h = if narration {
-                        (den.line_height - 0.05).max(1.35)
-                    } else {
-                        den.line_height
-                    };
+                    let font_sz = theme::FS_READ;
+                    let line_h = den.line_height;
                     let md = MdStyle::of(&den, font_sz, line_h);
                     // Resposta chegando: as letras aparecem num ritmo constante (que acelera se o
                     // texto que chegou ficar para trás), e continuam depois do fim até alcançá-lo.
@@ -796,21 +794,22 @@ impl App {
                                 state.last_shown_bytes = b;
                                 b
                             };
-                            let body = trim_partial_fence(&text[..shown_bytes]);
-                            if state.stable_bytes > body.len()
-                                || !body.is_char_boundary(state.stable_bytes)
+                            if state.stable_bytes > shown_bytes
+                                || !text.is_char_boundary(state.stable_bytes)
                             {
                                 state.stable_bytes = 0;
                                 state.stable_blocks.clear();
                             }
-                            let split = find_stable_md_split_from(body, state.stable_bytes);
-                            if split > state.stable_bytes {
+                            let tail_sanitized =
+                                sanitize_streaming_tail(&text[state.stable_bytes..shown_bytes]);
+                            let split = find_stable_md_split_from(tail_sanitized, 0);
+                            if split > 0 {
                                 state
                                     .stable_blocks
-                                    .extend(md_blocks(&body[state.stable_bytes..split]));
-                                state.stable_bytes = split;
+                                    .extend(md_blocks(&tail_sanitized[..split]));
+                                state.stable_bytes += split;
                             }
-                            let tail = &body[state.stable_bytes..];
+                            let tail = &tail_sanitized[split..];
                             let tail_blocks = md_blocks(tail);
                             let post_tool_phase =
                                 live_post_assistant_phase(self.activity.get(&sid));
@@ -818,11 +817,7 @@ impl App {
                                 && post_tool_phase.is_none()
                                 && !matches!(
                                     tail_blocks.last(),
-                                    Some(
-                                        MdBlock::Table { .. }
-                                            | MdBlock::Rule
-                                            | MdBlock::Code { .. }
-                                    )
+                                    Some(MdBlock::Table { .. } | MdBlock::Rule)
                                 );
                             if caret_ok {
                                 ui.data_mut(|d| {
@@ -831,7 +826,7 @@ impl App {
                             }
                             let fallback_pos = ui.cursor().min;
                             ui.scope(|ui| {
-                                ui.multiply_opacity(t);
+                                ui.multiply_opacity(stream_fade_opacity(t));
                                 if !state.stable_blocks.is_empty() {
                                     markdown_lite_blocks_styled(
                                         ui,
@@ -849,7 +844,10 @@ impl App {
                                         &pal,
                                         state.stable_blocks.len(),
                                         None,
-                                        md,
+                                        MdStyle {
+                                            streaming: true,
+                                            ..md
+                                        },
                                     );
                                 }
                             });
@@ -934,48 +932,53 @@ impl App {
                                 let folded = long && folded_pref;
                                 let mut jump: Option<usize> = None;
                                 if long {
-                                    let heads: Vec<&str> = blocks
+                                    let heads: Vec<(u8, &str)> = blocks
                                         .iter()
                                         .filter_map(|b| {
-                                            if let MdBlock::Heading(h) = b {
-                                                Some(h.as_str())
+                                            if let MdBlock::Heading { level, text } = b {
+                                                Some((*level, text.as_str()))
                                             } else {
                                                 None
                                             }
                                         })
                                         .collect();
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
-                                        if heads.len() >= 3 && !folded {
-                                            ui.label(
-                                                RichText::new("Nesta resposta")
-                                                    .size(theme::FS_SMALL)
-                                                    .color(p.text3),
-                                            );
-                                            for (k, h) in heads.iter().enumerate() {
-                                                if text_link(
-                                                    ui,
-                                                    &elide_chars(h, 40),
-                                                    theme::FS_SMALL,
-                                                    &p,
-                                                )
-                                                .on_hover_text("Ir para esta parte")
-                                                .clicked()
-                                                {
-                                                    jump = Some(k);
+                                    egui::Frame::new()
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(theme::RADIUS_S))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.set_width((avail_w.min(theme::PROSE_MAX) - 20.0).max(120.0));
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 4.0);
+                                                if heads.len() >= 3 && !folded {
+                                                    ui.label(
+                                                        RichText::new("Nesta resposta")
+                                                            .font(theme::medium(theme::FS_CAPTION))
+                                                            .color(p.text3),
+                                                    );
+                                                    for (k, (lv, h)) in heads.iter().enumerate() {
+                                                        let prefix = if *lv >= 3 { "↳ " } else { "" };
+                                                        let item = format!("{prefix}{}", elide_chars(h, 40));
+                                                        if text_link(ui, &item, theme::FS_SMALL, &p)
+                                                            .on_hover_text("Ir para esta parte")
+                                                            .clicked()
+                                                        {
+                                                            jump = Some(k);
+                                                        }
+                                                    }
                                                 }
-                                            }
-                                        }
-                                        let label = if folded {
-                                            "Mostrar a resposta inteira"
-                                        } else {
-                                            "Recolher"
-                                        };
-                                        if text_link(ui, label, theme::FS_SMALL, &p).clicked() {
-                                            ui.data_mut(|d| d.insert_temp(fold_id, !folded));
-                                        }
-                                    });
-                                    ui.add_space(theme::SPACE_XXS);
+                                                let label = if folded {
+                                                    "Mostrar a resposta inteira"
+                                                } else {
+                                                    "Recolher"
+                                                };
+                                                if text_link(ui, label, theme::FS_SMALL, &p).clicked() {
+                                                    ui.data_mut(|d| d.insert_temp(fold_id, !folded));
+                                                }
+                                            });
+                                        });
+                                    ui.add_space(theme::SPACE_M);
                                 }
                                 let md_top = ui.cursor().top();
                                 if let Some(k) = jump
@@ -1204,12 +1207,21 @@ impl App {
                     } else {
                         egui::emath::easing::cubic_out(age / BUBBLE_ANIM_S)
                     };
-                    let fresh = if age < ACTIONS_SHOWN_S {
+                    let fresh_relevant =
+                        !reduce && !*is_error && last_of_turn && !running && reply.is_some();
+                    let fresh = if !fresh_relevant {
+                        0.0
+                    } else if age < ACTIONS_SHOWN_S {
                         1.0
                     } else {
                         (1.0 - (age - ACTIONS_SHOWN_S) / theme::MOTION_PAGE).clamp(0.0, 1.0)
                     };
-                    if enter < 1.0 || fresh > 0.0 {
+                    if enter < 1.0 {
+                        ui.ctx().request_repaint();
+                    } else if fresh_relevant && age < ACTIONS_SHOWN_S {
+                        ui.ctx()
+                            .request_repaint_after(Duration::from_secs_f32((ACTIONS_SHOWN_S - age).max(0.01)));
+                    } else if fresh > 0.0 {
                         ui.ctx().request_repaint();
                     }
                     // Arquivos que este turno editou (sem os passos que falharam) e as linhas de cada um.
@@ -1281,10 +1293,12 @@ impl App {
                         }
                         head
                     } else if merged {
-                        // As ações da resposta flutuam no respiro antes do próximo pedido. Sem esse
-                        // respiro (fim da conversa, ou avisos logo embaixo), a linha delas é reservada.
+                        // As ações da resposta flutuam no respiro antes do próximo pedido só quando
+                        // o vão comporta a linha inteira com folga (evita sobrepor no modo compacto).
                         let size = Vec2::new(row_w, REPLY_ACTIONS_H);
-                        if matches!(msgs.get(i + 1), Some(Msg::User { .. })) {
+                        let fits_in_gap = matches!(msgs.get(i + 1), Some(Msg::User { .. }))
+                            && den.turn_gap >= REPLY_ACTIONS_H + theme::SPACE_S;
+                        if fits_in_gap {
                             egui::Rect::from_min_size(ui.cursor().min, size)
                         } else {
                             ui.allocate_exact_size(size, Sense::hover()).0
@@ -1433,7 +1447,7 @@ impl App {
                             Id::unique(("acoes-resposta", sid, i)),
                             ui.rect_contains_pointer(rr.union(srow)),
                         );
-                        let t = hover.max(if reduce { 0.0 } else { fresh * enter });
+                        let t = hover.max(0.38).max(if reduce { 0.0 } else { fresh * enter });
                         if t > 0.0 {
                             let mut bar = ui.new_child(
                                 egui::UiBuilder::new()
@@ -1534,6 +1548,9 @@ impl App {
                     );
                 }
             }
+        }
+        if let Some((k, top)) = open_seg.take() {
+            layout.segs[k].measured(turn_w, ui.cursor().top() - top);
         }
         // Sem passos ainda — ou logo após uma narração do agente quando o provedor já entrou em
         // preparação de ferramenta / escrita de arquivo / raciocínio: mostra o bloco vivo em vez de
@@ -1735,6 +1752,11 @@ impl App {
         let mut prev = std::mem::replace(&mut self.ws, next);
         if let Some(old_pid) = prev.project {
             prev.changes.discard_confirm = None;
+            if self.ws_saved.len() >= 4 && !self.ws_saved.contains_key(&old_pid)
+                && let Some(&evict_pid) = self.ws_saved.keys().next()
+            {
+                self.ws_saved.remove(&evict_pid);
+            }
             self.ws_saved.insert(old_pid, prev);
         }
         self.ws.project = Some(pid);

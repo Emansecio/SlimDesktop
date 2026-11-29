@@ -634,6 +634,15 @@ fn after_a_stop_the_queue_waits_for_the_person() {
     app.runs.insert(sid, h);
     app.enqueue(sid, "depois".into());
     app.stop(sid);
+    assert!(
+        app.stopping.contains(&sid),
+        "parar marca feedback imediato antes do motor encerrar"
+    );
+    assert_eq!(app.activity.get(&sid).map(String::as_str), Some("Parando…"));
+    // Evento tardio de atividade não sobrescreve o estado de parada.
+    tx.send(AgentEvent::Activity("Pensando".into())).unwrap();
+    app.pump();
+    assert_eq!(app.activity.get(&sid).map(String::as_str), Some("Parando…"));
     tx.send(AgentEvent::Requeue {
         text: "em trânsito".into(),
         shown: false,
@@ -645,6 +654,10 @@ fn after_a_stop_the_queue_waits_for_the_person() {
     })
     .unwrap();
     app.pump();
+    assert!(
+        !app.stopping.contains(&sid),
+        "encerramento limpa o estado de parada"
+    );
     app.send_queued();
     assert!(
         !app.busy(sid),
@@ -988,19 +1001,22 @@ fn submit_with_missing_folder_reports_error_in_session() {
 
 #[test]
 fn inline_code_split_handles_unbalanced_backticks() {
+    let parts = |s: &str| -> Vec<(String, bool)> {
+        inline_spans(s)
+            .into_iter()
+            .map(|sp| (sp.text, sp.code))
+            .collect()
+    };
     assert_eq!(
-        split_inline_code("use `ls` agora"),
+        parts("use `ls` agora"),
         vec![
             ("use ".into(), false),
             ("ls".into(), true),
             (" agora".into(), false)
         ]
     );
-    assert_eq!(
-        split_inline_code("a `b"),
-        vec![("a ".into(), false), ("`b".into(), false)]
-    );
-    assert_eq!(split_inline_code("``"), Vec::<(String, bool)>::new());
+    assert_eq!(parts("a `b"), vec![("a `b".into(), false)]);
+    assert_eq!(parts("``"), vec![("``".into(), false)]);
 }
 
 #[test]
@@ -1626,7 +1642,10 @@ fn new_messages_start_where_the_person_stopped_and_long_replies_fold() {
         (0..n)
             .map(|k| {
                 if heads.contains(&k) {
-                    MdBlock::Heading("t".into())
+                    MdBlock::Heading {
+                        level: 2,
+                        text: "t".into(),
+                    }
                 } else {
                     MdBlock::Para("p".into())
                 }
@@ -1699,9 +1718,9 @@ fn markdown_leaves_no_space_after_the_last_block() {
     assert_eq!(one, bare_one, "um parágrafo só: nada embaixo dele");
     let (two, _, _) = measure("um\n\ndois");
     let (_, bare_two, _) = measure("dois");
-    // Entre parágrafos continua o espaço entre itens mais os 8 do bloco.
+    // Entre parágrafos continua o espaço entre itens mais o vão de bloco da densidade padrão.
     assert!(
-        (two - (bare_one + gap + 8.0 + bare_two)).abs() < 0.5,
+        (two - (bare_one + gap + theme::CHAT_COMFY.md_block_gap + bare_two)).abs() < 0.5,
         "um: {one}, dois: {bare_two}, juntos: {two}"
     );
 }
@@ -2069,8 +2088,8 @@ fn the_fixed_plan_is_the_latest_list_since_your_last_message() {
 #[test]
 fn reply_reveals_at_a_steady_pace_and_catches_up() {
     assert_eq!(
-        reveal_step(0.0, 1000, 0.05),
-        700.0,
+        reveal_step(0.0, 1000, 0.02),
+        720.0,
         "atraso grande: alcança rápido"
     );
     assert_eq!(
@@ -2078,6 +2097,11 @@ fn reply_reveals_at_a_steady_pace_and_catches_up() {
         100.0,
         "atraso moderado chega inteiro em 0,1 s"
     );
+    assert!(
+        (stream_fade_opacity(0.0) - STREAM_FADE_FLOOR).abs() < 1e-6,
+        "primeiro quadro já é legível"
+    );
+    assert!((stream_fade_opacity(1.0) - 1.0).abs() < 1e-6);
     assert_eq!(initial_reveal_step(0), 0.0);
     assert_eq!(initial_reveal_step(2), 2.0);
     assert!(
@@ -2097,7 +2121,7 @@ fn reply_reveals_at_a_steady_pace_and_catches_up() {
         "nunca passa do texto que chegou"
     );
     assert!(
-        (reveal_step(0.0, 10, 0.01) - REVEAL_MIN_CPS * 0.01).abs() < 1e-4,
+        (reveal_step(0.0, 4, 0.01) - REVEAL_MIN_CPS * 0.01).abs() < 1e-4,
         "atraso pequeno: o ritmo mínimo"
     );
     assert_eq!(reveal_step(120.0, 100, 0.1), 100.0);
@@ -2106,10 +2130,10 @@ fn reply_reveals_at_a_steady_pace_and_catches_up() {
         5.0,
         "relógio para trás não volta letras"
     );
-    assert_eq!(trim_partial_fence("Veja:\n``"), "Veja:\n");
-    assert_eq!(trim_partial_fence("Veja:\n```"), "Veja:\n```");
-    assert_eq!(trim_partial_fence("Use `x`"), "Use `x`");
-    assert_eq!(trim_partial_fence("`"), "");
+    assert_eq!(sanitize_streaming_tail("Veja:\n``"), "Veja:\n");
+    assert_eq!(sanitize_streaming_tail("Veja:\n```"), "Veja:\n```");
+    assert_eq!(sanitize_streaming_tail("Use `x`"), "Use `x`");
+    assert_eq!(sanitize_streaming_tail("`"), "");
     assert_eq!(
         md_blocks("Texto\n```rust"),
         vec![
@@ -2763,11 +2787,11 @@ fn chat_column_keeps_the_open_width_while_side_columns_slide() {
 }
 
 #[test]
-fn theme_disables_subpixel_binning_and_warms_core_glyphs_gradually() {
+fn theme_enables_subpixel_binning_and_warms_core_glyphs_gradually() {
     let ctx = headless();
     assert!(
-        !ctx.global_style().visuals.text_options.subpixel_binning,
-        "subpixel binning deve ficar desligado"
+        ctx.global_style().visuals.text_options.subpixel_binning,
+        "subpixel binning deve ficar ligado para kerning regular do Inter"
     );
     let mut st = Store::default();
     let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
@@ -3374,6 +3398,7 @@ fn a_closed_dialog_fades_out_without_taking_keys_or_focus() {
     app.dlg.dialog = Some(Dialog::RenameSession {
         id: sid,
         title: "novo".into(),
+        focus: true,
     });
     frame(&mut app, 0.0, Vec::new());
     frame(&mut app, 0.4, Vec::new());
@@ -3796,7 +3821,13 @@ fn markdown_blocks_lists_quotes_and_code() {
             text: "dez".into()
         }
     );
-    assert_eq!(b[5], MdBlock::Quote("citado\nmais".into()));
+    assert_eq!(
+        b[5],
+        MdBlock::Quote {
+            callout: None,
+            text: "citado\nmais".into(),
+        }
+    );
     assert_eq!(
         b[6],
         MdBlock::Code {
@@ -3804,7 +3835,13 @@ fn markdown_blocks_lists_quotes_and_code() {
             text: "let x = 1;\n- não é lista".into()
         }
     );
-    assert_eq!(b[7], MdBlock::Heading("Título".into()));
+    assert_eq!(
+        b[7],
+        MdBlock::Heading {
+            level: 2,
+            text: "Título".into(),
+        }
+    );
     assert_eq!(b.len(), 8);
     // Código sem fechar ainda aparece; números grandes demais não viram lista.
     assert_eq!(
@@ -4252,12 +4289,16 @@ fn a_painted_line_says_when_it_was_cut_and_the_sidebar_actions_share_columns() {
         })
         .textures_delta
         .clear();
-    // A borda é do menu e a coluna ao lado, da ação direta, em qualquer linha da sidebar.
+    // A borda é do menu e as colunas ao lado, das ações diretas, em qualquer linha da sidebar.
     let [edge, beside] = edge_actions(egui::pos2(200.0, 50.0));
     assert_eq!(
         (edge.center(), beside.center()),
         (egui::pos2(186.0, 50.0), egui::pos2(162.0, 50.0))
     );
+    let [e0, e1, e2] = edge_actions_n::<3>(egui::pos2(200.0, 50.0));
+    assert_eq!((e0, e1), (edge, beside));
+    assert_eq!(e2.center(), egui::pos2(138.0, 50.0));
+    assert!(!e1.intersects(e2));
     for order in [
         SortOrder::Recent,
         SortOrder::Alphabetical,
@@ -4756,10 +4797,10 @@ fn painting_alone_does_no_background_work_and_the_hidden_window_does_it_all() {
     app.send(sid, "um".into());
     app.queued.insert(sid, vec!["dois".into()]);
     // Só a pintura: o agente de teste responde em milissegundos, mas ninguém lê.
-    for k in 0..40 {
+    std::thread::sleep(Duration::from_millis(40));
+    for k in 0..6 {
         let mut out = ctx.run_ui(input(k as f64 * 0.016, vec![]), |ui| app.frame(ui));
         out.textures_delta.clear();
-        std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
         app.runs.contains_key(&sid),
@@ -5053,7 +5094,7 @@ fn the_stalled_agent_prompt_needs_the_window_in_front() {
 fn saver_writes_the_newest_state_and_reports_failures() {
     let dir = std::env::temp_dir().join(format!("slim-desktop-saver-{}", store::now_ms()));
     let path = dir.join("state.json");
-    let saver = Saver::start(path.clone());
+    let saver = Saver::start(path.clone(), HashMap::new());
     for k in 0..20 {
         saver.write(format!("{{\"v\":{k}}}").into_bytes()).unwrap();
     }
@@ -5066,7 +5107,7 @@ fn saver_writes_the_newest_state_and_reports_failures() {
     // Um arquivo no lugar da pasta: a gravação falha e o erro volta para a tela.
     let blocked = dir.join("arquivo");
     std::fs::write(&blocked, "x").unwrap();
-    let saver = Saver::start(blocked.join("state.json"));
+    let saver = Saver::start(blocked.join("state.json"), HashMap::new());
     saver.write(b"{}".to_vec()).unwrap();
     assert!(matches!(saver.finish(), Some(Err(_))));
     let _ = std::fs::remove_dir_all(dir);
@@ -5116,6 +5157,10 @@ fn wrap_rows_md_cache_and_thinking_tail_work() {
     assert!(std::sync::Arc::ptr_eq(&a, &b));
 
     assert_eq!(thinking_tail("curto", 20), ("curto".into(), false));
+    assert_eq!(thinking_tail("exato", 5), ("exato".into(), false));
+    assert_eq!(thinking_tail("", 0), ("".into(), false));
+    assert_eq!(thinking_tail("áéíóú", 5), ("áéíóú".into(), false));
+    assert_eq!(thinking_tail("áéíóú!", 4), ("… íóú!".into(), true));
     let (tail, cut) = thinking_tail("primeira palavra segunda terceira quarta quinta", 18);
     assert!(cut && tail.starts_with("… ") && tail.contains("quinta") && !tail.contains("primeira"));
 }
@@ -5916,7 +5961,7 @@ fn markdown_blocks_cover_rules_checklists_and_tables() {
             .iter()
             .any(|b| matches!(b, MdBlock::Check { done: true, text, .. } if text == "feito"))
     );
-    assert!(blocks.iter().any(|b| matches!(b, MdBlock::Table { header: true, rows } if rows == &[vec!["Col A", "Col B"], vec!["1", "2"]])));
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::Table { header: true, rows, .. } if rows == &[vec!["Col A", "Col B"], vec!["1", "2"]])));
 }
 
 #[test]
@@ -6456,4 +6501,621 @@ fn tool_may_mutate_workspace_skips_readonly_tools() {
     assert!(tool_may_mutate_workspace(&msgs, "c3"));
     assert!(tool_may_mutate_workspace(&msgs, "c4"));
     assert!(tool_may_mutate_workspace(&msgs, "desconhecido"));
+}
+
+#[test]
+fn session_row_hover_pin_archive_and_menu_actions() {
+    let mut app = App::new(Store::default(), None, None);
+    let pid = app
+        .store
+        .add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+    let other = app.store.add_session(pid);
+    let sid = app.store.add_session(pid);
+    // Marca a sessão como criada antes da janela para entrar com scale = 1.0 sem animação.
+    app.store.session_mut(sid).unwrap().created_ms = 0;
+    app.store.session_mut(sid).unwrap().title =
+        "Sessão com título longo o suficiente para testar as ações de hover".into();
+    app.store.selected_session = Some(other);
+    let now = store::now_ms();
+
+    let ctx = headless();
+    let draw = |ui: &mut egui::Ui, app: &mut App| -> egui::Rect {
+        ui.allocate_ui(Vec2::new(260.0, 80.0), |ui| {
+            app.session_row(ui, sid, now);
+        })
+        .response
+        .rect
+    };
+
+    // Frame inicial mede a geometria da linha.
+    let mut row_rect = egui::Rect::NOTHING;
+    ctx.run_ui(input(0.0, vec![]), |ui| {
+        row_rect = draw(ui, &mut app);
+    })
+    .textures_delta
+    .clear();
+    let [dots, arch, pin] = edge_actions_n::<3>(egui::pos2(row_rect.right(), row_rect.center().y));
+
+    // 1) Hover + clique no pin fixa a sessão sem trocar a sessão selecionada.
+    ctx.run_ui(input(0.05, vec![egui::Event::PointerMoved(pin.center())]), |ui| {
+        draw(ui, &mut app);
+    })
+    .textures_delta
+    .clear();
+    click_at(&ctx, pin.center(), 0.10, |ui| {
+        draw(ui, &mut app);
+    });
+    assert!(app.store.session(sid).unwrap().pinned, "clique no pin fixa");
+    assert_eq!(
+        app.store.selected_session,
+        Some(other),
+        "clicar no pin não pode selecionar a sessão"
+    );
+
+    // 2) Segundo clique no pin desafixa a sessão sem trocar a seleção.
+    click_at(&ctx, pin.center(), 0.25, |ui| {
+        draw(ui, &mut app);
+    });
+    assert!(!app.store.session(sid).unwrap().pinned, "segundo clique desafixa");
+    assert_eq!(app.store.selected_session, Some(other));
+
+    // 3) Hover + clique no arquivar inicia o arquivamento e não troca a seleção.
+    ctx.run_ui(
+        input(0.35, vec![egui::Event::PointerMoved(arch.center())]),
+        |ui| {
+            draw(ui, &mut app);
+        },
+    )
+    .textures_delta
+    .clear();
+    click_at(&ctx, arch.center(), 0.40, |ui| {
+        draw(ui, &mut app);
+    });
+    assert!(
+        app.archiving.contains_key(&sid),
+        "clique em arquivar inicia animação de arquivamento"
+    );
+    assert_eq!(app.toasts.len(), 1);
+    assert_eq!(app.store.selected_session, Some(other));
+    // Disparo duplicado enquanto ainda encolhe é ignorado e não duplica toast.
+    app.toggle_archive(sid);
+    assert_eq!(app.toasts.len(), 1);
+
+    // 4) Quando já arquivada: pin não atua no hover; botão de arquivo desarquiva sem selecionar.
+    app.archiving.remove(&sid);
+    app.store.session_mut(sid).unwrap().archived = true;
+    ctx.run_ui(
+        input(0.55, vec![egui::Event::PointerMoved(pin.center())]),
+        |ui| {
+            draw(ui, &mut app);
+        },
+    )
+    .textures_delta
+    .clear();
+    click_at(&ctx, pin.center(), 0.60, |ui| {
+        draw(ui, &mut app);
+    });
+    assert!(
+        !app.store.session(sid).unwrap().pinned,
+        "sessão arquivada não expõe pin no hover"
+    );
+    app.store.selected_session = Some(other);
+    ctx.run_ui(
+        input(0.75, vec![egui::Event::PointerMoved(arch.center())]),
+        |ui| {
+            draw(ui, &mut app);
+        },
+    )
+    .textures_delta
+    .clear();
+    click_at(&ctx, arch.center(), 0.80, |ui| {
+        draw(ui, &mut app);
+    });
+    assert!(
+        !app.store.session(sid).unwrap().archived,
+        "clique no ícone de arquivo desarquiva sessão arquivada"
+    );
+    assert_eq!(app.store.selected_session, Some(other));
+
+    // 5) Clique nos três pontinhos abre o menu sem selecionar a sessão.
+    ctx.run_ui(
+        input(0.95, vec![egui::Event::PointerMoved(dots.center())]),
+        |ui| {
+            draw(ui, &mut app);
+        },
+    )
+    .textures_delta
+    .clear();
+    click_at(&ctx, dots.center(), 1.00, |ui| {
+        draw(ui, &mut app);
+    });
+    let menu_id = Id::unique(("sess-menu", sid));
+    assert!(
+        egui::Popup::is_id_open(&ctx, menu_id),
+        "botão de três pontinhos continua abrindo o menu da sessão"
+    );
+    assert_eq!(app.store.selected_session, Some(other));
+    // Fecha o popup antes de testar o clique no corpo da linha.
+    egui::Popup::close_id(&ctx, menu_id);
+
+    // 6) Clique no corpo da linha (fora dos botões) seleciona a sessão normalmente.
+    let body_pos = egui::pos2(row_rect.left() + 36.0, row_rect.center().y);
+    click_at(&ctx, body_pos, 1.20, |ui| {
+        draw(ui, &mut app);
+    });
+    assert_eq!(
+        app.store.selected_session,
+        Some(sid),
+        "clique no corpo da linha seleciona a sessão"
+    );
+}
+
+#[test]
+fn bold_uses_semibold_font_and_strong_ink() {
+    let (job, _) = inline_job("**forte** normal", &theme::DARK, theme::FS_READ, theme::DARK.ink);
+    let strong_sec = job
+        .sections
+        .iter()
+        .find(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0] == "forte")
+        .expect("seção em negrito presente");
+    assert_eq!(
+        strong_sec.format.font_id,
+        theme::semibold(theme::FS_READ),
+        "**negrito** deve trocar para peso semibold"
+    );
+    assert_eq!(strong_sec.format.color, theme::strong_ink(&theme::DARK));
+}
+
+#[test]
+fn inline_parser_handles_nested_code_links_strike_escapes_and_unclosed_stars() {
+    // Negrito atravessando código inline (`**chame `foo` agora**`).
+    let bold_code = inline_spans("**chame `foo` agora**");
+    assert_eq!(bold_code.len(), 3);
+    assert!(bold_code.iter().all(|s| s.bold), "{bold_code:?}");
+    assert!(bold_code[1].code && bold_code[1].text == "foo");
+
+    // Link com código inline e URL com parênteses balanceados.
+    let link_code = inline_spans(
+        "[`src/app.rs`](https://x.dev/a) e [Rust](https://en.wikipedia.org/wiki/Rust_(lang))",
+    );
+    assert!(
+        link_code
+            .iter()
+            .any(|s| s.code && s.text == "src/app.rs" && s.link.as_deref() == Some("https://x.dev/a")),
+        "{link_code:?}"
+    );
+    assert!(
+        link_code.iter().any(|s| s.text == "Rust"
+            && s.link.as_deref() == Some("https://en.wikipedia.org/wiki/Rust_(lang)")),
+        "{link_code:?}"
+    );
+
+    // Tachado, _itálico_, snake_case protegido, dupla crase, 2 ** 8, escapes e <br>.
+    let misc = inline_spans(
+        "~~old~~ _lev_ snake_case_var ``a ` b`` 2 ** 8 \\*lit\\* x<br>y",
+    );
+    assert!(misc.iter().any(|s| s.strike && s.text == "old"), "{misc:?}");
+    assert!(misc.iter().any(|s| s.italic && s.text == "lev"), "{misc:?}");
+    assert!(
+        misc.iter().any(|s| !s.italic && s.text.contains("snake_case_var")),
+        "{misc:?}"
+    );
+    assert!(misc.iter().any(|s| s.code && s.text == "a ` b"), "{misc:?}");
+    assert!(
+        misc.iter().any(|s| !s.bold && s.text.contains("2 ** 8")),
+        "{misc:?}"
+    );
+    assert!(
+        misc.iter().any(|s| !s.italic && s.text.contains("*lit*")),
+        "{misc:?}"
+    );
+    assert!(misc.iter().any(|s| s.text.contains("x\ny")), "{misc:?}");
+}
+
+#[test]
+fn markdown_blocks_parse_h1_to_h6_fences_tables_tabs_and_callouts() {
+    let src = "\
+# H1 `code`
+#### H4 **keep**
+
+````md
+```rs
+let a = 1;
+```
+````
+
+~~~sh
+echo oi
+~~~
+
+| Tipo | Valor | Qtde |
+| :--- | :---: | ---: |
+| `a | b` | centro | 42 |
+
+- raiz
+\t- tab filho
++ [ ] tarefa aberta
++ [x] tarefa feita
+
+> [!WARNING]
+> Cuidado com **isto**.
+";
+    let blocks = md_blocks(src);
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        MdBlock::Heading { level: 1, text } if text == "H1 `code`"
+    )));
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        MdBlock::Heading { level: 4, text } if text == "H4 **keep**"
+    )));
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        MdBlock::Code { lang, text } if lang == "md" && text.contains("```rs")
+    )));
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        MdBlock::Code { lang, text } if lang == "sh" && text == "echo oi"
+    )));
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        MdBlock::Table { header: true, align, rows }
+            if align == &[TableAlign::Left, TableAlign::Center, TableAlign::Right]
+                && rows[1] == vec!["`a | b`", "centro", "42"]
+    )));
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        MdBlock::Item { level, text, .. } if *level >= 2 && text == "tab filho"
+    )));
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        MdBlock::Check { done: false, text, .. } if text == "tarefa aberta"
+    )));
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        MdBlock::Check { done: true, text, .. } if text == "tarefa feita"
+    )));
+    assert!(blocks.iter().any(|b| matches!(
+        b,
+        MdBlock::Quote { callout: Some(CalloutKind::Warning), text }
+            if text == "Cuidado com **isto**."
+    )));
+
+    // find_stable_md_split não corta no meio de cerca de 4 crases contendo ``` internos.
+    let split = find_stable_md_split(src);
+    let mut combined = md_blocks(&src[..split]);
+    combined.extend(md_blocks(&src[split..]));
+    assert_eq!(combined, blocks);
+}
+
+#[test]
+fn cached_mono_cell_separates_font_sizes() {
+    let ctx = headless();
+    let mut widths = (0.0f32, 0.0f32);
+    let mut out = ctx.run_ui(input(0.0, vec![]), |ui| {
+        let ppp = ui.ctx().pixels_per_point().to_bits();
+        let zoom = ui.ctx().zoom_factor().to_bits();
+        let w_big = cached_mono_cell(ui.painter(), FontId::monospace(theme::MONO), ppp, zoom);
+        let w_small =
+            cached_mono_cell(ui.painter(), FontId::monospace(theme::MONO_SMALL), ppp, zoom);
+        widths = (w_big, w_small);
+    });
+    out.textures_delta.clear();
+    assert!(
+        widths.0 > widths.1,
+        "MONO ({}) deve ser mais largo que MONO_SMALL ({})",
+        widths.0,
+        widths.1
+    );
+}
+
+#[test]
+fn code_tokens_highlight_diff_json_keys_and_multiline_strings() {
+    let diff = "@@ -1,2 +1,2 @@\n-old\n+new\n";
+    let dtoks = code_tokens("diff", diff);
+    assert!(dtoks.iter().any(|(_, t)| *t == Tok::Hunk));
+    assert!(dtoks.iter().any(|(_, t)| *t == Tok::Del));
+    assert!(dtoks.iter().any(|(_, t)| *t == Tok::Add));
+
+    let json = r#"{"chave": "valor"}"#;
+    let jtoks = code_tokens("json", json);
+    assert!(jtoks.iter().any(|(r, t)| &json[r.clone()] == "\"chave\"" && *t == Tok::Type));
+    assert!(jtoks.iter().any(|(r, t)| &json[r.clone()] == "\"valor\"" && *t == Tok::Str));
+
+    let ts = "const s = `linha 1\nlinha 2`;";
+    let ttoks = code_tokens("ts", ts);
+    assert!(ttoks.iter().any(|(r, t)| *t == Tok::Str && ts[r.clone()].contains("linha 2")));
+}
+
+#[test]
+fn streaming_tail_sanitizer_hides_incomplete_markdown_tokens() {
+    assert_eq!(sanitize_streaming_tail("Veja:\n##"), "Veja:\n");
+    assert_eq!(sanitize_streaming_tail("Veja **"), "Veja ");
+    assert_eq!(sanitize_streaming_tail("Veja **ok**"), "Veja **ok**");
+    assert_eq!(
+        sanitize_streaming_tail("Abra [doc](https://ex"),
+        "Abra "
+    );
+    assert_eq!(
+        sanitize_streaming_tail("Abra [doc](https://ex.dev)"),
+        "Abra [doc](https://ex.dev)"
+    );
+}
+
+#[test]
+fn find_match_rects_handles_unicode_length_changes() {
+    let ctx = headless();
+    let mut hits = 0usize;
+    let mut out = ctx.run_ui(input(0.0, vec![]), |ui| {
+        // `İ` (U+0130) expande de 2 bytes para 3 bytes em `.to_lowercase()`.
+        let job = egui::text::LayoutJob::simple(
+            "İstanbul alvo fim".into(),
+            FontId::proportional(theme::FS_READ),
+            theme::DARK.ink,
+            400.0,
+        );
+        let galley = ui.painter().layout_job(job);
+        hits = find_match_rects(&galley, "alvo").len();
+    });
+    out.textures_delta.clear();
+    assert_eq!(hits, 1, "busca deve achar ocorrência mesmo após `İ`");
+}
+
+#[test]
+fn markdown_inline_handles_escaped_utf8_and_unclosed_delimiters_in_linear_time() {
+    let ctx = headless();
+    let t0 = Instant::now();
+    let mut out = ctx.run_ui(input(0.0, vec![]), |ui| {
+        let p = theme::DARK;
+        // Escapes seguidos de caractere UTF-8 multibyte não podem causar panic ao fatiar.
+        for sample in [
+            r"**\é** e *\ç* e ~~\ã~~",
+            r"[\é](https://ex.dev/ação)",
+            r"texto com **\🚀** e *\🔥*",
+        ] {
+            md_text(ui, sample, &p, p.ink);
+        }
+        // Sequência longa de delimitadores sem fechamento deve rodar em tempo linear (sem O(N^2)).
+        let unclosed = format!("{} {} {}", "*".repeat(1500), "`".repeat(1500), "~~".repeat(800));
+        md_text(ui, &unclosed, &p, p.ink);
+    });
+    out.textures_delta.clear();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "renderização de delimitadores sem fechamento demorou {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn smart_step_groups_does_not_merge_distinct_file_edits() {
+    let make_edit = |id: &str, path: &str| Msg::Tool {
+        id: id.into(),
+        name: "edit".into(),
+        input: format!(r#"{{"path":"{path}"}}"#),
+        output: Some("ok".into()),
+        is_error: false,
+        started_ms: 0,
+        ended_ms: 0,
+    };
+    let steps = vec![
+        make_edit("1", "src/a.rs"),
+        make_edit("2", "src/a.rs"),
+        make_edit("3", "src/b.rs"),
+    ];
+    let hidden = vec![false; steps.len()];
+    let groups = smart_step_groups(&steps, &hidden, |_, _, input| {
+        if input.contains("src/a.rs") {
+            Some("src/a.rs".into())
+        } else {
+            Some("src/b.rs".into())
+        }
+    });
+    assert_eq!(groups.len(), 1, "edição em src/b.rs não pode se fundir ao grupo de src/a.rs");
+    assert!(matches!(
+        &groups[0],
+        (0, SmartGroup::SameFileEdit { file, len: 2 }) if file == "src/a.rs"
+    ));
+}
+
+#[test]
+fn new_session_in_isolates_drafts_per_project() {
+    let (mut app, p1, _) = app_with(AgentKind::Slim, Autonomy::Edit);
+    let p2 = app.store.add_project("P2", PathBuf::from("/p2"), AgentKind::Slim, Autonomy::Edit);
+
+    app.new_session_in(p1);
+    app.composer = "rascunho projeto 1".into();
+
+    app.new_session_in(p2);
+    assert!(app.composer.is_empty(), "projeto 2 deve começar com rascunho limpo");
+    app.composer = "rascunho projeto 2".into();
+
+    app.new_session_in(p1);
+    assert_eq!(app.composer, "rascunho projeto 1");
+
+    app.new_session_in(p2);
+    assert_eq!(app.composer, "rascunho projeto 2");
+}
+
+#[test]
+fn forked_session_spend_msg_offset_avoids_double_counting_and_sync_saved_queues_bumps_rev() {
+    let (mut app, pid, sid) = app_with(AgentKind::Slim, Autonomy::Edit);
+    {
+        let s = app.store.session_mut(sid).unwrap();
+        s.messages.push(Msg::Status {
+            text: "Concluído: 1.000 tokens de entrada, 500 de saída".into(),
+            is_error: false,
+            at_ms: 100,
+        });
+        s.messages.push(Msg::Status {
+            text: "Concluído: 400 tokens de entrada, 100 de saída".into(),
+            is_error: false,
+            at_ms: 200,
+        });
+        // Primeira mensagem foi herdada do fork: só a segunda entra no gasto da sessão filha.
+        s.spend_msg_offset = 1;
+        s.rev += 1;
+    }
+    let (tokens, _) = app.session_spend(sid);
+    assert_eq!(tokens, 500, "gasto herdado antes de spend_msg_offset não pode ser somado");
+
+    // sync_saved_queues deve incrementar s.rev para o salvamento incremental gravar a fila.
+    let rev_before = app.store.session(sid).unwrap().rev;
+    app.enqueue(sid, "proxima mensagem".into());
+    app.sync_saved_queues();
+    let s = app.store.session(sid).unwrap();
+    assert_eq!(s.queued, vec!["proxima mensagem"]);
+    assert!(
+        s.rev > rev_before,
+        "sync_saved_queues deve incrementar s.rev quando a fila muda"
+    );
+    let _ = pid;
+}
+
+#[test]
+fn edit_project_clears_stale_run_state_and_remove_project_clears_active_session_draft() {
+    let ctx = headless();
+    ctx.enable_accesskit();
+
+    let dir_a = crate::util::TestDir::new("edit-proj-a");
+    let dir_b = crate::util::TestDir::new("edit-proj-b");
+    let mut st = Store::default();
+    let pid = st.add_project("A", dir_a.path().to_path_buf(), AgentKind::Slim, Autonomy::Edit);
+    let sid = st.add_session(pid);
+    st.selected_session = Some(sid);
+    let mut app = App::new(st, None, None);
+
+    // Popula estado transitório da execução (closing, asks, recover, live_tail, watch, always).
+    let (h, _tx) = crate::slim::scripted_run();
+    app.closing.insert(sid, (h, Some(Instant::now())));
+    app.asks.insert(
+        sid,
+        PendingAsk {
+            id: "ask-1".into(),
+            kind: AskKind::Approval,
+            text: "Executar ls?".into(),
+            options: vec![],
+            draft: String::new(),
+        },
+    );
+    app.recover.insert(
+        sid,
+        Recover {
+            kind: crate::slim::Recovery::Repair,
+            resend: None,
+            confirm: false,
+            rx: None,
+        },
+    );
+    app.live_tail.insert(sid, vec!["tail".into()]);
+    app.watch.insert(sid, Watch::new(0.0));
+    app.always.insert((sid, "bash:ls".into()));
+
+    // Abre Dialog::EditProject mudando a pasta de dir_a para dir_b e clica em "Salvar".
+    app.dlg.dialog = Some(Dialog::EditProject {
+        id: pid,
+        name: "A".into(),
+        path: dir_b.path().display().to_string(),
+        agent: AgentKind::Slim,
+        model: String::new(),
+        autonomy: Autonomy::Edit,
+        error: String::new(),
+    });
+    let _ = run_frame(&ctx, 0.0, |ui| app.dialogs(ui.ctx()));
+    let out = run_frame(&ctx, 0.5, |ui| app.dialogs(ui.ctx()));
+    let save_bounds = out
+        .platform_output
+        .accesskit_update
+        .expect("accesskit")
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Salvar") && n.role() == egui::accesskit::Role::Button)
+        .and_then(|(_, n)| n.bounds())
+        .expect("botão Salvar");
+    let save_pos = egui::pos2(
+        ((save_bounds.x0 + save_bounds.x1) * 0.5) as f32,
+        ((save_bounds.y0 + save_bounds.y1) * 0.5) as f32,
+    );
+    click_at(&ctx, save_pos, 0.6, |ui| app.dialogs(ui.ctx()));
+
+    assert!(!app.closing.contains_key(&sid), "EditProject deve limpar closing");
+    assert!(!app.asks.contains_key(&sid), "EditProject deve limpar asks");
+    assert!(!app.recover.contains_key(&sid), "EditProject deve limpar recover");
+    assert!(!app.live_tail.contains_key(&sid), "EditProject deve limpar live_tail");
+    assert!(!app.watch.contains_key(&sid), "EditProject deve limpar watch");
+    assert!(app.always.is_empty(), "EditProject deve limpar always");
+
+    // Agora testa Dialog::RemoveProject com uma sessão do projeto aberta e rascunho no composer.
+    app.view_key = Some(Some(sid));
+    app.view_project = Some(pid);
+    app.composer = "rascunho da sessao removida".into();
+    app.dlg.dialog = Some(Dialog::RemoveProject { id: pid });
+    let _ = run_frame(&ctx, 1.0, |ui| app.dialogs(ui.ctx()));
+    let out2 = run_frame(&ctx, 1.5, |ui| app.dialogs(ui.ctx()));
+    let rm_bounds = out2
+        .platform_output
+        .accesskit_update
+        .expect("accesskit")
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Remover") && n.role() == egui::accesskit::Role::Button)
+        .and_then(|(_, n)| n.bounds())
+        .expect("botão Remover");
+    let rm_pos = egui::pos2(
+        ((rm_bounds.x0 + rm_bounds.x1) * 0.5) as f32,
+        ((rm_bounds.y0 + rm_bounds.y1) * 0.5) as f32,
+    );
+    click_at(&ctx, rm_pos, 1.6, |ui| app.dialogs(ui.ctx()));
+
+    assert!(app.composer.is_empty(), "RemoveProject deve limpar composer da sessão ativa do projeto");
+    assert!(app.view_key.is_none(), "RemoveProject deve limpar view_key");
+    assert!(app.view_project.is_none(), "RemoveProject deve limpar view_project");
+}
+
+#[test]
+fn rewind_turn_dialog_refuses_when_session_is_closing() {
+    let ctx = headless();
+    ctx.enable_accesskit();
+
+    let (mut app, _, sid) = app_with(AgentKind::Slim, Autonomy::Edit);
+    {
+        let s = app.store.session_mut(sid).unwrap();
+        s.agent_session = Some("sess-1".into());
+        s.agent_session_kind = Some(AgentKind::Slim);
+    }
+    let (h, _tx) = crate::slim::scripted_run();
+    app.closing.insert(sid, (h, Some(Instant::now())));
+    app.dlg.dialog = Some(Dialog::RewindTurn {
+        sid,
+        msg_idx: 0,
+        first_seq: 1,
+        prompt: "oi".into(),
+        has_checkpoint: false,
+        restore_files: false,
+        preview: None,
+        error: String::new(),
+    });
+    let _ = run_frame(&ctx, 0.0, |ui| app.dialogs(ui.ctx()));
+    let out = run_frame(&ctx, 0.5, |ui| app.dialogs(ui.ctx()));
+    let btn = out
+        .platform_output
+        .accesskit_update
+        .expect("accesskit")
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Voltar") && n.role() == egui::accesskit::Role::Button)
+        .and_then(|(_, n)| n.bounds())
+        .expect("botão Voltar");
+    let pos = egui::pos2(((btn.x0 + btn.x1) * 0.5) as f32, ((btn.y0 + btn.y1) * 0.5) as f32);
+    click_at(&ctx, pos, 0.6, |ui| app.dialogs(ui.ctx()));
+
+    match app.dlg.dialog.as_ref() {
+        Some(Dialog::RewindTurn { error, .. }) => {
+            assert!(
+                error.contains("execução em andamento"),
+                "RewindTurn deve recusar enquanto sessão está em closing: {error:?}"
+            );
+        }
+        other => panic!("esperava diálogo RewindTurn aberto com erro, veio: {}", other.is_some()),
+    }
 }

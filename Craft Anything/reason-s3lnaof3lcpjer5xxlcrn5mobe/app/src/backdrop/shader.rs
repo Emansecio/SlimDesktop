@@ -426,10 +426,11 @@ pub fn render_thumbs_callback(
             self.0.store(false, Ordering::Release);
         }
     }
+    let guard = ResetInflight(Arc::clone(&inflight));
     egui::PaintCallback {
         rect: egui::Rect::from_min_size(anchor, egui::vec2(1.0, 1.0)),
         callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
-            let _guard = ResetInflight(Arc::clone(&inflight));
+            let _keep_guard = &guard;
             if let Ok(mut eng) = engine.lock() {
                 for job in &jobs {
                     let img = eng.render_offscreen(
@@ -445,6 +446,7 @@ pub fn render_thumbs_callback(
                     }
                 }
             }
+            inflight.store(false, Ordering::Release);
             ctx.request_repaint();
         })),
     }

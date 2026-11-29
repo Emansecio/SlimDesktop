@@ -60,6 +60,9 @@ impl App {
         };
         let list = self.session_subagents(sid);
         let p = self.theme.palette;
+        if list.iter().any(|s| s.status == SubagentStatus::Running) {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
         if list.is_empty() {
             ui.add_space(theme::SPACE_S);
             ui.add(
@@ -251,6 +254,7 @@ impl App {
             is_error: false,
             duration_ms: if running { 0 } else { 900 },
             preview: String::new(),
+            started_elapsed_ms: 0,
         };
         let sub = |id: &str,
                    role: &str,
@@ -267,6 +271,8 @@ impl App {
             activity: activity.into(),
             steps,
             live_text: String::new(),
+            thinking: false,
+            live_thinking: String::new(),
             result: None,
             error: None,
             elapsed_ms: secs * 1000,
@@ -356,28 +362,46 @@ impl App {
     }
 
     /// O chip dos subagentes da conversa pai: quantos rodam, estão em pausa ou já terminaram.
-    pub(in crate::app) fn subagents_part(&self, sid: u64) -> Option<(TrayChip, Vec<SubagentInfo>)> {
+    /// Quando `want_items` é `false` (bandeja fechada), calcula apenas as contagens sem clonar
+    /// `Vec<SubagentInfo>` a cada quadro.
+    pub(in crate::app) fn subagents_part(
+        &self,
+        sid: u64,
+        want_items: bool,
+    ) -> Option<(TrayChip, Vec<SubagentInfo>)> {
         let dismissed = self.subagent_ui.dismissed.get(&sid);
-        let visible: Vec<SubagentInfo> = self
-            .with_session_subagents(sid, |list| {
-                list.iter()
-                    .filter(|s| {
-                        s.status.is_active() || !dismissed.is_some_and(|set| set.contains(&s.id))
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        if visible.is_empty() {
+        let (total, running, paused, failed) = self.with_session_subagents(sid, |list| {
+            let (mut total, mut running, mut paused, mut failed) = (0usize, 0usize, 0usize, 0usize);
+            for s in list {
+                if !s.status.is_active() && dismissed.is_some_and(|set| set.contains(&s.id)) {
+                    continue;
+                }
+                total += 1;
+                match s.status {
+                    SubagentStatus::Running | SubagentStatus::Queued => running += 1,
+                    SubagentStatus::Paused => paused += 1,
+                    SubagentStatus::Failed => failed += 1,
+                    _ => {}
+                }
+            }
+            (total, running, paused, failed)
+        })?;
+        if total == 0 {
             return None;
         }
-        let count = |f: fn(SubagentStatus) -> bool| visible.iter().filter(|s| f(s.status)).count();
-        let running = count(|st| matches!(st, SubagentStatus::Running | SubagentStatus::Queued));
-        let paused = count(|st| st == SubagentStatus::Paused);
-        let failed = count(|st| st == SubagentStatus::Failed);
+        let visible = if want_items {
+            self.session_subagents(sid)
+                .into_iter()
+                .filter(|s| {
+                    s.status.is_active() || !dismissed.is_some_and(|set| set.contains(&s.id))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let ended = running + paused == 0;
         let chip = TrayChip {
-            text: subagents_summary(running, paused, visible.len(), failed),
+            text: subagents_summary(running, paused, total, failed),
             busy: running > 0 && !self.store.settings.reduce_motion,
             failed: ended && failed > 0,
             clear: ended.then_some("Limpar subagentes concluídos"),
@@ -392,6 +416,7 @@ impl App {
     }
 
     /// Tira da bandeja os subagentes que já terminaram.
+    #[allow(dead_code)]
     pub(in crate::app) fn dismiss_subagents(&mut self, sid: u64, visible: &[SubagentInfo]) {
         self.subagent_ui.dismissed.entry(sid).or_default().extend(
             visible
@@ -411,6 +436,9 @@ impl App {
     ) {
         let p = self.theme.palette;
         let reduce = self.store.settings.reduce_motion;
+        if visible.iter().any(|s| s.status == SubagentStatus::Running) {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
         let mut open_detail: Option<String> = None;
         let mut pause_id: Option<String> = None;
         let mut resume_id: Option<String> = None;
@@ -520,10 +548,11 @@ impl App {
             let act_x = role_r.right() + 8.0;
             let act_w = (right_edge - act_x).max(0.0);
             if act_w > 32.0 {
+                let base_act = subagent_now_line(sub).unwrap_or_else(|| sub.activity.clone());
                 let act_txt = if sub.queued_messages > 0 {
-                    format!("{} · {} na fila", sub.activity, sub.queued_messages)
+                    format!("{base_act} · {} na fila", sub.queued_messages)
                 } else {
-                    sub.activity.clone()
+                    base_act
                 };
                 paint_elided(
                     ui.painter(),
@@ -565,6 +594,7 @@ impl App {
                                     .font(FontId::proportional(theme::FS_SMALL))
                                     .hint_text(
                                         RichText::new("Orientar subagente… (Enter intervém agora)")
+                                            .font(FontId::proportional(theme::FS_SMALL))
                                             .color(p.text3),
                                     ),
                             )
@@ -660,12 +690,15 @@ impl App {
             return false;
         }
         let Some(sub) = self
-            .with_session_subagents(sid, |list| list.iter().find(|s| s.id == sub_id).cloned())
-            .flatten()
+            .subagent_session_target(sid)
+            .and_then(|(cwd, agent_sid)| crate::slim::subagent_snapshot_by_id(&cwd, &agent_sid, &sub_id))
         else {
             self.subagent_ui.focus = None;
             return false;
         };
+        if sub.status == SubagentStatus::Running {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
         let p = self.theme.palette;
         let reduce = self.store.settings.reduce_motion;
         let parent_title = self
@@ -847,7 +880,7 @@ impl App {
                                 },
                             );
                         }
-                        // Mini-timeline de passos em tempo real.
+                        // Mini-timeline de passos em tempo real (agrupa exploração e oculta `0 ms`).
                         if !sub.steps.is_empty() {
                             ui.label(
                                 RichText::new(format!("Passos ({})", sub.steps.len()))
@@ -861,87 +894,58 @@ impl App {
                                 theme::CARD_RADIUS,
                                 theme::CARD_PAD,
                                 |ui| {
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    for step in &sub.steps {
-                                        let (r, _) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), 22.0),
-                                            Sense::hover(),
-                                        );
-                                        let ic_pos = egui::pos2(r.left() + 8.0, r.center().y);
-                                        if step.running {
-                                            if reduce {
-                                                ui.painter().circle_filled(ic_pos, 3.0, p.accent);
-                                            } else {
-                                                spinner(ui, ic_pos, 3.8, p.accent);
-                                            }
-                                        } else if step.is_error {
-                                            paint_icon(
-                                                ui.painter(),
-                                                ic_pos,
-                                                "fail",
-                                                11.5,
-                                                p.danger,
-                                            );
-                                        } else {
-                                            paint_icon(
-                                                ui.painter(),
-                                                ic_pos,
-                                                ToolKind::from_name(&step.name).icon(),
-                                                12.0,
-                                                p.text3,
-                                            );
-                                        }
-                                        let dur = if step.running {
-                                            "...".to_string()
-                                        } else {
-                                            fmt_ms(step.duration_ms)
-                                        };
-                                        let dg = ui.painter().layout_no_wrap(
-                                            dur,
-                                            FontId::proportional(theme::FS_CAPTION),
-                                            p.text3,
-                                        );
-                                        let dx = r.right() - dg.size().x - 4.0;
-                                        ui.painter().galley(
-                                            egui::pos2(dx, r.center().y - dg.size().y / 2.0),
-                                            dg,
-                                            p.text3,
-                                        );
-                                        let label = if step.target.is_empty() {
-                                            step.name.clone()
-                                        } else {
-                                            format!("{} · {}", step.name, step.target)
-                                        };
-                                        paint_elided(
-                                            ui.painter(),
-                                            egui::pos2(r.left() + 22.0, r.center().y),
-                                            &label,
-                                            FontId::proportional(theme::FS_SMALL),
-                                            if step.is_error {
-                                                p.danger
-                                            } else if step.running {
-                                                p.ink
-                                            } else {
-                                                p.text2
-                                            },
-                                            (dx - r.left() - 30.0).max(0.0),
-                                        );
-                                    }
+                                    paint_subagent_steps_list(
+                                        ui,
+                                        Id::unique(("sub-detail-steps", sid, &sub.id)),
+                                        &sub,
+                                        &p,
+                                        reduce,
+                                    );
                                 },
                             );
                         }
-                        // Atividade atual ao vivo.
-                        if sub.status.is_active() {
+                        // Raciocínio ao vivo (ou último bloco de pensamento) do subagente.
+                        if sub.thinking || (!sub.live_thinking.trim().is_empty() && sub.result.is_none())
+                        {
+                            paint_subagent_thinking(
+                                ui,
+                                Id::unique(("sub-detail-think", sid, &sub.id)),
+                                &sub,
+                                &p,
+                                reduce,
+                            );
+                        }
+                        // Atividade atual ao vivo (quando não já exibida pelo passo rodando ou pensando).
+                        let has_running_step = sub.steps.iter().any(|s| s.running);
+                        if sub.status.is_active()
+                            && ((!has_running_step && !sub.thinking)
+                                || sub.pending_steers > 0
+                                || sub.queued_messages > 0)
+                        {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                let (ir, _) =
-                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                                paint_subagent_status_icon(ui, ir.center(), sub.status, &p, reduce);
-                                ui.label(
-                                    RichText::new(&sub.activity)
-                                        .size(theme::FS_SMALL)
-                                        .color(p.text2),
-                                );
+                                if !has_running_step && !sub.thinking {
+                                    let (ir, _) =
+                                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                    paint_subagent_status_icon(
+                                        ui,
+                                        ir.center(),
+                                        sub.status,
+                                        &p,
+                                        reduce,
+                                    );
+                                    let live_label = subagent_now_line(&sub)
+                                        .unwrap_or_else(|| sub.activity.clone());
+                                    if sub.status == SubagentStatus::Running && !reduce {
+                                        shimmer(ui, &live_label, theme::FS_SMALL, &p, reduce);
+                                    } else {
+                                        ui.label(
+                                            RichText::new(live_label)
+                                                .size(theme::FS_SMALL)
+                                                .color(p.text2),
+                                        );
+                                    }
+                                }
                                 if sub.pending_steers > 0 {
                                     providers::pill(
                                         ui,
@@ -980,10 +984,38 @@ impl App {
                                 theme::CARD_RADIUS,
                                 theme::CARD_PAD,
                                 |ui| {
-                                    // O subagente escreve em Markdown, como o agente principal.
-                                    let den = theme::chat_density(self.store.settings.compact_chat);
                                     let live =
                                         sub.result.as_deref().is_none_or(|r| r.trim().is_empty());
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if live && sub.status == SubagentStatus::Running {
+                                            let (ir, _) = ui.allocate_exact_size(
+                                                Vec2::splat(12.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_subagent_status_icon(
+                                                ui,
+                                                ir.center(),
+                                                sub.status,
+                                                &p,
+                                                reduce,
+                                            );
+                                            ui.label(
+                                                RichText::new("Escrevendo resposta…")
+                                                    .size(theme::FS_CAPTION)
+                                                    .color(p.text3),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new("Resposta")
+                                                    .size(theme::FS_CAPTION)
+                                                    .color(p.text3),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(theme::SPACE_XS);
+                                    // O subagente escreve em Markdown, como o agente principal.
+                                    let den = theme::chat_density(self.store.settings.compact_chat);
                                     let cache = if live {
                                         &mut self.subagent_ui.live_md
                                     } else {
@@ -1036,10 +1068,39 @@ impl App {
                     ui.set_width(col);
                     let edit_id = Id::unique(("subagent-composer", sid, &sub.id));
                     let focused = ui.memory(|m| m.has_focus(edit_id));
-                    let alt_enter =
-                        focused && consume_exact_key(ui, egui::Modifiers::ALT, Key::Enter);
-                    let plain_enter =
-                        focused && consume_exact_key(ui, egui::Modifiers::NONE, Key::Enter);
+                    let ime_id = edit_id.with("ime-preedit");
+                    let mut ime_preedit = ui.data(|d| d.get_temp::<bool>(ime_id)).unwrap_or(false);
+                    let mut ime_event_now = false;
+                    ui.input(|i| {
+                        for e in &i.events {
+                            if let egui::Event::Ime(ev) = e {
+                                #[allow(deprecated)]
+                                match ev {
+                                    egui::ImeEvent::Preedit { text, .. } => {
+                                        ime_event_now = true;
+                                        ime_preedit = !text.is_empty();
+                                    }
+                                    egui::ImeEvent::Commit(_) => {
+                                        ime_event_now = true;
+                                        ime_preedit = false;
+                                    }
+                                    egui::ImeEvent::Disabled => ime_preedit = false,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    });
+                    if !focused {
+                        ime_preedit = false;
+                    }
+                    ui.data_mut(|d| d.insert_temp(ime_id, ime_preedit));
+                    let ime_active = ime_preedit || ime_event_now;
+                    let alt_enter = focused
+                        && !ime_active
+                        && consume_exact_key(ui, egui::Modifiers::ALT, Key::Enter);
+                    let plain_enter = focused
+                        && !ime_active
+                        && consume_exact_key(ui, egui::Modifiers::NONE, Key::Enter);
                     card(
                         ui,
                         p.raised,
@@ -1166,5 +1227,288 @@ impl App {
             }
         }
         true
+    }
+
+    /// Corpo expandido de um passo `subagent` / `subagent_control` dentro da conversa principal:
+    /// quando há estado ao vivo, exibe status, tempo real, controles, passos agrupados, raciocínio
+    /// ao vivo e prévia/resposta em Markdown; em histórico antigo, formata tarefa e resposta sem JSON cru.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn inline_subagent_step_body(
+        &mut self,
+        ui: &mut Ui,
+        sid: u64,
+        id_salt: Id,
+        live_sub: Option<&SubagentInfo>,
+        tool_name: &str,
+        input: &str,
+        output: Option<&str>,
+        is_error: bool,
+    ) {
+        let p = self.theme.palette;
+        let reduce = self.store.settings.reduce_motion;
+        let den = theme::chat_density(self.store.settings.compact_chat);
+
+        if let Some(sub) = live_sub {
+            if sub.status == SubagentStatus::Running {
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
+            let mut open_focus = false;
+            let mut act: Option<SubAct> = None;
+
+            card(
+                ui,
+                p.raised,
+                p.border,
+                theme::CARD_RADIUS,
+                theme::CARD_PAD,
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+
+                    // Cabeçalho com estado, métricas ao vivo e controles rápidos.
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if Btn::new("Abrir ao vivo ↗", Kind::Ghost)
+                                .small()
+                                .show(ui, &p)
+                                .on_hover_text("Abrir visão completa para acompanhar e orientar")
+                                .clicked()
+                            {
+                                open_focus = true;
+                            }
+                            if sub.status.is_active() {
+                                if Btn::new("Cancelar", Kind::Quiet)
+                                    .small()
+                                    .show(ui, &p)
+                                    .clicked()
+                                {
+                                    act = Some(SubAct::Cancel);
+                                }
+                                if sub.status == SubagentStatus::Paused {
+                                    if Btn::new("Retomar", Kind::Secondary)
+                                        .small()
+                                        .show(ui, &p)
+                                        .clicked()
+                                    {
+                                        act = Some(SubAct::Resume);
+                                    }
+                                } else if Btn::new("Pausar", Kind::Ghost)
+                                    .small()
+                                    .show(ui, &p)
+                                    .clicked()
+                                {
+                                    act = Some(SubAct::Pause);
+                                }
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (ir, _) =
+                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                paint_subagent_status_icon(
+                                    ui,
+                                    ir.center(),
+                                    sub.status,
+                                    &p,
+                                    reduce,
+                                );
+                                let (sc, status_lbl) = subagent_status_style(sub.status, &p);
+                                providers::pill(ui, status_lbl, sc, 1.0);
+                                let meta = subagent_row_meta(sub);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(meta)
+                                            .size(theme::FS_CAPTION)
+                                            .color(p.text3),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    });
+
+                    // Passos agrupados ao vivo (sem `0 ms` nem enxurrada de leituras soltas).
+                    if !sub.steps.is_empty() {
+                        paint_subagent_steps_list(ui, id_salt.with("steps"), sub, &p, reduce);
+                    }
+
+                    // Raciocínio ao vivo do subagente.
+                    if sub.thinking
+                        || (!sub.live_thinking.trim().is_empty() && sub.result.is_none())
+                    {
+                        paint_subagent_thinking(ui, id_salt.with("think"), sub, &p, reduce);
+                    }
+
+                    // Atividade quando ainda conectando / na fila / pausado (sem passo rodando nem pensando).
+                    let has_running_step = sub.steps.iter().any(|s| s.running);
+                    if sub.status.is_active() && !has_running_step && !sub.thinking {
+                        let live_lbl =
+                            subagent_now_line(sub).unwrap_or_else(|| sub.activity.clone());
+                        if !live_lbl.is_empty() {
+                            if sub.status == SubagentStatus::Running && !reduce {
+                                shimmer(ui, &live_lbl, theme::FS_SMALL, &p, reduce);
+                            } else {
+                                ui.label(
+                                    RichText::new(live_lbl)
+                                        .size(theme::FS_SMALL)
+                                        .color(p.text3),
+                                );
+                            }
+                        }
+                    }
+
+                    // Prévia de resposta ao vivo ou resultado final em Markdown.
+                    let body = sub
+                        .result
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            (!sub.live_text.trim().is_empty()).then_some(sub.live_text.as_str())
+                        });
+                    if let Some(text) = body {
+                        let live = sub.result.as_deref().is_none_or(|r| r.trim().is_empty());
+                        ui.separator();
+                        ui.label(
+                            RichText::new(if live && sub.status == SubagentStatus::Running {
+                                "Escrevendo resposta…"
+                            } else {
+                                "Resposta"
+                            })
+                            .size(theme::FS_CAPTION)
+                            .color(p.text3),
+                        );
+                        let cache = if live {
+                            &mut self.subagent_ui.live_md
+                        } else {
+                            &mut self.tcache.md
+                        };
+                        if live && cache.len() >= 8 {
+                            cache.clear();
+                        }
+                        markdown_lite_cached_styled(
+                            ui,
+                            text,
+                            &p,
+                            cache,
+                            MdStyle::of(&den, theme::FS_SMALL, den.line_height),
+                        );
+                    }
+
+                    if let Some(err) = &sub.error {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err)
+                                    .size(theme::FS_SMALL)
+                                    .color(p.danger),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    }
+                },
+            );
+
+            if open_focus {
+                self.subagent_ui.focus = Some((sid, sub.id.clone()));
+                self.subagent_ui.draft.clear();
+            }
+            if let Some(a) = act
+                && let Some((cwd, agent_sid)) = self.subagent_session_target(sid)
+            {
+                let sent = match a {
+                    SubAct::Pause => crate::slim::subagent_pause(&cwd, &agent_sid, &sub.id),
+                    SubAct::Resume => crate::slim::subagent_resume(&cwd, &agent_sid, &sub.id),
+                    SubAct::Cancel => crate::slim::subagent_cancel(&cwd, &agent_sid, &sub.id),
+                };
+                if !sent {
+                    self.toast(
+                        "Não consegui falar com o subagente: o motor desta conversa não está rodando.",
+                    );
+                }
+            }
+            return;
+        }
+
+        // Histórico sem motor vivo (ex.: conversa reaberta): mostra tarefa e resposta em Markdown
+        // em vez de despejar JSON bruto.
+        let parsed = serde_json::from_str::<serde_json::Value>(input).ok();
+        let prompt = parsed
+            .as_ref()
+            .and_then(|v| v.get("prompt").and_then(|x| x.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(task) = prompt {
+            card(
+                ui,
+                p.surface,
+                p.border,
+                theme::CARD_RADIUS,
+                Margin::symmetric(10, 6),
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Tarefa delegada")
+                            .size(theme::FS_CAPTION)
+                            .color(p.text3),
+                    );
+                    ui.add_space(theme::SPACE_XXS);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(elide_chars(task, 320))
+                                .size(theme::FS_SMALL)
+                                .color(p.text2),
+                        )
+                        .wrap(),
+                    );
+                },
+            );
+        } else if !tool_name.eq_ignore_ascii_case("subagent_control") {
+            tool_input_view(ui, input, &p);
+        }
+        if let Some(o) = output.filter(|s| !s.trim().is_empty()) {
+            ui.add_space(theme::SPACE_XS);
+            let (meta, body) = split_subagent_output(o);
+            card(
+                ui,
+                p.raised,
+                if is_error {
+                    p.danger.gamma_multiply(0.4)
+                } else {
+                    p.border
+                },
+                theme::CARD_RADIUS,
+                theme::CARD_PAD,
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some(m) = meta {
+                        ui.label(
+                            RichText::new(m)
+                                .size(theme::FS_CAPTION)
+                                .color(p.text3),
+                        );
+                        ui.add_space(theme::SPACE_XXS);
+                    }
+                    if is_error {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(body)
+                                    .size(theme::FS_SMALL)
+                                    .color(p.danger),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    } else {
+                        markdown_lite_cached_styled(
+                            ui,
+                            body,
+                            &p,
+                            &mut self.tcache.md,
+                            MdStyle::of(&den, theme::FS_SMALL, den.line_height),
+                        );
+                    }
+                },
+            );
+        }
     }
 }

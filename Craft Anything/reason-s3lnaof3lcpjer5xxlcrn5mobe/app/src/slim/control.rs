@@ -146,11 +146,45 @@ pub(super) fn route(f: impl FnOnce() + Send + 'static) {
     }
 }
 
+pub(super) enum Peek<T> {
+    Empty,
+    Item(T),
+    Closed,
+}
+
+impl<T> Peek<T> {
+    pub(super) fn probe(&mut self, rx: &Receiver<T>) -> bool {
+        if !matches!(self, Peek::Empty) {
+            return true;
+        }
+        match rx.try_recv() {
+            Ok(v) => {
+                *self = Peek::Item(v);
+                true
+            }
+            Err(TryRecvError::Disconnected) => {
+                *self = Peek::Closed;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+        }
+    }
+
+    pub(super) fn next(&mut self, rx: &Receiver<T>) -> Result<T, TryRecvError> {
+        match std::mem::replace(self, Peek::Empty) {
+            Peek::Item(v) => Ok(v),
+            Peek::Closed => Err(TryRecvError::Disconnected),
+            Peek::Empty => rx.try_recv(),
+        }
+    }
+}
+
 /// Quem recebe os eventos de uma mensagem. Ao cair, garante o fim (`Exited`) e marca a execução
 /// como acabada, aconteça o que acontecer no caminho.
 pub(super) struct Sub {
     pub(super) tx: Sender<AgentEvent>,
     pub(super) ctl: Receiver<Ctl>,
+    pub(super) peek_ctl: Peek<Ctl>,
     pub(super) done: Arc<DoneSignal>,
     pub(super) wake: Arc<Mutex<Option<WakeSignal>>>,
     /// Execução que o motor começou sozinho: se o app não a quiser, só deixa de encaminhar.
@@ -204,6 +238,7 @@ pub(super) fn pair() -> (RunHandle, Sub) {
         Sub {
             tx,
             ctl: ctl_rx,
+            peek_ctl: Peek::Empty,
             done,
             wake,
             adopted: false,
