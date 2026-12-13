@@ -48,8 +48,7 @@ pub enum BackdropKind {
     },
     /// Imagem embutida (WebP/PNG/JPG) com ponto focal `[fx, fy]` (0..1) para crop `cover`.
     Image {
-        dark: &'static [u8],
-        light: Option<&'static [u8]>,
+        bytes: &'static [u8],
         focal_point: [f32; 2],
     },
 }
@@ -83,6 +82,36 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Minimal,
         tone: BackdropTone::Adaptive,
         kind: BackdropKind::Solid,
+    },
+    BackdropSpec {
+        id: "ascii-espectro",
+        name: "ASCII Espectro",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/ascii_espectro.frag"),
+            preview_time: 5.4,
+        },
+    },
+    BackdropSpec {
+        id: "ascii-aurora",
+        name: "ASCII Aurora",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/ascii_aurora.frag"),
+            preview_time: 4.6,
+        },
+    },
+    BackdropSpec {
+        id: "ascii-solar",
+        name: "ASCII Solar",
+        category: BackdropCategory::Animated,
+        tone: BackdropTone::Adaptive,
+        kind: BackdropKind::Shader {
+            frag: include_str!("shaders/ascii_solar.frag"),
+            preview_time: 5.0,
+        },
     },
     BackdropSpec {
         id: "antigravity",
@@ -270,8 +299,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::LightFirst,
         kind: BackdropKind::Image {
-            dark: include_bytes!("../../assets/wallpapers/ceu-halftone.jpg"),
-            light: None,
+            bytes: include_bytes!("../../assets/wallpapers/ceu-halftone.jpg"),
             focal_point: [0.5, 0.45],
         },
     },
@@ -281,8 +309,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::DarkFirst,
         kind: BackdropKind::Image {
-            dark: include_bytes!("../../assets/wallpapers/alvorada-orbital.jpg"),
-            light: None,
+            bytes: include_bytes!("../../assets/wallpapers/alvorada-orbital.jpg"),
             focal_point: [0.5, 0.58],
         },
     },
@@ -292,8 +319,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::LightFirst,
         kind: BackdropKind::Image {
-            dark: include_bytes!("../../assets/wallpapers/ceu-vermelhao.jpg"),
-            light: None,
+            bytes: include_bytes!("../../assets/wallpapers/ceu-vermelhao.jpg"),
             focal_point: [0.55, 0.52],
         },
     },
@@ -303,9 +329,68 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::DarkFirst,
         kind: BackdropKind::Image {
-            dark: include_bytes!("../../assets/wallpapers/nuvem-dourada.jpg"),
-            light: None,
+            bytes: include_bytes!("../../assets/wallpapers/nuvem-dourada.jpg"),
             focal_point: [0.5, 0.50],
+        },
+    },
+    BackdropSpec {
+        id: "gravura-dolar",
+        name: "Gravura Dólar",
+        category: BackdropCategory::Static,
+        tone: BackdropTone::LightFirst,
+        kind: BackdropKind::Image {
+            bytes: include_bytes!("../../assets/wallpapers/gravura-dolar.jpg"),
+            focal_point: [0.5, 0.48],
+        },
+    },
+    BackdropSpec {
+        id: "mirante-solar",
+        name: "Mirante Solar",
+        category: BackdropCategory::Static,
+        tone: BackdropTone::LightFirst,
+        kind: BackdropKind::Image {
+            bytes: include_bytes!("../../assets/wallpapers/mirante-solar.jpg"),
+            focal_point: [0.46, 0.52],
+        },
+    },
+    BackdropSpec {
+        id: "enseada-serena",
+        name: "Enseada Serena",
+        category: BackdropCategory::Static,
+        tone: BackdropTone::DarkFirst,
+        kind: BackdropKind::Image {
+            bytes: include_bytes!("../../assets/wallpapers/enseada-serena.jpg"),
+            focal_point: [0.5, 0.54],
+        },
+    },
+    BackdropSpec {
+        id: "luz-eterea",
+        name: "Luz Etérea",
+        category: BackdropCategory::Static,
+        tone: BackdropTone::DarkFirst,
+        kind: BackdropKind::Image {
+            bytes: include_bytes!("../../assets/wallpapers/luz-eterea.jpg"),
+            focal_point: [0.5, 0.58],
+        },
+    },
+    BackdropSpec {
+        id: "pulso-cobalto",
+        name: "Pulso Cobalto",
+        category: BackdropCategory::Static,
+        tone: BackdropTone::DarkFirst,
+        kind: BackdropKind::Image {
+            bytes: include_bytes!("../../assets/wallpapers/pulso-cobalto.jpg"),
+            focal_point: [0.5, 0.68],
+        },
+    },
+    BackdropSpec {
+        id: "crepusculo-violeta",
+        name: "Crepúsculo Violeta",
+        category: BackdropCategory::Static,
+        tone: BackdropTone::DarkFirst,
+        kind: BackdropKind::Image {
+            bytes: include_bytes!("../../assets/wallpapers/crepusculo-violeta.jpg"),
+            focal_point: [0.52, 0.54],
         },
     },
 ];

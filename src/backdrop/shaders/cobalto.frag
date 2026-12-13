@@ -19,8 +19,8 @@ void main() {
     // Cristas emergindo de baixo para cima (topo permanece limpo para leitura).
     float rise = smoothstep(0.28, 0.96, cell_uv.y + (wave - 0.5) * 0.52 - u_in_session * 0.08);
     // Bolsão cobalto marcante à direita inferior como na referência.
-    float right_mass = exp(-pow((cell_uv.x - 0.88) / 0.26, 2.0)) * exp(-pow((cell_uv.y - 0.68) / 0.30, 2.0)) * 0.48;
-    float left_mass  = exp(-pow((cell_uv.x - 0.14) / 0.28, 2.0)) * exp(-pow((cell_uv.y - 0.78) / 0.26, 2.0)) * 0.30;
+    float right_mass = exp(-bd_sq((cell_uv.x - 0.88) / 0.26)) * exp(-bd_sq((cell_uv.y - 0.68) / 0.30)) * 0.48;
+    float left_mass  = exp(-bd_sq((cell_uv.x - 0.14) / 0.28)) * exp(-bd_sq((cell_uv.y - 0.78) / 0.26)) * 0.30;
 
     float density = clamp(rise * (0.48 + 0.78 * wave) + right_mass + left_mass - 0.12, 0.0, 1.0);
     float cell_rnd = bd_hash21(cid + vec2(3.7, 9.1));

@@ -146,6 +146,15 @@ impl McpUiState {
         self.live_rev = crate::slim::live_mcp_revision();
     }
 
+    fn reload_if_stamp_changed(&mut self, workspace: Option<&Path>) -> bool {
+        let stamp_now = current_stamp(&self.snapshot, workspace);
+        if stamp_now == self.stamp {
+            return false;
+        }
+        self.reload(workspace, true);
+        true
+    }
+
     /// Confere mudanças em disco (configuração editada pelo agente) ou eventos dos motores vivos.
     /// Devolve `true` quando houve mudança externa no disco (para recarregar motores ativos).
     fn sync_realtime(&mut self, workspace: Option<&Path>) -> bool {
@@ -158,19 +167,12 @@ impl McpUiState {
         let mut disk_changed = false;
         if self.last_poll.is_none_or(|t| t.elapsed() >= POLL_EVERY) {
             self.last_poll = Some(Instant::now());
-            let stamp_now = current_stamp(&self.snapshot, workspace);
-            if stamp_now != self.stamp {
-                self.reload(workspace, true);
-                disk_changed = true;
-            }
+            disk_changed = self.reload_if_stamp_changed(workspace);
         }
         if rev_now != self.live_rev {
             self.live_rev = rev_now;
             // Também relê o disco caso o motor tenha salvo algo via `/mcp add` / `/mcp enable`.
-            let stamp_now = current_stamp(&self.snapshot, workspace);
-            if stamp_now != self.stamp {
-                self.reload(workspace, true);
-            }
+            let _ = self.reload_if_stamp_changed(workspace);
         }
         disk_changed
     }
@@ -262,67 +264,347 @@ fn live_status_summary(
             None,
         );
     }
-    if let Some(v) = live {
-        let extra_err = v
-            .error
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.lines().next().unwrap_or(s).to_string());
-        let tools_str = match v.tools {
-            Some(1) => " · 1 ferramenta".to_string(),
-            Some(n) => format!(" · {n} ferramentas"),
-            None => String::new(),
-        };
-        return match v.status {
-            McpStatusView::Ready => (
-                true,
-                p.success,
-                false,
-                format!("Conectado{tools_str}"),
-                None,
-            ),
-            McpStatusView::Connecting => (false, p.text2, true, "Conectando…".into(), None),
-            McpStatusView::NeedsAuth => (
-                false,
-                p.warning,
-                false,
-                "Precisa entrar (OAuth)".into(),
-                extra_err,
-            ),
-            McpStatusView::Untrusted => (
-                false,
-                p.warning,
-                false,
-                "Aguardando confiança no projeto".into(),
-                None,
-            ),
-            McpStatusView::Failed => (
-                false,
-                p.danger,
-                false,
-                "Falhou ao conectar".into(),
-                extra_err,
-            ),
-            McpStatusView::Disabled => (false, p.text3, false, "Desativado".into(), None),
-            McpStatusView::Disconnected => (
-                true,
-                p.text3,
-                false,
-                format!("Pronto (sob demanda){tools_str}"),
-                None,
-            ),
-        };
+    let Some(v) = live else {
+        return (
+            true,
+            p.success,
+            false,
+            "Ativo (conecta ao iniciar conversa)".into(),
+            None,
+        );
+    };
+    let extra_err = v
+        .error
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.lines().next().unwrap_or(s).to_string());
+    let tools_str = match v.tools {
+        Some(1) => " · 1 ferramenta".to_string(),
+        Some(n) => format!(" · {n} ferramentas"),
+        None => String::new(),
+    };
+    match v.status {
+        McpStatusView::Ready => (
+            true,
+            p.success,
+            false,
+            format!("Conectado{tools_str}"),
+            None,
+        ),
+        McpStatusView::Connecting => (false, p.text2, true, "Conectando…".into(), None),
+        McpStatusView::NeedsAuth => (
+            false,
+            p.warning,
+            false,
+            "Precisa entrar (OAuth)".into(),
+            extra_err,
+        ),
+        McpStatusView::Untrusted => (
+            false,
+            p.warning,
+            false,
+            "Aguardando confiança no projeto".into(),
+            None,
+        ),
+        McpStatusView::Failed => (
+            false,
+            p.danger,
+            false,
+            "Falhou ao conectar".into(),
+            extra_err,
+        ),
+        McpStatusView::Disabled => (false, p.text3, false, "Desativado".into(), None),
+        McpStatusView::Disconnected => (
+            true,
+            p.text3,
+            false,
+            format!("Pronto (sob demanda){tools_str}"),
+            None,
+        ),
     }
-    (
-        true,
-        p.success,
-        false,
-        "Ativo (conecta ao iniciar conversa)".into(),
-        None,
-    )
+}
+
+fn form_text_row(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    id_salt: &str,
+    text: &mut String,
+    hint: &str,
+) {
+    ui.horizontal(|ui| {
+        providers::lbl_s(ui, label, p.text2);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let w = ui.available_width().clamp(160.0, 320.0);
+            mcp_text_field(ui, p, Id::unique(id_salt), text, hint, w);
+        });
+    });
+}
+
+fn form_seg_row(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    id_salt: &str,
+    labels: &[&str],
+    selected: usize,
+    width: f32,
+) -> Option<usize> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        providers::lbl_s(ui, label, p.text2);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.allocate_ui(Vec2::new(width, 32.0), |ui| {
+                picked = fit_segmented(
+                    ui,
+                    p,
+                    Id::unique(id_salt),
+                    labels,
+                    selected,
+                    0.0,
+                    |_, _, _, _| {},
+                );
+            });
+        });
+    });
+    picked
+}
+
+struct McpRowCx<'a> {
+    p: &'a Palette,
+    live_views: &'a HashMap<String, McpServerView>,
+    mcp_ui: &'a McpUiState,
+    engine_alive: bool,
+    cfg_path: Option<&'a PathBuf>,
+    acts: &'a mut Vec<McpAct>,
+}
+
+fn mcp_cmd_pick(ui: &mut Ui, p: &Palette, icon: (&str, Color32), title: &str, desc: &str) -> bool {
+    pick_row(ui, p, Some(icon), title, desc, false).clicked()
+}
+
+fn draw_mcp_row(ui: &mut Ui, cx: &mut McpRowCx<'_>, entry: &McpConfigEntry) {
+    let p = cx.p;
+    let live = cx.live_views.get(&entry.name);
+    let pulse = cx.mcp_ui.pulse_of(&entry.name);
+    let (ok, color, busy, status_word, err_detail) = live_status_summary(entry, live, p);
+    let needs_auth = live.is_some_and(|v| v.status == McpStatusView::NeedsAuth);
+    let ask_left = cx
+        .mcp_ui
+        .ask_remove
+        .as_ref()
+        .filter(|(nm, sc, _)| nm == &entry.name && *sc == entry.scope)
+        .and_then(|(_, _, t)| providers::CONFIRM_FOR.checked_sub(t.elapsed()));
+
+    providers::pulse_row(ui, p, pulse, |ui| {
+        ui.horizontal(|ui| {
+            ui.set_min_height(theme::ROW_H_DESC);
+            let (tile, _) =
+                ui.allocate_exact_size(Vec2::splat(providers::SETTINGS_TILE), Sense::hover());
+            let icon_c = if entry.enabled && entry.invalid.is_none() {
+                p.ink
+            } else {
+                p.text3
+            };
+            providers::settings_tile(ui, tile, p, pulse, |painter| {
+                paint_icon(painter, tile.center(), "plug", 16.0, icon_c);
+            });
+            ui.add_space(theme::SPACE_XS);
+            // Duas linhas em toda entrada: nome e etiquetas; estado e o comando (ou o
+            // erro). A descrição e o erro inteiro ficam na dica.
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
+                let head = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                    ui.label(RichText::new(&entry.name).font(theme::medium(theme::FS_UI)));
+                    providers::pill(ui, entry.transport, p.text2, 1.0);
+                    if entry.exposure == "direct" {
+                        providers::pill(ui, "direto", p.text3, 1.0);
+                    }
+                });
+                if let Some(desc) = entry
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                {
+                    head.response.on_hover_text(desc);
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                    providers::status_mark(ui, ok, color, busy, p);
+                    let word_c = if color == p.danger || color == p.warning {
+                        color
+                    } else {
+                        p.text2
+                    };
+                    providers::lbl_s(ui, &status_word, word_c);
+                    if let Some(err) = &err_detail {
+                        let full = live
+                            .and_then(|v| v.error.as_deref())
+                            .map_or(err.as_str(), str::trim);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err).size(theme::FS_CAPTION).color(p.danger),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(full);
+                    } else if !entry.target.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&entry.target)
+                                    .font(FontId::monospace(theme::MONO_SMALL))
+                                    .color(p.text3),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&entry.target);
+                    }
+                });
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if providers::confirm_or_menu(
+                    ui,
+                    p,
+                    ask_left,
+                    "Remove este servidor do slim.toml",
+                    |ui| {
+                        if cx.engine_alive
+                            && entry.enabled
+                            && !entry.untrusted
+                            && entry.invalid.is_none()
+                        {
+                            if mcp_cmd_pick(
+                                ui,
+                                p,
+                                ("↻", p.text2),
+                                "Reconectar",
+                                "Reinicia a conexão com o servidor",
+                            ) {
+                                cx.acts.push(McpAct::LiveCmd(UiCommand::McpReconnect {
+                                    name: entry.name.clone(),
+                                }));
+                            }
+                            if mcp_cmd_pick(
+                                ui,
+                                p,
+                                ("✓", p.text2),
+                                "Testar ferramentas",
+                                "Confere se o servidor responde",
+                            ) {
+                                cx.acts.push(McpAct::LiveCmd(UiCommand::McpTest {
+                                    name: entry.name.clone(),
+                                }));
+                            }
+                            if needs_auth
+                                && mcp_cmd_pick(
+                                    ui,
+                                    p,
+                                    ("key", p.warning),
+                                    "Entrar (OAuth)",
+                                    "Abre a página de login no navegador",
+                                )
+                            {
+                                cx.acts.push(McpAct::LiveCmd(UiCommand::McpLogin {
+                                    name: entry.name.clone(),
+                                    redirect_url: None,
+                                }));
+                            }
+                            menu_rule(ui, p);
+                        }
+                        if let Some(path) = cx.cfg_path
+                            && mcp_cmd_pick(
+                                ui,
+                                p,
+                                ("📂", p.text2),
+                                "Mostrar slim.toml no Finder",
+                                "",
+                            )
+                        {
+                            cx.acts.push(McpAct::OpenConfig(path.clone()));
+                        }
+                        if menu_danger(ui, p, "🗑", "Remover")
+                            .on_hover_text("Pede confirmação antes de apagar do slim.toml")
+                            .clicked()
+                        {
+                            cx.acts
+                                .push(McpAct::AskRemove(entry.name.clone(), entry.scope));
+                        }
+                    },
+                ) {
+                    cx.acts
+                        .push(McpAct::Remove(entry.name.clone(), entry.scope));
+                }
+                if entry.invalid.is_none() {
+                    let tip = if entry.enabled {
+                        "Desativar este servidor MCP"
+                    } else {
+                        "Ativar este servidor MCP"
+                    };
+                    if switch(ui, p, entry.enabled, tip).clicked() {
+                        cx.acts.push(McpAct::Toggle(
+                            entry.name.clone(),
+                            entry.scope,
+                            !entry.enabled,
+                        ));
+                    }
+                }
+                if needs_auth
+                    && cx.engine_alive
+                    && btn_sm(ui, "Entrar", Kind::Secondary, p).clicked()
+                {
+                    cx.acts.push(McpAct::LiveCmd(UiCommand::McpLogin {
+                        name: entry.name.clone(),
+                        redirect_url: None,
+                    }));
+                }
+            });
+        })
+        .response
+    });
+}
+
+fn draw_mcp_group(ui: &mut Ui, cx: &mut McpRowCx<'_>, title: &str, group: &[&McpConfigEntry]) {
+    if group.is_empty() {
+        return;
+    }
+    settings_group(ui, cx.p, title);
+    option_group(ui, |ui| {
+        for (n, entry) in group.iter().enumerate() {
+            if n > 0 {
+                providers::hairline(ui, cx.p);
+            }
+            draw_mcp_row(ui, cx, entry);
+        }
+    });
+    ui.add_space(GROUP_GAP);
 }
 
 impl App {
+    fn reload_mcp_after_change(
+        &mut self,
+        workspace: Option<&Path>,
+        target_ws: Option<PathBuf>,
+        pulse_name: Option<&str>,
+        toast_msg: String,
+    ) {
+        if let Some(name) = pulse_name {
+            self.mcp_ui.pulses.insert(name.to_string(), Instant::now());
+        }
+        self.mcp_ui.reload(workspace, false);
+        crate::slim::reload_live_mcp_async(target_ws);
+        self.toast(toast_msg);
+    }
+
+    fn scope_workspace(workspace: Option<&Path>, scope: McpScope) -> Option<PathBuf> {
+        (scope == McpScope::Project)
+            .then_some(workspace)
+            .flatten()
+            .map(Path::to_path_buf)
+    }
+
     pub(super) fn settings_mcp(&mut self, ui: &mut Ui) {
         let p = self.theme.palette;
 
@@ -408,13 +690,17 @@ impl App {
                         self.mcp_ui.add_global = workspace.is_none();
                     }
                 }
-                // O escopo ao lado: de qual projeto mostrar os servidores locais junto dos globais.
                 if !projects.is_empty() {
                     let scope_label = match &active_project {
                         Some((_, name, _)) => elide_chars(name, 24),
                         None => "Somente globais".to_string(),
                     };
-                    let resp = Btn::new(&scope_label, Kind::Ghost).small().icon("📁", p.text2).chevron().show(ui, &p).on_hover_text("Escolhe de qual projeto mostrar os servidores MCP locais junto dos globais");
+                    let resp = Btn::new(&scope_label, Kind::Ghost)
+                        .small()
+                        .icon("📁", p.text2)
+                        .chevron()
+                        .show(ui, &p)
+                        .on_hover_text("Escolhe de qual projeto mostrar os servidores MCP locais junto dos globais");
                     egui::Popup::menu(&resp).show(|ui| {
                         ui.set_width(ACTION_MENU_W);
                         ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
@@ -447,7 +733,6 @@ impl App {
             },
         );
 
-        // Erro de leitura ou de ação recente.
         let top_error = self
             .mcp_ui
             .action_error
@@ -462,47 +747,30 @@ impl App {
 
         // Formulário inline "+ Adicionar servidor MCP".
         let add_open = self.mcp_ui.add_open;
-        providers::reveal(ui, Id::unique("mcp-add-form"), add_open, |ui| {
+        eased_collapse(ui, Id::unique("mcp-add-form"), add_open, |ui| {
             option_group(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(RichText::new("Novo servidor MCP").font(theme::medium(theme::FS_UI)));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Nome").size(theme::FS_SMALL).color(p.text2));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let w = ui.available_width().clamp(160.0, 320.0);
-                        mcp_text_field(
-                            ui,
-                            &p,
-                            Id::unique("mcp-add-name"),
-                            &mut self.mcp_ui.add_name,
-                            "ex.: github, postgres, docs",
-                            w,
-                        );
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Transporte")
-                            .size(theme::FS_SMALL)
-                            .color(p.text2),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.allocate_ui(Vec2::new(260.0, 32.0), |ui| {
-                            if let Some(i) = fit_segmented(
-                                ui,
-                                &p,
-                                Id::unique("mcp-add-kind"),
-                                &["Comando (stdio)", "URL (HTTP)"],
-                                self.mcp_ui.add_kind,
-                                0.0,
-                                |_, _, _, _| {},
-                            ) {
-                                self.mcp_ui.add_kind = i;
-                                self.mcp_ui.add_error = None;
-                            }
-                        });
-                    });
-                });
+                form_text_row(
+                    ui,
+                    &p,
+                    "Nome",
+                    "mcp-add-name",
+                    &mut self.mcp_ui.add_name,
+                    "ex.: github, postgres, docs",
+                );
+                if let Some(i) = form_seg_row(
+                    ui,
+                    &p,
+                    "Transporte",
+                    "mcp-add-kind",
+                    &["Comando (stdio)", "URL (HTTP)"],
+                    self.mcp_ui.add_kind,
+                    260.0,
+                ) {
+                    self.mcp_ui.add_kind = i;
+                    self.mcp_ui.add_error = None;
+                }
                 let (field_lbl, field_hint) = if self.mcp_ui.add_kind == 0 {
                     (
                         "Comando",
@@ -511,48 +779,26 @@ impl App {
                 } else {
                     ("Endereço", "https://mcp.exemplo.com/mcp")
                 };
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(field_lbl)
-                            .size(theme::FS_SMALL)
-                            .color(p.text2),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let w = ui.available_width().clamp(160.0, 320.0);
-                        mcp_text_field(
-                            ui,
-                            &p,
-                            Id::unique("mcp-add-target"),
-                            &mut self.mcp_ui.add_target,
-                            field_hint,
-                            w,
-                        );
-                    });
-                });
-                if workspace.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Onde salvar")
-                                .size(theme::FS_SMALL)
-                                .color(p.text2),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.allocate_ui(Vec2::new(220.0, 32.0), |ui| {
-                                let sel = usize::from(self.mcp_ui.add_global);
-                                if let Some(i) = fit_segmented(
-                                    ui,
-                                    &p,
-                                    Id::unique("mcp-add-scope"),
-                                    &["Este projeto", "Global"],
-                                    sel,
-                                    0.0,
-                                    |_, _, _, _| {},
-                                ) {
-                                    self.mcp_ui.add_global = i == 1;
-                                }
-                            });
-                        });
-                    });
+                form_text_row(
+                    ui,
+                    &p,
+                    field_lbl,
+                    "mcp-add-target",
+                    &mut self.mcp_ui.add_target,
+                    field_hint,
+                );
+                if workspace.is_some()
+                    && let Some(i) = form_seg_row(
+                        ui,
+                        &p,
+                        "Onde salvar",
+                        "mcp-add-scope",
+                        &["Este projeto", "Global"],
+                        usize::from(self.mcp_ui.add_global),
+                        220.0,
+                    )
+                {
+                    self.mcp_ui.add_global = i == 1;
                 }
                 if let Some(err) = &self.mcp_ui.add_error {
                     providers::error_line_with(ui, &p, err, p.danger, false);
@@ -563,20 +809,13 @@ impl App {
                             && !self.mcp_ui.add_target.trim().is_empty();
                         if ui
                             .add_enabled_ui(ready, |ui| {
-                                Btn::new("Salvar servidor", Kind::Primary)
-                                    .small()
-                                    .show(ui, &p)
-                                    .clicked()
+                                btn_sm(ui, "Salvar servidor", Kind::Primary, &p).clicked()
                             })
                             .inner
                         {
                             acts.push(McpAct::SubmitAdd);
                         }
-                        if Btn::new("Cancelar", Kind::Ghost)
-                            .small()
-                            .show(ui, &p)
-                            .clicked()
-                        {
+                        if btn_sm(ui, "Cancelar", Kind::Ghost, &p).clicked() {
                             self.mcp_ui.add_open = false;
                             self.mcp_ui.add_error = None;
                         }
@@ -586,7 +825,6 @@ impl App {
             ui.add_space(theme::SPACE_L);
         });
 
-        // Aviso de confiança quando existem servidores definidos no projeto ainda não confiável.
         let has_untrusted = self
             .mcp_ui
             .snapshot
@@ -601,11 +839,25 @@ impl App {
                     paint_icon(ui.painter(), ir.center(), "alert", 15.0, p.warning);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new(format!("Servidores locais de “{proj_name}” aguardam confiança")).font(theme::medium(theme::FS_SMALL)));
-                        ui.add(egui::Label::new(RichText::new("Por segurança, servidores definidos no slim.toml do projeto só iniciam após você confiar na pasta.").size(theme::FS_CAPTION).color(p.text3)).wrap());
+                        ui.label(
+                            RichText::new(format!(
+                                "Servidores locais de “{proj_name}” aguardam confiança"
+                            ))
+                            .font(theme::medium(theme::FS_SMALL)),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Por segurança, servidores definidos no slim.toml do projeto só iniciam após você confiar na pasta.",
+                                )
+                                .size(theme::FS_CAPTION)
+                                .color(p.text3),
+                            )
+                            .wrap(),
+                        );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if Btn::new("Confiar neste projeto", Kind::Secondary).small().show(ui, &p).clicked() {
+                        if btn_sm(ui, "Confiar neste projeto", Kind::Secondary, &p).clicked() {
                             acts.push(McpAct::TrustProject(true));
                         }
                     });
@@ -614,17 +866,7 @@ impl App {
             ui.add_space(theme::SPACE_L);
         }
 
-        // Separa servidores locais do projeto e globais.
         let entries = self.mcp_ui.snapshot.entries.clone();
-        let proj_entries: Vec<&McpConfigEntry> = entries
-            .iter()
-            .filter(|e| e.scope == McpScope::Project)
-            .collect();
-        let global_entries: Vec<&McpConfigEntry> = entries
-            .iter()
-            .filter(|e| e.scope == McpScope::Global)
-            .collect();
-
         if entries.is_empty() {
             option_group(ui, |ui| {
                 ui.add_space(theme::SPACE_M);
@@ -632,305 +874,70 @@ impl App {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                     paint_icon(ui.painter(), ir.center(), "plug", 22.0, p.text3);
                     ui.add_space(theme::SPACE_S);
-                    ui.label(RichText::new("Nenhum servidor MCP configurado").font(theme::medium(theme::FS_UI)));
+                    ui.label(
+                        RichText::new("Nenhum servidor MCP configurado")
+                            .font(theme::medium(theme::FS_UI)),
+                    );
                     ui.add_space(theme::SPACE_XS);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Adicione um servidor acima, use /mcp add no chat ou peça ao próprio agente para configurar um MCP — ele aparece aqui na hora.")
-                                .size(theme::FS_SMALL)
-                                .color(p.text3),
-                        )
-                        .wrap(),
+                    wrap_label(
+                        ui,
+                        "Adicione um servidor acima, use /mcp add no chat ou peça ao próprio agente para configurar um MCP — ele aparece aqui na hora.",
+                        FontId::proportional(theme::FS_SMALL),
+                        p.text3,
+                        false,
                     );
                 });
                 ui.add_space(theme::SPACE_M);
             });
         } else {
-            let draw_group = |ui: &mut Ui,
-                              title: &str,
-                              group: &[&McpConfigEntry],
-                              cfg_path: Option<&PathBuf>,
-                              acts: &mut Vec<McpAct>,
-                              mcp_ui: &McpUiState| {
-                if group.is_empty() {
-                    return;
-                }
-                settings_group(ui, &p, title);
-                option_group(ui, |ui| {
-                    for (n, entry) in group.iter().enumerate() {
-                        if n > 0 {
-                            providers::hairline(ui, &p);
-                        }
-                        let live = live_views.get(&entry.name);
-                        let pulse = mcp_ui.pulse_of(&entry.name);
-                        let (ok, color, busy, status_word, err_detail) =
-                            live_status_summary(entry, live, &p);
-                        let needs_auth = live.is_some_and(|v| v.status == McpStatusView::NeedsAuth);
-                        let ask_left = mcp_ui
-                            .ask_remove
-                            .as_ref()
-                            .filter(|(nm, sc, _)| nm == &entry.name && *sc == entry.scope)
-                            .and_then(|(_, _, t)| providers::CONFIRM_FOR.checked_sub(t.elapsed()));
-
-                        let glow = ui.painter().add(egui::Shape::Noop);
-                        let row = ui.horizontal(|ui| {
-                            ui.set_min_height(theme::ROW_H_DESC);
-                            let (tile, _) = ui.allocate_exact_size(
-                                Vec2::splat(providers::SETTINGS_TILE),
-                                Sense::hover(),
-                            );
-                            let icon_c = if entry.enabled && entry.invalid.is_none() {
-                                p.ink
-                            } else {
-                                p.text3
-                            };
-                            providers::settings_tile(ui, tile, &p, pulse, |painter| {
-                                paint_icon(painter, tile.center(), "plug", 16.0, icon_c);
-                            });
-                            ui.add_space(theme::SPACE_XS);
-                            // Duas linhas em toda entrada: nome e etiquetas; estado e o comando (ou o
-                            // erro). A descrição e o erro inteiro ficam na dica.
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
-                                let head = ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                                    ui.label(
-                                        RichText::new(&entry.name)
-                                            .font(theme::medium(theme::FS_UI)),
-                                    );
-                                    providers::pill(ui, entry.transport, p.text2, 1.0);
-                                    if entry.exposure == "direct" {
-                                        providers::pill(ui, "direto", p.text3, 1.0);
-                                    }
-                                });
-                                if let Some(desc) = entry
-                                    .description
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|d| !d.is_empty())
-                                {
-                                    head.response.on_hover_text(desc);
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                                    providers::status_mark(ui, ok, color, busy, &p);
-                                    ui.label(
-                                        RichText::new(&status_word).size(theme::FS_SMALL).color(
-                                            if color == p.danger || color == p.warning {
-                                                color
-                                            } else {
-                                                p.text2
-                                            },
-                                        ),
-                                    );
-                                    if let Some(err) = &err_detail {
-                                        let full = live
-                                            .and_then(|v| v.error.as_deref())
-                                            .map_or(err.as_str(), str::trim);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(err)
-                                                    .size(theme::FS_CAPTION)
-                                                    .color(p.danger),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(full);
-                                    } else if !entry.target.is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&entry.target)
-                                                    .font(FontId::monospace(theme::MONO_SMALL))
-                                                    .color(p.text3),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&entry.target);
-                                    }
-                                });
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if let Some(left) = ask_left {
-                                    ui.ctx().request_repaint_after(left);
-                                    if Btn::new("Confirmar", Kind::Danger)
-                                        .small()
-                                        .show(ui, &p)
-                                        .on_hover_text("Remove este servidor do slim.toml")
-                                        .clicked()
-                                    {
-                                        acts.push(McpAct::Remove(entry.name.clone(), entry.scope));
-                                    }
-                                } else {
-                                    let dots = icon_button(ui, "⋯", "Mais opções", &p);
-                                    egui::Popup::menu(&dots).show(|ui| {
-                                        ui.set_width(ACTION_MENU_W);
-                                        if engine_alive
-                                            && entry.enabled
-                                            && !entry.untrusted
-                                            && entry.invalid.is_none()
-                                        {
-                                            if pick_row(
-                                                ui,
-                                                &p,
-                                                Some(("↻", p.text2)),
-                                                "Reconectar",
-                                                "Reinicia a conexão com o servidor",
-                                                false,
-                                            )
-                                            .clicked()
-                                            {
-                                                acts.push(McpAct::LiveCmd(
-                                                    UiCommand::McpReconnect {
-                                                        name: entry.name.clone(),
-                                                    },
-                                                ));
-                                            }
-                                            if pick_row(
-                                                ui,
-                                                &p,
-                                                Some(("✓", p.text2)),
-                                                "Testar ferramentas",
-                                                "Confere se o servidor responde",
-                                                false,
-                                            )
-                                            .clicked()
-                                            {
-                                                acts.push(McpAct::LiveCmd(UiCommand::McpTest {
-                                                    name: entry.name.clone(),
-                                                }));
-                                            }
-                                            if needs_auth
-                                                && pick_row(
-                                                    ui,
-                                                    &p,
-                                                    Some(("key", p.warning)),
-                                                    "Entrar (OAuth)",
-                                                    "Abre a página de login no navegador",
-                                                    false,
-                                                )
-                                                .clicked()
-                                            {
-                                                acts.push(McpAct::LiveCmd(UiCommand::McpLogin {
-                                                    name: entry.name.clone(),
-                                                    redirect_url: None,
-                                                }));
-                                            }
-                                            menu_rule(ui, &p);
-                                        }
-                                        if let Some(path) = cfg_path
-                                            && pick_row(
-                                                ui,
-                                                &p,
-                                                Some(("📂", p.text2)),
-                                                "Mostrar slim.toml no Finder",
-                                                "",
-                                                false,
-                                            )
-                                            .clicked()
-                                        {
-                                            acts.push(McpAct::OpenConfig(path.clone()));
-                                        }
-                                        if menu_danger(ui, &p, "🗑", "Remover")
-                                            .on_hover_text(
-                                                "Pede confirmação antes de apagar do slim.toml",
-                                            )
-                                            .clicked()
-                                        {
-                                            acts.push(McpAct::AskRemove(
-                                                entry.name.clone(),
-                                                entry.scope,
-                                            ));
-                                        }
-                                    });
-                                }
-                                if entry.invalid.is_none() {
-                                    let tip = if entry.enabled {
-                                        "Desativar este servidor MCP"
-                                    } else {
-                                        "Ativar este servidor MCP"
-                                    };
-                                    if switch(ui, &p, entry.enabled, tip).clicked() {
-                                        acts.push(McpAct::Toggle(
-                                            entry.name.clone(),
-                                            entry.scope,
-                                            !entry.enabled,
-                                        ));
-                                    }
-                                }
-                                if needs_auth
-                                    && engine_alive
-                                    && Btn::new("Entrar", Kind::Secondary)
-                                        .small()
-                                        .show(ui, &p)
-                                        .clicked()
-                                {
-                                    acts.push(McpAct::LiveCmd(UiCommand::McpLogin {
-                                        name: entry.name.clone(),
-                                        redirect_url: None,
-                                    }));
-                                }
-                            });
-                        });
-                        if pulse > 0.0 {
-                            let r = row.response.rect.expand2(Vec2::new(8.0, 3.0));
-                            ui.painter().set(
-                                glow,
-                                egui::Shape::rect_filled(
-                                    r,
-                                    CornerRadius::same(theme::BUTTON_RADIUS),
-                                    p.success.gamma_multiply(0.10 * pulse),
-                                ),
-                            );
-                        }
-                    }
-                });
-                ui.add_space(GROUP_GAP);
-            };
-
+            let proj_entries: Vec<&McpConfigEntry> = entries
+                .iter()
+                .filter(|e| e.scope == McpScope::Project)
+                .collect();
+            let global_entries: Vec<&McpConfigEntry> = entries
+                .iter()
+                .filter(|e| e.scope == McpScope::Global)
+                .collect();
             let proj_title = match &active_project {
                 Some((_, name, _)) => format!("Projeto · {name}"),
                 None => "Projeto".to_string(),
             };
-            draw_group(
-                ui,
-                &proj_title,
-                &proj_entries,
-                self.mcp_ui.snapshot.project_path.as_ref(),
-                &mut acts,
-                &self.mcp_ui,
-            );
-            draw_group(
-                ui,
-                "Globais (todos os projetos)",
-                &global_entries,
-                self.mcp_ui.snapshot.global_path.as_ref(),
-                &mut acts,
-                &self.mcp_ui,
-            );
+            let mut rcx = McpRowCx {
+                p: &p,
+                live_views: &live_views,
+                mcp_ui: &self.mcp_ui,
+                engine_alive,
+                cfg_path: self.mcp_ui.snapshot.project_path.as_ref(),
+                acts: &mut acts,
+            };
+            draw_mcp_group(ui, &mut rcx, &proj_title, &proj_entries);
+            rcx.cfg_path = self.mcp_ui.snapshot.global_path.as_ref();
+            draw_mcp_group(ui, &mut rcx, "Globais (todos os projetos)", &global_entries);
         }
 
-        // Rodapé informativo discreto com caminho dos arquivos de configuração.
         let mut shown_paths: HashSet<PathBuf> = HashSet::new();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(10.0, 4.0);
-            if let Some(path) = self.mcp_ui.snapshot.project_path.clone()
-                && self.fs_kind(&path) != super::FsKind::Missing
-                && shown_paths.insert(path.clone())
-                && text_link(ui, "Abrir slim.toml do projeto", theme::FS_CAPTION, &p).clicked()
-            {
-                acts.push(McpAct::OpenConfig(path));
-            }
-            if let Some(path) = self.mcp_ui.snapshot.global_path.clone()
-                && self.fs_kind(&path) != super::FsKind::Missing
-                && shown_paths.insert(path.clone())
-                && text_link(ui, "Abrir slim.toml global", theme::FS_CAPTION, &p).clicked()
-            {
-                acts.push(McpAct::OpenConfig(path));
+            for (path_opt, label) in [
+                (
+                    self.mcp_ui.snapshot.project_path.clone(),
+                    "Abrir slim.toml do projeto",
+                ),
+                (
+                    self.mcp_ui.snapshot.global_path.clone(),
+                    "Abrir slim.toml global",
+                ),
+            ] {
+                if let Some(path) = path_opt
+                    && self.fs_kind(&path) != super::FsKind::Missing
+                    && shown_paths.insert(path.clone())
+                    && text_link(ui, label, theme::FS_CAPTION, &p).clicked()
+                {
+                    acts.push(McpAct::OpenConfig(path));
+                }
             }
         });
 
-        // Aplica ações disparadas neste quadro.
         for act in acts {
             self.mcp_ui.action_error = None;
             match act {
@@ -938,15 +945,13 @@ impl App {
                     self.mcp_ui.ask_remove = None;
                     match mcp_set_enabled(workspace.as_deref(), &name, scope, enabled) {
                         Ok(()) => {
-                            self.mcp_ui.pulses.insert(name.clone(), Instant::now());
-                            self.mcp_ui.reload(workspace.as_deref(), false);
-                            let target_ws = (scope == McpScope::Project)
-                                .then_some(workspace.as_deref())
-                                .flatten()
-                                .map(Path::to_path_buf);
-                            crate::slim::reload_live_mcp_async(target_ws);
                             let state = if enabled { "ativado" } else { "desativado" };
-                            self.toast(format!("MCP “{name}” {state}."));
+                            self.reload_mcp_after_change(
+                                workspace.as_deref(),
+                                Self::scope_workspace(workspace.as_deref(), scope),
+                                Some(&name),
+                                format!("MCP “{name}” {state}."),
+                            );
                         }
                         Err(err) => {
                             self.mcp_ui.action_error =
@@ -960,15 +965,12 @@ impl App {
                 McpAct::Remove(name, scope) => {
                     self.mcp_ui.ask_remove = None;
                     match mcp_remove_server(workspace.as_deref(), &name, scope) {
-                        Ok(_) => {
-                            self.mcp_ui.reload(workspace.as_deref(), false);
-                            let target_ws = (scope == McpScope::Project)
-                                .then_some(workspace.as_deref())
-                                .flatten()
-                                .map(Path::to_path_buf);
-                            crate::slim::reload_live_mcp_async(target_ws);
-                            self.toast(format!("MCP “{name}” removido."));
-                        }
+                        Ok(_) => self.reload_mcp_after_change(
+                            workspace.as_deref(),
+                            Self::scope_workspace(workspace.as_deref(), scope),
+                            None,
+                            format!("MCP “{name}” removido."),
+                        ),
                         Err(err) => {
                             self.mcp_ui.action_error =
                                 Some(format!("Não consegui remover “{name}”: {err}"))
@@ -1009,29 +1011,20 @@ impl App {
                         Err("A URL precisa começar com http:// ou https://.".into())
                     };
                     match parsed.and_then(|(cmd, args, url)| {
-                        mcp_add_server(
-                            workspace.as_deref(),
-                            &name,
-                            cmd,
-                            args,
-                            url,
-                            save_global,
-                        )
+                        mcp_add_server(workspace.as_deref(), &name, cmd, args, url, save_global)
                     }) {
                         Ok(_) => {
-                            let scope_ws = if save_global {
-                                None
-                            } else {
-                                workspace.clone()
-                            };
+                            let scope_ws = if save_global { None } else { workspace.clone() };
                             self.mcp_ui.add_open = false;
                             self.mcp_ui.add_name.clear();
                             self.mcp_ui.add_target.clear();
                             self.mcp_ui.add_error = None;
-                            self.mcp_ui.pulses.insert(name.clone(), Instant::now());
-                            self.mcp_ui.reload(workspace.as_deref(), false);
-                            crate::slim::reload_live_mcp_async(scope_ws);
-                            self.toast(format!("Servidor MCP “{name}” adicionado."));
+                            self.reload_mcp_after_change(
+                                workspace.as_deref(),
+                                scope_ws,
+                                Some(&name),
+                                format!("Servidor MCP “{name}” adicionado."),
+                            );
                         }
                         Err(err) => self.mcp_ui.add_error = Some(err),
                     }

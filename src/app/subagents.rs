@@ -1,36 +1,57 @@
 //! Subagentes avulsos em tempo real no Slim Desktop:
-//! - Exibição aninhada na sidebar sob a conversa pai (igual ao Antigravity)
-//! - Visão focada ao vivo ao clicar num subagente (passos em tempo real, streaming, pausar/retomar,
-//!   cancelar e envio de mensagem em modo `steer` imediato ou `queue` na fila)
-//! - Faixa compacta acima do composer da conversa pai com controles diretos
-//! - Comando `/subagents <tarefa>` para forçar paralelização sob demanda.
+//! - Aba dedicada no painel direito (`WsTab::Subagents`) com filtros, totais e ações em lote
+//! - Visão focada ao vivo ao clicar num subagente (passos em tempo real, streaming incremental,
+//!   pausar/retomar, cancelar, copiar, abrir arquivos e follow-up/relançamento após conclusão)
+//! - Faixa compacta acima do composer da conversa pai com controles diretos e rolagem limitada
+//! - Cards inline na linha do tempo de passos e comando `/subagents <tarefa>`.
 
 use super::*;
 use crate::agent::int_br;
 use crate::slim::{SubagentInfo, SubagentStatus};
+use eframe::egui::{Label, Painter, Pos2, Rect, ScrollArea, Shape, pos2};
+use swarm_panel::{f_cap, f_sm, lbl, lbl_t, lbl_w, ltr, row_hover, rtl};
 
 /// Comando de barra para forçar decomposição paralela com subagentes avulsos nesta conversa.
 pub(super) const SUBAGENTS_COMMAND: &str = "/subagents";
 
 /// Extrai a tarefa após `/subagents ` (exige espaço ou texto após o comando).
 pub(super) fn subagents_task(text: &str) -> Option<&str> {
-    let trimmed = text.trim_start();
-    let rest = trimmed.strip_prefix(SUBAGENTS_COMMAND)?;
+    let rest = text.trim_start().strip_prefix(SUBAGENTS_COMMAND)?;
     if rest.is_empty() {
         return Some("");
     }
     rest.strip_prefix(char::is_whitespace).map(str::trim)
 }
 
-/// Envolve o prompt do usuário com a diretiva explícita de paralelização quando `/subagents` foi usado.
+/// Envolve o prompt do usuário com a diretiva de paralelização condicional quando `/subagents` foi usado.
 pub(super) fn compose_subagents_prompt(task: &str) -> String {
     format!(
         "{task}\n\n\
         [Diretiva /subagents]\n\
-        Decomponha esta tarefa em frentes independentes e execute-as em paralelo usando a ferramenta `subagent` \
-        (até 6 subagentes simultâneos). Dê a cada subagente um papel curto (`role`) e instruções autocontidas; \
-        se houver edição paralela, atribua arquivos disjuntos a cada um. Ao final, consolide os resultados para o usuário."
+        Avalie se esta tarefa se beneficia de dividir em frentes independentes em paralelo com a ferramenta `subagent` \
+        (até 6 subagentes simultâneos). Delegue quando houver contexto isolável ou arquivos disjuntos; se a tarefa for \
+        pequena ou fortemente acoplada, resolva diretamente sem delegação redundante. Para cada subagente criado, dê \
+        um papel curto (`role`) e instruções autocontidas, atribua arquivos disjuntos nas edições e confie nos achados \
+        retornados em vez de repetir as mesmas leituras. Para subagentes `readonly: true` de busca ou descoberta simples, \
+        prefira `model_tier: \"fast\"` (mantendo o modelo atual quando a análise exigir raciocínio profundo). Ao final, \
+        consolide os resultados para o usuário."
     )
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SubagentFilter {
+    #[default]
+    All,
+    Active,
+    Errors,
+}
+
+#[derive(Default)]
+pub(super) struct SubagentStreamMd {
+    pub stable_bytes: usize,
+    pub stable_blocks: Vec<MdBlock>,
+    pub prefix_hash: u64,
+    pub last_len: usize,
 }
 
 /// Estado efêmero de UI dos subagentes por conversa.
@@ -42,14 +63,30 @@ pub(super) struct SubagentUiState {
     pub dismissed: HashMap<u64, HashSet<String>>,
     /// Mini-campo de intervenção inline aberto na faixa: `(session_id, subagent_id)`.
     pub inline_steer_for: Option<(u64, String)>,
-    /// Texto do campo de mensagem (usado tanto na visão focada quanto na intervenção inline).
-    pub draft: String,
+    /// Rascunho do campo de mensagem por `(session_id, subagent_id)` para não vazar entre sessões.
+    pub drafts: HashMap<(u64, String), String>,
     /// Conversas cujo painel já abriu sozinho para os subagentes ativos de agora; sai quando
     /// todos terminam, para o próximo lote abrir de novo.
     pub panel_opened: HashSet<u64>,
-    /// Markdown do texto ao vivo da visão focada: muda a cada trecho, então fica fora do cache
-    /// do chat (que zera inteiro ao encher).
-    pub live_md: HashMap<u64, (String, std::sync::Arc<[MdBlock]>)>,
+    /// Cache incremental de Markdown em streaming por `(session_id, subagent_id)`.
+    pub live_md: HashMap<(u64, String), SubagentStreamMd>,
+    /// Filtro ativo na aba `WsTab::Subagents`.
+    pub filter: SubagentFilter,
+    /// Confirmação em dois passos para "Cancelar todos": `(session_id, instante_do_primeiro_clique)`.
+    pub cancel_all_confirm: Option<(u64, Instant)>,
+}
+
+impl SubagentUiState {
+    pub(super) fn draft_mut(&mut self, sid: u64, sub_id: &str) -> &mut String {
+        if self.drafts.len() > 24 && !self.drafts.contains_key(&(sid, sub_id.to_string())) {
+            self.drafts.retain(|(s, _), v| *s == sid && !v.is_empty());
+        }
+        self.drafts.entry((sid, sub_id.to_string())).or_default()
+    }
+
+    pub(super) fn clear_draft(&mut self, sid: u64, sub_id: &str) {
+        self.drafts.remove(&(sid, sub_id.to_string()));
+    }
 }
 
 mod panel;
@@ -59,6 +96,14 @@ mod tests;
 
 use rows::*;
 
+#[cfg(test)]
+pub(super) fn json_trimmed<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 pub(super) fn subagent_now_line(sub: &SubagentInfo) -> Option<String> {
     Some(match sub.status {
         s if s.is_terminal() => return None,
@@ -67,8 +112,9 @@ pub(super) fn subagent_now_line(sub: &SubagentInfo) -> Option<String> {
         _ => match sub.steps.iter().rev().find(|s| s.running) {
             // O passo em andamento diz mais (e oscila menos) que a última linha de saída dele.
             Some(step) => {
-                let kind = ToolKind::from_name(&step.name);
-                let verb = kind.running_verb().unwrap_or(&step.name);
+                let verb = ToolKind::from_name(&step.name)
+                    .running_verb()
+                    .unwrap_or(&step.name);
                 let target = step.target.lines().next().unwrap_or("").trim();
                 if target.is_empty() {
                     verb.to_string()
@@ -89,86 +135,92 @@ pub(super) fn subagent_now_line(sub: &SubagentInfo) -> Option<String> {
             None if !sub.live_text.trim().is_empty() && sub.result.is_none() => {
                 "Escrevendo resposta…".to_string()
             }
-            None => match sub.activity.lines().map(str::trim).find(|l| !l.is_empty()) {
-                Some(line) => line.to_string(),
-                None => "Trabalhando…".to_string(),
-            },
+            None => sub
+                .activity
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("Trabalhando…")
+                .to_string(),
         },
     })
 }
 
-/// Extrai o ID de subagente (ex.: `sub-1`) do JSON de entrada ou do cabeçalho da saída.
-fn extract_subagent_id(input: &str, output: Option<&str>) -> Option<String> {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(input)
-        && let Some(id) = v
-            .get("id")
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return Some(id.to_owned());
-    }
-    let out = output?;
+fn extract_subagent_id_from_output(output: Option<&str>) -> Option<String> {
+    let trimmed = output?.trim_start();
     // Formatos emitidos por `slim-core`: `[subagent sub-1 · ...]` ou `Subagente sub-1 ...`.
-    if let Some(rest) = out.trim_start().strip_prefix("[subagent ")
-        && let Some(id) = rest.split_whitespace().next()
+    if let Some(id) = trimmed
+        .strip_prefix("[subagent ")
+        .and_then(|r| r.split_whitespace().next())
     {
         return Some(id.trim_end_matches(']').to_owned());
     }
-    if let Some(rest) = out.trim_start().strip_prefix("Subagente ")
-        && let Some(id) = rest.split_whitespace().next()
-        && id.starts_with("sub-")
-    {
-        return Some(id.trim_end_matches(['.', ',', ':']).to_owned());
-    }
-    None
+    trimmed
+        .strip_prefix("Subagente ")
+        .and_then(|r| r.split_whitespace().next())
+        .filter(|id| id.starts_with("sub-"))
+        .map(|id| id.trim_end_matches(['.', ',', ':']).to_owned())
 }
 
-/// Associa um passo `subagent` / `subagent_control` do histórico ao seu `SubagentInfo` vivo.
-pub(in crate::app) fn match_tool_subagent<'a>(
-    input: &str,
+/// Associa um passo `subagent` / `subagent_control` usando metadados cacheados em `ToolFacts`,
+/// priorizando `tool_call_id` (exato, sem colisão de `role`), depois `id`, depois `role`.
+pub(in crate::app) fn match_tool_subagent_cached<'a>(
+    call_id: &str,
+    meta: Option<&SubagentToolMeta>,
     output: Option<&str>,
     live: &'a [SubagentInfo],
 ) -> Option<&'a SubagentInfo> {
     if live.is_empty() {
         return None;
     }
-    if let Some(id) = extract_subagent_id(input, output)
+    if !call_id.is_empty()
+        && let Some(found) = live
+            .iter()
+            .find(|s| s.tool_call_id.as_deref() == Some(call_id))
+    {
+        return Some(found);
+    }
+    if let Some(id) = meta
+        .and_then(|m| m.id.as_deref())
+        .map(str::to_owned)
+        .or_else(|| extract_subagent_id_from_output(output))
         && let Some(found) = live.iter().find(|s| s.id == id)
     {
         return Some(found);
     }
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(input)
-        && let Some(role) = v
-            .get("role")
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        && let Some(found) = live
-            .iter()
-            .rev()
-            .find(|s| s.role.trim().eq_ignore_ascii_case(role))
-    {
-        return Some(found);
-    }
-    None
+    let role = meta.and_then(|m| m.role.as_deref())?;
+    live.iter()
+        .rev()
+        .find(|s| s.role.trim().eq_ignore_ascii_case(role))
 }
 
-/// Verbo e alvo limpos em PT-BR para chamadas `subagent` / `subagent_control` na conversa pai.
-pub(in crate::app) fn subagent_tool_label(
-    name: &str,
+/// Associa um passo `subagent` / `subagent_control` do histórico ao seu `SubagentInfo` vivo.
+#[cfg(test)]
+pub(in crate::app) fn match_tool_subagent<'a>(
     input: &str,
+    output: Option<&str>,
+    live: &'a [SubagentInfo],
+) -> Option<&'a SubagentInfo> {
+    let parsed = serde_json::from_str::<serde_json::Value>(input).ok();
+    let meta = parsed.as_ref().map(|v| SubagentToolMeta {
+        id: json_trimmed(v, "id").map(str::to_owned),
+        role: json_trimmed(v, "role").map(str::to_owned),
+        action: json_trimmed(v, "action").map(str::to_owned),
+        description: json_trimmed(v, "description").map(str::to_owned),
+        prompt: json_trimmed(v, "prompt").map(str::to_owned),
+    });
+    match_tool_subagent_cached("", meta.as_ref(), output, live)
+}
+
+/// Verbo e alvo limpos em PT-BR a partir de `SubagentToolMeta` já cacheado (zero JSON por quadro).
+pub(in crate::app) fn subagent_tool_label_from_meta(
+    name: &str,
+    meta: &SubagentToolMeta,
     running: bool,
 ) -> Option<(&'static str, String)> {
-    let v: serde_json::Value = serde_json::from_str(input).ok()?;
     if name.eq_ignore_ascii_case("subagent_control") {
-        let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
-        let id = v
-            .get("id")
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .unwrap_or("")
-            .to_owned();
+        let action = meta.action.as_deref().unwrap_or("");
+        let id = meta.id.as_deref().unwrap_or("").to_owned();
         let verb = match (action, running) {
             ("wait", true) => "Aguardando subagentes",
             ("wait", false) => "Aguardou subagentes",
@@ -182,43 +234,53 @@ pub(in crate::app) fn subagent_tool_label(
         };
         return Some((verb, id));
     }
-    if name.eq_ignore_ascii_case("subagent")
-        || name.eq_ignore_ascii_case("task")
-        || name.eq_ignore_ascii_case("agent")
+    if ["subagent", "task", "agent"]
+        .iter()
+        .any(|k| name.eq_ignore_ascii_case(k))
     {
-        let role = v
-            .get("role")
-            .or_else(|| v.get("description"))
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
+        let role = meta.role.as_deref().or(meta.description.as_deref())?;
         return Some(("Subagente", elide_chars(role, 72)));
     }
     None
 }
 
+/// Verbo e alvo limpos em PT-BR para chamadas `subagent` / `subagent_control` na conversa pai.
+#[cfg(test)]
+pub(in crate::app) fn subagent_tool_label(
+    name: &str,
+    input: &str,
+    running: bool,
+) -> Option<(&'static str, String)> {
+    let v: serde_json::Value = serde_json::from_str(input).ok()?;
+    let meta = SubagentToolMeta {
+        id: json_trimmed(&v, "id").map(str::to_owned),
+        role: json_trimmed(&v, "role").map(str::to_owned),
+        action: json_trimmed(&v, "action").map(str::to_owned),
+        description: json_trimmed(&v, "description").map(str::to_owned),
+        prompt: json_trimmed(&v, "prompt").map(str::to_owned),
+    };
+    subagent_tool_label_from_meta(name, &meta, running)
+}
+
 /// Nota curta exibida à direita da linha colapsada do subagente na conversa principal.
 pub(in crate::app) fn subagent_inline_note(sub: &SubagentInfo) -> String {
     let steps = (!sub.steps.is_empty()).then(|| plural(sub.steps.len(), "passo", "passos"));
-    if let Some(now) = subagent_now_line(sub) {
-        let now_short = elide_chars(&now, 42);
-        match steps {
-            Some(st) => format!("{now_short} · {st}"),
-            None => now_short,
-        }
+    let head = if let Some(now) = subagent_now_line(sub) {
+        elide_chars(&now, 42)
     } else {
-        let label = match sub.status {
+        match sub.status {
             SubagentStatus::Completed => "Concluído",
             SubagentStatus::Failed => "Falhou",
             SubagentStatus::Cancelled => "Cancelado",
             _ => "",
-        };
-        match (label.is_empty(), steps) {
-            (false, Some(st)) => format!("{label} · {st}"),
-            (false, None) => label.to_owned(),
-            (true, Some(st)) => st,
-            (true, None) => String::new(),
         }
+        .to_owned()
+    };
+    match (head.is_empty(), steps) {
+        (false, Some(st)) => format!("{head} · {st}"),
+        (false, None) => head,
+        (true, Some(st)) => st,
+        (true, None) => String::new(),
     }
 }
 

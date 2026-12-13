@@ -4,7 +4,7 @@
 float terreno_height(vec2 xz, float t) {
     float wave_a = sin(xz.x * 1.25 + t * 0.20) * cos(xz.y * 1.10 - t * 0.14) * 0.22;
     float wave_b = sin(xz.x * 2.40 - xz.y * 1.70 + t * 0.16) * 0.09;
-    float ridge  = exp(-pow((xz.x - 0.55) / 1.35, 2.0)) * 0.26;
+    float ridge  = exp(-bd_sq((xz.x - 0.55) / 1.35)) * 0.26;
     return -0.22 + wave_a + wave_b + ridge;
 }
 
@@ -42,7 +42,7 @@ void main() {
 
     // Luminosidade nas cristas mais altas e à direita média como na referência.
     float peak = clamp((h + 0.35) * 1.45, 0.0, 1.0);
-    float crest_glow = exp(-pow((xz.x - 0.55) / 1.1, 2.0)) * exp(-pow((z - 2.4) / 1.2, 2.0));
+    float crest_glow = exp(-bd_sq((xz.x - 0.55) / 1.1)) * exp(-bd_sq((z - 2.4) / 1.2));
     float dist_fade = 1.0 - smoothstep(3.8, 7.2, z);
     float energy = clamp(dot_mask * dist_fade * (0.45 + 0.65 * peak), 0.0, 1.0) * mix(1.0, 0.62, u_in_session);
 

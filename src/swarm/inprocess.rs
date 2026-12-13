@@ -79,6 +79,99 @@ pub fn clear_swarm_cursors(dir: &Path) {
     lock(&SYNCED_CURSORS).retain(|(d, _), _| d != dir);
 }
 
+#[derive(Default)]
+struct RestartState {
+    epoch: u64,
+    hashes: Vec<u64>,
+}
+
+struct HashWriter(std::collections::hash_map::DefaultHasher);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::hash::Hasher;
+        self.0.write(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn entry_hash(e: &super::board::Entry) -> u64 {
+    use std::hash::Hasher;
+    let mut w = HashWriter(std::collections::hash_map::DefaultHasher::new());
+    let _ = serde_json::to_writer(&mut w, e);
+    w.0.finish()
+}
+
+static RESTART_EPOCHS: LazyLock<Mutex<HashMap<PathBuf, RestartState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Cache compartilhado em memória de `board.jsonl` entre `MemberTools` no mesmo processo,
+/// evitando N+1 leituras de disco e N+1 cópias completas de `Vec<Entry>` / `Roster`.
+pub(super) struct SharedBoardCache {
+    pub(super) offset: u64,
+    pub(super) restarts: u64,
+    pub(super) entries: Vec<super::board::Entry>,
+    pub(super) roster: super::roster::Roster,
+}
+
+static SHARED_BOARDS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<SharedBoardCache>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) fn shared_board(dir: &Path) -> Arc<Mutex<SharedBoardCache>> {
+    let mut map = lock(&SHARED_BOARDS);
+    Arc::clone(map.entry(dir.to_path_buf()).or_insert_with(|| {
+        Arc::new(Mutex::new(SharedBoardCache {
+            offset: 0,
+            restarts: 0,
+            entries: Vec::new(),
+            roster: super::roster::Roster::default(),
+        }))
+    }))
+}
+
+/// Remove todos os caches globais em memória associados a um swarm encerrado/arquivado/apagado.
+pub fn evict_swarm(dir: &Path) {
+    clear_swarm_cursors(dir);
+    lock(&RESTART_EPOCHS).remove(dir);
+    lock(&SHARED_BOARDS).remove(dir);
+}
+
+pub fn swarm_epoch(dir: &Path) -> u64 {
+    lock(&RESTART_EPOCHS).get(dir).map_or(0, |s| s.epoch)
+}
+
+pub fn bump_swarm_epoch(dir: &Path) {
+    let mut map = lock(&RESTART_EPOCHS);
+    let slot = map.entry(dir.to_path_buf()).or_default();
+    slot.epoch = slot.epoch.saturating_add(1);
+    slot.hashes.clear();
+}
+
+pub fn record_swarm_entries(dir: &Path, start: usize, entries: &[super::board::Entry]) {
+    let mut map = lock(&RESTART_EPOCHS);
+    let slot = map.entry(dir.to_path_buf()).or_default();
+    slot.hashes.truncate(start);
+    slot.hashes.extend(entries.iter().map(entry_hash));
+}
+
+pub fn matches_swarm_board(dir: &Path, prev_epoch: u64, entries: &[super::board::Entry]) -> bool {
+    let map = lock(&RESTART_EPOCHS);
+    let Some(state) = map.get(dir) else {
+        return false;
+    };
+    state.epoch != prev_epoch
+        && !state.hashes.is_empty()
+        && entries.len() >= state.hashes.len()
+        && entries
+            .iter()
+            .zip(state.hashes.iter())
+            .all(|(e, h)| entry_hash(e) == *h)
+}
+
 struct InProcessSwarmHandler {
     dir: PathBuf,
     member: String,

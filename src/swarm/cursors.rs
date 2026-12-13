@@ -57,3 +57,18 @@ pub(super) fn mark_read(dir: &Path, member: &str, n: u64) {
     super::inprocess::sync_member_cursor(dir, member, n);
     let _ = save(dir, member, n);
 }
+
+/// Remove todos os cursores gravados em disco (usado quando o quadro recomeça do zero).
+pub(super) fn clear_all(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir.join("cursors")) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name == COORDINATOR || mentions::check_name(&name).is_ok() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}

@@ -58,11 +58,7 @@ impl Hasher for Fnv64 {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(FNV_PRIME);
-        }
-        self.0 = h;
+        self.bytes(bytes);
     }
 }
 
@@ -72,11 +68,10 @@ pub fn hash_of<T: Hash + ?Sized>(val: &T) -> u64 {
     h.finish()
 }
 
-pub fn text_sig(s: &str) -> u64 {
-    // Oito bytes por vez (multiplica e dobra): os caches de texto chamam isto a cada quadro para
-    // tudo o que está na tela, e byte a byte era o custo que mais crescia com o tamanho do texto.
+fn bytes_sig(b: &[u8]) -> u64 {
+    // Oito bytes por vez (multiplica e dobra): os caches chamam isto a cada quadro para
+    // strings/caminhos sem custo byte a byte.
     const K: u64 = 0x9e37_79b9_7f4a_7c15;
-    let b = s.as_bytes();
     let mut h = (b.len() as u64).wrapping_mul(K) ^ FNV_OFFSET;
     let (words, rem) = b.as_chunks::<8>();
     for w in words {
@@ -89,6 +84,10 @@ pub fn text_sig(s: &str) -> u64 {
         .fold(0u64, |t, (i, &x)| t | u64::from(x) << (8 * i));
     h = (h ^ tail).wrapping_mul(K);
     h ^ (h >> 29)
+}
+
+pub fn text_sig(s: &str) -> u64 {
+    bytes_sig(s.as_bytes())
 }
 
 /// Bloqueia mutex ignorando poison (útil para estados em memória que não dependem de invariantes quebradas).
@@ -189,30 +188,48 @@ fn spawn_detached(mut cmd: std::process::Command) -> bool {
     }
 }
 
-pub fn open_url(url: &str) -> bool {
-    if !is_web_url(url) {
-        return false;
-    }
+fn spawn_opener(args: &[&std::ffi::OsStr]) -> bool {
     let mut cmd = std::process::Command::new(OPENER);
-    cmd.arg(url);
+    cmd.args(args);
     spawn_detached(cmd)
 }
 
+pub fn open_url(url: &str) -> bool {
+    is_web_url(url) && spawn_opener(&[url.as_ref()])
+}
+
 pub fn open_in_file_manager(path: &Path) {
-    let mut cmd = std::process::Command::new(OPENER);
-    cmd.arg(path);
-    let _ = spawn_detached(cmd);
+    let _ = spawn_opener(&[path.as_os_str()]);
 }
 
 pub fn reveal_in_finder(path: &Path) {
     #[cfg(target_os = "macos")]
-    {
-        let mut cmd = std::process::Command::new("open");
-        cmd.arg("-R").arg(path);
-        let _ = spawn_detached(cmd);
-    }
+    let _ = spawn_opener(&["-R".as_ref(), path.as_os_str()]);
     #[cfg(not(target_os = "macos"))]
     open_in_file_manager(path.parent().unwrap_or(path));
+}
+
+pub fn canonical_path_or_self(path: &Path) -> PathBuf {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, RwLock};
+    const MAX_ENTRIES: usize = 128;
+    static CACHE: LazyLock<RwLock<HashMap<PathBuf, PathBuf>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = CACHE.read()
+        && let Some(hit) = guard.get(path)
+    {
+        return hit.clone();
+    }
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if resolved.exists()
+        && let Ok(mut guard) = CACHE.write()
+    {
+        if guard.len() >= MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), resolved.clone());
+    }
+    resolved
 }
 
 /// Diretório temporário único e limpo ao sair de escopo (canonizado para compatibilidade macOS `/private/var`).
@@ -251,5 +268,70 @@ impl std::ops::Deref for TestDir {
 impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &to)?;
+        } else if ty.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &to)?;
+            #[cfg(not(unix))]
+            std::fs::copy(entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Repositório git pré-inicializado em disco para ser clonado via cópia em testes de propriedade.
+#[cfg(test)]
+pub struct SeedGitRepo {
+    dir: TestDir,
+}
+
+#[cfg(test)]
+impl SeedGitRepo {
+    pub fn new(tag: &str, seed_files: &[(&str, &str)]) -> Self {
+        let dir = TestDir::new(tag);
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {:?}", out);
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        let cfg_path = dir.path().join(".git/config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str(
+            "\n[user]\n\tname = Pessoa\n\temail = pessoa@example.invalid\n[commit]\n\tgpgsign = false\n",
+        );
+        std::fs::write(&cfg_path, cfg).unwrap();
+        if !seed_files.is_empty() {
+            for &(rel, content) in seed_files {
+                let p = dir.path().join(rel);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(p, content).unwrap();
+            }
+            run_git(&["add", "-A"]);
+            run_git(&["commit", "-q", "-m", "seed"]);
+        }
+        Self { dir }
+    }
+
+    pub fn clone_to(&self, dst: &Path) {
+        copy_dir_all(self.dir.path(), dst).unwrap();
     }
 }

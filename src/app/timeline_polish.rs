@@ -4,6 +4,7 @@
 //! 2. Cabeçalho fixo (sticky) no topo da área visível enquanto um bloco de passos longo rola.
 
 use super::*;
+use eframe::egui::{LayerId, Order, Rangef, Rect, pos2};
 
 const MAX_LEAD_IN_CHARS: usize = 140;
 
@@ -138,6 +139,23 @@ fn has_word(haystack: &str, word: &str) -> bool {
         .any(|tok| tok == word)
 }
 
+fn match_opener(low: &str) -> Option<(usize, &str, bool)> {
+    if let Some(p) = STRIP_OPENERS.iter().copied().find(|p| low.starts_with(p)) {
+        return Some((p.chars().count(), &low[p.len()..], false));
+    }
+    let rest = low.strip_prefix("estou ").unwrap_or(low);
+    let p = GERUND_OPENERS
+        .iter()
+        .copied()
+        .find(|p| rest.starts_with(p))?;
+    let skip = if low.starts_with("estou ") {
+        "estou ".chars().count()
+    } else {
+        0
+    };
+    Some((skip, &rest[p.len()..], true))
+}
+
 /// Detecta frases curtas de 1 linha anunciando o próximo passo (PT/EN) antes de chamadas de
 /// ferramenta, excluindo perguntas e relatos/achados substantivos.
 pub(super) fn is_lead_in(text: &str) -> bool {
@@ -147,86 +165,81 @@ pub(super) fn is_lead_in(text: &str) -> bool {
         || trimmed.contains('\r')
         || trimmed.chars().count() > MAX_LEAD_IN_CHARS
         || trimmed.ends_with('?')
+        || ["#", ">", "- ", "* ", "```"]
+            .iter()
+            .any(|p| trimmed.starts_with(p))
+        || trimmed.contains(". ")
+        || trimmed.contains("! ")
     {
-        return false;
-    }
-    if trimmed.starts_with('#')
-        || trimmed.starts_with('>')
-        || trimmed.starts_with("- ")
-        || trimmed.starts_with("* ")
-        || trimmed.starts_with("```")
-    {
-        return false;
-    }
-    // Mais de uma frase na mesma linha indica explicação/relato, não apenas anúncio.
-    if trimmed.contains(". ") || trimmed.contains("! ") {
         return false;
     }
     let low = normalize_for_match(trimmed);
     if SUBSTANTIVE_MARKERS.iter().any(|m| low.contains(m)) {
         return false;
     }
-    if let Some(prefix) = STRIP_OPENERS.iter().find(|p| low.starts_with(*p)) {
-        let rest = low[prefix.len()..]
-            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ':' | '…'));
-        return !rest.is_empty();
+    let Some((_, tail, is_gerund)) = match_opener(&low) else {
+        return false;
+    };
+    let rest = tail.trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ':' | '…'));
+    if rest.is_empty() {
+        return false;
     }
-    let gerund_src = low.strip_prefix("estou ").unwrap_or(low.as_str());
-    if let Some(prefix) = GERUND_OPENERS.iter().find(|p| gerund_src.starts_with(*p)) {
-        let rest = gerund_src[prefix.len()..]
-            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ':' | '…'));
-        if rest.is_empty() {
-            return false;
-        }
-        // "Looking at X, Y fails" tem uma constatação após a vírgula — não é simples anúncio.
-        if let Some((_, after_comma)) = rest.split_once(',')
-            && GERUND_FINDING_WORDS
-                .iter()
-                .any(|w| has_word(after_comma, w))
-        {
-            return false;
-        }
-        return true;
-    }
-    false
+    // "Looking at X, Y fails" tem uma constatação após a vírgula — não é simples anúncio.
+    !is_gerund
+        || rest
+            .split_once(',')
+            .is_none_or(|(_, after)| !GERUND_FINDING_WORDS.iter().any(|w| has_word(after, w)))
 }
 
-/// Limpa uma frase de introdução removendo o abridor conversacional, aplicando maiúscula apenas
-/// na primeira letra e retirando pontuação final (`.`, `:`, `…`).
+fn strip_inline_md(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        if rest.starts_with("**") || rest.starts_with("__") {
+            i += 2;
+            continue;
+        }
+        if rest.starts_with('[')
+            && let Some(mid) = rest[1..].find("](")
+            && let Some(end) = rest[1 + mid + 2..].find(')')
+        {
+            out.push_str(&rest[1..1 + mid]);
+            i += 1 + mid + 2 + end + 1;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        if ch != '`' {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Limpa uma frase de introdução removendo o abridor conversacional, sintaxe Markdown inline,
+/// aplicando maiúscula apenas na primeira letra e retirando pontuação final (`.`, `:`, `…`).
 pub(super) fn lead_in_title(text: &str) -> String {
     let trimmed = text.trim();
     let low = normalize_for_match(trimmed);
-    let strip_prefix = STRIP_OPENERS
-        .iter()
-        .copied()
-        .find(|p| low.starts_with(p))
-        .or_else(|| {
-            low.strip_prefix("estou ")
-                .filter(|rest| GERUND_OPENERS.iter().any(|g| rest.starts_with(g)))
-                .map(|_| "estou ")
-        });
-    let body = if let Some(prefix) = strip_prefix {
-        // Mapeia o tamanho em caracteres do prefixo sobre a string original para preservar o case.
-        let skip_chars = prefix.chars().count();
-        let byte_idx = trimmed
-            .char_indices()
-            .nth(skip_chars)
-            .map_or(trimmed.len(), |(idx, _)| idx);
-        trimmed[byte_idx..].trim_start()
-    } else {
-        trimmed
+    let body = match match_opener(&low) {
+        Some((skip, _, _)) if skip > 0 => {
+            let idx = trimmed
+                .char_indices()
+                .nth(skip)
+                .map_or(trimmed.len(), |(i, _)| i);
+            trimmed[idx..].trim_start()
+        }
+        _ => trimmed,
     };
-    let clean = body.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ':' | '…'));
-    let mut chars = clean.chars();
+    let clean = strip_inline_md(
+        body.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ':' | '…')),
+    );
+    let mut chars = clean.trim().chars();
     let Some(first) = chars.next() else {
         return String::new();
     };
-    let mut out = String::with_capacity(clean.len());
-    for ch in first.to_uppercase() {
-        out.push(ch);
-    }
-    out.push_str(chars.as_str());
-    out
+    format!("{}{}", first.to_uppercase(), chars.as_str())
 }
 
 /// Indica se o cabeçalho do bloco de passos deve ficar fixo no topo da área visível.
@@ -240,6 +253,13 @@ pub(super) fn should_stick_work_header(
     open_f > 0.05 && header_top < clip_top && body_bottom > clip_top + header_h + 10.0
 }
 
+/// Metadados extras opcionais exibidos no cabeçalho fixo (arquivo principal e jobs em 2º plano).
+#[derive(Clone, Copy, Default)]
+pub(super) struct StickyExtra<'a> {
+    pub(super) main_file: Option<&'a str>,
+    pub(super) bg_pill: Option<(&'a str, Option<Color32>)>,
+}
+
 /// Pinta um cabeçalho fixo no topo de `clip_rect` quando o cabeçalho real de um `work_group`
 /// aberto já rolou para fora da tela mas o corpo ainda continua visível. Devolve `true` se
 /// clicado (para recolher o bloco).
@@ -247,15 +267,17 @@ pub(super) fn should_stick_work_header(
 pub(super) fn paint_sticky_work_header(
     ui: &mut Ui,
     p: &Palette,
-    clip_rect: egui::Rect,
-    header_rect: egui::Rect,
+    clip_rect: Rect,
+    header_rect: Rect,
     body_bottom: f32,
-    col_x_range: egui::Rangef,
+    col_x_range: Rangef,
     title: &str,
     fail_label: Option<&str>,
     fail_color: Color32,
     active: bool,
     open_f: f32,
+    rich_bg: bool,
+    extras: StickyExtra<'_>,
     id: Id,
 ) -> bool {
     if !should_stick_work_header(
@@ -267,76 +289,168 @@ pub(super) fn paint_sticky_work_header(
     ) {
         return false;
     }
+    let reduced = motion(ui.ctx(), 1.0) <= 0.0;
     let bar_h = (header_rect.height() + 4.0).max(26.0);
-    let bar_rect = egui::Rect::from_min_max(
-        egui::pos2(col_x_range.min, clip_rect.top()),
-        egui::pos2(col_x_range.max, clip_rect.top() + bar_h),
+    let in_t = if reduced {
+        1.0
+    } else {
+        egui::emath::easing::cubic_out(
+            ((clip_rect.top() - header_rect.top()) / 14.0).clamp(0.0, 1.0),
+        )
+    };
+    let push_y = (body_bottom - (clip_rect.top() + bar_h + 10.0)).min(0.0);
+    let out_t = ((body_bottom - clip_rect.top() - 10.0) / bar_h).clamp(0.0, 1.0);
+    let alpha = (in_t * out_t).clamp(0.0, 1.0);
+    let slide_y = push_y - if reduced { 0.0 } else { (1.0 - in_t) * 5.0 };
+    let bar_rect = Rect::from_min_max(
+        pos2(col_x_range.min, clip_rect.top() + slide_y),
+        pos2(col_x_range.max, clip_rect.top() + bar_h + slide_y),
     );
     let sticky_id = id.with("sticky");
-    let resp = ui.interact(bar_rect, sticky_id, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, true, title));
-    let h = anim(ui, sticky_id.with("hover"), resp.hovered());
-
-    // Camada acima do scroll e do degradê de topo, mas abaixo de menus e diálogos (`Order::Foreground`).
+    let resp = ui.interact(bar_rect.intersect(clip_rect), sticky_id, Sense::click());
+    ax_sel(&resp, true, title);
+    let h = hover_anim(ui, &resp);
     let painter = ui
         .ctx()
-        .layer_painter(egui::LayerId::new(
-            egui::Order::Middle,
-            sticky_id.with("layer"),
-        ))
+        .layer_painter(LayerId::new(Order::Middle, sticky_id.with("layer")))
         .with_clip_rect(clip_rect);
-
-    painter.rect_filled(bar_rect, CornerRadius::ZERO, p.page);
+    let sticky_style = theme::adaptive_surface(p, theme::SurfaceRole::StickyBar, rich_bg, None);
+    painter.rect_filled(
+        bar_rect,
+        CornerRadius::ZERO,
+        sticky_style.fill.gamma_multiply(alpha),
+    );
     if h > 0.01 {
-        let pill = bar_rect.shrink2(Vec2::new(0.0, 2.0));
-        painter.rect_filled(
-            pill,
-            CornerRadius::same(theme::ROW_RADIUS),
-            p.hover.gamma_multiply(h),
+        rect_fill(
+            &painter,
+            bar_rect.shrink2(Vec2::new(0.0, 2.0)),
+            theme::ROW_RADIUS,
+            p.hover.gamma_multiply(h * alpha),
         );
     }
+    focus_ring(
+        ui,
+        &resp,
+        bar_rect.intersect(clip_rect),
+        theme::ROW_RADIUS,
+        p,
+    );
+    paint_fade(
+        &painter,
+        Rect::from_min_max(
+            pos2(bar_rect.left(), bar_rect.bottom()),
+            pos2(bar_rect.right(), bar_rect.bottom() + 6.0),
+        ),
+        Color32::from_black_alpha(if p.dark { 36 } else { 14 }).gamma_multiply(alpha),
+        true,
+    );
     painter.hline(
         bar_rect.x_range(),
         bar_rect.bottom(),
-        Stroke::new(1.0, p.border),
+        Stroke::new(1.0, p.border.gamma_multiply(alpha)),
     );
-
     let cy = bar_rect.center().y;
     paint_chevron(
         &painter,
-        egui::pos2(bar_rect.left() + 7.0, cy),
+        pos2(bar_rect.left() + theme::TIMELINE_CHEVRON_X, cy),
         open_f,
-        p.text3.lerp_to_gamma(p.ink, h),
+        p.text3.lerp_to_gamma(p.ink, h).gamma_multiply(alpha),
     );
-
     let font = FontId::proportional(theme::FS_UI);
-    let fail_g = fail_label
-        .filter(|s| !s.is_empty())
-        .map(|s| painter.layout_no_wrap(s.to_owned(), font.clone(), fail_color));
-    let fail_w = fail_g.as_ref().map_or(0.0, |g| g.size().x);
-    let text_color = if active {
-        p.text2.lerp_to_gamma(p.ink, h)
-    } else {
-        p.text3.lerp_to_gamma(p.ink, h)
-    };
-    let max_title_w = (bar_rect.width() - 24.0 - fail_w).max(40.0);
-    let t_rect = paint_elided(
-        &painter,
-        egui::pos2(bar_rect.left() + 18.0, cy),
-        title,
-        font,
-        text_color,
-        max_title_w,
-    );
-    if let Some(g) = fail_g {
-        painter.galley(
-            egui::pos2(t_rect.right(), cy - g.size().y / 2.0),
-            g,
+    let fail_pill = fail_label.filter(|s| !s.is_empty()).map(|s| {
+        let label = s.trim_start_matches(" · ");
+        measure_status_pill(
+            &painter,
+            label,
+            FontId::proportional(theme::FS_CAPTION),
             fail_color,
+        )
+    });
+    let bg_pill = extras.bg_pill.map(|(lbl, tint)| {
+        let fg = tint.unwrap_or(p.text2);
+        let measured =
+            measure_status_pill(&painter, lbl, FontId::proportional(theme::FS_CAPTION), fg);
+        (measured, fg, tint)
+    });
+    let title_w = if active {
+        tabular_width(&painter, title, &font)
+    } else {
+        plain_width(&painter, title, font.clone())
+    };
+    let text_start = bar_rect.left() + theme::TIMELINE_TEXT_X;
+    let pulse_reserve = if active { 18.0 } else { 0.0 };
+    let mut right_edge = bar_rect.right() - 10.0;
+    if let Some((fg_g, fg_sz)) = fail_pill {
+        let px = right_edge - fg_sz.x;
+        if px >= text_start + 36.0 + pulse_reserve {
+            paint_status_pill(
+                &painter,
+                p,
+                pos2(px, cy),
+                (fg_g, fg_sz),
+                fail_color,
+                Some(fail_color),
+                alpha,
+            );
+            right_edge = px - 6.0;
+        }
+    }
+    if let Some(((bg_g, bg_sz), bg_fg, bg_tint)) = bg_pill {
+        let px = right_edge - bg_sz.x;
+        if px >= text_start + title_w + pulse_reserve + 10.0 {
+            paint_status_pill(
+                &painter,
+                p,
+                pos2(px, cy),
+                (bg_g, bg_sz),
+                bg_fg,
+                bg_tint,
+                alpha,
+            );
+            right_edge = px - 6.0;
+        }
+    }
+    let file_galley = extras.main_file.filter(|s| !s.is_empty()).map(|f| {
+        measure_text(
+            &painter,
+            &elide_middle(f, 32),
+            FontId::monospace(theme::MONO_SMALL),
+        )
+    });
+    if let Some(fg) = file_galley {
+        let fx = right_edge - fg.size().x;
+        if fx >= text_start + title_w + pulse_reserve + 12.0 {
+            galley_mid_y(&painter, fx, cy, fg, p.text3.gamma_multiply(alpha));
+            right_edge = fx - 8.0;
+        }
+    }
+    let max_title_w = (right_edge - text_start - pulse_reserve).max(40.0);
+    let text_color = (if active { p.text2 } else { p.text3 })
+        .lerp_to_gamma(p.ink, h)
+        .gamma_multiply(alpha);
+    let t_rect = if active && title_w <= max_title_w {
+        let w = paint_tabular(&painter, pos2(text_start, cy), title, &font, text_color);
+        Rect::from_min_size(pos2(text_start, cy - 8.0), Vec2::new(w, 16.0))
+    } else {
+        paint_elided(
+            &painter,
+            pos2(text_start, cy),
+            title,
+            font,
+            text_color,
+            max_title_w,
+        )
+    };
+    if active && alpha > 0.05 {
+        paint_live_pulse(
+            &painter,
+            ui.ctx(),
+            pos2((t_rect.right() + 10.0).min(right_edge - 6.0), cy),
+            p,
+            reduced,
         );
     }
-
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    hand(resp)
         .on_hover_text("Recolher bloco de passos")
         .clicked()
 }
@@ -424,6 +538,22 @@ mod tests {
     }
 
     #[test]
+    fn lead_in_title_strips_inline_markdown() {
+        assert_eq!(
+            lead_in_title("Vou verificar como fica em `src/theme.rs` agora."),
+            "Verificar como fica em src/theme.rs agora"
+        );
+        assert_eq!(
+            lead_in_title("Vou abrir **Cargo.toml** e __README.md__."),
+            "Abrir Cargo.toml e README.md"
+        );
+        assert_eq!(
+            lead_in_title("Vou ler [o guia](docs/guide.md) antes."),
+            "Ler o guia antes"
+        );
+    }
+
+    #[test]
     fn sticky_header_condition_checks_bounds_and_open_state() {
         assert!(should_stick_work_header(100.0, 60.0, 22.0, 200.0, 1.0));
         // Cabeçalho ainda visível.
@@ -432,5 +562,35 @@ mod tests {
         assert!(!should_stick_work_header(100.0, 60.0, 22.0, 132.0, 1.0));
         // Bloco recolhido.
         assert!(!should_stick_work_header(100.0, 60.0, 22.0, 200.0, 0.0));
+    }
+
+    #[test]
+    fn sticky_work_header_respects_reduced_motion_and_push_out() {
+        let ctx = egui::Context::default();
+        let mut clicked = false;
+        let clip = egui::Rect::from_min_max(egui::pos2(0.0, 100.0), egui::pos2(400.0, 600.0));
+        let hdr = egui::Rect::from_min_max(egui::pos2(0.0, 96.0), egui::pos2(400.0, 118.0));
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.data_mut(|d| d.insert_temp(reduce_motion_id(), true));
+            clicked = paint_sticky_work_header(
+                ui,
+                &theme::DARK,
+                clip,
+                hdr,
+                220.0,
+                egui::Rangef::new(0.0, 400.0),
+                "Trabalhou por 3s",
+                None,
+                theme::DARK.danger,
+                false,
+                1.0,
+                true,
+                StickyExtra::default(),
+                Id::unique("sticky-test"),
+            );
+        })
+        .textures_delta
+        .clear();
+        assert!(!clicked);
     }
 }

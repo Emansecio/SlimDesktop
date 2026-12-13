@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 /// Tempo de espera após o fim do trabalho antes de liberar o bloqueio de suspensão.
-pub const GRACE: Duration = Duration::from_secs(60);
+const GRACE: Duration = Duration::from_secs(60);
 
 trait AwakeBackend {
     fn acquire(&mut self) -> bool;

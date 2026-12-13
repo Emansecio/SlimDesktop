@@ -17,21 +17,37 @@ pub struct Ring {
     pub count: usize,
     /// Autores, na ordem em que apareceram, sem repetir.
     pub from: Vec<String>,
+    /// `true` quando ao menos uma entrada mencionou o agente diretamente (ou é brief dele).
+    pub direct: bool,
 }
 
 impl Ring {
-    pub(super) fn add(ring: &mut Option<Ring>, e: &Entry) {
+    pub(super) fn add(ring: &mut Option<Ring>, e: &Entry, direct: bool) {
         let r = ring.get_or_insert_with(|| Ring {
             first: e.n,
             last: e.n,
             count: 0,
             from: Vec::new(),
+            direct: false,
         });
         r.first = r.first.min(e.n);
         r.last = r.last.max(e.n);
         r.count += 1;
+        r.direct |= direct;
         if !r.from.contains(&e.from) {
             r.from.push(e.from.clone());
+        }
+    }
+
+    pub fn merge(&mut self, other: Ring) {
+        self.first = self.first.min(other.first);
+        self.last = self.last.max(other.last);
+        self.count = self.count.saturating_add(other.count);
+        self.direct |= other.direct;
+        for who in other.from {
+            if !self.from.contains(&who) {
+                self.from.push(who);
+            }
         }
     }
 
@@ -43,12 +59,7 @@ impl Ring {
         } else {
             format!("#{}–#{}", self.first, self.last)
         };
-        let who: Vec<String> = self.from.iter().map(|f| format!("@{f}")).collect();
-        let who = match who.as_slice() {
-            [] => String::new(),
-            [one] => one.clone(),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-        };
+        let who = super::mentions::format_members(self.from.iter().map(String::as_str));
         let msgs = crate::fmt::plural(self.count, "new message", "new messages");
         format!("Board: {msgs} for you ({range}) from {who}.")
     }
@@ -67,18 +78,23 @@ impl Ring {
 /// Pausado por cota, só a menção direta o chama (e o registro já o tirou da pausa). Entre dois
 /// que ouvem tudo (monitor e narrador), só a menção: senão um acordaria o outro sem fim. Num brief,
 /// só o dono é chamado: os colegas citados ("avise @check quando acabar") são referência.
+pub fn is_direct_call(e: &Entry, m: &Member) -> bool {
+    e.mentions_member(&m.spec.name)
+        && e.brief_for
+            .as_deref()
+            .is_none_or(|owner| owner == m.spec.name)
+}
+
 pub fn calls_on(e: &Entry, m: &Member, roster: &Roster) -> bool {
     if e.from == m.spec.name || m.paused || !matches!(e.kind, Kind::Post | Kind::Note) {
         return false;
     }
-    if e.mentions_member(&m.spec.name)
-        && e.brief_for
-            .as_deref()
-            .is_none_or(|owner| owner == m.spec.name)
-    {
+    if is_direct_call(e, m) {
         return true;
     }
-    m.spec.role.hears_everything()
+    // Narrador só acompanha `Kind::Post` passivamente (ignora `Kind::Note` internos do app).
+    e.kind == Kind::Post
+        && m.spec.role.hears_everything()
         && !roster
             .get(&e.from)
             .is_some_and(|a| a.spec.role.hears_everything())
@@ -125,6 +141,14 @@ impl Wake {
         self.pending.remove(name);
     }
 
+    /// O app entregou posts inline junto do aviso (`cursors::mark_read`): acompanha o avanço
+    /// do cursor para que o próximo `turn_ended` não confunda entrega passiva com leitura ativa.
+    pub fn on_push_delivered(&mut self, name: &str, delivered: u64) {
+        if let Some((_, at)) = self.rearms.get_mut(name) {
+            *at = (*at).max(delivered);
+        }
+    }
+
     /// O turno acabou. `last_read`: até onde ele leu; `head`: última linha do quadro; `recent`:
     /// linhas a partir de depois de `last_read` (as anteriores são ignoradas).
     pub fn turn_ended(
@@ -147,7 +171,7 @@ impl Wake {
             .iter()
             .filter(|e| e.n > last_read && e.n <= head && calls_on(e, m, roster))
         {
-            Ring::add(&mut ring, e);
+            Ring::add(&mut ring, e, is_direct_call(e, m));
         }
         let Some(ring) = ring else {
             self.rearms.remove(name);
@@ -183,7 +207,7 @@ impl Wake {
                 .iter()
                 .filter(|e| e.n > *since && calls_on(e, m, roster))
             {
-                Ring::add(&mut ring, e);
+                Ring::add(&mut ring, e, is_direct_call(e, m));
             }
             if let Some(r) = ring {
                 self.pending.insert(name.clone(), r);

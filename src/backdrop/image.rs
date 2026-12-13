@@ -33,7 +33,7 @@ struct LoadedImage {
     image: Option<egui::ColorImage>,
 }
 
-const MAX_FULL_TEXTURES: usize = 3;
+const MAX_FULL_TEXTURES: usize = 1;
 
 pub struct ImageEngine {
     textures: HashMap<CacheKey, Option<(TextureHandle, [usize; 2])>>,
@@ -130,6 +130,44 @@ impl ImageEngine {
         if let Some(cached) = self.textures.get(&key) {
             return cached.clone();
         }
+        #[cfg(test)]
+        if matches!(source, ImageSource::StaticBytes(_)) {
+            type StaticCache = std::sync::Mutex<HashMap<CacheKey, Option<egui::ColorImage>>>;
+            static STATIC_DECODED: std::sync::OnceLock<StaticCache> = std::sync::OnceLock::new();
+            let cache = STATIC_DECODED.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+            let img = {
+                let guard = crate::util::lock_unpoisoned(cache);
+                guard.get(&key).cloned()
+            };
+            let img = match img {
+                Some(cached) => cached,
+                None => {
+                    let decoded = decode_and_prepare(&source, blur, thumb);
+                    crate::util::lock_unpoisoned(cache).insert(key.clone(), decoded.clone());
+                    decoded
+                }
+            };
+            let entry = img.map(|image| {
+                let size = image.size;
+                let name = format!(
+                    "backdrop:{}:{}:{}",
+                    key.source_id, key.blur, key.thumb as u8
+                );
+                let tex = ctx.load_texture(name, image, TextureOptions::LINEAR);
+                (tex, size)
+            });
+            self.textures.insert(key.clone(), entry.clone());
+            if !thumb {
+                self.full_order.retain(|k| k != &key);
+                self.full_order.push_back(key);
+                while self.full_order.len() > MAX_FULL_TEXTURES {
+                    if let Some(old) = self.full_order.pop_front() {
+                        self.textures.remove(&old);
+                    }
+                }
+            }
+            return entry;
+        }
         if self.inflight.insert(key.clone()) {
             let tx = self.tx.clone();
             let ctx = ctx.clone();
@@ -150,33 +188,32 @@ fn decode_and_prepare(
 ) -> Option<egui::ColorImage> {
     let dyn_img = match source {
         ImageSource::StaticBytes(bytes) => image::load_from_memory(bytes).ok()?,
-        ImageSource::File(path) => image::open(path).ok()?,
+        ImageSource::File(path) => image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .decode()
+            .ok()?,
     };
     let (w, h) = (dyn_img.width(), dyn_img.height());
     if w == 0 || h == 0 {
         return None;
     }
+    let (max_side, blur_radius) = match blur {
+        BackdropBlur::None => (FULL_MAX_SIDE, 0),
+        BackdropBlur::Soft => (960, 10),
+        BackdropBlur::Strong => (480, 18),
+    };
     let resized = if thumb {
         dyn_img.resize_to_fill(THUMB_MAX_W, THUMB_MAX_H, FilterType::Triangle)
+    } else if w.max(h) > max_side {
+        dyn_img.resize(max_side, max_side, FilterType::Triangle)
     } else {
-        let max_side = match blur {
-            BackdropBlur::None => FULL_MAX_SIDE,
-            BackdropBlur::Soft => 960,
-            BackdropBlur::Strong => 480,
-        };
-        if w.max(h) > max_side {
-            dyn_img.resize(max_side, max_side, FilterType::Triangle)
-        } else {
-            dyn_img
-        }
+        dyn_img
     };
     let mut rgba = resized.to_rgba8();
-    if !thumb {
-        match blur {
-            BackdropBlur::None => {}
-            BackdropBlur::Soft => box_blur_rgba(&mut rgba, 10, 3),
-            BackdropBlur::Strong => box_blur_rgba(&mut rgba, 18, 3),
-        }
+    if !thumb && blur_radius > 0 {
+        box_blur_rgba(&mut rgba, blur_radius, 3);
     }
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(egui::ColorImage::from_rgba_unmultiplied(
@@ -231,7 +268,7 @@ fn box_blur_rgba(img: &mut image::RgbaImage, radius: usize, passes: usize) {
 }
 
 /// UV para `object-fit: cover` respeitando o ponto focal `[fx, fy]` em 0..1.
-pub fn cover_uv(rect: Rect, tex_size: [usize; 2], focal: [f32; 2]) -> Rect {
+fn cover_uv(rect: Rect, tex_size: [usize; 2], focal: [f32; 2]) -> Rect {
     let rw = rect.width().max(1.0);
     let rh = rect.height().max(1.0);
     let tw = tex_size[0].max(1) as f32;
@@ -350,5 +387,91 @@ mod tests {
         let bottom = cover_uv(wide, [1000, 1000], [0.5, 1.0]);
         assert!((bottom.top() - 0.5).abs() < 1e-4);
         assert!((bottom.bottom() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn decode_and_prepare_handles_mismatched_extension_and_extensionless_files() {
+        let dir = crate::util::TestDir::new("img-mismatch");
+        let img = image::RgbImage::from_pixel(16, 12, image::Rgb([40, 120, 200]));
+
+        let mismatched = dir.join("mismatched.png");
+        img.save_with_format(&mismatched, image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let extensionless = dir.join("sem_extensao");
+        img.save_with_format(&extensionless, image::ImageFormat::WebP)
+            .unwrap();
+
+        let wp_dir = dir.join("wallpapers");
+        let mut store = super::super::user_store::UserWallpapers::load(wp_dir);
+
+        for src in [&mismatched, &extensionless] {
+            let added = store.import(src).unwrap();
+            let path = store.path_of(&added);
+
+            let full =
+                decode_and_prepare(&ImageSource::File(path.clone()), BackdropBlur::None, false)
+                    .expect("decodificação completa deve usar magic bytes");
+            assert_eq!(full.size, [16, 12]);
+
+            let thumb = decode_and_prepare(&ImageSource::File(path), BackdropBlur::None, true)
+                .expect("decodificação de miniatura deve usar magic bytes");
+            assert_eq!(thumb.size, [THUMB_MAX_W as usize, THUMB_MAX_H as usize]);
+        }
+    }
+
+    #[test]
+    fn prop_r3_z6_3_decode_and_prepare_matches_magic_bytes_across_formats_and_extensions() {
+        const FORMATS: [image::ImageFormat; 3] = [
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::WebP,
+        ];
+        const EXTS: [&str; 5] = ["", ".png", ".jpg", ".webp", ".bin"];
+
+        crate::prop_harness::check_no_shrink(
+            "prop_r3_z6_3_decode_magic_bytes",
+            32,
+            |r| {
+                let w = r.range(4, 32) as u32;
+                let h = r.range(4, 32) as u32;
+                let rgb = [r.usize(256) as u8, r.usize(256) as u8, r.usize(256) as u8];
+                let fmt_idx = r.usize(FORMATS.len());
+                let ext = (*r.pick(&EXTS)).to_string();
+                let blur = *r.pick(&[BackdropBlur::None, BackdropBlur::Soft, BackdropBlur::Strong]);
+                let stem = r.ident(8);
+                (w, h, rgb, fmt_idx, ext, blur, stem)
+            },
+            |(w, h, rgb, fmt_idx, ext, blur, stem)| {
+                let dir = crate::util::TestDir::new("prop-r3-z6-3");
+                let img = image::RgbImage::from_pixel(*w, *h, image::Rgb(*rgb));
+                let src = dir.join(format!("{stem}{ext}"));
+                img.save_with_format(&src, FORMATS[*fmt_idx])
+                    .map_err(|e| format!("save_with_format failed: {e}"))?;
+
+                let wp_dir = dir.join("wallpapers");
+                let mut store = super::super::user_store::UserWallpapers::load(wp_dir);
+                let added = store
+                    .import(&src)
+                    .map_err(|e| format!("UserWallpapers::import rejected valid image: {e}"))?;
+                let path = store.path_of(&added);
+
+                let full = decode_and_prepare(&ImageSource::File(path.clone()), *blur, false)
+                    .ok_or_else(|| "decode_and_prepare(full) returned None".to_string())?;
+                if full.size != [*w as usize, *h as usize] {
+                    return Err(format!(
+                        "unexpected full size {:?}, expected [{w}, {h}]",
+                        full.size
+                    ));
+                }
+
+                let thumb = decode_and_prepare(&ImageSource::File(path), *blur, true)
+                    .ok_or_else(|| "decode_and_prepare(thumb) returned None".to_string())?;
+                if thumb.size != [THUMB_MAX_W as usize, THUMB_MAX_H as usize] {
+                    return Err(format!("unexpected thumb size {:?}", thumb.size));
+                }
+                Ok(())
+            },
+        );
     }
 }

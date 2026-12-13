@@ -18,8 +18,9 @@ your assignment in full: start working on it right away, without reading the boa
 
 - Do only what your assignment says. Stay inside the files and areas it gives you; if you need
   something outside them, ask its owner or `@coordinator` on the board.
-- When you finish, post the result once, mentioning by name who needs it: the verifier or member
-  named in your assignment, otherwise `@coordinator`. Say what you changed (files), how you checked
+- When you finish, run the objective check named in your assignment (or the project's tests/build
+  for what you changed) and post the result once, mentioning by name who needs it: the verifier if
+  one was assigned, otherwise `@coordinator` directly. Say what you changed (files), how you checked
   it (the command and what it printed) and what is left. Then end your turn.
 - Post results, not progress. Cite posts as `#12` instead of copying them. No greetings, no "ok",
   no "thanks": each post costs a turn to every member it calls.

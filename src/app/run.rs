@@ -1,5 +1,32 @@
 use super::*;
 
+struct NoticeCard<'a> {
+    sid: u64,
+    anim_key: &'a str,
+    ann_key: &'a str,
+    open: bool,
+    icon: &'a str,
+    tint: Color32,
+    title: &'a str,
+    announce_text: &'a str,
+    card_accent: Option<Option<Color32>>,
+}
+
+struct SidePanelCfg {
+    id_str: &'static str,
+    left: bool,
+    visible: bool,
+    open: f32,
+    fade: f32,
+    default_w: f32,
+    min_w: f32,
+    max_w: f32,
+    reset_target: f32,
+    slide_offset: f32,
+    frame: egui::Frame,
+    show_separator: bool,
+}
+
 impl App {
     pub fn new(store: Store, state_path: Option<PathBuf>, notice: Option<String>) -> Self {
         // Só pré-semeia `initial_revs` para sessões intactas desde o carregamento (`rev == 0`);
@@ -20,9 +47,11 @@ impl App {
             runs: HashMap::new(),
             closing: HashMap::new(),
             waiting: HashMap::new(),
+            waiting_held: HashMap::new(),
+            waiting_held_labels: HashMap::new(),
             asks: HashMap::new(),
             always: HashSet::new(),
-            tray_open: HashMap::new(),
+            session_ui: HashMap::new(),
             tool_facts: HashMap::new(),
             codemode_summaries: HashMap::new(),
             work_group_cache: HashMap::new(),
@@ -45,8 +74,6 @@ impl App {
             auto_open: HashSet::new(),
             auto_closed: HashSet::new(),
             user_toggled_work: HashSet::new(),
-            chat_pinned: HashMap::new(),
-            chat_scroll_prev: HashMap::new(),
             user_name: user_name(),
             user_initials: String::new(),
             watch: HashMap::new(),
@@ -63,9 +90,13 @@ impl App {
             zoom_applied: 0.0,
             attention: false,
             prewarm_mark: (false, false, Instant::now()),
+            keep_alive_next_check: None,
             notices: Vec::new(),
             toast_layers: Vec::new(),
             archiving: HashMap::new(),
+            unarchived_at: HashMap::new(),
+            ui_time: 0.0,
+            sidebar_open_t: 1.0,
             // Nos testes nada toca o login de verdade nem inicia o motor.
             accounts: crate::accounts::Accounts::new(cfg!(test)),
             logos: HashMap::new(),
@@ -74,12 +105,7 @@ impl App {
             tcache: TranscriptCache::default(),
             fs_seen: Default::default(),
             spend: Default::default(),
-            jobs_dismissed: HashMap::new(),
-            jobs_show_done: HashMap::new(),
             backdrop: BackdropState::new(store::data_dir().join("wallpapers"), None),
-            mode_hints: HashMap::new(),
-            handoffs: HashMap::new(),
-            pending_mode_marker: HashMap::new(),
             mcp_ui: mcp::McpUiState::default(),
             subagent_ui: subagents::SubagentUiState::default(),
             slide_pending: 0.0,
@@ -97,9 +123,17 @@ impl App {
             a.toast(n);
         }
         a.load_swarms();
+        a.seed_legacy_weighted_tokens();
         a.restore_queues();
+        a.accounts.ensure_status();
         if !cfg!(test) {
             a.prewarm_selected();
+            let connected: Vec<&str> = crate::accounts::PROVIDERS
+                .iter()
+                .filter(|m| a.accounts.is_connected(m.login))
+                .map(|m| m.store_key)
+                .collect();
+            crate::slim::prewarm_connected_http_providers(&connected);
         }
         a
     }
@@ -107,16 +141,21 @@ impl App {
     /// Ao abrir: as filas guardadas voltam pausadas, com um aviso na conversa (como a fila que o
     /// Slim recupera no terminal). A pessoa confere e manda pela própria fila.
     pub(in crate::app) fn restore_queues(&mut self) {
-        let saved: Vec<(u64, Vec<String>)> = self
+        let saved: Vec<(u64, Option<String>, Vec<String>)> = self
             .store
             .sessions
             .iter()
-            .filter(|s| !s.queued.is_empty())
-            .map(|s| (s.id, s.queued.clone()))
+            .filter(|s| s.waiting.is_some() || !s.queued.is_empty())
+            .map(|s| (s.id, s.waiting.clone(), s.queued.clone()))
             .collect();
-        for (sid, items) in saved {
-            let n = items.len();
-            self.queued.insert(sid, items);
+        for (sid, waiting, items) in saved {
+            let n = usize::from(waiting.is_some()) + items.len();
+            if let Some(w) = waiting {
+                self.park_waiting_held(sid, w);
+            }
+            if !items.is_empty() {
+                self.queued.insert(sid, items);
+            }
             self.queue_held.insert(sid);
             let what = plural(n, "mensagem", "mensagens");
             self.push_status(sid, format!("A fila desta conversa voltou pausada ({what}): não chegou ao agente antes de o app fechar. Confira e toque em Enviar na fila para seguir."), false);
@@ -155,20 +194,24 @@ impl App {
             map.clear();
         }
         let start = s.spend_msg_offset.min(s.messages.len());
-        map.entry(sid).or_default().sync(&s.messages[start..], s.rev)
+        let busy = self.busy(sid);
+        map.entry(sid)
+            .or_default()
+            .sync(&s.messages[start..], s.rev, busy)
     }
 
     pub(in crate::app) fn sync_saved_queues(&mut self) {
         let mut changed = false;
         for s in self.store.sessions.iter_mut() {
-            let want = self
+            let want_waiting = self
                 .waiting
                 .get(&s.id)
-                .into_iter()
-                .chain(self.queued.get(&s.id).into_iter().flatten());
-            if !s.queued.iter().eq(want.clone()) {
+                .or_else(|| self.waiting_held.get(&s.id));
+            let want_queued = self.queued.get(&s.id).into_iter().flatten();
+            if s.waiting.as_ref() != want_waiting || !s.queued.iter().eq(want_queued.clone()) {
                 let s = std::sync::Arc::make_mut(s);
-                s.queued = want.cloned().collect();
+                s.waiting = want_waiting.cloned();
+                s.queued = want_queued.cloned().collect();
                 s.rev = s.rev.wrapping_add(1);
                 changed = true;
             }
@@ -203,8 +246,19 @@ impl App {
         icon: ToastIcon,
         action: Option<(&'static str, ToastAction)>,
     ) {
+        const MAX_TOASTS: usize = 3;
+        let msg = msg.into();
+        // Deduplica avisos idênticos recentes renovando o timer no topo da pilha.
+        self.toasts.retain(|t| !(t.msg == msg && t.icon == icon));
+        while self.toasts.len() >= MAX_TOASTS {
+            if let Some(idx) = self.toasts.iter().position(|t| t.action.is_none()) {
+                self.toasts.remove(idx);
+            } else {
+                self.toasts.remove(0);
+            }
+        }
         self.toasts.push(Toast {
-            msg: msg.into(),
+            msg,
             born: Instant::now(),
             paused: Duration::ZERO,
             icon,
@@ -244,6 +298,7 @@ impl App {
 
     /// Salva sem segurar a tela: tira um retrato rápido e serializa + grava em outra thread.
     pub(in crate::app) fn save_soon(&mut self) {
+        self.sync_saved_queues();
         self.save.last_save = Instant::now();
         let Some(path) = self.save.state_path.clone() else {
             self.save.dirty = false;
@@ -287,59 +342,156 @@ impl App {
     }
 
     pub fn prewarm_selected(&self) {
-        if let Some(id) = self.store.selected_session
-            && let Some(req) = self.prewarm_request(id)
-        {
+        let req = self
+            .store
+            .selected_session
+            .and_then(|id| self.prewarm_request(id))
+            .or_else(|| {
+                self.selected_project_id()
+                    .and_then(|pid| self.prewarm_request_for_project(pid))
+            });
+        if let Some(req) = req {
             crate::slim::prewarm(req);
         }
+    }
+
+    pub(in crate::app) fn active_swarm_keep_alive_targets(
+        &self,
+        skip_sid: Option<u64>,
+    ) -> Vec<(PathBuf, String)> {
+        let mut targets = Vec::new();
+        for eng in self.swarm.engines.values() {
+            if eng.meta.stopped || eng.is_done() || !self.any_swarm_member_busy(eng) {
+                continue;
+            }
+            for m in eng.roster.active() {
+                let msid = m.spec.session_id;
+                if Some(msid) == skip_sid || self.busy(msid) {
+                    continue;
+                }
+                if let Some(ms) = self.store.session(msid)
+                    && ms.agent_session_kind == Some(AgentKind::Slim)
+                    && let Some(maid) = ms.agent_session.as_deref()
+                    && let Some(mcwd) = self.run_cwd(ms)
+                {
+                    targets.push((mcwd, maid.to_string()));
+                }
+            }
+        }
+        targets
     }
 
     pub(in crate::app) fn poll_cache_keep_alive(&mut self, ctx: &egui::Context, focused: bool) {
-        let Some(sid) = self.store.selected_session else {
-            return;
-        };
-        if self.busy(sid) {
-            return;
-        }
+        let selected = self.store.selected_session;
+        let selected_busy = selected.is_some_and(|sid| self.busy(sid));
         let has_draft = !self.composer.trim().is_empty();
         // Aquece quando o foco volta, na primeira tecla e, com rascunho longo, de tempos em
-        // tempos: nunca a cada quadro, porque cada disparo abre uma thread.
-        let (was_focused, had_draft, last) = self.prewarm_mark;
-        if (focused && !was_focused)
-            || (has_draft && !had_draft)
-            || (self.composer.trim().len() >= 24 && last.elapsed() > Duration::from_secs(15))
+        // tempos (inclusive em conversas novas ainda sem sessão criada): nunca a cada quadro,
+        // porque cada disparo abre uma thread.
+        if !selected_busy {
+            let (was_focused, had_draft, last) = self.prewarm_mark;
+            if (focused && !was_focused)
+                || (has_draft && !had_draft)
+                || (self.composer.trim().len() >= 24 && last.elapsed() > Duration::from_secs(15))
+            {
+                self.prewarm_selected();
+                self.prewarm_mark.2 = Instant::now();
+            }
+            (self.prewarm_mark.0, self.prewarm_mark.1) = (focused, has_draft);
+        }
+        // Throttle: pula `fs::canonicalize` e locks globais de `POOL`/`LIVE_CONTEXT`
+        // entre quadros até o prazo calculado ou troca de sessão.
+        let now = Instant::now();
+        if let Some((cached_sel, next_at)) = self.keep_alive_next_check
+            && cached_sel == selected
+            && now < next_at
         {
-            self.prewarm_selected();
-            self.prewarm_mark.2 = Instant::now();
-        }
-        (self.prewarm_mark.0, self.prewarm_mark.1) = (focused, has_draft);
-        let Some(s) = self.store.session(sid) else {
-            return;
-        };
-        if s.agent_session_kind != Some(AgentKind::Slim) {
             return;
         }
-        let Some(aid) = s.agent_session.as_deref() else {
-            return;
-        };
-        if let Some(cwd) = self.run_cwd(s)
+        let mut soonest_wait: Option<Duration> = None;
+        // Mantém aquecidos os membros ociosos de swarms em execução (mesmo se a sessão
+        // selecionada estiver ocupada), mas nunca envia pings para swarms concluídos ou parados.
+        let skip_for_swarm = (focused && !selected_busy).then_some(selected).flatten();
+        for (mcwd, maid) in self.active_swarm_keep_alive_targets(skip_for_swarm) {
+            if let Some(wait) = crate::slim::maybe_keep_alive(&mcwd, &maid, true, false) {
+                soonest_wait = Some(soonest_wait.map_or(wait, |cur| cur.min(wait)));
+                ctx.request_repaint_after(wait);
+            }
+        }
+        if !selected_busy
+            && let Some(sid) = selected
+            && let Some(s) = self.store.session(sid)
+            && s.agent_session_kind == Some(AgentKind::Slim)
+            && let Some(aid) = s.agent_session.as_deref()
+            && let Some(cwd) = self.run_cwd(s)
             && let Some(wait) = crate::slim::maybe_keep_alive(&cwd, aid, focused, has_draft)
         {
+            soonest_wait = Some(soonest_wait.map_or(wait, |cur| cur.min(wait)));
             ctx.request_repaint_after(wait);
         }
+        let backoff = soonest_wait
+            .unwrap_or(Duration::from_secs(5))
+            .clamp(Duration::from_secs(1), Duration::from_secs(30));
+        self.keep_alive_next_check = Some((selected, now + backoff));
     }
 
     pub fn select_session(&mut self, id: u64) {
+        let changed_sel = self.store.selected_session != Some(id);
         self.store.selected_session = Some(id);
         self.subagent_ui.focus = None;
-        if let Some(s) = self.store.session_mut(id) {
-            s.unread = false;
-            let pid = s.project_id;
+        if changed_sel {
+            self.subagent_ui.inline_steer_for = None;
+            self.subagent_ui.cancel_all_confirm = None;
+        }
+        self.comp.history_idx = None;
+        self.comp.history_stash.clear();
+        let mut dirty = changed_sel;
+        if let Some((was_unread, pid)) = self.store.session(id).map(|s| (s.unread, s.project_id)) {
+            if was_unread && let Some(s) = self.store.session_mut(id) {
+                s.unread = false;
+                dirty = true;
+            }
             self.draft_project = Some(pid);
         }
-        self.mark_dirty();
+        self.sync_view_draft(None);
+        if dirty {
+            self.mark_dirty();
+        }
         if let Some(req) = self.prewarm_request(id) {
             crate::slim::prewarm(req);
+        }
+    }
+
+    pub(in crate::app) fn ui_state(&self, sid: u64) -> Option<&SessionUi> {
+        self.session_ui.get(&sid)
+    }
+
+    pub(in crate::app) fn ui_state_mut(&mut self, sid: u64) -> &mut SessionUi {
+        self.session_ui.entry(sid).or_default()
+    }
+
+    pub(in crate::app) fn sync_view_draft(&mut self, view_since: Option<f64>) {
+        let key = Some(self.store.selected_session);
+        let proj_key = self
+            .store
+            .selected_session
+            .is_none()
+            .then(|| self.selected_project_id())
+            .flatten();
+        if self.view_key != key
+            || (self.store.selected_session.is_none() && self.view_project != proj_key)
+        {
+            self.swap_draft_for(
+                self.view_key,
+                self.view_project,
+                self.store.selected_session,
+                proj_key,
+            );
+            self.view_key = key;
+            self.view_project = proj_key;
+            if let Some(t) = view_since {
+                self.view_since = t;
+            }
         }
     }
 
@@ -358,7 +510,11 @@ impl App {
             .unwrap_or_else(|| project.model.clone());
         let effort = self.run_effort(project, &model);
         let autonomy = session.autonomy_override.unwrap_or(project.autonomy);
-        let swarm = session.swarm.clone().and_then(|l| self.swarm_run(&l));
+        let swarm = if self.coordinator_swarm_finished(session.id) {
+            None
+        } else {
+            session.swarm.clone().and_then(|l| self.swarm_run(&l))
+        };
         RunRequest {
             kind: project.agent,
             cwd: self
@@ -373,6 +529,7 @@ impl App {
             provider,
             show_thinking: self.store.settings.show_thinking,
             anthropic_fast: self.store.settings.anthropic_fast,
+            local_session_key: Some(format!("__local_{}", session.id)),
         }
     }
 
@@ -408,20 +565,58 @@ impl App {
         Some(self.build_request(session, project, String::new(), resume, provider))
     }
 
+    /// Monta um pedido somente leitura para pré-aquecer o provedor em uma nova conversa (ainda sem
+    /// sessão persistida) do projeto `pid`, eliminando latência fria na primeira mensagem.
+    pub(in crate::app) fn prewarm_request_for_project(&self, pid: u64) -> Option<RunRequest> {
+        if self.accounts.offline {
+            return None;
+        }
+        let project = self.store.project(pid)?;
+        if project.agent != AgentKind::Slim {
+            return None;
+        }
+        if !project.provider.is_empty()
+            && self.accounts.active.is_some()
+            && let Some(want) = crate::accounts::by_key(&project.provider)
+            && !self.accounts.is_connected(want)
+        {
+            return None;
+        }
+        let provider = if !project.provider.is_empty() {
+            project.provider.clone()
+        } else {
+            self.accounts
+                .active
+                .map(|p| crate::accounts::meta(p).store_key.to_string())
+                .unwrap_or_default()
+        };
+        let model = project.model.clone();
+        let effort = self.run_effort(project, &model);
+        Some(RunRequest {
+            kind: project.agent,
+            cwd: project.path.clone(),
+            prompt: String::new(),
+            resume: None,
+            model,
+            effort,
+            autonomy: project.autonomy,
+            provider,
+            swarm: None,
+            show_thinking: self.store.settings.show_thinking,
+            anthropic_fast: self.store.settings.anthropic_fast,
+            local_session_key: None,
+        })
+    }
+
     pub fn new_session_in(&mut self, project_id: u64) {
         // Abre a tela de nova sessão; a sessão só nasce quando a primeira mensagem é enviada.
-        let prev_key = self.view_key.or(Some(self.store.selected_session));
-        let prev_proj = if prev_key == Some(None) {
-            self.view_project.or_else(|| self.selected_project_id())
-        } else {
-            self.view_project
-        };
         self.store.selected_session = None;
         self.draft_project = Some(project_id);
-        if prev_key != Some(None) || prev_proj != Some(project_id) {
-            self.swap_draft_for(prev_key, prev_proj, None, Some(project_id));
-            self.view_key = Some(None);
-            self.view_project = Some(project_id);
+        self.comp.history_idx = None;
+        self.comp.history_stash.clear();
+        self.sync_view_draft(None);
+        if !cfg!(test) {
+            self.prewarm_selected();
         }
     }
 
@@ -446,7 +641,7 @@ impl App {
         let has_handoff = self
             .store
             .selected_session
-            .is_some_and(|s| self.handoffs.contains_key(&s));
+            .is_some_and(|s| self.ui_state(s).is_some_and(|u| u.handoff.is_some()));
         if text.is_empty() && !has_handoff {
             return;
         }
@@ -462,6 +657,7 @@ impl App {
                 };
                 let s = self.store.add_session(pid);
                 self.store.selected_session = Some(s);
+                self.sync_view_draft(None);
                 s
             }
         };
@@ -469,11 +665,21 @@ impl App {
             self.toast("O agente ainda está trabalhando nesta sessão.");
             return;
         }
+        if self.block_if_waiting_held(sid) {
+            return;
+        }
+        self.clear_composer();
+        if self.send_inner(sid, text) {
+            // A pessoa voltou a mandar: a fila que esperava por ela segue depois desta mensagem.
+            self.queue_held.remove(&sid);
+        }
+    }
+
+    pub(in crate::app) fn clear_composer(&mut self) {
         self.composer.clear();
         self.comp.attachments.clear();
-        // A pessoa voltou a mandar: a fila que esperava por ela segue depois desta mensagem.
-        self.queue_held.remove(&sid);
-        self.send(sid, text);
+        self.comp.history_idx = None;
+        self.comp.history_stash.clear();
     }
 
     /// Ao trocar de sessão, o que estava no campo fica guardado com a sessão de onde se saiu e
@@ -553,6 +759,51 @@ impl App {
         }
     }
 
+    /// Anexa arquivos escolhidos no Finder assíncrono à sessão/projeto que abriu o seletor.
+    /// Retorna `true` quando anexou ao composer atualmente ativo (para devolver foco a ele).
+    pub(in crate::app) fn attach_paths_to_origin(
+        &mut self,
+        origin_sid: Option<u64>,
+        pid: u64,
+        current_pid: Option<u64>,
+        files: impl IntoIterator<Item = PathBuf>,
+    ) -> bool {
+        if self.store.selected_session == origin_sid && current_pid == Some(pid) {
+            self.attach_paths(pid, files);
+            return true;
+        }
+        let Some(proj) = self.store.project(pid).cloned() else {
+            return false;
+        };
+        let ws_dir = origin_sid
+            .and_then(|sid| self.store.session(sid))
+            .and_then(|s| s.cwd.as_deref())
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| proj.path.clone());
+        let formatted: Vec<String> = files
+            .into_iter()
+            .map(|f| rel_to_workspace(&f, &ws_dir, &proj.path))
+            .filter(|shown| !shown.is_empty())
+            .collect();
+        if formatted.is_empty() {
+            return false;
+        }
+        let target = match origin_sid {
+            Some(sid) if self.store.session(sid).is_some() => {
+                &mut self.drafts.entry(Some(sid)).or_default().1
+            }
+            None => &mut self.project_drafts.entry(pid).or_default().1,
+            Some(_) => return false,
+        };
+        for shown in formatted {
+            if !target.contains(&shown) {
+                target.push(shown);
+            }
+        }
+        false
+    }
+
     /// Autonomia efetiva da conversa (ou padrão do projeto na tela de nova sessão), já ajustada
     /// aos níveis que o agente do projeto distingue.
     pub(in crate::app) fn effective_autonomy(&self, sid: Option<u64>, pid: u64) -> Autonomy {
@@ -584,27 +835,70 @@ impl App {
             }
             self.mark_dirty();
             self.sync_session_engine_mode(sid);
+            let is_active_swarm = self.is_active_swarm_session(sid);
+            // Quando o coordenador de um swarm ativo troca de modo, propaga aos workers editáveis
+            // (membros `readonly: true` e `verifier` permanecem em Só leitura).
+            if is_active_swarm
+                && let Some(swarm_id) = self
+                    .store
+                    .session(sid)
+                    .and_then(|s| s.swarm.as_ref())
+                    .filter(|l| l.member == crate::swarm::mentions::COORDINATOR)
+                    .map(|l| l.id.clone())
+            {
+                let workers: Vec<u64> = self
+                    .swarm
+                    .engines
+                    .get(&swarm_id)
+                    .map(|e| {
+                        e.roster
+                            .active()
+                            .filter(|m| {
+                                m.spec.session_id > 0
+                                    && m.spec.session_id != sid
+                                    && !m.spec.readonly
+                            })
+                            .map(|m| m.spec.session_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for wsid in workers {
+                    if let Some(ws) = self.store.session_mut(wsid) {
+                        ws.autonomy_override = Some(next);
+                    }
+                    self.sync_session_engine_mode(wsid);
+                }
+            }
             let has_tools = self
                 .store
                 .session(sid)
                 .is_some_and(|s| s.messages.iter().any(|m| matches!(m, Msg::Tool { .. })));
             let jobs = self.session_jobs(sid);
             // Se voltou ao modo anterior antes de enviar, dispensa a faixa contextual.
-            if self.mode_hints.get(&sid).is_some_and(|h| h.from == next) {
-                self.mode_hints.remove(&sid);
-                self.pending_mode_marker.remove(&sid);
-            } else if should_suggest_mode_handoff(prev, next, has_tools, jobs) {
-                let origin = self.mode_hints.get(&sid).map_or(prev, |h| h.from);
-                self.mode_hints.insert(
-                    sid,
-                    ModeTransitionHint {
-                        from: origin,
-                        to: next,
-                    },
-                );
-                self.pending_mode_marker.insert(sid, next);
-            } else if has_tools && (prev == Autonomy::Code) != (next == Autonomy::Code) {
-                self.pending_mode_marker.insert(sid, next);
+            if self
+                .ui_state(sid)
+                .and_then(|u| u.mode_hint)
+                .is_some_and(|h| h.from == next)
+            {
+                let ui_st = self.ui_state_mut(sid);
+                ui_st.mode_hint = None;
+                ui_st.pending_mode_marker = None;
+            } else if !is_active_swarm && should_suggest_mode_handoff(prev, next, has_tools, jobs) {
+                let origin = self
+                    .ui_state(sid)
+                    .and_then(|u| u.mode_hint)
+                    .map_or(prev, |h| h.from);
+                let ui_st = self.ui_state_mut(sid);
+                ui_st.mode_hint = Some(ModeTransitionHint {
+                    from: origin,
+                    to: next,
+                });
+                ui_st.pending_mode_marker = Some(next);
+            } else if !is_active_swarm
+                && has_tools
+                && (prev == Autonomy::Code) != (next == Autonomy::Code)
+            {
+                self.ui_state_mut(sid).pending_mode_marker = Some(next);
             }
         } else {
             if let Some(pr) = self.store.project_mut(pid) {
@@ -613,6 +907,7 @@ impl App {
             self.mark_dirty();
             self.sync_engine_modes(pid);
         }
+        self.prewarm_selected();
     }
 
     /// ⇧Tab no campo de mensagem: o próximo modo que o agente do projeto distingue.
@@ -662,7 +957,7 @@ impl App {
                 )
             })
             .unwrap_or(Autonomy::ReadOnly);
-        crate::slim::engine_mode(autonomy, s.is_some_and(|s| s.swarm.is_some()))
+        crate::slim::engine_mode(autonomy, self.is_active_swarm_session(sid))
     }
 
     /// Sincroniza apenas o motor de uma sessão específica (troca de modo por conversa).
@@ -706,11 +1001,12 @@ impl App {
             return;
         }
         let jobs = crate::slim::running_jobs();
-        if jobs == 0 {
+        let subagents = crate::slim::running_subagents();
+        if jobs == 0 && subagents == 0 {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.dlg.dialog = Some(Dialog::CloseApp { jobs });
+        self.dlg.dialog = Some(Dialog::CloseApp { jobs, subagents });
         ctx.request_repaint();
     }
 
@@ -742,30 +1038,55 @@ impl App {
     }
 
     pub fn send(&mut self, sid: u64, text: String) {
+        let _ = self.send_inner(sid, text);
+    }
+
+    /// Executa `send` e retorna `true` quando iniciou ou enfileirou um turno real de execução
+    /// (comandos imediatos ou recusados sem turno retornam `false` para não soltar `queue_held`).
+    pub(in crate::app) fn send_inner(&mut self, sid: u64, text: String) -> bool {
+        if self.block_if_waiting_held(sid) {
+            return false;
+        }
         if let Some(instructions) = compact_args(&text) {
             let instructions = instructions.to_string();
-            self.compact(sid, text, instructions);
-            return;
+            return self.compact(sid, text, instructions);
         }
         if let Some((background, command)) = bang_command(&text) {
             let command = command.to_string();
-            self.bang(sid, text, background, command);
-            return;
+            return self.bang(sid, text, background, command);
         }
         if let Some(name) = native_slash(&text) {
             let name = name.to_string();
             self.native_command(sid, text, &name);
-            return;
+            return false;
         }
+        let deep_prompt_audit = match prompt_audit::parse_prompt_audit(&text) {
+            Some(prompt_audit::PromptAuditMode::Local) => {
+                self.push_command(sid, text);
+                let cwd = self
+                    .store
+                    .session(sid)
+                    .and_then(|s| self.run_cwd(s))
+                    .unwrap_or_default();
+                let report = prompt_audit::run_project_audit(&cwd);
+                self.push_status(sid, prompt_audit::format_local_report(&report), false);
+                return false;
+            }
+            Some(prompt_audit::PromptAuditMode::Deep(focus)) => Some(focus),
+            None => None,
+        };
         let forced_subagents = subagents::subagents_task(&text).map(str::to_string);
         if forced_subagents.as_deref() == Some("") {
             self.push_status(sid, "Escreva a tarefa depois de /subagents (ex.: /subagents analise os módulos em paralelo).".into(), false);
-            return;
+            return false;
         }
         let model = self.turn_model(sid);
-        let handoff = self.handoffs.remove(&sid);
-        self.mode_hints.remove(&sid);
-        let mode_marker = self.pending_mode_marker.remove(&sid);
+        let (handoff, mode_marker) = if let Some(u) = self.session_ui.get_mut(&sid) {
+            u.mode_hint = None;
+            (u.handoff.take(), u.pending_mode_marker.take())
+        } else {
+            (None, None)
+        };
         self.dismiss_finished_subagents(sid);
         // Comandos já concluídos de turnos anteriores saem da barra ao enviar nova mensagem (evita acúmulo).
         if let Some((agent_sid, cwd)) = self
@@ -775,23 +1096,30 @@ impl App {
         {
             let (_, done_prev) = crate::slim::jobs_snapshot(&cwd, &agent_sid);
             if !done_prev.is_empty() {
-                let dismissed = self.jobs_dismissed.entry(sid).or_default();
+                let ui_st = self.ui_state_mut(sid);
                 for j in done_prev {
-                    dismissed.insert(j.id);
+                    ui_st.jobs_dismissed.insert(j.id);
                 }
-                self.jobs_show_done.remove(&sid);
+                ui_st.jobs_show_done = false;
             }
         }
         self.maybe_auto_lane(sid, &text);
         let now_ms = store::now_ms();
         let Some(s) = self.store.session_mut(sid) else {
-            return;
+            return false;
         };
         if s.messages.is_empty() && s.swarm.is_none() {
             let base_title = if let Some(h) = &handoff
                 && (text.trim().is_empty() || text.trim() == "Siga de onde paramos.")
             {
                 h.from_title.as_str()
+            } else if deep_prompt_audit.is_some() {
+                let focus = deep_prompt_audit.as_deref().unwrap_or("").trim();
+                if focus.is_empty() {
+                    "Auditoria de instruções"
+                } else {
+                    focus
+                }
             } else {
                 text.strip_prefix(SWARM_COMMAND)
                     .or_else(|| text.strip_prefix(SUBAGENTS_COMMAND))
@@ -809,21 +1137,29 @@ impl App {
                 at_ms: now_ms,
             });
         }
-        s.messages.push(Msg::User {
-            text: text.clone(),
-            at_ms: now_ms,
-            model,
-        });
+        push_user_to_session(s, text.clone(), model, now_ms);
         s.acted(now_ms);
-        self.chat_pinned.insert(sid, true);
+        self.ui_state_mut(sid).chat_pinned = true;
         self.store.settings.sent_count = self.store.settings.sent_count.saturating_add(1);
         self.mark_dirty();
         // `/swarm`: esta sessão vira o coordenador; nos agentes, a sua mensagem os acorda.
         let Some(prompt) = self.swarm_on_send(sid, &text) else {
-            return;
+            return false;
         };
         let prompt = match forced_subagents {
             Some(task) => subagents::compose_subagents_prompt(&task),
+            None => prompt,
+        };
+        let prompt = match deep_prompt_audit {
+            Some(focus) => {
+                let cwd = self
+                    .store
+                    .session(sid)
+                    .and_then(|s| self.run_cwd(s))
+                    .unwrap_or_default();
+                let report = prompt_audit::run_project_audit(&cwd);
+                prompt_audit::compose_deep_audit_prompt(&report, &focus)
+            }
             None => prompt,
         };
         let prompt = match handoff {
@@ -831,7 +1167,7 @@ impl App {
             None => prompt,
         };
         self.backdrop.beat(BackdropBeat::Send, [0.5, 0.88]);
-        self.start_run(sid, prompt);
+        self.start_run(sid, prompt)
     }
 
     /// Um comando da pessoa entra na conversa como as mensagens (sem contar como mensagem enviada).
@@ -840,12 +1176,9 @@ impl App {
         let Some(s) = self.store.session_mut(sid) else {
             return;
         };
-        s.messages.push(Msg::User {
-            text,
-            at_ms: store::now_ms(),
-            model,
-        });
-        s.acted(store::now_ms());
+        let now_ms = store::now_ms();
+        push_user_to_session(s, text, model, now_ms);
+        s.acted(now_ms);
         self.mark_dirty();
     }
 
@@ -859,24 +1192,45 @@ impl App {
         Some((s.agent_session.clone()?, self.run_cwd(s)?))
     }
 
+    fn attach_run(&mut self, sid: u64, h: RunHandle, now: f64) {
+        self.runs.insert(sid, h);
+        self.watch.insert(sid, Watch::new(now));
+    }
+
+    fn require_slim_request(
+        &mut self,
+        sid: u64,
+        missing_msg: &str,
+        is_error: bool,
+    ) -> Option<RunRequest> {
+        if self.slim_session(sid).is_none() {
+            self.push_status(sid, missing_msg.into(), is_error);
+            return None;
+        }
+        self.run_request(sid, String::new())
+    }
+
     /// `/compact`: o motor da conversa resume o que ela tem até aqui (sem motor aberto, o Slim
     /// abre um que retoma a sessão). Conversa que ainda não tem sessão do Slim: avisa.
-    pub(in crate::app) fn compact(&mut self, sid: u64, text: String, instructions: String) {
+    pub(in crate::app) fn compact(&mut self, sid: u64, text: String, instructions: String) -> bool {
+        if self.block_if_waiting_held(sid) {
+            return false;
+        }
         if self.busy(sid) || self.closing.contains_key(&sid) {
             self.enqueue(sid, text);
-            return;
+            return true;
         }
         self.push_command(sid, text);
-        if self.slim_session(sid).is_none() {
-            self.push_status(sid, "O Slim ainda não abriu uma sessão nesta conversa: mande uma mensagem e use o /compact depois.".into(), false);
-            return;
-        }
-        let Some(req) = self.run_request(sid, String::new()) else {
-            return;
+        let Some(req) = self.require_slim_request(
+            sid,
+            "O Slim ainda não abriu uma sessão nesta conversa: mande uma mensagem e use o /compact depois.",
+            false,
+        ) else {
+            return false;
         };
-        self.runs
-            .insert(sid, crate::slim::compact(req, instructions));
-        self.watch.insert(sid, Watch::new(self.now_s()));
+        let now = self.now_s();
+        self.attach_run(sid, crate::slim::compact(req, instructions), now);
+        true
     }
 
     /// `!comando` (roda no shell do projeto e a saída vai para o agente com a mensagem seguinte) e
@@ -888,10 +1242,10 @@ impl App {
         text: String,
         background: bool,
         command: String,
-    ) {
+    ) -> bool {
         if !background && (self.busy(sid) || self.closing.contains_key(&sid)) {
             self.enqueue(sid, text);
-            return;
+            return true;
         }
         self.push_command(sid, text);
         let usage = if background {
@@ -919,23 +1273,24 @@ impl App {
         };
         if let Some(why) = refusal {
             self.push_status(sid, why, true);
-            return;
+            return false;
         }
-        if self.slim_session(sid).is_none() {
-            self.push_status(sid, "O Slim ainda não abriu uma sessão nesta conversa: mande uma mensagem antes de usar o !.".into(), true);
-            return;
-        }
-        let Some(req) = self.run_request(sid, String::new()) else {
-            return;
+        let Some(req) = self.require_slim_request(
+            sid,
+            "O Slim ainda não abriu uma sessão nesta conversa: mande uma mensagem antes de usar o !.",
+            true,
+        ) else {
+            return false;
         };
         if background {
             // No motor da conversa (sem motor aberto, o Slim abre um que retoma a sessão); a
             // resposta ("job_1 iniciado") chega como aviso na conversa.
             crate::slim::background_shell(req, command);
-            return;
+            return false;
         }
-        self.runs.insert(sid, crate::slim::user_shell(req, command));
-        self.watch.insert(sid, Watch::new(self.now_s()));
+        let now = self.now_s();
+        self.attach_run(sid, crate::slim::user_shell(req, command), now);
+        true
     }
 
     /// Comando do próprio Slim ("/mcp", "/jobs", "/model"…): não vai para o agente (no terminal
@@ -943,16 +1298,18 @@ impl App {
     pub(in crate::app) fn native_command(&mut self, sid: u64, text: String, name: &str) {
         match name {
             "mcp" => {
+                const NO_SLIM_SESSION: &str = "O Slim ainda não abriu uma sessão nesta conversa: mande uma mensagem e use o /mcp depois.";
                 self.push_command(sid, text.clone());
-                if self.slim_session(sid).is_none() {
-                    self.push_status(sid, "O Slim ainda não abriu uma sessão nesta conversa: mande uma mensagem e use o /mcp depois.".into(), false);
-                    return;
-                }
                 if let Err(usage) = crate::slim::mcp_command(&text) {
-                    self.push_status(sid, usage, false);
+                    let msg = if self.slim_session(sid).is_some() {
+                        usage
+                    } else {
+                        NO_SLIM_SESSION.into()
+                    };
+                    self.push_status(sid, msg, false);
                     return;
                 }
-                let Some(req) = self.run_request(sid, String::new()) else {
+                let Some(req) = self.require_slim_request(sid, NO_SLIM_SESSION, false) else {
                     return;
                 };
                 // No motor da conversa (sem motor aberto, o Slim abre um que retoma a sessão); a
@@ -1004,40 +1361,53 @@ impl App {
         }
     }
 
+    /// Há mensagens do usuário paradas em `queued` esperando a liberação manual de `queue_held`.
+    pub(in crate::app) fn has_held_queued(&self, sid: u64) -> bool {
+        self.queue_held.contains(&sid) && self.queued.get(&sid).is_some_and(|q| !q.is_empty())
+    }
+
     /// Mensagem do quadro para um agente (não é sua: não conta como mensagem enviada).
     pub(in crate::app) fn send_from_swarm(&mut self, sid: u64, text: String) {
+        if self.waiting_held.contains_key(&sid) || self.has_held_queued(sid) {
+            return;
+        }
+        self.queue_held.remove(&sid);
         let model = self.turn_model(sid);
         let Some(s) = self.store.session_mut(sid) else {
             return;
         };
-        s.messages.push(Msg::User {
-            text: text.clone(),
-            at_ms: store::now_ms(),
-            model,
-        });
-        s.touch(store::now_ms());
+        let now_ms = store::now_ms();
+        push_user_to_session(s, text.clone(), model, now_ms);
+        s.touch(now_ms);
         self.mark_dirty();
         self.start_run(sid, text);
     }
 
     /// Começa o agente para a mensagem que já está na conversa.
-    pub(in crate::app) fn start_run(&mut self, sid: u64, text: String) {
+    pub(in crate::app) fn start_run(&mut self, sid: u64, text: String) -> bool {
+        self.snapshot_settled_session_for_fork(sid);
         let Some(req) = self.run_request(sid, text) else {
-            return;
+            return false;
         };
         if self.closing.contains_key(&sid) {
             // O agente anterior já concluiu e só está saindo: começa assim que ele sair (ele
             // ainda pode estar fechando o arquivo da sessão que esta mensagem vai retomar).
             self.waiting.insert(sid, req.prompt);
-            return;
+            self.mark_dirty();
+            return true;
         }
         let label = req.kind.label();
         match agent::spawn(req) {
             Ok(h) => {
-                self.runs.insert(sid, h);
-                self.watch.insert(sid, Watch::new(self.now_s()));
+                self.swarm.halted.remove(&sid);
+                let now = self.now_s();
+                self.attach_run(sid, h, now);
+                true
             }
-            Err(e) => self.push_status(sid, format!("Não consegui iniciar o {label}: {e}"), true),
+            Err(e) => {
+                self.push_status(sid, format!("Não consegui iniciar o {label}: {e}"), true);
+                false
+            }
         }
     }
 
@@ -1051,19 +1421,18 @@ impl App {
             _ => None,
         };
         // O modelo do projeto é de um provedor: o Slim precisa estar nele, senão usaria o modelo
-        // padrão de outro provedor sem avisar.
-        let mut switched = None;
-        if project.agent.is_native()
-            && let Some(want) = crate::accounts::by_key(&project.provider)
-        {
+        // padrão de outro provedor.
+        if project.agent.is_native() {
             self.accounts.ensure_status();
-            if self.accounts.active != Some(want) {
+            if let Some(want) = crate::accounts::by_key(&project.provider)
+                && self.accounts.active != Some(want)
+            {
                 let name = crate::accounts::meta(want).name;
                 if !self.accounts.is_connected(want) {
                     self.push_status(sid, format!("O modelo deste projeto é do provedor {name}, que não está conectado. Conecte-o em Configurações → Provedores ou escolha outro modelo."), true);
                     return None;
                 }
-                self.accounts.use_provider(want);
+                self.accounts.use_provider_for_run(want);
                 if self.accounts.active != Some(want) {
                     let why = self
                         .accounts
@@ -1081,8 +1450,6 @@ impl App {
                     );
                     return None;
                 }
-                // A troca vale para o Slim todo (também no terminal): não acontece calada.
-                switched = Some(name);
             }
         }
         // Agentes de um swarm podem ter modelo e autonomia próprios.
@@ -1093,91 +1460,173 @@ impl App {
             .map(|p| crate::accounts::meta(p).store_key.to_string())
             .unwrap_or_default();
         let req = self.build_request(session, &project, text, resume, provider);
-        if let Some(name) = switched {
-            self.toast(format!("O Slim passou a usar {name}, o provedor do modelo deste projeto (também no terminal)."));
-        }
         Some(req)
+    }
+
+    fn animated_notice_card(
+        ui: &mut Ui,
+        p: &Palette,
+        cfg: NoticeCard<'_>,
+        body: impl FnOnce(&mut Ui),
+    ) {
+        let anim_id = Id::unique((cfg.anim_key, cfg.sid));
+        let h_id = anim_id.with("h");
+        let h_anim_id = anim_id.with("h-anim");
+        let t = ui.ctx().animate_bool_with_time(
+            anim_id,
+            cfg.open,
+            motion(ui.ctx(), MODAL_ANIM_S as f32),
+        );
+        if !cfg.open {
+            let last_h = ui.data(|d| d.get_temp::<f32>(h_id)).unwrap_or(0.0);
+            if last_h > 0.5 && motion(ui.ctx(), 1.0) > 0.0 {
+                let shown = ease_to(ui.ctx(), h_anim_id, 0.0, theme::MOTION_MOVE);
+                if shown > 0.5 {
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), shown), Sense::hover());
+                    return;
+                }
+            }
+            if last_h > 0.0 {
+                set_temp(ui.ctx(), h_id, 0.0f32);
+                eased_height_forget(ui.ctx(), h_anim_id);
+            }
+            return;
+        }
+        announce(ui, Id::unique((cfg.ann_key, cfg.sid)), cfg.announce_text);
+        let draw_inner = |ui: &mut Ui| {
+            notice_head(ui, p, cfg.icon, cfg.tint, cfg.title, None);
+            notice_body(ui, body);
+        };
+        let r = ui.scope(|ui| {
+            ui.multiply_opacity(t);
+            match cfg.card_accent {
+                None => egui::Frame::new()
+                    .inner_margin(NOTICE_MARGIN)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = Vec2::new(NOTICE_GAP, 4.0);
+                        draw_inner(ui);
+                    }),
+                Some(accent) => notice_card_tinted(ui, p, accent, draw_inner),
+            }
+        });
+        r.response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, cfg.title));
+        let extra = if cfg.card_accent.is_some() {
+            ui.add_space(theme::SPACE_M);
+            theme::SPACE_M
+        } else {
+            0.0
+        };
+        let total_h = r.response.rect.height() + extra;
+        set_temp(ui.ctx(), h_id, total_h);
+        let _ = ease_to(ui.ctx(), h_anim_id, total_h, 0.0);
     }
 
     /// Cartão de um pedido do agente no fim da conversa: permissão (Permitir, Sempre nesta
     /// conversa, Recusar), pergunta ou informação (opções e resposta escrita).
     pub(in crate::app) fn ask_card(&mut self, ui: &mut Ui, sid: u64) {
-        let t = ui.ctx().animate_bool_with_time(
-            Id::unique(("pedido", sid)),
-            self.asks.contains_key(&sid),
-            MODAL_ANIM_S as f32,
-        );
-        let Some(ask) = self.asks.get_mut(&sid) else {
-            return;
-        };
         let p = self.theme.palette;
         let mut chosen: Option<(Reply, &'static str)> = None;
         let mut always = false;
-        let (title, icon) = match ask.kind {
-            AskKind::Approval => ("O agente pede permissão", "alert"),
-            AskKind::Question => ("O agente pergunta", "ⓘ"),
-            AskKind::Input => ("O agente precisa de uma informação", "ⓘ"),
+        let Some(ask) = self.asks.get_mut(&sid) else {
+            let _ = ui.ctx().animate_bool_with_time(
+                Id::unique(("pedido", sid)),
+                false,
+                motion(ui.ctx(), MODAL_ANIM_S as f32),
+            );
+            return;
         };
-        announce(
-            ui,
-            Id::unique(("aviso-pedido", sid)),
-            &format!("{title}: {}", ask.text),
-        );
+        let (title, icon, tint) = match ask.kind {
+            AskKind::Approval => ("O agente pede permissão", "alert", p.warning),
+            AskKind::Question => ("O agente pergunta", "ⓘ", p.accent),
+            AskKind::Input => ("O agente precisa de uma informação", "ⓘ", p.accent),
+        };
+        let announce_text = format!("{title}: {}", ask.text);
+        let anim_id = Id::unique(("pedido", sid));
+        let t =
+            ui.ctx()
+                .animate_bool_with_time(anim_id, true, motion(ui.ctx(), MODAL_ANIM_S as f32));
+        announce(ui, Id::unique(("aviso-pedido", sid)), &announce_text);
         let r = ui.scope(|ui| {
             ui.multiply_opacity(t);
-            notice_in(egui::Frame::new().inner_margin(NOTICE_MARGIN), ui, |ui| {
-                notice_head(ui, &p, icon, p.text2, title, None);
-                notice_body(ui, |ui| {
-                    // Permissão sem marcação costuma ser o próprio comando: vai toda em fonte fixa,
-                    // para ler cada caractere. Com `código` no meio, só o código vai em fonte fixa.
-                    // Preso acima do campo: um pedido longo rola dentro do cartão em vez de empurrar a conversa.
-                    egui::ScrollArea::vertical()
-                        .id_salt(("pedido-texto", sid))
-                        .max_height(ASK_TEXT_MAX_H)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            if ask.kind == AskKind::Approval && !ask.text.contains('`') {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&ask.text)
-                                            .font(FontId::monospace(theme::MONO))
-                                            .color(p.ink),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
-                            } else {
-                                md_text(ui, &ask.text, &p, p.ink);
-                            }
-                        });
+            egui::Frame::new()
+                .inner_margin(NOTICE_MARGIN)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = Vec2::new(NOTICE_GAP, 4.0);
+                    notice_head(ui, &p, icon, tint, title, None);
+                    notice_body(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("pedido-texto", sid))
+                            .max_height(ASK_TEXT_MAX_H)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if ask.kind == AskKind::Approval && !ask.text.contains('`') {
+                                    wrap_label(
+                                        ui,
+                                        &ask.text,
+                                        FontId::monospace(theme::MONO),
+                                        p.ink,
+                                        true,
+                                    );
+                                } else {
+                                    md_text(ui, &ask.text, &p, p.ink);
+                                }
+                            });
+                    });
                     ui.add_space(theme::SPACE_M);
                     match ask.kind {
                         AskKind::Approval => {
-                            ui.horizontal(|ui| {
-                                if Btn::new("Permitir", Kind::Primary).show(ui, &p).clicked() {
-                                    chosen = Some((Reply::Approve, "Você permitiu"));
-                                }
-                                if Btn::new("Sempre nesta conversa", Kind::Secondary)
-                                    .show(ui, &p)
-                                    .on_hover_text(
-                                        "Permite este mesmo pedido sem perguntar até fechar o app",
-                                    )
-                                    .clicked()
-                                {
-                                    always = true;
-                                    chosen = Some((
-                                        Reply::Approve,
-                                        "Você permitiu sempre nesta conversa",
-                                    ));
-                                }
-                                // Recusar não apaga nada: botão comum, sem o vermelho de perigo.
-                                if Btn::new("Recusar", Kind::Secondary).show(ui, &p).clicked() {
-                                    chosen = Some((Reply::Reject, "Você recusou"));
-                                }
+                            let kb_free = self.dlg.dialog.is_none()
+                                && !ui.ctx().egui_wants_keyboard_input();
+                            if kb_free
+                                && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none())
+                            {
+                                chosen = Some((Reply::Approve, "Você permitiu"));
+                            } else if kb_free
+                                && ui.input(|i| i.key_pressed(Key::Escape) && i.modifiers.is_none())
+                            {
+                                chosen = Some((Reply::Reject, "Você recusou"));
+                            }
+                            notice_body(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = theme::SPACE_M;
+                                    if Btn::new("Permitir", Kind::Primary).show(ui, &p).clicked() {
+                                        chosen = Some((Reply::Approve, "Você permitiu"));
+                                    }
+                                    if Btn::new("Sempre nesta conversa", Kind::Secondary)
+                                        .show(ui, &p)
+                                        .on_hover_text(
+                                            "Permite este mesmo pedido sem perguntar até fechar o app",
+                                        )
+                                        .clicked()
+                                    {
+                                        always = true;
+                                        chosen = Some((
+                                            Reply::Approve,
+                                            "Você permitiu sempre nesta conversa",
+                                        ));
+                                    }
+                                    if Btn::new("Recusar", Kind::Quiet).show(ui, &p).clicked() {
+                                        chosen = Some((Reply::Reject, "Você recusou"));
+                                    }
+                                    if ui.available_width() >= 160.0 {
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            key_hints_row(
+                                                ui,
+                                                &p,
+                                                &[("Esc", "recusa"), ("Enter", "permite")],
+                                                10.0,
+                                            );
+                                        });
+                                    }
+                                });
                             });
                         }
                         AskKind::Question | AskKind::Input => {
-                            ui.spacing_mut().item_spacing.y = 6.0;
+                            // Opções e campo aproveitam toda a largura do cartão sem faixa morta à esquerda.
+                            ui.spacing_mut().item_spacing.y = theme::SPACE_S;
                             for (i, o) in ask.options.iter().enumerate() {
                                 let (label, about) = o.split_once('\n').unwrap_or((o.as_str(), ""));
                                 if option_row(ui, &p, label, about.trim()).clicked() {
@@ -1188,9 +1637,10 @@ impl App {
                                 }
                             }
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = theme::SPACE_M;
                                 let send = Btn::new("Responder", Kind::Primary)
                                     .enabled(!ask.draft.trim().is_empty());
-                                let w = send.width(ui, &p) + 8.0;
+                                let w = send.width(ui) + theme::SPACE_M;
                                 let hint = if ask.options.is_empty() {
                                     "Sua resposta"
                                 } else {
@@ -1198,10 +1648,18 @@ impl App {
                                 };
                                 let field = ui.add(
                                     TextEdit::singleline(&mut ask.draft)
-                                        .desired_width(ui.available_width() - w)
+                                        .desired_width((ui.available_width() - w).max(80.0))
                                         .margin(FIELD_PAD)
                                         .hint_text(hint),
                                 );
+                                let focus_key = Id::unique(("pedido-foco", sid, &ask.text));
+                                if ask.options.is_empty()
+                                    && self.dlg.dialog.is_none()
+                                    && !temp_flag(ui, focus_key)
+                                {
+                                    field.request_focus();
+                                    set_temp(ui.ctx(), focus_key, true);
+                                }
                                 let enter =
                                     field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                                 if (send.show(ui, &p).clicked() || enter)
@@ -1216,7 +1674,6 @@ impl App {
                         }
                     }
                 });
-            })
         });
         r.response
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, title));
@@ -1234,41 +1691,39 @@ impl App {
     /// `/retry` do terminal): o motivo, "Tentar de novo" e "Parar". Some quando a execução anda.
     pub(in crate::app) fn pause_card(&mut self, ui: &mut Ui, sid: u64) {
         let reason = self.paused.get(&sid).cloned();
-        let t = ui.ctx().animate_bool_with_time(
-            Id::unique(("pausa", sid)),
-            reason.is_some(),
-            MODAL_ANIM_S as f32,
-        );
-        let Some(reason) = reason else { return };
         let p = self.theme.palette;
         let title = "A conexão com o provedor está pausada";
-        let why = if reason.is_empty() {
-            "As tentativas automáticas acabaram.".to_string()
-        } else {
-            format!("As tentativas automáticas acabaram: {reason}")
+        let why = match reason.as_deref() {
+            None => String::new(),
+            Some("") => "As tentativas automáticas acabaram.".to_string(),
+            Some(r) => format!("As tentativas automáticas acabaram: {r}"),
         };
-        announce(
-            ui,
-            Id::unique(("aviso-pausa", sid)),
-            &format!("{title}. {why}"),
-        );
         let (mut retry, mut stop) = (false, false);
-        let r = ui.scope(|ui| {
-            ui.multiply_opacity(t);
-            notice_in(egui::Frame::new().inner_margin(NOTICE_MARGIN), ui, |ui| {
-                notice_head(ui, &p, "alert", p.warning, title, None);
-                notice_body(ui, |ui| {
-                    notice_detail(ui, &p, &why);
-                    ui.add_space(theme::SPACE_M);
-                    ui.horizontal(|ui| {
-                        retry = Btn::new("Tentar de novo", Kind::Primary).show(ui, &p).on_hover_text("O Slim tenta de novo, respeitando o intervalo que o provedor pediu").clicked();
-                        stop = Btn::new("Parar", Kind::Secondary).show(ui, &p).clicked();
-                    });
-                });
-            })
+        let announce_text = format!("{title}. {why}");
+        let cfg = NoticeCard {
+            sid,
+            anim_key: "pausa",
+            ann_key: "aviso-pausa",
+            open: reason.is_some(),
+            icon: "alert",
+            tint: p.warning,
+            title,
+            announce_text: &announce_text,
+            card_accent: None,
+        };
+        Self::animated_notice_card(ui, &p, cfg, |ui| {
+            notice_detail(ui, &p, &why);
+            ui.add_space(theme::SPACE_M);
+            ui.horizontal(|ui| {
+                retry = Btn::new("Tentar de novo", Kind::Primary)
+                    .show(ui, &p)
+                    .on_hover_text(
+                        "O Slim tenta de novo, respeitando o intervalo que o provedor pediu",
+                    )
+                    .clicked();
+                stop = Btn::new("Parar", Kind::Secondary).show(ui, &p).clicked();
+            });
         });
-        r.response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, title));
         if retry {
             if self.runs.get(&sid).is_some_and(|h| h.retry()) {
                 self.paused.remove(&sid);
@@ -1289,17 +1744,11 @@ impl App {
         let shown = self
             .recover
             .get(&sid)
-            .map(|r| (r.kind, r.confirm, r.rx.is_some()));
-        let t = ui.ctx().animate_bool_with_time(
-            Id::unique(("recuperar", sid)),
-            shown.is_some(),
-            MODAL_ANIM_S as f32,
-        );
-        let Some((kind, confirm, working)) = shown else {
-            return;
-        };
+            .map(|r| (r.kind, r.confirm, r.rx.is_busy()));
         let p = self.theme.palette;
         let title = "A sessão do Slim desta conversa precisa ser recuperada";
+        let (kind, confirm, working) =
+            shown.unwrap_or((crate::slim::Recovery::Repair, false, false));
         let why = match kind {
             crate::slim::Recovery::Repair => {
                 "O fim do arquivo da sessão ficou cortado (o app ou o Slim fecharam no meio de uma gravação). Recuperar tira o pedaço cortado e a conversa continua de onde parou."
@@ -1308,46 +1757,42 @@ impl App {
                 "A sessão tem trabalho que não terminou (uma ferramenta ou um pedido ao provedor em andamento quando o Slim parou). Para continuar, esse trabalho é abandonado sem repetir: o que ele já fez fica como está e não é desfeito. Confira o projeto antes de pedir de novo."
             }
         };
-        announce(
-            ui,
-            Id::unique(("aviso-recuperar", sid)),
-            &format!("{title}. {why}"),
-        );
         let (mut go, mut abandon, mut later) = (false, false, false);
-        let r = ui.scope(|ui| {
-            ui.multiply_opacity(t);
-            notice_card(ui, &p, |ui| {
-                notice_head(ui, &p, "alert", p.warning, title, None);
-                notice_body(ui, |ui| {
-                    notice_detail(ui, &p, why);
-                    ui.add_space(theme::SPACE_M);
-                    ui.horizontal(|ui| {
-                        if working {
-                            ui.label(
-                                RichText::new("Recuperando…")
-                                    .size(theme::FS_SMALL)
-                                    .color(p.text3),
-                            );
-                        } else if confirm {
-                            // Este sim perde trabalho: o vermelho fica só aqui.
-                            abandon =
-                                Btn::new("Abandonar o trabalho pendente e recuperar", Kind::Danger)
-                                    .show(ui, &p)
-                                    .clicked();
-                            later = Btn::new("Cancelar", Kind::Secondary).show(ui, &p).clicked();
-                        } else {
-                            go = Btn::new("Recuperar", Kind::Primary).show(ui, &p).clicked();
-                            later = Btn::new("Agora não", Kind::Secondary)
-                                .show(ui, &p)
-                                .clicked();
-                        }
-                    });
-                });
-            })
+        let announce_text = format!("{title}. {why}");
+        let cfg = NoticeCard {
+            sid,
+            anim_key: "recuperar",
+            ann_key: "aviso-recuperar",
+            open: shown.is_some(),
+            icon: "alert",
+            tint: p.warning,
+            title,
+            announce_text: &announce_text,
+            card_accent: Some(None),
+        };
+        Self::animated_notice_card(ui, &p, cfg, |ui| {
+            notice_detail(ui, &p, why);
+            ui.add_space(theme::SPACE_M);
+            ui.horizontal(|ui| {
+                if working {
+                    ui.label(
+                        RichText::new("Recuperando…")
+                            .size(theme::FS_SMALL)
+                            .color(p.text3),
+                    );
+                } else if confirm {
+                    abandon = Btn::new("Abandonar o trabalho pendente e recuperar", Kind::Danger)
+                        .show(ui, &p)
+                        .clicked();
+                    later = Btn::new("Cancelar", Kind::Secondary).show(ui, &p).clicked();
+                } else {
+                    go = Btn::new("Recuperar", Kind::Primary).show(ui, &p).clicked();
+                    later = Btn::new("Agora não", Kind::Secondary)
+                        .show(ui, &p)
+                        .clicked();
+                }
+            });
         });
-        r.response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, title));
-        ui.add_space(theme::SPACE_M);
         if later {
             self.recover.remove(&sid);
         }
@@ -1371,20 +1816,13 @@ impl App {
             self.recover.remove(&sid);
             return;
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("slim-desktop-recover".into())
-            .spawn(move || {
-                let _ = tx.send(crate::slim::recover_session(&cwd, &id, abandon));
-                agent::wake();
-            });
-        match spawned {
-            Ok(_) => {
-                if let Some(r) = self.recover.get_mut(&sid) {
-                    r.rx = Some(rx);
-                }
-            }
-            Err(e) => self.push_status(sid, format!("Não consegui recuperar a sessão: {e}"), true),
+        let Some(r) = self.recover.get_mut(&sid) else {
+            return;
+        };
+        if let Err(e) = r.rx.spawn_wake("slim-desktop-recover", move || {
+            crate::slim::recover_session(&cwd, &id, abandon)
+        }) {
+            self.push_status(sid, format!("Não consegui recuperar a sessão: {e}"), true);
         }
     }
 
@@ -1392,13 +1830,13 @@ impl App {
     pub(in crate::app) fn poll_recovery(&mut self) {
         let done: Vec<(u64, Result<(), String>)> = self
             .recover
-            .iter()
-            .filter_map(|(sid, r)| match r.rx.as_ref()?.try_recv() {
-                Ok(res) => Some((*sid, res)),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some((*sid, Err("a recuperação parou sem responder".into())))
-                }
+            .iter_mut()
+            .filter_map(|(&sid, r)| {
+                let res = r.rx.poll_raw()?;
+                Some((
+                    sid,
+                    res.unwrap_or_else(|| Err("a recuperação parou sem responder".into())),
+                ))
             })
             .collect();
         for (sid, res) in done {
@@ -1438,14 +1876,29 @@ impl App {
             .store
             .session(sid)
             .and_then(|s| Some((s.agent_session.clone()?, self.run_cwd(s)?)))?;
-        let (running, done_all) = crate::slim::jobs_snapshot(&cwd, &id);
+        let (running, mut done_all) = crate::slim::jobs_snapshot(&cwd, &id);
+        if !done_all.is_empty()
+            && let Some(sess) = self.store.session(sid)
+        {
+            let timeline_ids: std::collections::HashSet<&str> = sess
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    Msg::Status { text, .. } => job_notice(text).map(|j| j.id),
+                    _ => None,
+                })
+                .collect();
+            if !timeline_ids.is_empty() {
+                done_all.retain(|j| !timeline_ids.contains(j.id.as_str()));
+            }
+        }
         let part = JobsPart {
             id,
             cwd,
             running,
             done_all,
         };
-        let done = part.done(self.jobs_dismissed.get(&sid));
+        let done = part.done(self.ui_state(sid).map(|u| &u.jobs_dismissed));
         let failed = done.iter().filter(|j| job_failed(j)).count();
         let chip = TrayChip::new(
             TrayPart::Jobs,
@@ -1477,50 +1930,55 @@ impl App {
     /// recolhidos atrás de um rodapé.
     pub(in crate::app) fn jobs_body(&mut self, ui: &mut Ui, sid: u64, part: &JobsPart) {
         let p = self.theme.palette;
-        let done = part.done(self.jobs_dismissed.get(&sid));
+        let done = part.done(self.ui_state(sid).map(|u| &u.jobs_dismissed));
         let running = !part.running.is_empty();
-        let show_done = !running || self.jobs_show_done.get(&sid).copied().unwrap_or(false);
+        let show_done = !running || self.ui_state(sid).is_some_and(|u| u.jobs_show_done);
         // (job, None: ver a saída; Some(true): Ctrl-C; Some(false): parar)
         let mut act: Option<(String, Option<bool>)> = None;
         let mut dismiss_one: Option<String> = None;
         let (mut toggle_done, mut dismiss_done) = (false, false);
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for j in &part.running {
-            job_row(ui, &p, j, &mut act, &mut dismiss_one);
-        }
-        if running && !done.is_empty() {
-            let (fr, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), JOB_ROW_H), Sense::hover());
-            let mut foot = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(fr)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            foot.add_space(DOCK_TEXT_X);
-            let n = plural(done.len(), "concluído", "concluídos");
-            let label = if show_done {
-                format!("Ocultar {n}")
-            } else {
-                format!("+ {n}")
-            };
-            toggle_done = text_link(&mut foot, &label, theme::FS_CAPTION, &p).clicked();
-            foot.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(theme::SPACE_M);
-                dismiss_done = text_link(ui, "Limpar concluídos", theme::FS_CAPTION, &p).clicked();
-            });
-        }
-        if show_done {
-            for j in &done {
+        eased_height(ui, Id::unique(("jobs-altura", sid)), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for j in &part.running {
                 job_row(ui, &p, j, &mut act, &mut dismiss_one);
             }
-        }
+            if running && !done.is_empty() {
+                let (fr, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), JOB_ROW_H),
+                    Sense::hover(),
+                );
+                let mut foot = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(fr)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                foot.add_space(DOCK_TEXT_X);
+                let n = plural(done.len(), "concluído", "concluídos");
+                let label = if show_done {
+                    format!("Ocultar {n}")
+                } else {
+                    format!("+ {n}")
+                };
+                toggle_done = text_link(&mut foot, &label, theme::FS_CAPTION, &p).clicked();
+                foot.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(theme::SPACE_M);
+                    dismiss_done =
+                        text_link(ui, "Limpar concluídos", theme::FS_CAPTION, &p).clicked();
+                });
+            }
+            eased_collapse(ui, Id::unique(("jobs-done-lista", sid)), show_done, |ui| {
+                for j in &done {
+                    job_row(ui, &p, j, &mut act, &mut dismiss_one);
+                }
+            });
+        });
         if toggle_done {
-            self.jobs_show_done.insert(sid, !show_done);
+            self.ui_state_mut(sid).jobs_show_done = !show_done;
         }
         if dismiss_done {
             self.dismiss_done_jobs(sid, part);
         } else if let Some(jid) = dismiss_one {
-            self.jobs_dismissed.entry(sid).or_default().insert(jid);
+            self.ui_state_mut(sid).jobs_dismissed.insert(jid);
         }
         if let Some((job, what)) = act {
             // A resposta (a saída ou a recusa do Slim) chega como aviso na conversa.
@@ -1543,11 +2001,11 @@ impl App {
 
     /// Tira da bandeja todos os comandos que já terminaram.
     pub(in crate::app) fn dismiss_done_jobs(&mut self, sid: u64, part: &JobsPart) {
-        self.jobs_dismissed
-            .entry(sid)
-            .or_default()
+        let ui_st = self.ui_state_mut(sid);
+        ui_st
+            .jobs_dismissed
             .extend(part.done_all.iter().map(|j| j.id.clone()));
-        self.jobs_show_done.remove(&sid);
+        ui_st.jobs_show_done = false;
     }
 
     /// Entrega a resposta ao agente e deixa na conversa o que foi decidido.
@@ -1588,30 +2046,9 @@ impl App {
     /// (jobs em segundo plano, MCP).
     pub(in crate::app) fn drop_runs(&mut self, sid: u64) {
         self.stop(sid);
-        self.runs.remove(&sid);
-        if let Some((h, _)) = self.closing.remove(&sid) {
-            h.stop();
-        }
-        self.waiting.remove(&sid);
-        self.queued.remove(&sid);
-        self.queue_held.remove(&sid);
-        self.recover.remove(&sid);
-        self.activity.remove(&sid);
-        self.stopping.remove(&sid);
-        self.paused.remove(&sid);
-        self.watch.remove(&sid);
-        self.asks.remove(&sid);
-        self.live_tail.remove(&sid);
-        self.always.retain(|(s, _)| *s != sid);
+        self.clear_session_run_state(sid, true);
+        self.session_ui.remove(&sid);
         self.drafts.remove(&Some(sid));
-        self.handoffs.remove(&sid);
-        self.mode_hints.remove(&sid);
-        self.pending_mode_marker.remove(&sid);
-        self.tray_open.remove(&sid);
-        self.chat_pinned.remove(&sid);
-        self.chat_scroll_prev.remove(&sid);
-        self.jobs_dismissed.remove(&sid);
-        self.jobs_show_done.remove(&sid);
         self.plan_visible_cache.remove(&sid);
         self.auto_open.retain(|(s, _)| *s != sid);
         self.auto_closed.retain(|(s, _)| *s != sid);
@@ -1633,6 +2070,7 @@ impl App {
     /// juntos, na ordem em que foram escritos; um comando vai sozinho.
     pub(in crate::app) fn enqueue(&mut self, sid: u64, text: String) {
         queue_push(self.queued.entry(sid).or_default(), text);
+        self.mark_dirty();
     }
 
     /// Mensagens que o Slim devolveu (escritas antes do que já estiver na fila): vão na frente.
@@ -1644,6 +2082,7 @@ impl App {
         }
         if !q.is_empty() {
             self.queued.insert(sid, q);
+            self.mark_dirty();
         }
     }
 
@@ -1652,9 +2091,13 @@ impl App {
     /// vai como mensagem: roda já ou espera (ver `command_while_running`). `false`: o texto não
     /// saiu (fica no campo).
     pub(in crate::app) fn steer(&mut self, sid: u64, text: String) -> bool {
+        if self.block_if_waiting_held(sid) {
+            return false;
+        }
         if let Some(done) = self.command_while_running(sid, &text) {
             return done;
         }
+        self.queue_held.remove(&sid);
         // Imagem ou `@arquivo` só vão no começo de uma resposta (no meio, o modelo receberia só o
         // caminho): a mensagem espera o agente terminar.
         if self.carries_attachments(sid, &text) {
@@ -1684,6 +2127,9 @@ impl App {
     /// texto fica no campo, com o aviso). `Some(true)`: atendido. `None`: não é comando (texto ou
     /// skill), segue para a fila ou para o agente.
     pub(in crate::app) fn command_while_running(&mut self, sid: u64, text: &str) -> Option<bool> {
+        if self.block_if_waiting_held(sid) {
+            return Some(false);
+        }
         if let Some((background, _)) = bang_command(text) {
             if !background {
                 self.toast("Comandos com ! rodam só sem execução ativa; aguarde ou pare o agente.");
@@ -1704,6 +2150,13 @@ impl App {
             self.push_command(sid, text.to_string());
             return Some(true);
         }
+        if matches!(
+            prompt_audit::parse_prompt_audit(text),
+            Some(prompt_audit::PromptAuditMode::Local)
+        ) {
+            self.send(sid, text.to_string());
+            return Some(true);
+        }
         if native_slash(text).is_some() {
             self.send(sid, text.to_string());
             return Some(true);
@@ -1718,8 +2171,7 @@ impl App {
             let sid = self.session_of(&cwd, &id);
             match sid {
                 Some(sid) if !self.busy(sid) && !self.closing.contains_key(&sid) => {
-                    self.runs.insert(sid, h);
-                    self.watch.insert(sid, Watch::new(now));
+                    self.attach_run(sid, h, now);
                     self.push_status(
                         sid,
                         "Um comando em segundo plano terminou; o Slim continuou.".into(),
@@ -1827,6 +2279,38 @@ impl App {
         self.mark_dirty();
     }
 
+    /// Invalida caches indexados por posição em `s.messages` a partir de `cut` (após truncar ou
+    /// remover uma mensagem no meio, como em `RewindTurn` e `AgentEvent::Requeue`).
+    pub(in crate::app) fn invalidate_msg_caches_from(&mut self, sid: u64, cut: usize) {
+        self.tool_facts.retain(|&(s, idx), _| s != sid || idx < cut);
+        self.codemode_summaries
+            .retain(|&(s, idx), _| s != sid || idx < cut);
+        self.work_group_cache
+            .retain(|&(s, start, len, _, _, _), _| s != sid || start.saturating_add(len) <= cut);
+        self.auto_open.retain(|&(s, idx)| s != sid || idx < cut);
+        self.auto_closed.retain(|&(s, idx)| s != sid || idx < cut);
+        self.user_toggled_work
+            .retain(|&(s, idx)| s != sid || idx < cut);
+        self.clear_session_reviews_from(sid, cut);
+        self.review.prune_step_from(sid, cut);
+        self.tcache
+            .msg_heights
+            .retain(|&(s, idx), _| s != sid || idx < cut);
+        self.tcache.user_heights.retain(|(s, _), _| *s != sid);
+        self.tcache.turn_layout.remove(&sid);
+        if self.tcache.find_hits.as_ref().is_some_and(|f| f.0 == sid) {
+            self.tcache.find_hits = None;
+        }
+        if self
+            .tcache
+            .stream_md
+            .as_ref()
+            .is_some_and(|s| s.sid == sid && s.msg_idx >= cut)
+        {
+            self.tcache.stream_md = None;
+        }
+    }
+
     pub fn stop(&mut self, sid: u64) {
         if let Some(h) = self.runs.get(&sid) {
             h.stop();
@@ -1834,19 +2318,86 @@ impl App {
             self.stopping.insert(sid);
             self.activity.insert(sid, "Parando…".into());
             // Quem parou o agente não quer que ele volte sozinho: a fila (e o que o Slim devolver
-            // dela) espera a pessoa mandar.
-            self.queue_held.insert(sid);
+            // dela) espera a pessoa mandar. Em sessões Swarm sem fila manual do usuário, `halted`
+            // já segura o turno sem deixar `queue_held` órfão prendendo `swarm.rings`.
+            let is_swarm = self.store.session(sid).is_some_and(|s| s.swarm.is_some());
+            if !is_swarm
+                || self.queued.get(&sid).is_some_and(|q| !q.is_empty())
+                || self.waiting_held.contains_key(&sid)
+            {
+                self.queue_held.insert(sid);
+            }
             // Num agente de swarm: o turno parado por você não é reacordado na hora.
-            if self.store.session(sid).is_some_and(|s| s.swarm.is_some()) {
+            if is_swarm {
                 self.swarm.halted.insert(sid);
+            }
+            self.mark_dirty();
+        } else if let Some(prompt) = self.waiting.remove(&sid) {
+            if let Some((h, _)) = self.closing.get(&sid) {
+                h.stop();
+            }
+            let swarm_id = self
+                .store
+                .session(sid)
+                .and_then(|s| s.swarm.as_ref())
+                .map(|l| l.id.clone());
+            if swarm_id.is_none()
+                || self.queued.get(&sid).is_some_and(|q| !q.is_empty())
+                || self.waiting_held.contains_key(&sid)
+            {
+                self.queue_held.insert(sid);
+            }
+            if let Some(swarm_id) = swarm_id {
+                if let Some(e) = self.swarm.engines.get_mut(&swarm_id) {
+                    e.halted(sid);
+                }
+            } else {
+                self.park_waiting_held(sid, prompt);
             }
             self.mark_dirty();
         }
         self.swarm.rings.remove(&sid);
     }
 
-    /// Só para a foto de conferência: a sessão aberta com um agente calado há 42 s e o aviso aberto.
-    #[cfg(unix)]
+    fn last_user_message(&self, sid: u64) -> Option<String> {
+        self.store.session(sid).and_then(|s| {
+            s.messages.iter().rev().find_map(|m| match m {
+                Msg::User { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
+            })
+        })
+    }
+
+    fn park_waiting_held(&mut self, sid: u64, waiting: String) {
+        let label = self
+            .last_user_message(sid)
+            .unwrap_or_else(|| waiting.clone());
+        self.waiting_held.insert(sid, waiting);
+        self.waiting_held_labels.insert(sid, label);
+        self.mark_dirty();
+    }
+
+    pub(in crate::app) fn block_if_waiting_held(&mut self, sid: u64) -> bool {
+        if self.waiting_held.contains_key(&sid) {
+            self.toast("Confira ou cancele a fila pausada antes de enviar outra mensagem.");
+            return true;
+        }
+        false
+    }
+
+    fn demo_ask(&mut self, sid: u64, kind: AskKind, text: &str, options: Vec<String>) {
+        self.asks.insert(
+            sid,
+            PendingAsk {
+                id: "demo".into(),
+                kind,
+                text: text.into(),
+                options,
+                draft: String::new(),
+            },
+        );
+    }
+
     /// Telas de conferência desta rodada: busca na conversa, busca da sidebar com filtro,
     /// pedido do agente e contexto quase cheio.
     pub fn demo_view(&mut self, view: &str) {
@@ -1861,7 +2412,7 @@ impl App {
                     total: 0,
                     focus: true,
                     scroll: true,
-                })
+                });
             }
             "search" => {
                 self.sidebar.open = true;
@@ -1871,40 +2422,26 @@ impl App {
                 self.sidebar.open = true;
                 self.sidebar.filter = Some(SearchFilter::Unread);
             }
-            "ask" => {
-                self.asks.insert(
-                    sid,
-                    PendingAsk {
-                        id: "demo".into(),
-                        kind: AskKind::Approval,
-                        text: "Rodar `cargo test --release` na pasta do projeto".into(),
-                        options: Vec::new(),
-                        draft: String::new(),
-                    },
-                );
-            }
-            "question" => {
-                let options = vec![
+            "ask" => self.demo_ask(
+                sid,
+                AskKind::Approval,
+                "Rodar `cargo test --release` na pasta do projeto",
+                Vec::new(),
+            ),
+            "question" => self.demo_ask(
+                sid,
+                AskKind::Question,
+                "Qual deve ser o tema padrão?",
+                vec![
                     "Seguir o sistema\nMuda junto com o macOS".into(),
                     "Sempre escuro\nIgnora o sistema".into(),
-                ];
-                self.asks.insert(
-                    sid,
-                    PendingAsk {
-                        id: "demo".into(),
-                        kind: AskKind::Question,
-                        text: "Qual deve ser o tema padrão?".into(),
-                        options,
-                        draft: String::new(),
-                    },
-                );
-            }
+                ],
+            ),
             "context" => {
                 if let Some(s) = self.store.session_mut(sid) {
                     s.context = (172_000, 200_000);
                 }
             }
-            // Comandos em segundo plano acima do campo: um só, ou vários com terminados.
             "jobs" | "jobs-many" => {
                 let Some((cwd, agent_id)) = self.store.session(sid).and_then(|s| {
                     Some((
@@ -1928,14 +2465,156 @@ impl App {
                     ]
                 };
                 crate::slim::demo_jobs(&cwd, &agent_id, list);
+                if view == "jobs-many"
+                    && let Some(s) = self.store.session_mut(sid)
+                {
+                    let now = store::now_ms();
+                    s.messages.push(Msg::User {
+                        text: "Valide `production_spec.py` e `phase0_build_probes.py`.".into(),
+                        at_ms: now.saturating_sub(620_000),
+                        model: String::new(),
+                    });
+                    for k in 0..4usize {
+                        s.messages.push(Msg::Tool {
+                            id: format!("shot-r-{k}"),
+                            name: "Read".into(),
+                            input: format!("{{\"file_path\":\"production_spec.py\",\"idx\":{k}}}"),
+                            output: Some("ok".into()),
+                            is_error: k == 1,
+                            started_ms: now.saturating_sub(610_000 - (k as u64) * 5_000),
+                            ended_ms: now.saturating_sub(606_000 - (k as u64) * 5_000),
+                        });
+                    }
+                    s.messages.push(Msg::Status {
+                        text: "shell-13 · cancelado · 38s".into(),
+                        is_error: false,
+                        at_ms: now.saturating_sub(500_000),
+                    });
+                    s.messages.push(Msg::Tool {
+                        id: "shot-e-1".into(),
+                        name: "Edit".into(),
+                        input: "{\"file_path\":\"phase0_build_probes.py\",\"old_string\":\"a\",\"new_string\":\"b\"}".into(),
+                        output: Some("ok".into()),
+                        is_error: false,
+                        started_ms: now.saturating_sub(420_000),
+                        ended_ms: now.saturating_sub(415_000),
+                    });
+                    s.messages.push(Msg::Status {
+                        text: "shell-15 · falhou · exit 2 · 776ms".into(),
+                        is_error: false,
+                        at_ms: now.saturating_sub(350_000),
+                    });
+                    s.messages.push(Msg::Assistant {
+                        text: "Validação concluída com os dois scripts conferidos.".into(),
+                    });
+                    s.messages.push(Msg::Status {
+                        text: "Concluído".into(),
+                        is_error: false,
+                        at_ms: now.saturating_sub(340_000),
+                    });
+                }
             }
-            // A aba Terminal do painel.
             "terminal" | "terminal-empty" => {
                 self.store.settings.show_workspace = true;
                 self.ws.project = self.store.session(sid).map(|s| s.project_id);
                 self.ws.tab = Some(WsTab::Terminal);
             }
-            // O agente trabalhando com um plano de cinco tarefas; "plan-open" com a lista aberta.
+            "panel-changes" => {
+                self.store.settings.show_workspace = true;
+                self.ws.project = self.store.session(sid).map(|s| s.project_id);
+                self.ws.tab = Some(WsTab::Changes);
+                self.ws.changes.loaded = true;
+                self.ws.changes.at = Some(Instant::now());
+                self.ws.changes.branch = Some("feat/panel-polish".into());
+                let sample = vec![
+                    Change {
+                        code: "M".into(),
+                        path: "src/app/ws.rs".into(),
+                        staged: true,
+                        unstaged: false,
+                        untracked: false,
+                        lines: Some((148, 42)),
+                    },
+                    Change {
+                        code: "M".into(),
+                        path: "src/app/widgets/controls.rs".into(),
+                        staged: true,
+                        unstaged: false,
+                        untracked: false,
+                        lines: Some((64, 18)),
+                    },
+                    Change {
+                        code: "A".into(),
+                        path: "src/terminal.rs".into(),
+                        staged: false,
+                        unstaged: true,
+                        untracked: false,
+                        lines: Some((31, 9)),
+                    },
+                    Change {
+                        code: "D".into(),
+                        path: "src/app/legacy_panel.rs".into(),
+                        staged: false,
+                        unstaged: true,
+                        untracked: false,
+                        lines: Some((0, 74)),
+                    },
+                ];
+                self.ws.changes.changes = Some(std::rc::Rc::new(sample));
+            }
+            "panel-context" => {
+                self.store.settings.show_workspace = true;
+                self.ws.project = self.store.session(sid).map(|s| s.project_id);
+                self.ws.tab = Some(WsTab::Context);
+                self.ws.changes.branch = Some("main".into());
+                if let Some(s) = self.store.session_mut(sid) {
+                    s.context = (164_850, 1_000_000);
+                }
+                if let Some(cwd) = self.store.session(sid).and_then(|s| self.run_cwd(s)) {
+                    self.ws.memory.cache = Some((
+                        cwd.clone(),
+                        Instant::now(),
+                        slim_core::memory::ProjectMemory {
+                            schema_version: 1,
+                            project_root: cwd.display().to_string(),
+                            entries: vec![
+                                slim_core::memory::MemoryEntry {
+                                    id: "m1".into(),
+                                    kind: slim_core::memory::MemoryKind::Command,
+                                    text: "/opt/homebrew/bin/psql -d artex_test_db -c \"SELECT count(*) AS exemption_log_rows FROM target_audit_events\"".into(),
+                                    source: slim_core::memory::MemorySource::User,
+                                    updated_at_ms: 1,
+                                    hits: 3,
+                                },
+                                slim_core::memory::MemoryEntry {
+                                    id: "m2".into(),
+                                    kind: slim_core::memory::MemoryKind::Convention,
+                                    text: "Sempre rodar ./scripts/check.sh antes de finalizar alterações em Rust.".into(),
+                                    source: slim_core::memory::MemorySource::User,
+                                    updated_at_ms: 2,
+                                    hits: 1,
+                                },
+                                slim_core::memory::MemoryEntry {
+                                    id: "m3".into(),
+                                    kind: slim_core::memory::MemoryKind::Architecture,
+                                    text: "Manter tokens de cor e espaçamento centralizados em src/theme.rs.".into(),
+                                    source: slim_core::memory::MemorySource::Auto,
+                                    updated_at_ms: 3,
+                                    hits: 2,
+                                },
+                                slim_core::memory::MemoryEntry {
+                                    id: "m4".into(),
+                                    kind: slim_core::memory::MemoryKind::Gotcha,
+                                    text: "export PATH=\"/Users/thiagomacbookpro/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.27.4.darwin-arm64/bin:$PATH\"".into(),
+                                    source: slim_core::memory::MemorySource::User,
+                                    updated_at_ms: 4,
+                                    hits: 1,
+                                },
+                            ],
+                        },
+                    ));
+                }
+            }
             #[cfg(unix)]
             "plan" | "plan-open" => {
                 let Ok(h) = agent::spawn_silent(120) else {
@@ -1943,7 +2622,7 @@ impl App {
                 };
                 self.runs.insert(sid, h);
                 if view == "plan-open" {
-                    self.tray_open.insert(sid, Some(TrayPart::Plan));
+                    self.ui_state_mut(sid).tray_open = Some(TrayPart::Plan);
                 }
                 let todos = r#"{"todos":[{"content":"Ler como o tema é aplicado","status":"completed"},{"content":"Guardar a escolha do tema nas preferências","status":"completed"},{"content":"Pôr o seletor de tema na tela de configurações, ao lado do tamanho da fonte","status":"in_progress"},{"content":"Seguir o sistema quando nada foi escolhido","status":"pending"},{"content":"Rodar os testes","status":"pending"}]}"#;
                 if let Some(s) = self.store.session_mut(sid) {
@@ -1968,6 +2647,8 @@ impl App {
         }
     }
 
+    /// Só para a foto de conferência: a sessão aberta com um agente calado há 42 s e o aviso aberto.
+    #[cfg(unix)]
     pub fn demo_stall(&mut self) {
         let Some(sid) = self.store.selected_session else {
             return;
@@ -1996,54 +2677,50 @@ impl App {
             .get(&sid)
             .filter(|w| w.prompt_open())
             .map(|w| w.stall(now));
-        // Chamado todo quadro (aberto ou não) para o aviso surgir suavemente quando abrir.
-        let t = ui.ctx().animate_bool_with_time(
-            Id::unique(("stall-notice", sid)),
-            stall.is_some(),
-            MODAL_ANIM_S as f32,
-        );
-        let Some(stall) = stall else { return };
         let p = self.theme.palette;
-        self.drawn.stall_notice = true;
-        // Texto fixo para o leitor de tela (o contador muda todo segundo e seria lido de novo).
-        announce(
-            ui,
-            Id::unique(("aviso-parado", sid)),
-            "O agente está sem mandar novidades. Dá para esperar ou parar.",
-        );
-        let mut wait = false;
-        let mut stop = false;
-        let (title, detail) = self.doing_now(sid).stall_copy(&fmt_secs(stall as u64));
-        ui.scope(|ui| {
-            ui.multiply_opacity(t);
-            notice_card_tinted(ui, &p, Some(p.warning), |ui| {
-                notice_head(ui, &p, "alert", p.warning, &title, None);
-                notice_body(ui, |ui| {
-                    notice_detail(ui, &p, detail);
-                    ui.add_space(theme::SPACE_M);
-                    ui.horizontal(|ui| {
-                        wait = Btn::new("Esperar", Kind::Secondary).show(ui, &p).clicked();
-                        stop = Btn::new("Parar o agente", Kind::Secondary)
-                            .show(ui, &p)
-                            .clicked();
-                    });
-                });
+        let (mut wait, mut stop) = (false, false);
+        let (title, detail) = stall
+            .map(|s| self.doing_now(sid).stall_copy(&fmt_secs(s as u64)))
+            .unwrap_or_default();
+        let cfg = NoticeCard {
+            sid,
+            anim_key: "stall-notice",
+            ann_key: "aviso-parado",
+            open: stall.is_some(),
+            icon: "alert",
+            tint: p.warning,
+            title: &title,
+            // Texto fixo para o leitor de tela (o contador muda todo segundo e seria lido de novo).
+            announce_text: "O agente está sem mandar novidades. Dá para esperar ou parar.",
+            card_accent: Some(Some(p.warning)),
+        };
+        Self::animated_notice_card(ui, &p, cfg, |ui| {
+            notice_detail(ui, &p, detail);
+            ui.add_space(theme::SPACE_M);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_M;
+                wait = Btn::new("Esperar", Kind::Soft).show(ui, &p).clicked();
+                stop = Btn::new("Parar execução", Kind::Quiet)
+                    .show(ui, &p)
+                    .on_hover_text("Encerra o turno atual mantendo a conversa salva")
+                    .clicked();
             });
         });
-        ui.add_space(theme::SPACE_M);
-        if wait && let Some(w) = self.watch.get_mut(&sid) {
+        if (wait || stop)
+            && let Some(w) = self.watch.get_mut(&sid)
+        {
             w.defer(now);
         }
         if stop {
             self.stop(sid);
-            if let Some(w) = self.watch.get_mut(&sid) {
-                w.defer(now);
-            }
         }
     }
 
     /// Progresso (0→1, com desaceleração) da entrada da tela aberta; pede quadros até terminar.
     pub(in crate::app) fn view_t(&self, ctx: &egui::Context) -> f32 {
+        if self.store.settings.reduce_motion {
+            return 1.0;
+        }
         anim_progress(ctx, self.view_since, PAGE_ANIM_S)
     }
 
@@ -2079,41 +2756,377 @@ impl App {
         self.watch.retain(|sid, _| self.runs.contains_key(sid));
         // Quem espera subagentes está calado de propósito: o sinal de vida é o avanço deles.
         // Só olha quando a conferência de 1 s vence (lista vazia na maioria dos quadros).
-        let delegating: Vec<(u64, bool, u64)> = self
+        let due_states: Vec<(u64, Doing, u64)> = self
             .watch
             .iter()
             .filter(|(_, w)| w.due(now))
-            .filter_map(|(sid, _)| {
+            .map(|(sid, _)| {
                 let doing = self.doing_now(*sid);
-                matches!(doing, Doing::Delegating { .. }).then(|| {
-                    (
-                        *sid,
-                        doing.waits_on_person(),
-                        self.subagent_pulse(*sid).mark,
-                    )
-                })
+                let mark = if matches!(doing, Doing::Delegating { .. }) {
+                    self.subagent_pulse(*sid).mark
+                } else {
+                    0
+                };
+                (*sid, doing, mark)
             })
             .collect();
         let mut changed = false;
         for (sid, w) in self.watch.iter_mut() {
-            let delegated = delegating.iter().find(|d| d.0 == *sid);
+            let due = due_states.iter().find(|d| d.0 == *sid);
             // Esperando a pessoa (um pedido, "Tentar de novo" com a conexão pausada, ou retomar
             // os subagentes pausados): o agente não está parado.
             if self.asks.contains_key(sid)
                 || self.paused.contains_key(sid)
-                || delegated.is_some_and(|d| d.1)
+                || due.is_some_and(|(_, d, _)| d.waits_on_person())
             {
                 w.beat(now);
-            } else if let Some(&(_, _, mark)) = delegated {
-                w.observe(now, mark);
+            } else if let Some((_, Doing::Delegating { .. }, mark)) = due {
+                w.observe(now, *mark);
             }
-            changed |= w.tick(now, focused && selected == Some(*sid));
+            let threshold = due
+                .map(|(_, d, _)| d.stall_threshold_s())
+                .unwrap_or(crate::watchdog::PROMPT_S);
+            changed |= w.tick_with_threshold(now, focused && selected == Some(*sid), threshold);
         }
         changed
     }
 
     /// Recebe o que os agentes produziram desde o último quadro.
+    #[cfg(test)]
     pub fn pump(&mut self) {
+        let (ended, swarm_immediate) = self.drain_runs();
+        self.swarm_pump(&ended, swarm_immediate);
+    }
+
+    fn notify_attention(&mut self, title: String, msg: &str) {
+        if self.store.settings.notify_done {
+            self.attention = true;
+            self.notices.push((title, msg.to_string()));
+        }
+    }
+
+    fn drain_one_run(
+        &mut self,
+        sid: u64,
+        now: f64,
+        events: &mut Vec<AgentEvent>,
+        title_candidates: &mut Vec<u64>,
+        swarm_immediate: &mut bool,
+    ) -> bool {
+        events.clear();
+        let open = self.runs.contains_key(&sid);
+        let handle = self
+            .runs
+            .get(&sid)
+            .or_else(|| self.closing.get(&sid).map(|(h, _)| h));
+        if let Some(h) = handle {
+            while let Ok(ev) = h.rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        // Quem já concluiu e demora a sair recebe o pedido de fim (uma vez).
+        if let Some((h, since)) = self.closing.get_mut(&sid)
+            && since.is_some_and(|at| at.elapsed() > CLOSING_GRACE)
+        {
+            h.stop();
+            *since = None;
+        }
+        if events.is_empty() {
+            return false;
+        }
+        if let Some(w) = self.watch.get_mut(&sid) {
+            w.beat(now);
+        }
+        // O progresso do comando que roda ("shell: Compiling a") guarda as últimas linhas dele.
+        // Só é lido quando chega atividade: sem ela, a conversa não é varrida à toa.
+        let running_tool = events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Activity(_)))
+            .then(|| self.store.session(sid))
+            .flatten()
+            .and_then(|s| {
+                s.messages.iter().rev().find_map(|m| match m {
+                    Msg::Tool {
+                        name, output: None, ..
+                    } => Some(name.clone()),
+                    _ => None,
+                })
+            });
+        let is_swarm_sess = self.store.session(sid).is_some_and(|s| s.swarm.is_some());
+        let mut paused_now = false;
+        enum ActivityOp {
+            Keep,
+            Clear,
+            Set(String),
+        }
+        let mut activity_op = ActivityOp::Keep;
+        let stopping = self.stopping.contains(&sid);
+        events.retain(|e| match e {
+            AgentEvent::Activity(a) => {
+                if let Some(line) = running_tool
+                    .as_deref()
+                    .and_then(|t| a.strip_prefix(t))
+                    .and_then(|r| r.strip_prefix(": "))
+                {
+                    push_tail(self.live_tail.entry(sid).or_default(), line);
+                }
+                if !stopping {
+                    activity_op = ActivityOp::Set(a.clone());
+                }
+                false
+            }
+            AgentEvent::RetryWait(wait_ms) => {
+                if let Some(w) = self.watch.get_mut(&sid) {
+                    w.defer_for(now, (*wait_ms as f64 / 1000.0) + 5.0);
+                }
+                false
+            }
+            AgentEvent::ToolStart { .. } => {
+                *swarm_immediate |= is_swarm_sess;
+                self.live_tail.remove(&sid);
+                activity_op = ActivityOp::Clear;
+                true
+            }
+            AgentEvent::ToolEnd { .. } => {
+                *swarm_immediate |= is_swarm_sess;
+                self.live_tail.remove(&sid);
+                true
+            }
+            AgentEvent::TextDelta(_)
+            | AgentEvent::ThinkingDelta(_)
+            | AgentEvent::Thinking(_)
+            | AgentEvent::Text(_) => {
+                activity_op = ActivityOp::Clear;
+                true
+            }
+            AgentEvent::Done { .. } | AgentEvent::Exited { .. } => {
+                self.live_tail.remove(&sid);
+                true
+            }
+            AgentEvent::Paused(Some(why)) => {
+                self.paused.insert(sid, why.clone());
+                paused_now = true;
+                false
+            }
+            AgentEvent::Paused(None) => {
+                self.paused.remove(&sid);
+                false
+            }
+            _ => true,
+        });
+        match activity_op {
+            ActivityOp::Set(a) => {
+                self.activity.insert(sid, a);
+            }
+            ActivityOp::Clear => {
+                self.activity.remove(&sid);
+            }
+            ActivityOp::Keep => {}
+        }
+        if paused_now {
+            let title = self
+                .store
+                .session(sid)
+                .map(|s| s.title.clone())
+                .unwrap_or_default();
+            self.notify_attention(
+                title,
+                "A conexão com o provedor pausou: tente de novo ou pare",
+            );
+        }
+        // Só sinal de vida: nada muda na conversa nem precisa ser salvo.
+        if events.iter().all(|e| matches!(e, AgentEvent::Beat)) {
+            return false;
+        }
+        let kind = self
+            .store
+            .session(sid)
+            .and_then(|s| self.store.project(s.project_id))
+            .map(|p| p.agent);
+        let selected = self.store.selected_session == Some(sid);
+        let model = if events.iter().any(|e| matches!(e, AgentEvent::Steered(_))) {
+            self.turn_model(sid)
+        } else {
+            String::new()
+        };
+        let Some(s) = self.store.session_mut(sid) else {
+            self.runs.remove(&sid);
+            self.stopping.remove(&sid);
+            self.closing.remove(&sid);
+            return false;
+        };
+        // A tela libera a sessão no "Concluído"; o motor desliga logo depois, sem segurar ninguém.
+        let done = open && events.iter().any(|e| matches!(e, AgentEvent::Done { .. }));
+        let mut exited = false;
+        let mut asked = Vec::new();
+        let mut requeued: Vec<String> = Vec::new();
+        let mut requeue_cut: Option<usize> = None;
+        let mut recovery = None;
+        let mut no_login = false;
+        let mut ws_mutated = false;
+        for ev in events.drain(..) {
+            ws_mutated |= match &ev {
+                AgentEvent::ToolInput { .. } => true,
+                AgentEvent::ToolEnd {
+                    id,
+                    is_error: false,
+                    ..
+                } => tool_may_mutate_workspace(&s.messages, id),
+                _ => false,
+            };
+            no_login |= matches!(&ev, AgentEvent::Error(t) if t == crate::slim::NO_PROVIDER_PT);
+            let ev = match ev {
+                AgentEvent::NeedsRecovery(kind) => {
+                    recovery = Some(kind);
+                    continue;
+                }
+                AgentEvent::Ask {
+                    id,
+                    kind,
+                    text,
+                    options,
+                } => {
+                    asked.push(PendingAsk {
+                        id,
+                        kind,
+                        text,
+                        options,
+                        draft: String::new(),
+                    });
+                    continue;
+                }
+                AgentEvent::Steered(text) => {
+                    push_user_to_session(s, text, model.clone(), store::now_ms());
+                    continue;
+                }
+                AgentEvent::Requeue { text, shown } => {
+                    if shown
+                        && let Some(i) = s
+                            .messages
+                            .iter()
+                            .rposition(|m| matches!(m, Msg::User { text: t, .. } if *t == text))
+                    {
+                        s.messages.remove(i);
+                        requeue_cut = Some(requeue_cut.map_or(i, |prev| prev.min(i)));
+                    }
+                    requeued.push(text);
+                    continue;
+                }
+                ev => ev,
+            };
+            if !open && matches!(ev, AgentEvent::Exited { .. }) {
+                exited = true;
+                continue;
+            }
+            if let Some(idx) = apply_event(s, ev, kind, &mut exited)
+                && let Some(layout) = self.tcache.turn_layout.get_mut(&sid)
+                && layout
+                    .segs
+                    .last()
+                    .is_some_and(|last| idx < last.start as usize)
+            {
+                layout.force_full = true;
+            }
+        }
+        s.touch(store::now_ms());
+        let ended_turn = open && (done || exited);
+        if ended_turn && !selected {
+            s.unread = true;
+        }
+        let last_status_error =
+            matches!(s.messages.last(), Some(Msg::Status { is_error: true, .. }));
+        let title = s.title.clone();
+        let sess_pid = s.project_id;
+        if ws_mutated && self.ws.project == Some(sess_pid) {
+            self.ws.tree.dir_cache.clear();
+            self.ws.tree.all_files_stale = true;
+            self.ws.changes.at = None;
+            self.ws.preview.reload_at = None;
+        }
+        if let Some(cut) = requeue_cut {
+            self.invalidate_msg_caches_from(sid, cut);
+        }
+        if !requeued.is_empty() {
+            self.queue_front(sid, requeued);
+        }
+        if no_login {
+            self.accounts.refresh_status();
+        }
+        if let Some(kind) = recovery {
+            // A mensagem que não foi volta depois da recuperação; um comando a pessoa repete.
+            let resend = self.last_user_message(sid).filter(|t| !is_command(t));
+            self.recover.insert(
+                sid,
+                Recover {
+                    kind,
+                    resend,
+                    confirm: false,
+                    rx: bg::BgSlot::default(),
+                },
+            );
+        }
+        for a in asked {
+            if a.kind == AskKind::Approval && self.always.contains(&(sid, a.text.clone())) {
+                self.answer_ask(sid, a, Reply::Approve, "Permitido (sempre nesta conversa)");
+            } else {
+                self.notify_attention(title.clone(), "Esperando sua resposta");
+                self.asks.insert(sid, a);
+            }
+        }
+        let mut ended_now = false;
+        if ended_turn {
+            ended_now = true;
+            self.asks.remove(&sid);
+            self.activity.remove(&sid);
+            self.stopping.remove(&sid);
+            self.paused.remove(&sid);
+            let failed = (exited && !done) || last_status_error;
+            if !failed && done {
+                title_candidates.push(sid);
+            }
+            if selected {
+                self.backdrop.beat(
+                    if failed {
+                        BackdropBeat::Fail
+                    } else {
+                        BackdropBeat::Done
+                    },
+                    [0.5, 0.5],
+                );
+            }
+            self.notify_attention(
+                title,
+                if failed {
+                    "O agente parou com erro"
+                } else {
+                    "O agente terminou"
+                },
+            );
+            self.watch.remove(&sid);
+            if let Some(h) = self.runs.remove(&sid)
+                && !exited
+            {
+                self.closing.insert(sid, (h, Some(Instant::now())));
+            }
+            if selected && !failed {
+                self.prewarm_selected();
+            }
+        } else if exited {
+            self.closing.remove(&sid);
+        }
+        if !self.busy(sid)
+            && !self.closing.contains_key(&sid)
+            && self.queued.get(&sid).is_none_or(Vec::is_empty)
+            && !self.waiting_held.contains_key(&sid)
+        {
+            self.queue_held.remove(&sid);
+        }
+        self.save.dirty = true;
+        ended_now
+    }
+
+    /// Drena os eventos de `runs` e `closing`, atualiza o vigia e devolve os turnos encerrados.
+    pub(in crate::app) fn drain_runs(&mut self) -> (Vec<u64>, bool) {
         self.accounts.pump();
         for (ok, notice) in std::mem::take(&mut self.accounts.notices) {
             self.toast_with(
@@ -2125,6 +3138,9 @@ impl App {
         let now = self.now_s();
         self.take_adopted(now);
         self.take_notices();
+        if self.runs.is_empty() && self.closing.is_empty() {
+            return (Vec::new(), false);
+        }
         let mut ids: Vec<u64> = self.runs.keys().copied().collect();
         for &sid in self.closing.keys() {
             if !self.runs.contains_key(&sid) {
@@ -2132,329 +3148,56 @@ impl App {
             }
         }
         let mut events = Vec::new();
-        // Turnos que acabaram agora (o swarm decide se o agente dorme ou é acordado de novo) e
-        // ferramentas de swarm concluídas (lê o quadro na hora sem esperar o próximo tick).
         let mut ended = Vec::new();
         let mut title_candidates = Vec::new();
         let mut swarm_immediate = false;
         for sid in ids {
-            events.clear();
-            let open = self.runs.contains_key(&sid);
-            let handle = self
-                .runs
-                .get(&sid)
-                .or_else(|| self.closing.get(&sid).map(|(h, _)| h));
-            if let Some(h) = handle {
-                while let Ok(ev) = h.rx.try_recv() {
-                    events.push(ev);
-                }
-            }
-            // Quem já concluiu e demora a sair recebe o pedido de fim (uma vez).
-            if let Some((h, since)) = self.closing.get_mut(&sid)
-                && since.is_some_and(|at| at.elapsed() > CLOSING_GRACE)
-            {
-                h.stop();
-                *since = None;
-            }
-            if events.is_empty() {
-                continue;
-            }
-            if let Some(w) = self.watch.get_mut(&sid) {
-                w.beat(now);
-            }
-            // O que passa (atividade, conexão pausada) fica fora da conversa e não precisa ser salvo.
-            let mut paused_now = false;
-            // O progresso do comando que roda ("shell: Compiling a") guarda as últimas linhas dele.
-            // Só é lido quando chega atividade: sem ela, a conversa não é varrida à toa.
-            let running_tool = events
-                .iter()
-                .any(|e| matches!(e, AgentEvent::Activity(_)))
-                .then(|| self.store.session(sid))
-                .flatten()
-                .and_then(|s| {
-                    s.messages.iter().rev().find_map(|m| match m {
-                        Msg::Tool {
-                            name, output: None, ..
-                        } => Some(name.clone()),
-                        _ => None,
-                    })
-                });
-            let is_swarm_sess = self.store.session(sid).is_some_and(|s| s.swarm.is_some());
-            events.retain(|e| match e {
-                AgentEvent::Activity(a) => {
-                    if let Some(line) = running_tool
-                        .as_deref()
-                        .and_then(|t| a.strip_prefix(t))
-                        .and_then(|r| r.strip_prefix(": "))
-                    {
-                        push_tail(self.live_tail.entry(sid).or_default(), line);
-                    }
-                    if !self.stopping.contains(&sid) {
-                        self.activity.insert(sid, a.clone());
-                    }
-                    false
-                }
-                AgentEvent::ToolStart { .. } | AgentEvent::ToolEnd { .. } => {
-                    if is_swarm_sess {
-                        swarm_immediate = true;
-                    }
-                    self.live_tail.remove(&sid);
-                    true
-                }
-                AgentEvent::Done { .. } | AgentEvent::Exited { .. } => {
-                    self.live_tail.remove(&sid);
-                    true
-                }
-                AgentEvent::Paused(Some(why)) => {
-                    self.paused.insert(sid, why.clone());
-                    paused_now = true;
-                    false
-                }
-                AgentEvent::Paused(None) => {
-                    self.paused.remove(&sid);
-                    false
-                }
-                _ => true,
-            });
-            // A conexão pausou e o Slim espera a pessoa ("Tentar de novo" ou "Parar"), como num
-            // pedido: chama a atenção dela mesmo com a conversa em segundo plano.
-            if paused_now && self.store.settings.notify_done {
-                self.attention = true;
-                let title = self
-                    .store
-                    .session(sid)
-                    .map(|s| s.title.clone())
-                    .unwrap_or_default();
-                self.notices.push((
-                    title,
-                    "A conexão com o provedor pausou: tente de novo ou pare".to_string(),
-                ));
-            }
-            // Só sinal de vida: nada muda na conversa nem precisa ser salvo.
-            if events.iter().all(|e| matches!(e, AgentEvent::Beat)) {
-                continue;
-            }
-            let kind = self
-                .store
-                .session(sid)
-                .and_then(|s| self.store.project(s.project_id))
-                .map(|p| p.agent);
-            let selected = self.store.selected_session == Some(sid);
-            let model = if events.iter().any(|e| matches!(e, AgentEvent::Steered(_))) {
-                self.turn_model(sid)
-            } else {
-                String::new()
-            };
-            let mut exited = false;
-            let Some(s) = self.store.session_mut(sid) else {
-                self.runs.remove(&sid);
-                self.stopping.remove(&sid);
-                self.closing.remove(&sid);
-                continue;
-            };
-            // A tela libera a sessão no "Concluído"; o motor desliga logo depois, sem segurar ninguém.
-            let done = open && events.iter().any(|e| matches!(e, AgentEvent::Done { .. }));
-            let mut asked = Vec::new();
-            let mut requeued: Vec<String> = Vec::new();
-            let mut recovery = None;
-            let mut no_login = false;
-            let mut ws_mutated = false;
-            for ev in events.drain(..) {
-                ws_mutated |= match &ev {
-                    AgentEvent::ToolInput { .. } => true,
-                    AgentEvent::ToolEnd {
-                        id,
-                        is_error: false,
-                        ..
-                    } => tool_may_mutate_workspace(&s.messages, id),
-                    _ => false,
-                };
-                // O Slim abriu sem o login do provedor da conversa: o app confere de novo os logins
-                // (o terminal pode ter trocado), para a próxima mensagem montar o pedido certo.
-                no_login |= matches!(&ev, AgentEvent::Error(t) if t == crate::slim::NO_PROVIDER_PT);
-                let ev = match ev {
-                    // A sessão não retoma sem recuperação: o cartão oferece (o erro fica na conversa).
-                    AgentEvent::NeedsRecovery(kind) => {
-                        recovery = Some(kind);
-                        continue;
-                    }
-                    AgentEvent::Ask {
-                        id,
-                        kind,
-                        text,
-                        options,
-                    } => {
-                        asked.push(PendingAsk {
-                            id,
-                            kind,
-                            text,
-                            options,
-                            draft: String::new(),
-                        });
-                        continue;
-                    }
-                    // Mandada com o agente trabalhando e recebida pelo Slim: entra na conversa aqui.
-                    AgentEvent::Steered(text) => {
-                        s.messages.push(Msg::User {
-                            text,
-                            at_ms: store::now_ms(),
-                            model: model.clone(),
-                        });
-                        continue;
-                    }
-                    // O Slim não entregou: sai da conversa (se tinha entrado) e volta para a fila.
-                    AgentEvent::Requeue { text, shown } => {
-                        if shown
-                            && let Some(i) = s
-                                .messages
-                                .iter()
-                                .rposition(|m| matches!(m, Msg::User { text: t, .. } if *t == text))
-                        {
-                            s.messages.remove(i);
-                            if let Some(layout) = self.tcache.turn_layout.get_mut(&sid) {
-                                layout.force_full = true;
-                            }
-                        }
-                        requeued.push(text);
-                        continue;
-                    }
-                    // Chegou conteúdo: ele mesmo diz o que o agente está fazendo.
-                    ev @ (AgentEvent::ToolStart { .. }
-                    | AgentEvent::TextDelta(_)
-                    | AgentEvent::ThinkingDelta(_)
-                    | AgentEvent::Thinking(_)
-                    | AgentEvent::Text(_)) => {
-                        self.activity.remove(&sid);
-                        ev
-                    }
-                    ev => ev,
-                };
-                // Quem já concluiu não acrescenta nada ao sair: a conversa pode até já ter a
-                // mensagem seguinte esperando por ele.
-                if !open && matches!(ev, AgentEvent::Exited { .. }) {
-                    exited = true;
-                    continue;
-                }
-                let mutated_idx = apply_event(s, ev, kind, &mut exited);
-                if let Some(idx) = mutated_idx
-                    && let Some(layout) = self.tcache.turn_layout.get_mut(&sid)
-                    && layout
-                        .segs
-                        .last()
-                        .is_some_and(|last| idx < last.start as usize)
-                {
-                    layout.force_full = true;
-                }
-            }
-            // Só o "há quanto tempo": o que o agente devolve não muda a ordem da lista.
-            s.touch(store::now_ms());
-            let title = s.title.clone();
-            let sess_pid = s.project_id;
-            if ws_mutated && self.ws.project == Some(sess_pid) {
-                self.ws.tree.dir_cache.clear();
-                self.ws.tree.all_files_stale = true;
-                self.ws.changes.at = None;
-                self.ws.preview.reload_at = None;
-            }
-            if !requeued.is_empty() {
-                // Escritas antes do que já estiver na fila: vão na frente.
-                self.queue_front(sid, requeued);
-            }
-            if no_login {
-                self.accounts.refresh_status();
-            }
-            if let Some(kind) = recovery {
-                // A mensagem que não foi volta depois da recuperação; um comando a pessoa repete.
-                let resend = self
-                    .store
-                    .session(sid)
-                    .and_then(|s| {
-                        s.messages.iter().rev().find_map(|m| {
-                            if let Msg::User { text, .. } = m {
-                                Some(text.clone())
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                    .filter(|t| !is_command(t));
-                self.recover.insert(
-                    sid,
-                    Recover {
-                        kind,
-                        resend,
-                        confirm: false,
-                        rx: None,
-                    },
-                );
-            }
-            for a in asked {
-                if a.kind == AskKind::Approval && self.always.contains(&(sid, a.text.clone())) {
-                    self.answer_ask(sid, a, Reply::Approve, "Permitido (sempre nesta conversa)");
-                } else {
-                    if self.store.settings.notify_done {
-                        self.attention = true;
-                        self.notices
-                            .push((title.clone(), "Esperando sua resposta".to_string()));
-                    }
-                    self.asks.insert(sid, a);
-                }
-            }
-            let notify = self.store.settings.notify_done;
-            let Some(s) = self.store.session_mut(sid) else {
-                continue;
-            };
-            if open && (done || exited) {
+            if self.drain_one_run(
+                sid,
+                now,
+                &mut events,
+                &mut title_candidates,
+                &mut swarm_immediate,
+            ) {
                 ended.push(sid);
-                self.asks.remove(&sid);
-                self.activity.remove(&sid);
-                self.stopping.remove(&sid);
-                self.paused.remove(&sid);
-                if !selected {
-                    s.unread = true;
-                }
-                let failed = (exited && !done)
-                    || matches!(s.messages.last(), Some(Msg::Status { is_error: true, .. }));
-                if !failed && done {
-                    title_candidates.push(sid);
-                }
-                if selected {
-                    self.backdrop.beat(
-                        if failed {
-                            BackdropBeat::Fail
-                        } else {
-                            BackdropBeat::Done
-                        },
-                        [0.5, 0.5],
-                    );
-                }
-                if notify {
-                    self.attention = true;
-                    self.notices.push((
-                        s.title.clone(),
-                        if failed {
-                            "O agente parou com erro"
-                        } else {
-                            "O agente terminou"
-                        }
-                        .to_string(),
-                    ));
-                }
-                self.watch.remove(&sid);
-                // Concluiu e só falta o motor desligar (ele ainda guarda o arquivo da sessão).
-                if let Some(h) = self.runs.remove(&sid)
-                    && !exited
-                {
-                    self.closing.insert(sid, (h, Some(Instant::now())));
-                }
-            } else if exited {
-                self.closing.remove(&sid);
             }
-            self.save.dirty = true;
         }
-        self.swarm_pump(&ended, swarm_immediate);
         for sid in title_candidates {
             self.maybe_request_title(sid);
+        }
+        for &sid in &ended {
+            self.sync_subagent_tokens(sid);
+        }
+        (ended, swarm_immediate)
+    }
+
+    /// Consolida o delta de tokens de subagentes de `LIVE_CONTEXT` em `Session::subagent_tokens`
+    /// para persistir em disco entre reinícios sem contagem dupla.
+    pub(in crate::app) fn sync_subagent_tokens(&mut self, sid: u64) {
+        let Some(live) = self.store.session(sid).and_then(|s| {
+            let aid = s.agent_session.as_deref()?;
+            let cwd = self.run_cwd(s)?;
+            Some(
+                crate::slim::context_telemetry_snapshot(&cwd, aid)
+                    .map_or(0, |t| t.total_subagent_tokens()),
+            )
+        }) else {
+            return;
+        };
+        if live == 0 {
+            if let Some(u) = self.session_ui.get_mut(&sid) {
+                u.live_subagent_synced = 0;
+            }
+            return;
+        }
+        let prev = self.ui_state(sid).map_or(0, |u| u.live_subagent_synced);
+        let delta = if live >= prev { live - prev } else { live };
+        self.ui_state_mut(sid).live_subagent_synced = live;
+        if delta > 0
+            && let Some(s) = self.store.session_mut(sid)
+        {
+            s.subagent_tokens = s.subagent_tokens.saturating_add(delta);
+            self.mark_dirty();
         }
     }
 
@@ -2497,9 +3240,7 @@ impl App {
 
     // ---------- frame ----------
 
-    pub fn frame(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        self.sync_zoom(&ctx);
+    fn sync_theme(&mut self, ctx: &egui::Context) {
         let dark = match self.store.settings.theme {
             ThemePref::Light => false,
             ThemePref::Dark => true,
@@ -2509,7 +3250,7 @@ impl App {
         let now = ctx.input(|i| i.time);
         // "Reduzir animações" vale também para os desenhos que não enxergam o `App`.
         ctx.data_mut(|d| d.insert_temp(reduce_motion_id(), self.store.settings.reduce_motion));
-        theme::sync_animation_time(&ctx, self.store.settings.reduce_motion);
+        theme::sync_animation_time(ctx, self.store.settings.reduce_motion);
         // Troca de tema: as cores passam de uma paleta para a outra em 240 ms (na primeira
         // abertura, ou com animações reduzidas, troca direto).
         if self.theme.target != Some(want) {
@@ -2536,8 +3277,148 @@ impl App {
         };
         if pal != self.theme.palette || ctx.global_style().visuals.panel_fill != pal.page {
             self.theme.palette = pal;
-            theme::apply(&ctx, &self.theme.palette);
+            theme::apply(ctx, &self.theme.palette);
         }
+    }
+
+    fn step_glyph_warm(&mut self, ctx: &egui::Context) {
+        // Aquece os 8 tamanhos principais no atlas de fontes, um por quadro após os dois quadros
+        // iniciais de assentamento (e novamente se a escala da tela ou do texto mudar).
+        let scale_bits = ctx.pixels_per_point().to_bits();
+        if self.glyph_warm_scale != scale_bits {
+            self.glyph_warm_scale = scale_bits;
+            self.glyph_warm_step = Some(0);
+            ctx.request_repaint();
+        } else if let Some(step) = self.glyph_warm_step {
+            if step == 0 {
+                self.glyph_warm_step = Some(1);
+                ctx.request_repaint();
+            } else if theme::warm_glyphs(ctx, step - 1) {
+                self.glyph_warm_step = Some(step + 1);
+                ctx.request_repaint();
+            } else {
+                self.glyph_warm_step = None;
+            }
+        }
+    }
+
+    fn slide_side_panel(
+        &mut self,
+        ui: &mut Ui,
+        cfg: SidePanelCfg,
+        body: impl FnOnce(&mut Self, &mut Ui),
+    ) -> (Option<f32>, bool) {
+        let ctx = ui.ctx().clone();
+        let p = self.theme.palette;
+        let panel_id = ui.scope_id().with(cfg.id_str);
+        let rest_id = panel_id.with("descanso");
+        if (cfg.open == 0.0 || cfg.open == 1.0)
+            && let Some(rest) = ctx.data_mut(|d| d.remove_temp::<f32>(rest_id))
+            && let Some(mut st) = egui::PanelState::load(&ctx, panel_id)
+        {
+            st.outer_rect.set_width(rest);
+            ctx.data_mut(|d| d.insert_persisted(panel_id, st));
+        }
+        if !cfg.visible {
+            return (None, false);
+        }
+        let stored = egui::PanelState::load(&ctx, panel_id).map(|s| s.size().x);
+        let mut panel = if cfg.left {
+            egui::Panel::left(cfg.id_str)
+        } else {
+            egui::Panel::right(cfg.id_str)
+        }
+        .default_size(cfg.default_w)
+        .size_range(cfg.min_w..=cfg.max_w)
+        .resizable(if cfg.left { cfg.open == 1.0 } else { true })
+        .show_separator_line(cfg.show_separator);
+        let mut slide_w = None;
+        if cfg.open < 1.0 {
+            let rest = ctx.data_mut(|d| {
+                *d.get_temp_mut_or_insert_with(rest_id, || {
+                    stored.unwrap_or(cfg.default_w).clamp(cfg.min_w, cfg.max_w)
+                })
+            });
+            panel = panel.exact_size(rest * cfg.open);
+            self.slide_pending += (rest - cfg.slide_offset) * (1.0 - cfg.open);
+            slide_w = Some(rest);
+        }
+        let reset_id = panel_id.with("reset");
+        if cfg.open == 1.0
+            && ctx
+                .read_response(panel_id.with("__resize"))
+                .is_some_and(|h| h.double_clicked())
+            && let Some(w) = stored
+        {
+            ctx.data_mut(|d| d.remove::<(f32, f32, f64)>(reset_id));
+            ease_to(&ctx, reset_id, w, 0.0);
+        }
+        let mut reset_done = false;
+        if ctx
+            .data(|d| d.get_temp::<(f32, f32, f64)>(reset_id))
+            .is_some()
+        {
+            let w = ease_to(&ctx, reset_id, cfg.reset_target, theme::MOTION_MOVE);
+            let done = (w - cfg.reset_target).abs() < 0.5;
+            panel = panel.exact_size(if done { cfg.reset_target } else { w });
+            if done {
+                ctx.data_mut(|d| d.remove::<(f32, f32, f64)>(reset_id));
+                reset_done = true;
+            }
+        }
+        let resp = panel.frame(cfg.frame).show(ui, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            let content = match slide_w {
+                Some(rw) if cfg.left => {
+                    let full = (rw - 20.0).max(160.0);
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.right() - full, rect.top()),
+                        Vec2::new(full, rect.height()),
+                    )
+                }
+                Some(w) => egui::Rect::from_min_size(
+                    rect.min,
+                    Vec2::new(w.max(rect.width()), rect.height()),
+                ),
+                None => rect,
+            };
+            let mut inner = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(content)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            inner.set_clip_rect(rect.intersect(ui.clip_rect()));
+            inner.multiply_opacity(cfg.fade);
+            body(self, &mut inner);
+            ui.advance_cursor_after_rect(rect);
+        });
+        if cfg.left {
+            paint_sidebar_edge_depth(
+                ui.painter(),
+                resp.response.rect,
+                &p,
+                cfg.fade.clamp(0.25, 1.0),
+            );
+        }
+        let settled_w = if cfg.open == 1.0 {
+            paint_splitter_pill(ui, &ctx, panel_id.with("__resize"), &p);
+            (slide_w.is_none()
+                && !ctx.input(|i| i.pointer.any_down())
+                && ctx
+                    .data(|d| d.get_temp::<(f32, f32, f64)>(reset_id))
+                    .is_none())
+            .then_some(resp.response.rect.width())
+        } else {
+            None
+        };
+        (settled_w, reset_done)
+    }
+
+    pub fn frame(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.ui_time = ctx.input(|i| i.time);
+        self.sync_zoom(&ctx);
+        self.sync_theme(&ctx);
         let (focused, visible) = ctx.input(|i| {
             (
                 i.raw.focused,
@@ -2545,7 +3426,6 @@ impl App {
             )
         });
         self.backdrop.set_window_state(focused, visible);
-        self.backdrop.preview_active = false;
         if let Some(outcome) = self.backdrop.poll(&ctx, &mut self.store.settings.backdrop) {
             match outcome {
                 Ok(msg) => {
@@ -2561,151 +3441,78 @@ impl App {
         self.drawn = Drawn::default();
 
         let p = self.theme.palette;
-        let key = Some(self.store.selected_session);
-        let proj_key = self
-            .store
-            .selected_session
-            .is_none()
-            .then(|| self.selected_project_id())
-            .flatten();
-        if self.view_key != key || (self.store.selected_session.is_none() && self.view_project != proj_key) {
-            self.swap_draft_for(
-                self.view_key,
-                self.view_project,
-                self.store.selected_session,
-                proj_key,
-            );
-            self.view_key = key;
-            self.view_project = proj_key;
-            self.view_since = ctx.input(|i| i.time);
-        }
+        self.sync_view_draft(Some(ctx.input(|i| i.time)));
         titlebar_drag(ui);
-        // A sidebar desliza ao esconder/mostrar (⌘B) e pode ser redimensionada com duplo clique para restaurar.
         let sb_want = !self.store.settings.sidebar_collapsed;
         let sb_open = ease_to(
             &ctx,
             Id::unique("sidebar-aberta"),
             if sb_want { 1.0 } else { 0.0 },
-            theme::MOTION_PAGE,
+            theme::MOTION_MOVE,
         );
+        self.sidebar_open_t = sb_open;
         self.slide_pending = 0.0;
-        let sb_id = ui.scope_id().with("sidebar");
-        let sb_rest_id = sb_id.with("descanso");
-        if (sb_open == 0.0 || sb_open == 1.0)
-            && let Some(rest) = ctx.data_mut(|d| d.remove_temp::<f32>(sb_rest_id))
-            && let Some(mut st) = egui::PanelState::load(&ctx, sb_id)
-        {
-            st.outer_rect.set_width(rest);
-            ctx.data_mut(|d| d.insert_persisted(sb_id, st));
-        }
-        // Recolhida, a sidebar deixa um trilho com os pontos dos projetos; ele some conforme ela abre.
-        if sb_open < 1.0 {
-            egui::Panel::left("trilho")
+        let sb_frame = |left_right: i8| {
+            egui::Frame::new().fill(p.sidebar).inner_margin(Margin {
+                left: left_right,
+                right: left_right,
+                top: SIDEBAR_PAD_TOP,
+                bottom: 10,
+            })
+        };
+        if sb_open < 0.995 {
+            let rail_resp = egui::Panel::left("trilho")
                 .exact_size(RAIL_W * (1.0 - sb_open))
                 .resizable(false)
                 .show_separator_line(false)
-                .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin {
-                    left: 0,
-                    right: 0,
-                    top: SIDEBAR_PAD_TOP,
-                    bottom: 10,
-                }))
-                .show(ui, |ui| {
-                    ui.multiply_opacity(1.0 - sb_open);
-                    self.sidebar_rail(ui);
-                });
-        }
-        if sb_open > 0.0 {
-            let max_sb = (ui.available_width() - theme::CHAT_MIN)
-                .clamp(theme::SIDEBAR_MIN, theme::SIDEBAR_MAX);
-            let stored_sb = egui::PanelState::load(&ctx, sb_id).map(|s| s.size().x);
-            let mut sb = egui::Panel::left("sidebar")
-                .default_size(
-                    self.store
-                        .settings
-                        .sidebar_width
-                        .clamp(theme::SIDEBAR_MIN, max_sb),
-                )
-                .size_range(theme::SIDEBAR_MIN..=max_sb)
-                .resizable(sb_open == 1.0)
-                .show_separator_line(false);
-            let rest_w = if sb_open < 1.0 {
-                let rest = ctx.data_mut(|d| {
-                    *d.get_temp_mut_or_insert_with(sb_rest_id, || {
-                        stored_sb
-                            .unwrap_or(self.store.settings.sidebar_width)
-                            .clamp(theme::SIDEBAR_MIN, max_sb)
-                    })
-                });
-                sb = sb.exact_size(rest * sb_open);
-                // O que ainda falta a sidebar tomar da coluna: a largura dela menos o trilho que sai.
-                self.slide_pending += (rest - RAIL_W) * (1.0 - sb_open);
-                Some(rest)
-            } else {
-                None
-            };
-            let sb_reset_id = sb_id.with("reset");
-            if sb_open == 1.0
-                && ctx
-                    .read_response(sb_id.with("__resize"))
-                    .is_some_and(|h| h.double_clicked())
-                && let Some(w) = stored_sb
-            {
-                ctx.data_mut(|d| d.remove::<(f32, f32, f64)>(sb_reset_id));
-                ease_to(&ctx, sb_reset_id, w, 0.0);
-            }
-            if ctx
-                .data(|d| d.get_temp::<(f32, f32, f64)>(sb_reset_id))
-                .is_some()
-            {
-                let target = theme::SIDEBAR_WIDTH.min(max_sb);
-                let w = ease_to(&ctx, sb_reset_id, target, theme::MOTION_MOVE);
-                let done = (w - target).abs() < 0.5;
-                sb = sb.exact_size(if done { target } else { w });
-                if done {
-                    ctx.data_mut(|d| d.remove::<(f32, f32, f64)>(sb_reset_id));
-                }
-            }
-            let sb_resp = sb
-                .frame(egui::Frame::new().fill(p.sidebar).inner_margin(Margin {
-                    left: 10,
-                    right: 10,
-                    top: SIDEBAR_PAD_TOP,
-                    bottom: 10,
-                }))
+                .frame(sb_frame(0))
                 .show(ui, |ui| {
                     let rect = ui.available_rect_before_wrap();
-                    // Durante a animação de recolher/abrir, mantém a largura cheia deslizando para a esquerda sem esmagar textos.
-                    let child_rect = match rest_w {
-                        Some(rw) => {
-                            let full = (rw - 20.0).max(160.0);
-                            egui::Rect::from_min_size(
-                                egui::pos2(rect.right() - full, rect.top()),
-                                Vec2::new(full, rect.height()),
-                            )
-                        }
-                        None => rect,
-                    };
+                    let child_rect =
+                        egui::Rect::from_min_size(rect.min, Vec2::new(RAIL_W, rect.height()));
                     let mut inner = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(child_rect)
                             .layout(Layout::top_down(Align::Min)),
                     );
                     inner.set_clip_rect(rect.intersect(ui.clip_rect()));
-                    inner.multiply_opacity(sb_open);
-                    self.sidebar(&mut inner);
+                    inner.multiply_opacity(1.0 - sb_open);
+                    self.sidebar_rail(&mut inner);
                     ui.advance_cursor_after_rect(rect);
                 });
-            if sb_open == 1.0 {
-                let w = sb_resp.response.rect.width();
-                if (w - self.store.settings.sidebar_width).abs() > 0.5
-                    && !ctx.input(|i| i.pointer.any_down())
-                {
-                    self.store.settings.sidebar_width = w;
-                    self.mark_dirty();
-                }
-                paint_splitter_pill(ui, &ctx, sb_id.with("__resize"), &p);
+            if sb_open <= 0.005 {
+                paint_sidebar_edge_depth(ui.painter(), rail_resp.response.rect, &p, 1.0 - sb_open);
             }
+        }
+        let max_sb =
+            (ui.available_width() - theme::CHAT_MIN).clamp(theme::SIDEBAR_MIN, theme::SIDEBAR_MAX);
+        let (sb_w, _) = self.slide_side_panel(
+            ui,
+            SidePanelCfg {
+                id_str: "sidebar",
+                left: true,
+                visible: sb_open > 0.005,
+                open: sb_open,
+                fade: sb_open,
+                default_w: self
+                    .store
+                    .settings
+                    .sidebar_width
+                    .clamp(theme::SIDEBAR_MIN, max_sb),
+                min_w: theme::SIDEBAR_MIN,
+                max_w: max_sb,
+                reset_target: theme::SIDEBAR_WIDTH.min(max_sb),
+                slide_offset: RAIL_W,
+                frame: sb_frame(10),
+                show_separator: false,
+            },
+            |app, inner| app.sidebar(inner),
+        );
+        if let Some(w) = sb_w
+            && (w - self.store.settings.sidebar_width).abs() > 0.5
+        {
+            self.store.settings.sidebar_width = w;
+            self.mark_dirty();
         }
 
         let has_session = self
@@ -2713,15 +3520,11 @@ impl App {
             .selected_session
             .and_then(|s| self.store.session(s))
             .is_some();
-        // Subagentes começando na conversa aberta abrem o painel direito na aba deles.
         self.auto_open_subagents_panel();
-        // O painel do swarm, quando aberto, fica no lugar do painel do projeto.
         let swarm_panel = self.swarm_panel_shown();
-        let show_ws = (self.store.settings.show_workspace || swarm_panel) && has_session;
-        // O painel (arquivos, mudanças, terminal ou o swarm) fica à direita da conversa, como a
-        // sidebar à esquerda: a conversa é o centro. Ele abre e fecha deslizando a partir da borda
-        // direita; ao fechar, mostra o que estava nele até sumir. Trocar projeto ↔ swarm esmaece
-        // a entrada.
+        let can_ws = self.selected_project_id().is_some();
+        let show_ws =
+            (self.store.settings.show_workspace && can_ws) || (swarm_panel && has_session);
         let open = ease_to(
             &ctx,
             Id::unique("painel-aberto"),
@@ -2732,121 +3535,51 @@ impl App {
             self.panel_swarm = swarm_panel;
             self.panel_since = ctx.input(|i| i.time);
         }
-        // Durante o deslize a largura do painel é dada quadro a quadro (e o egui a grava); no
-        // fim, aberto ou fechado, a de descanso volta.
-        let panel_id = ui.scope_id().with("painel");
-        let rest_id = panel_id.with("descanso");
-        if (open == 0.0 || open == 1.0)
-            && let Some(rest) = ctx.data_mut(|d| d.remove_temp::<f32>(rest_id))
-            && let Some(mut st) = egui::PanelState::load(&ctx, panel_id)
-        {
-            st.outer_rect.set_width(rest);
-            ctx.data_mut(|d| d.insert_persisted(panel_id, st));
-        }
-        if open > 0.0 && has_session {
-            let stored = egui::PanelState::load(&ctx, panel_id).map(|s| s.size().x);
-            // A conversa nunca fica mais estreita que CHAT_MIN.
-            let max = (ui.available_width() - theme::CHAT_MIN).max(theme::PANEL_MIN);
-            let default_w = self
-                .store
-                .settings
-                .workspace_panel_width
-                .unwrap_or(theme::PANEL_WIDTH)
-                .clamp(theme::PANEL_MIN, max);
-            let mut panel = egui::Panel::right("painel")
-                .default_size(default_w)
-                .size_range(theme::PANEL_MIN..=max)
-                .resizable(true);
-            // Largura de descanso enquanto desliza: o conteúdo é montado nela (só o corte muda), e não
-            // na largura do momento, que faria abas, caminhos e nomes se recortarem a cada quadro.
-            let mut slide_w = None;
-            if open < 1.0 {
-                let rest = ctx.data_mut(|d| {
-                    *d.get_temp_mut_or_insert_with(rest_id, || stored.unwrap_or(default_w).min(max))
-                });
-                panel = panel.exact_size(rest * open);
-                self.slide_pending += rest * (1.0 - open);
-                slide_w = Some(rest);
-            }
-            // Duplo clique na divisória (que o egui já acende sob o mouse) volta à largura padrão,
-            // deslizando.
-            let reset_id = panel_id.with("reset");
-            if open == 1.0
-                && ctx
-                    .read_response(panel_id.with("__resize"))
-                    .is_some_and(|h| h.double_clicked())
-                && let Some(w) = stored
-            {
-                ctx.data_mut(|d| d.remove::<(f32, f32, f64)>(reset_id));
-                ease_to(&ctx, reset_id, w, 0.0);
-            }
-            if ctx
-                .data(|d| d.get_temp::<(f32, f32, f64)>(reset_id))
-                .is_some()
-            {
-                let target = theme::PANEL_WIDTH.min(max);
-                let w = ease_to(&ctx, reset_id, target, theme::MOTION_MOVE);
-                let done = (w - target).abs() < 0.5;
-                panel = panel.exact_size(if done { target } else { w });
-                if done {
-                    ctx.data_mut(|d| d.remove::<(f32, f32, f64)>(reset_id));
-                    self.store.settings.workspace_panel_width = Some(target);
-                    self.mark_dirty();
-                }
-            }
-            // Um degrau abaixo da conversa, no tom da sidebar: as duas colunas de apoio leem
-            // como uma camada só, e a linha divisória do painel separa.
-            let fade = open * anim_progress(&ctx, self.panel_since, PAGE_ANIM_S);
-            let panel_resp = panel
-                .frame(egui::Frame::new().fill(p.sidebar))
-                .show(ui, |ui| {
-                    // O conteúdo desenha numa área do tamanho exato do painel, sem ocupar espaço no
-                    // painel: uma aba mais larga (terminal, agentes do swarm) não o alarga sozinha.
-                    let rect = ui.available_rect_before_wrap();
-                    // Deslizando, a borda esquerda puxa o painel inteiro (como uma gaveta): o conteúdo fica
-                    // preso a ela na largura cheia e o que ainda está fora da janela só é cortado.
-                    let content = slide_w.map_or(rect, |w| {
-                        egui::Rect::from_min_size(
-                            rect.min,
-                            Vec2::new(w.max(rect.width()), rect.height()),
-                        )
-                    });
-                    let mut inner = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(content)
-                            .layout(Layout::top_down(Align::Min)),
-                    );
-                    inner.set_clip_rect(rect.intersect(ui.clip_rect()));
-                    inner.multiply_opacity(fade);
-                    if self.panel_swarm {
-                        self.swarm_panel(&mut inner)
-                    } else {
-                        self.workspace_panel(&mut inner)
-                    }
-                    ui.advance_cursor_after_rect(rect);
-                });
-            if open == 1.0
-                && slide_w.is_none()
-                && !ctx.input(|i| i.pointer.any_down())
-                && ctx
-                    .data(|d| d.get_temp::<(f32, f32, f64)>(reset_id))
-                    .is_none()
-            {
-                let w = panel_resp.response.rect.width();
-                if self
+        let max_panel = (ui.available_width() - theme::CHAT_MIN).max(theme::PANEL_MIN);
+        let reset_target = theme::PANEL_WIDTH.min(max_panel);
+        let (panel_w, panel_reset_done) = self.slide_side_panel(
+            ui,
+            SidePanelCfg {
+                id_str: "painel",
+                left: false,
+                visible: open > 0.0 && (can_ws || has_session),
+                open,
+                fade: open * anim_progress(&ctx, self.panel_since, PAGE_ANIM_S),
+                default_w: self
                     .store
                     .settings
                     .workspace_panel_width
-                    .is_none_or(|prev| (prev - w).abs() > 0.5)
-                {
-                    self.store.settings.workspace_panel_width = Some(w);
-                    self.mark_dirty();
+                    .unwrap_or(theme::PANEL_WIDTH)
+                    .clamp(theme::PANEL_MIN, max_panel),
+                min_w: theme::PANEL_MIN,
+                max_w: max_panel,
+                reset_target,
+                slide_offset: 0.0,
+                frame: egui::Frame::new().fill(p.sidebar),
+                show_separator: true,
+            },
+            |app, inner| {
+                if app.panel_swarm {
+                    app.swarm_panel(inner);
+                } else {
+                    app.workspace_panel(inner);
                 }
-            }
-            if open == 1.0 {
-                paint_splitter_pill(ui, &ctx, panel_id.with("__resize"), &p);
-            }
+            },
+        );
+        if panel_reset_done {
+            self.store.settings.workspace_panel_width = Some(reset_target);
+            self.mark_dirty();
+        } else if let Some(w) = panel_w
+            && self
+                .store
+                .settings
+                .workspace_panel_width
+                .is_none_or(|prev| (prev - w).abs() > 0.5)
+        {
+            self.store.settings.workspace_panel_width = Some(w);
+            self.mark_dirty();
         }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.page))
             .show(ui, |ui| self.chat_column(ui));
@@ -2854,26 +3587,7 @@ impl App {
         self.dialogs(&ctx);
         self.draw_toasts(&ctx);
         self.animate_popups(&ctx);
-
-        // Aquece os 8 tamanhos principais no atlas de fontes, um por quadro após os dois quadros
-        // iniciais de assentamento (e novamente se a escala da tela ou do texto mudar).
-        let scale_bits = ctx.pixels_per_point().to_bits();
-        if self.glyph_warm_scale != scale_bits {
-            self.glyph_warm_scale = scale_bits;
-            self.glyph_warm_step = Some(0);
-            ctx.request_repaint();
-        } else if let Some(step) = self.glyph_warm_step {
-            if step == 0 {
-                // Deixa o quadro seguinte assentar o scroll inicial antes de começar o aquecimento.
-                self.glyph_warm_step = Some(1);
-                ctx.request_repaint();
-            } else if theme::warm_glyphs(&ctx, step - 1) {
-                self.glyph_warm_step = Some(step + 1);
-                ctx.request_repaint();
-            } else {
-                self.glyph_warm_step = None;
-            }
-        }
+        self.step_glyph_warm(&ctx);
 
         // Só o terminal que está na tela acorda a tela quando o shell escreve.
         let term_shown = self.term.shown.take();
@@ -2889,9 +3603,14 @@ impl App {
             ctx.request_repaint();
         }
         // O que a tela sujou agora (um ajuste, um rascunho) é salvo pelo `background`: ele volta
-        // na hora de salvar mesmo que nenhum outro evento chegue.
+        // na hora de salvar respeitando o intervalo ativo (1,5s parado / 15s durante streaming).
         if self.save.dirty && !self.save.failed {
-            ctx.request_repaint_after(SAVE_EVERY);
+            let every = if self.runs.is_empty() {
+                SAVE_EVERY
+            } else {
+                SAVE_EVERY_RUNNING
+            };
+            ctx.request_repaint_after(every);
         }
     }
 
@@ -2913,7 +3632,11 @@ impl App {
         self.poll_recovery();
         self.poll_lanes();
         self.poll_assist();
-        self.pump();
+        let (ended, swarm_immediate) = self.drain_runs();
+        if self.tick_watch(focused) {
+            ctx.request_repaint();
+        }
+        self.swarm_pump(&ended, swarm_immediate);
         self.poll_cache_keep_alive(ctx, focused);
         if std::mem::take(&mut self.attention) && !focused {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
@@ -2924,17 +3647,14 @@ impl App {
             }
         }
         self.notices.clear();
-        if self.tick_watch(focused) {
-            ctx.request_repaint();
-        }
         self.send_queued();
-        self.sync_saved_queues();
         let awake_busy = !self.runs.is_empty()
             || !self.closing.is_empty()
             || !self.waiting.is_empty()
             || self.swarm_busy()
             || self.assist_busy()
-            || crate::slim::running_jobs() > 0;
+            || crate::slim::running_jobs() > 0
+            || crate::slim::running_subagents() > 0;
         let awake_grace =
             self.awake
                 .update(self.store.settings.keep_awake, awake_busy, Instant::now());
@@ -2967,7 +3687,9 @@ impl App {
     /// De quanto em quanto tempo o `background` precisa rodar sem evento nenhum; `None` quando
     /// basta esperar alguém acordar a tela.
     pub(in crate::app) fn next_poll(&self) -> Option<Duration> {
-        if self.accounts.busy() {
+        if !self.archiving.is_empty() {
+            Some(Duration::from_millis(16))
+        } else if self.accounts.busy() {
             // Login ou lista de modelos em andamento: os eventos do Slim chegam mesmo com as
             // Configurações fechadas.
             Some(Duration::from_millis(80))
@@ -2992,6 +3714,14 @@ impl App {
         }
     }
 
+    fn ready_queue_sids<'a>(&self, keys: impl Iterator<Item = &'a u64>) -> Vec<u64> {
+        keys.copied()
+            .filter(|s| {
+                !self.busy(*s) && !self.closing.contains_key(s) && !self.queue_held.contains(s)
+            })
+            .collect()
+    }
+
     /// Mensagens escritas enquanto o agente trabalhava seguem quando ele termina.
     pub(in crate::app) fn send_queued(&mut self) {
         let starting: Vec<u64> = self
@@ -3002,20 +3732,22 @@ impl App {
             .collect();
         for sid in starting {
             if let Some(text) = self.waiting.remove(&sid) {
+                self.mark_dirty();
+                self.start_run(sid, text);
+            }
+        }
+        for sid in self.ready_queue_sids(self.waiting_held.keys()) {
+            self.waiting_held_labels.remove(&sid);
+            if let Some(text) = self.waiting_held.remove(&sid)
+                && self.store.session(sid).is_some()
+            {
+                self.mark_dirty();
                 self.start_run(sid, text);
             }
         }
         // Uma por vez (um comando não leva a mensagem seguinte junto); a fila de quem a pessoa
         // parou espera.
-        let ready: Vec<u64> = self
-            .queued
-            .keys()
-            .copied()
-            .filter(|s| {
-                !self.busy(*s) && !self.closing.contains_key(s) && !self.queue_held.contains(s)
-            })
-            .collect();
-        for sid in ready {
+        for sid in self.ready_queue_sids(self.queued.keys()) {
             let Some(q) = self.queued.get_mut(&sid) else {
                 continue;
             };
@@ -3023,21 +3755,17 @@ impl App {
             if q.is_empty() {
                 self.queued.remove(&sid);
             }
+            self.mark_dirty();
             if let Some(text) = next
                 && self.store.session(sid).is_some()
             {
                 self.send(sid, text);
             }
         }
-        let rings: Vec<u64> = self
-            .swarm
-            .rings
-            .keys()
-            .copied()
-            .filter(|s| !self.busy(*s))
-            .collect();
-        for sid in rings {
-            if let Some(text) = self.swarm.rings.remove(&sid) {
+        for sid in self.ready_queue_sids(self.swarm.rings.keys()) {
+            if !self.waiting_held.contains_key(&sid)
+                && let Some(text) = self.swarm.rings.remove(&sid)
+            {
                 self.send_from_swarm(sid, text);
             }
         }
@@ -3047,32 +3775,44 @@ impl App {
         if self.dlg.dialog.is_some() {
             return;
         }
+        const WS_TAB_KEYS: [(Key, WsTab); 5] = [
+            (Key::Num1, WsTab::Files),
+            (Key::Num2, WsTab::Changes),
+            (Key::Num3, WsTab::Terminal),
+            (Key::Num4, WsTab::Subagents),
+            (Key::Num5, WsTab::Context),
+        ];
         let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
         let cmd_alt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
-        // ⌘↓ vai para o fim da conversa, mas só fora dos campos (neles, leva o cursor ao fim do texto).
         let typing = ctx.memory(|m| m.focused().is_some());
-        let (to_end, find) = ctx.input_mut(|i| {
+        let (
+            to_end,
+            find,
+            ws_toggle,
+            ws_find_files,
+            ws_term,
+            picked_tab,
+            b,
+            n,
+            k,
+            p_cmd,
+            comma,
+            rename,
+            pin,
+            archive,
+        ) = ctx.input_mut(|i| {
+            // Consome ⌘⌥B antes de ⌘B para a sidebar esquerda não capturar o atalho do painel direito.
+            let ws_toggle = i.consume_key(cmd_alt, Key::B);
+            let picked_tab = WS_TAB_KEYS
+                .iter()
+                .find_map(|&(key, tab)| i.consume_key(cmd_shift, key).then_some(tab));
             (
                 !typing && i.consume_key(egui::Modifiers::COMMAND, Key::ArrowDown),
                 i.consume_key(egui::Modifiers::COMMAND, Key::F),
-            )
-        });
-        // Consome ⌘⌥B antes de ⌘B para a sidebar esquerda não capturar o atalho do painel direito.
-        let (ws_toggle, ws_find_files, ws_term, ws_tab_1, ws_tab_2, ws_tab_3, ws_tab_4, ws_tab_5) =
-            ctx.input_mut(|i| {
-                (
-                    i.consume_key(cmd_alt, Key::B),
-                    i.consume_key(cmd_shift, Key::O),
-                    i.consume_key(egui::Modifiers::COMMAND, Key::J),
-                    i.consume_key(cmd_shift, Key::Num1),
-                    i.consume_key(cmd_shift, Key::Num2),
-                    i.consume_key(cmd_shift, Key::Num3),
-                    i.consume_key(cmd_shift, Key::Num4),
-                    i.consume_key(cmd_shift, Key::Num5),
-                )
-            });
-        let (b, n, k, p_cmd, comma, rename, pin, archive) = ctx.input_mut(|i| {
-            (
+                ws_toggle,
+                i.consume_key(cmd_shift, Key::O),
+                i.consume_key(egui::Modifiers::COMMAND, Key::J),
+                picked_tab,
                 i.consume_key(egui::Modifiers::COMMAND, Key::B),
                 i.consume_key(egui::Modifiers::COMMAND, Key::N),
                 i.consume_key(egui::Modifiers::COMMAND, Key::K),
@@ -3100,7 +3840,6 @@ impl App {
             .filter(|s| self.store.session(*s).is_some())
         {
             if find {
-                // De novo com a busca aberta: só volta o foco para o campo dela.
                 let query = self.tcache.find.take().map(|f| f.query).unwrap_or_default();
                 self.tcache.find = Some(Find {
                     query,
@@ -3122,59 +3861,43 @@ impl App {
             if archive {
                 self.toggle_archive(sid);
             }
+        }
+        // Atalhos da barra lateral direita unificada (funcionam na conversa e na tela inicial).
+        if let Some(pid) = self.selected_project_id() {
+            let has_session = self
+                .store
+                .selected_session
+                .and_then(|s| self.store.session(s))
+                .is_some();
             if ws_toggle {
-                if self.swarm_panel_shown() {
+                if self.swarm_panel_shown() || self.store.settings.show_workspace {
                     self.swarm.ui.open = false;
                     self.store.settings.show_workspace = false;
                 } else {
-                    self.store.settings.show_workspace = !self.store.settings.show_workspace;
+                    self.store.settings.show_workspace = true;
                 }
                 self.mark_dirty();
             }
             if ws_find_files {
-                self.swarm.ui.open = false;
-                self.store.settings.show_workspace = true;
-                self.ws.tab = Some(WsTab::Files);
+                self.open_ws_tab(Some(pid), WsTab::Files);
                 self.ws.tree.focus_filter = true;
-                self.mark_dirty();
             }
             if ws_term {
+                self.switch_ws_project(pid);
                 if self.store.settings.show_workspace
                     && !self.swarm_panel_shown()
                     && self.ws.tab == Some(WsTab::Terminal)
                 {
                     self.store.settings.show_workspace = false;
+                    self.mark_dirty();
                 } else {
-                    self.swarm.ui.open = false;
-                    self.store.settings.show_workspace = true;
-                    self.ws.tab = Some(WsTab::Terminal);
-                    self.ws.focus_term = true;
+                    self.open_ws_tab(Some(pid), WsTab::Terminal);
                 }
-                self.mark_dirty();
             }
-            let picked_tab = if ws_tab_1 {
-                Some(WsTab::Files)
-            } else if ws_tab_2 {
-                Some(WsTab::Changes)
-            } else if ws_tab_3 {
-                Some(WsTab::Terminal)
-            } else if ws_tab_4 {
-                Some(WsTab::Subagents)
-            } else if ws_tab_5 {
-                Some(WsTab::Context)
-            } else {
-                None
-            };
-            if let Some(tab) = picked_tab {
-                self.swarm.ui.open = false;
-                self.store.settings.show_workspace = true;
-                self.ws.tab = Some(tab);
-                match tab {
-                    WsTab::Changes => self.ws.changes.at = None,
-                    WsTab::Terminal => self.ws.focus_term = true,
-                    WsTab::Files | WsTab::Context | WsTab::Subagents => {}
-                }
-                self.mark_dirty();
+            if let Some(tab) = picked_tab
+                && (has_session || !matches!(tab, WsTab::Context | WsTab::Subagents))
+            {
+                self.open_ws_tab(Some(pid), tab);
             }
         }
         if b {
@@ -3218,9 +3941,13 @@ impl App {
                 })
                 .collect()
         });
+        let mut pasted_ok = false;
         for img in pasted {
             match save_pasted_image(&img) {
-                Ok(path) => files.push(path),
+                Ok(path) => {
+                    files.push(path);
+                    pasted_ok = true;
+                }
                 Err(e) => self.toast_error(format!("Não consegui anexar a imagem colada: {e}")),
             }
         }
@@ -3229,16 +3956,73 @@ impl App {
             && let Some(pid) = self.selected_project_id()
         {
             self.attach_paths(pid, files);
+            if pasted_ok {
+                ctx.memory_mut(|m| m.request_focus(composer_id()));
+            }
         }
         if let Some(dir) = dropped.into_iter().find(|p| p.is_dir()) {
-            // O nome fica vazio: o campo sugere o nome da pasta e ele vale se nada for digitado.
-            self.dlg.dialog = Some(Dialog::NewProject {
-                name: String::new(),
-                path: dir.display().to_string(),
-                agent: AgentKind::Slim,
-                autonomy: self.store.settings.default_autonomy,
-                error: String::new(),
-            });
+            let proj_root = self
+                .selected_project_id()
+                .and_then(|pid| self.store.project(pid))
+                .map(|pr| pr.path.clone());
+            let inside_project = self.store.selected_session.is_some()
+                && proj_root.as_ref().is_some_and(|root| {
+                    dir.starts_with(root)
+                        || dir
+                            .canonicalize()
+                            .ok()
+                            .zip(root.canonicalize().ok())
+                            .is_some_and(|(d, r)| d.starts_with(r))
+                });
+            if self.dlg.dialog.is_none()
+                && inside_project
+                && let Some(root) = proj_root
+            {
+                let rel = dir.strip_prefix(&root).ok().or_else(|| {
+                    dir.canonicalize()
+                        .ok()
+                        .and_then(|d| {
+                            root.canonicalize()
+                                .ok()
+                                .and_then(|r| d.strip_prefix(r).ok().map(Path::to_path_buf))
+                        })
+                        .as_deref()
+                        .map(|_| Path::new(""))
+                });
+                let rel_str = dir
+                    .strip_prefix(&root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .ok()
+                    .or_else(|| {
+                        let d = dir.canonicalize().ok()?;
+                        let r = root.canonicalize().ok()?;
+                        Some(d.strip_prefix(r).ok()?.to_string_lossy().replace('\\', "/"))
+                    })
+                    .unwrap_or_default();
+                let _ = rel;
+                if rel_str.is_empty() {
+                    self.toast("Arraste uma subpasta ou arquivo para mencionar na conversa.");
+                } else {
+                    if !self.composer.is_empty() && !self.composer.ends_with(char::is_whitespace) {
+                        self.composer.push(' ');
+                    }
+                    self.composer.push('@');
+                    self.composer.push_str(rel_str.trim_end_matches('/'));
+                    self.composer.push('/');
+                    self.composer.push(' ');
+                    focus_composer_at_end(ctx, &self.composer);
+                    self.toast_with("Pasta mencionada no campo (@...).", ToastIcon::Ok, None);
+                }
+            } else {
+                // O nome fica vazio: o campo sugere o nome da pasta e ele vale se nada for digitado.
+                self.dlg.dialog = Some(Dialog::NewProject {
+                    name: String::new(),
+                    path: dir.display().to_string(),
+                    agent: AgentKind::Slim,
+                    autonomy: self.store.settings.default_autonomy,
+                    error: String::new(),
+                });
+            }
         }
     }
 
@@ -3285,6 +4069,18 @@ pub(in crate::app) fn tool_may_mutate_workspace(messages: &[Msg], call_id: &str)
     }
 }
 
+fn push_user_to_session(s: &mut store::Session, text: String, model: String, at_ms: u64) {
+    s.messages.push(Msg::User { text, at_ms, model });
+}
+
+fn push_msg_status(s: &mut store::Session, text: String, is_error: bool) {
+    s.messages.push(Msg::Status {
+        text,
+        is_error,
+        at_ms: store::now_ms(),
+    });
+}
+
 pub(in crate::app) fn apply_event(
     s: &mut store::Session,
     ev: AgentEvent,
@@ -3297,11 +4093,21 @@ pub(in crate::app) fn apply_event(
             s.agent_session = Some(id);
             s.agent_session_kind = kind;
         }
-        AgentEvent::Text(t) => s.messages.push(Msg::Assistant { text: t }),
-        AgentEvent::TextDelta(t) => match s.messages.last_mut() {
-            Some(Msg::Assistant { text }) => text.push_str(&t),
-            _ => s.messages.push(Msg::Assistant { text: t }),
-        },
+        AgentEvent::Text(t) => {
+            if let Some(link) = s.swarm.as_mut() {
+                link.role_prompt_pending = false;
+            }
+            s.messages.push(Msg::Assistant { text: t });
+        }
+        AgentEvent::TextDelta(t) => {
+            if let Some(link) = s.swarm.as_mut() {
+                link.role_prompt_pending = false;
+            }
+            match s.messages.last_mut() {
+                Some(Msg::Assistant { text }) => text.push_str(&t),
+                _ => s.messages.push(Msg::Assistant { text: t }),
+            }
+        }
         AgentEvent::ThinkingDelta(t) => match s.messages.last_mut() {
             Some(Msg::Thinking { text, .. }) => text.push_str(&t),
             _ => s.messages.push(Msg::Thinking {
@@ -3321,8 +4127,12 @@ pub(in crate::app) fn apply_event(
         | AgentEvent::Requeue { .. }
         | AgentEvent::Paused(_)
         | AgentEvent::Activity(_)
+        | AgentEvent::RetryWait(_)
         | AgentEvent::NeedsRecovery(_) => {}
         AgentEvent::ToolStart { id, name, input } => {
+            if let Some(link) = s.swarm.as_mut() {
+                link.role_prompt_pending = false;
+            }
             // A lista de tarefas restaurada volta igual no começo da conversa retomada: não repete.
             // (Só a lista de tarefas procura a anterior: os outros passos não varrem a conversa.)
             let last_todo = || {
@@ -3357,7 +4167,9 @@ pub(in crate::app) fn apply_event(
                 mutated_idx = Some(idx);
             }
         }
-        AgentEvent::Context { used, window } => s.context = (used, window),
+        AgentEvent::Context { used, window } => {
+            s.context = (used, if window > 0 { window } else { s.context.1 });
+        }
         AgentEvent::ToolEnd {
             id,
             output,
@@ -3407,27 +4219,18 @@ pub(in crate::app) fn apply_event(
             }
         }
         AgentEvent::Done { summary, is_error } => {
+            if !is_error && let Some(link) = s.swarm.as_mut() {
+                link.role_prompt_pending = false;
+            }
             let text = if summary.is_empty() {
                 "Concluído".to_string()
             } else {
                 format!("Concluído: {summary}")
             };
-            s.messages.push(Msg::Status {
-                text,
-                is_error,
-                at_ms: store::now_ms(),
-            });
+            push_msg_status(s, text, is_error);
         }
-        AgentEvent::Error(e) => s.messages.push(Msg::Status {
-            text: e,
-            is_error: true,
-            at_ms: store::now_ms(),
-        }),
-        AgentEvent::Raw(r) => s.messages.push(Msg::Status {
-            text: agent::clip(&r, 2000),
-            is_error: false,
-            at_ms: store::now_ms(),
-        }),
+        AgentEvent::Error(e) => push_msg_status(s, e, true),
+        AgentEvent::Raw(r) => push_msg_status(s, agent::clip(&r, 2000), false),
         AgentEvent::Exited { code, stderr_tail } => {
             *finished = true;
             // Já concluiu, ou saiu sem erro logo depois de dizer o que deu errado: nada a acrescentar.
@@ -3465,11 +4268,7 @@ pub(in crate::app) fn apply_event(
                     text.push('\n');
                     text.push_str(stderr_tail.trim());
                 }
-                s.messages.push(Msg::Status {
-                    text,
-                    is_error: code != Some(0),
-                    at_ms: store::now_ms(),
-                });
+                push_msg_status(s, text, code != Some(0));
             }
         }
     }

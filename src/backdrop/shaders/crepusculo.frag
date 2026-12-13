@@ -11,7 +11,7 @@ void main() {
     vec2 p = uv + (vec2(q1, q2) - 0.5) * 0.16;
 
     // Faixa diagonal etérea do canto superior esquerdo ao inferior direito.
-    float veil = exp(-pow(((p.x * 0.75 - p.y * 0.65) + 0.12) / 0.36, 2.0));
+    float veil = exp(-bd_sq(((p.x * 0.75 - p.y * 0.65) + 0.12) / 0.36));
     float w_violet_top = exp(-dot((p - vec2(0.18, 0.16)) / vec2(0.34, 0.26), (p - vec2(0.18, 0.16)) / vec2(0.34, 0.26)));
     float w_violet_bot = exp(-dot((p - vec2(0.46, 0.80)) / vec2(0.38, 0.28), (p - vec2(0.46, 0.80)) / vec2(0.38, 0.28)));
     float w_amber      = exp(-dot((p - vec2(0.06, 0.40)) / vec2(0.22, 0.20), (p - vec2(0.06, 0.40)) / vec2(0.22, 0.20)));

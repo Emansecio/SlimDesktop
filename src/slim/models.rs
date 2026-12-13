@@ -1,18 +1,28 @@
 use super::*;
 
-pub(super) fn prewarm_endpoint_for(provider: &str) -> Option<&'static str> {
+pub(super) fn prewarm_endpoint_for(provider: &str) -> Option<String> {
     use slim_core::provider::*;
+    let env_url = |var: &str| {
+        std::env::var(var)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| v.starts_with("https://"))
+    };
     match provider {
-        "anthropic" => Some("https://api.anthropic.com"),
-        "openai" | "openai-compatible" => Some("https://api.openai.com"),
-        "openai-codex" => Some(CODEX_BACKEND_ENDPOINT),
-        "opencode-go" => Some(OPENCODE_GO_BASE_URL),
-        "opencode-zen" => Some(OPENCODE_ZEN_BASE_URL),
-        "clinepass" => Some(CLINEPASS_BASE_URL),
-        "command-code" => Some(COMMANDCODE_BASE_URL),
-        "xai" => Some(XAI_BASE_URL),
-        "open-design" => Some(OPEN_DESIGN_BASE_URL),
-        "devin" => Some(DEVIN_DEFAULT_BASE_URL),
+        "anthropic" => Some(
+            env_url("ANTHROPIC_BASE_URL").unwrap_or_else(|| "https://api.anthropic.com".into()),
+        ),
+        "openai" | "openai-compatible" => {
+            Some(env_url("OPENAI_BASE_URL").unwrap_or_else(|| "https://api.openai.com".into()))
+        }
+        "openai-codex" => Some(CODEX_BACKEND_ENDPOINT.into()),
+        "opencode-go" => Some(OPENCODE_GO_BASE_URL.into()),
+        "opencode-zen" => Some(OPENCODE_ZEN_BASE_URL.into()),
+        "clinepass" | "cline-pass" => Some(CLINEPASS_BASE_URL.into()),
+        "command-code" => Some(COMMANDCODE_BASE_URL.into()),
+        "xai" => Some(env_url("XAI_BASE_URL").unwrap_or_else(|| XAI_BASE_URL.into())),
+        "open-design" => Some(OPEN_DESIGN_BASE_URL.into()),
+        "devin" => Some(DEVIN_DEFAULT_BASE_URL.into()),
         _ => None,
     }
 }
@@ -22,6 +32,67 @@ impl Drop for PrewarmGuard {
     fn drop(&mut self) {
         lock(&PREWARMING).remove(&(self.0.clone(), self.1.clone()));
     }
+}
+
+static PROJECT_PREWARM_MARK: LazyLock<Mutex<HashMap<PathBuf, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const PROJECT_PREWARM_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn prewarm_project_services(cwd: &Path) -> (bool, bool) {
+    if !cwd.is_dir() {
+        return (true, false);
+    }
+    let stamp = config_stamp_u64(config_stamp(cwd));
+    let trust_epoch = HUB_TRUST_EPOCH.load(Ordering::Relaxed);
+    let key = canonical_path(cwd);
+    let now = Instant::now();
+    let should_warm = {
+        let mut marks = lock(&PROJECT_PREWARM_MARK);
+        if marks
+            .get(&key)
+            .is_some_and(|last| now.saturating_duration_since(*last) < PROJECT_PREWARM_COOLDOWN)
+        {
+            false
+        } else {
+            if marks.len() >= 32 {
+                marks.retain(|_, last| {
+                    now.saturating_duration_since(*last) < PROJECT_PREWARM_COOLDOWN
+                });
+            }
+            marks.insert(key, now);
+            true
+        }
+    };
+    let mcp = crate::project_hub::shared_mcp(cwd, stamp);
+    let code_intel = crate::project_hub::shared_code_intelligence(cwd, stamp, trust_epoch);
+    if should_warm {
+        let _ = slim_core::project_index::for_workspace(cwd);
+        slim_core::runtime::prewarm_workspace_context(cwd);
+    }
+    (code_intel.is_some(), mcp.is_some())
+}
+
+/// Pré-aquece conexões TCP/TLS (e JWT do Devin) para os provedores HTTP conectados já na
+/// abertura do app, reduzindo latência fria ao trocar de provedor entre projetos.
+pub fn prewarm_connected_http_providers(providers: &[&str]) {
+    let items: Vec<(String, String)> = providers
+        .iter()
+        .filter_map(|&p| {
+            let trimmed = p.trim();
+            if trimmed == "antigravity-cli" {
+                return None;
+            }
+            prewarm_endpoint_for(trimmed).map(|ep| (trimmed.to_owned(), ep))
+        })
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    route(move || {
+        for (provider, endpoint) in items {
+            slim_cli::prewarm_provider(&provider, Some(&endpoint), None, None, None, None);
+        }
+    });
 }
 
 /// Pré-aquece conexão HTTP, auth JWT (Devin) ou subprocesso ACP (Antigravity) e,
@@ -34,17 +105,24 @@ pub fn prewarm(req: RunRequest) {
     let provider = req.provider.trim().to_owned();
     let endpoint = prewarm_endpoint_for(&provider);
     let cwd_for_warm = req.cwd.clone();
+    let cwd_for_project = req.cwd.clone();
     let session_for_warm = req.resume.clone();
     let model_for_warm = (!req.model.trim().is_empty()).then(|| req.model.clone());
-    let effort_for_warm = (!req.effort.trim().is_empty()).then(|| req.effort.clone());
-    let trigger_provider_prewarm = move || {
-        slim_cli::prewarm_provider(
+    let effort_for_warm = (!req.effort.trim().is_empty())
+        .then(|| req.effort.clone())
+        .or_else(|| (provider == "antigravity-cli").then(|| "high".to_owned()));
+    let mode_for_warm = engine_mode(req.autonomy, req.swarm.is_some());
+    let trigger_provider_prewarm = move |code_intel_enabled: bool, mcp_enabled: bool| {
+        slim_cli::prewarm_provider_with_flags(
             &provider,
-            endpoint,
+            endpoint.as_deref(),
             Some(&cwd_for_warm),
             session_for_warm.as_deref(),
             model_for_warm.as_deref(),
             effort_for_warm.as_deref(),
+            mode_for_warm,
+            code_intel_enabled,
+            mcp_enabled,
         );
     };
     let resume_key = req.resume.as_ref().and_then(|id| {
@@ -55,7 +133,10 @@ pub fn prewarm(req: RunRequest) {
     if let Some((cwd, id)) = resume_key {
         let already_warm = find_live_entry(&lock(&POOL), &cwd, &id).is_some();
         if already_warm {
-            route(trigger_provider_prewarm);
+            route(move || {
+                let (code_intel, mcp) = prewarm_project_services(&cwd_for_project);
+                trigger_provider_prewarm(code_intel, mcp);
+            });
             return;
         }
         let inserted = lock(&PREWARMING).insert((cwd.clone(), id.clone()));
@@ -64,11 +145,16 @@ pub fn prewarm(req: RunRequest) {
         }
         route(move || {
             let _guard = PrewarmGuard(cwd, id);
-            trigger_provider_prewarm();
+            let (code_intel, mcp) = prewarm_project_services(&cwd_for_project);
+            trigger_provider_prewarm(code_intel, mcp);
             open(req, HostMsg::Prewarm);
         });
     } else {
-        route(trigger_provider_prewarm);
+        route(move || {
+            let (code_intel, mcp) = prewarm_project_services(&cwd_for_project);
+            trigger_provider_prewarm(code_intel, mcp);
+            open(req, HostMsg::Prewarm);
+        });
     }
 }
 
@@ -203,6 +289,9 @@ pub(super) fn live_model_command(provider: &str, model: &str, effort: &str) -> O
     };
     let model = match model.trim() {
         "" => resolved_default?,
+        explicit if provider == "devin" && crate::accounts::is_fusion_model_id(explicit) => {
+            sp::DEVIN_DEFAULT_MODEL
+        }
         explicit => explicit,
     };
     let valid_model = match provider {
@@ -262,26 +351,103 @@ pub(super) fn live_model_command(provider: &str, model: &str, effort: &str) -> O
     })
 }
 
+fn has_non_empty_env(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn provider_uses_env_credential(kind: slim_core::provider::ProviderKind) -> bool {
+    use slim_core::provider::ProviderKind as P;
+    if has_non_empty_env("SLIM_API_KEY") {
+        return true;
+    }
+    match kind {
+        P::OpenAiCompatible => has_non_empty_env("OPENAI_API_KEY"),
+        P::OpenAiCodex => has_non_empty_env("CODEX_ACCESS_TOKEN"),
+        P::Anthropic => has_non_empty_env("ANTHROPIC_API_KEY"),
+        P::OpenCodeGo | P::OpenCodeZen => has_non_empty_env("OPENCODE_API_KEY"),
+        P::ClinePass => has_non_empty_env("CLINEPASS_API_KEY"),
+        P::CommandCode => {
+            has_non_empty_env("COMMANDCODE_API_KEY") || has_non_empty_env("CMD_API_KEY")
+        }
+        P::Xai => has_non_empty_env("XAI_API_KEY"),
+        P::OpenDesign => has_non_empty_env("OPEN_DESIGN_API_KEY"),
+        P::Devin => has_non_empty_env("DEVIN_API_KEY"),
+        P::AntigravityCli => has_non_empty_env("ANTIGRAVITY_CLI_TOKEN"),
+    }
+}
+
+fn slim_auth_file_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SLIM_AUTH_FILE") {
+        return (!path.is_empty()).then(|| PathBuf::from(path));
+    }
+    crate::util::home_dir()
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".slim").join("auth.json"))
+}
+
+/// Troca de provedor ao vivo (`UiCommand::Set*Model`) só é válida quando o `tui.rs` resolve a
+/// mesma credencial de uma abertura fria (`--provider`). Provedores autenticados por variável de
+/// ambiente ou sem credencial compatível em `auth.json` precisam reabrir o motor.
+pub(super) fn cross_provider_live_switch_supported(provider: &str) -> bool {
+    use slim_core::provider::ProviderKind as P;
+    let Some(login) = crate::accounts::by_key(provider) else {
+        return false;
+    };
+    let kind = crate::accounts::meta(login).kind;
+    if provider_uses_env_credential(kind) {
+        return false;
+    }
+    match kind {
+        P::Anthropic | P::AntigravityCli | P::OpenCodeZen => true,
+        P::OpenAiCodex => slim_auth_file_path()
+            .and_then(|p| slim_cli::load_auth_credential(&p, kind).ok().flatten())
+            .is_some_and(|c| c.oauth),
+        P::Xai => slim_auth_file_path()
+            .and_then(|p| slim_cli::load_auth_credential(&p, kind).ok().flatten())
+            .is_some(),
+        P::OpenCodeGo | P::ClinePass | P::CommandCode | P::OpenDesign | P::Devin => {
+            slim_auth_file_path()
+                .and_then(|p| slim_cli::load_auth_credential(&p, kind).ok().flatten())
+                .is_some_and(|c| !c.oauth)
+        }
+        P::OpenAiCompatible => false,
+    }
+}
+
 pub(super) fn can_live_switch_model_with_cmd(
     e: &HostEntry,
     key: &EngineKey,
     config: ConfigStamp,
     has_live_model_cmd: bool,
+    allow_cross_provider_live_switch: bool,
 ) -> bool {
     let target_changed =
         e.key.provider != key.provider || e.key.model != key.model || e.key.effort != key.effort;
     let thinking_changed = e.key.thinking != key.thinking;
     let fast_changed = e.key.anthropic_fast != key.anthropic_fast;
+    let live_target_ok = !target_changed
+        || (has_live_model_cmd
+            && (e.key.provider == key.provider || allow_cross_provider_live_switch));
     e.key.board == key.board
         && (target_changed || thinking_changed || fast_changed)
         && !e.no_login
         && !keeps_old_key(e)
         && ((e.config == config && !e.stale) || e.jobs > 0 || e.subagents > 0 || e.shell_notes)
-        && (!target_changed || has_live_model_cmd)
+        && live_target_ok
 }
 
 #[cfg(test)]
 pub(super) fn can_live_switch_model(e: &HostEntry, key: &EngineKey, config: ConfigStamp) -> bool {
     let has_live_model_cmd = live_model_command(&key.provider, &key.model, &key.effort).is_some();
-    can_live_switch_model_with_cmd(e, key, config, has_live_model_cmd)
+    let allow_cross_provider_live_switch = e.key.provider == key.provider
+        || (has_live_model_cmd && cross_provider_live_switch_supported(&key.provider));
+    can_live_switch_model_with_cmd(
+        e,
+        key,
+        config,
+        has_live_model_cmd,
+        allow_cross_provider_live_switch,
+    )
 }

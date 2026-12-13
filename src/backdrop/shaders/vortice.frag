@@ -43,7 +43,7 @@ void main() {
     float outer_fade = 1.0 - smoothstep(0.27, 0.54, r_scaled + (bd_vnoise(p * 5.0 + t * 0.08) - 0.5) * 0.09);
 
     // Pontos finos e nítidos na coroa intermediária, afinando nas bordas.
-    float crown = exp(-pow((r_scaled - 0.24) / 0.135, 2.0));
+    float crown = exp(-bd_sq((r_scaled - 0.24) / 0.135));
     float dot_size = mix(0.14, 0.30, crown) * (0.72 + 0.36 * seed);
     float vortex_dot = (1.0 - smoothstep(dot_size * 0.52, dot_size, length(local))) * hole_mask * outer_fade;
     // Pequeno desbaste aleatório nas bordas externas para dissolver no campo estelar.

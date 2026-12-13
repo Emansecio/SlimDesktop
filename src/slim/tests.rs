@@ -14,6 +14,7 @@ fn req(resume: Option<&str>, autonomy: Autonomy, model: &str, prompt: &str) -> R
         provider: String::new(),
         show_thinking: true,
         anthropic_fast: false,
+        local_session_key: None,
     }
 }
 
@@ -341,6 +342,7 @@ fn board(command: &str, args: &[&str]) -> SwarmRun {
         command: command.into(),
         args: args.iter().map(|a| a.to_string()).collect(),
         system_prompt: "You are the coordinator.".into(),
+        include_system_prompt: false,
     }
 }
 
@@ -363,9 +365,16 @@ fn a_swarm_member_gets_the_board_and_its_role_in_the_first_message() {
             "/tmp/q.toml"
         ]
     );
-    // Na conversa retomada o papel já está lá.
+    // Na conversa retomada o papel já está lá, salvo quando `include_system_prompt` é pedido
+    // (ex.: promoção mid-conversation para coordenador ou worker forkado).
     r.resume = Some("tui-1".into());
     assert_eq!(prompt_text(&r), "Board: #3 calls you.");
+    r.swarm.as_mut().unwrap().include_system_prompt = true;
+    assert_eq!(
+        prompt_text(&r),
+        "You are the coordinator.\n\n---\n\nBoard: #3 calls you."
+    );
+    r.swarm.as_mut().unwrap().include_system_prompt = false;
     // No motor nativo Slim, `ReadOnly` e `Plan` preservam o OperatingMode real com allowlist MCP
     // e sem injetar regra extra que muda o prefixo de prompt; Legacy continua usando a regra em texto.
     r.autonomy = Autonomy::ReadOnly;
@@ -420,8 +429,6 @@ fn context_telemetry_computes_weighted_tokens_and_promotes_keep_alive_on_ttl_dri
         Some("sess-drift"),
         vec![ContextUpdate::Drift(CacheDriftInfo {
             hit_ratio_pct: 12,
-            input_tokens: 40_000,
-            cache_read_tokens: 4_800,
             cause: "provider_eviction_or_ttl_expired".into(),
         })],
     );
@@ -1600,7 +1607,7 @@ struct PoolTestGuard {
 
 impl PoolTestGuard {
     fn new() -> Self {
-        let guard = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock(&POOL_TEST_LOCK);
         Self {
             _lock: guard,
             ids: Vec::new(),
@@ -1653,9 +1660,10 @@ fn idle_engines_retire_past_the_limit_oldest_first_and_never_with_a_job() {
             } else {
                 Vec::new()
             };
-            // O 1 teve um job que acabou de terminar (o despertar pode estar vindo); o 4 tem a
-            // saída de um `!` esperando a próxima mensagem.
+            // O 1 teve um job que acabou de terminar (o despertar pode estar vindo); o penúltimo
+            // (`MAX_IDLE`) tem a saída de um `!` esperando a próxima mensagem.
             let job_ended = (i == 1).then_some(now);
+            let shell_slot = MAX_IDLE as u64;
             g.track_id(base + i);
             pool.insert(
                 base + i,
@@ -1668,34 +1676,36 @@ fn idle_engines_retire_past_the_limit_oldest_first_and_never_with_a_job() {
                     jobs: usize::from(i == 0),
                     job_list,
                     job_ended,
-                    shell_notes: i == 4,
+                    shell_notes: i == shell_slot,
                     ..HostEntry::default()
                 },
             );
         }
     }
     // O último a ficar parado confere o limite: o mais antigo tem job e o seguinte espera o
-    // despertar; fecham os dois depois deles.
-    mark_idle(base + MAX_IDLE as u64 + 1, now);
+    // despertar; fecham os dois depois deles (ou o excesso acima de `MAX_IDLE`).
+    let last_slot = MAX_IDLE as u64 + 1;
+    let shell_slot = MAX_IDLE as u64;
+    mark_idle(base + last_slot, now);
     let closed: Vec<u64> = lock(&POOL)
         .iter()
         .filter(|(k, e)| **k >= base && e.tx.is_none())
         .map(|(k, _)| *k - base)
         .collect();
-    assert_eq!(closed, [2, 3]);
+    assert_eq!(closed, [2, last_slot]);
     assert!(matches!(rxs[2].try_recv(), Ok(HostMsg::Shutdown)));
     assert!(rxs[1].try_recv().is_err());
     assert_eq!(jobs(Path::new("/teste-ocioso"), "s0").len(), 1);
     // O login mudou: o parado sem nada a perder fecha; os outros ficam marcados para depois.
     retire_idle_where(|k, _| k >= base);
     let pool = lock(&POOL);
-    for keep in [0, 1, 4] {
+    for keep in [0, 1, shell_slot] {
         assert!(
             pool[&(base + keep)].tx.is_some() && pool[&(base + keep)].stale,
             "{keep}"
         );
     }
-    assert!(pool[&(base + 5)].tx.is_none());
+    assert!(pool[&(base + last_slot)].tx.is_none());
 }
 
 #[test]
@@ -1771,9 +1781,14 @@ fn gated(mode: Option<OperatingMode>, images: usize) -> State {
     State {
         admission: Some(a),
         gate: Some(Gate {
+            wait_prior: None,
+            model: false,
+            effort: false,
             mode,
             images,
+            pending_images: Vec::new(),
             refused: false,
+            options: Vec::new(),
             prompt: Some(UiCommand::PreparePrompt {
                 prompt: "oi".into(),
                 admission: a,
@@ -1855,6 +1870,27 @@ fn the_message_goes_only_after_the_mode_and_the_images_are_confirmed() {
     );
     assert!(
         st.busy && st.gate.is_none() && st.cmds.is_empty() && st.end.is_none() && out.is_empty()
+    );
+    // Com live_busy_expected > 0, um BUSY consome o slot ao vivo sem roubar o slot da imagem.
+    let mut with_live = gated(Some(OperatingMode::Auto), 1);
+    with_live.live_busy_expected = 1;
+    let (st, out) = feed_into(
+        with_live,
+        vec![
+            UiEvent::Notification {
+                message: BUSY.into(),
+            },
+            UiEvent::ModeChanged {
+                mode: OperatingMode::Auto,
+            },
+        ],
+    );
+    assert!(
+        st.busy
+            && st.live_busy_expected == 0
+            && st.gate.as_ref().is_some_and(|g| g.refused && g.images == 1)
+            && st.cmds.is_empty()
+            && out.is_empty()
     );
     // Um aviso comum durante a espera é só um aviso.
     let (st, out) = feed_into(
@@ -2448,7 +2484,17 @@ fn idle_engine_sleeps_until_its_next_deadline() {
     };
     // Recém-parado, sem nada pendente: o prazo é o de ociosidade, bem além do teto.
     assert_eq!(idle_wait(&e, now, now), IDLE_WAIT_MAX);
-    // Faltando pouco para o limite de ociosidade: acorda logo depois dele.
+    // Faltando pouco para o limite de ociosidade leve (5 min): acorda logo depois dele.
+    if let Some(since) = now.checked_sub(IDLE_LIFE_LIGHT - Duration::from_millis(300)) {
+        let w = idle_wait(&e, since, now);
+        assert!(
+            w > Duration::from_millis(300) && w < Duration::from_millis(400),
+            "{w:?}"
+        );
+        assert!(!idle_expired(&e, since));
+    }
+    // Prefixo quente (>=10k tokens) mantém o prazo longo de 15 min (`IDLE_LIFE`).
+    e.cached_prefix_tokens = 12_000;
     if let Some(since) = now.checked_sub(IDLE_LIFE - Duration::from_millis(300)) {
         let w = idle_wait(&e, since, now);
         assert!(
@@ -2457,6 +2503,7 @@ fn idle_engine_sleeps_until_its_next_deadline() {
         );
         assert!(!idle_expired(&e, since));
     }
+    e.cached_prefix_tokens = 0;
     // Login mudado e um job que acabou há pouco: acorda quando o `WAKE_GRACE` vence.
     e.stale = true;
     e.job_ended = now.checked_sub(WAKE_GRACE - Duration::from_millis(500));
@@ -3261,65 +3308,80 @@ fn fake_provider(stop: Arc<AtomicBool>) -> (String, std::thread::JoinHandle<Vec<
         listener.local_addr().unwrap()
     );
     let handle = std::thread::spawn(move || {
-        let mut bodies = Vec::new();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let mut workers = Vec::new();
         while !stop.load(Ordering::Acquire) {
             let Ok((mut stream, _)) = listener.accept() else {
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(2));
                 continue;
             };
-            stream.set_nonblocking(false).unwrap();
-            // Curto: a conexão de aquecimento do Slim fica aberta sem pedir nada.
-            stream
-                .set_read_timeout(Some(Duration::from_millis(250)))
-                .unwrap();
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let body = loop {
-                // Conexão aberta só para aquecer (sem pedido) fecha ou cala: ignora.
-                match stream.read(&mut chunk) {
-                    Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
-                    _ => break None,
-                }
-                let text = String::from_utf8_lossy(&buf);
-                let Some(head_end) = text.find("\r\n\r\n") else {
-                    continue;
+            let stop = Arc::clone(&stop);
+            let bodies = Arc::clone(&bodies);
+            workers.push(std::thread::spawn(move || {
+                let _ = stream.set_nonblocking(false);
+                // Curto: a conexão de aquecimento do Slim fica aberta sem pedir nada.
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    // Conexão aberta só para aquecer (sem pedido) fecha ou cala: ignora.
+                    match stream.read(&mut chunk) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                    let text = String::from_utf8_lossy(&buf);
+                    let Some(head_end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let len = text[..head_end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= head_end + 4 + len {
+                        break String::from_utf8_lossy(&buf[head_end + 4..]).into_owned();
+                    }
                 };
-                let len = text[..head_end]
-                    .lines()
-                    .find_map(|l| {
-                        l.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|v| v.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if buf.len() >= head_end + 4 + len {
-                    break Some(String::from_utf8_lossy(&buf[head_end + 4..]).into_owned());
+                // "demora" no pedido: o provedor fica calado, para o teste de parada.
+                if body.contains("demora") {
+                    let _ = stream.set_nonblocking(true);
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    let mut probe = [0u8; 16];
+                    while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                        match stream.read(&mut probe) {
+                            Ok(0) => return,
+                            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return,
+                            _ => std::thread::sleep(Duration::from_millis(10)),
+                        }
+                    }
+                    let _ = stream.set_nonblocking(false);
                 }
-            };
-            let Some(body) = body else { continue };
-            // "demora" no pedido: o provedor fica calado, para o teste de parada.
-            if body.contains("demora") {
-                let deadline = Instant::now() + Duration::from_secs(20);
-                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-            // "use o quadro": a primeira resposta chama a ferramenta do quadro; depois do
-            // resultado dela, o texto de sempre.
-            let tool_turn = body.contains("use o quadro") && !body.contains("\"role\":\"tool\"");
-            bodies.push(body);
-            let payload = if tool_turn {
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"mcp__slim_swarm__board_post\",\"arguments\":\"{\\\"text\\\":\\\"@coordinator feito pelo Slim\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
-            } else {
-                "data: {\"choices\":[{\"delta\":{\"content\":\"Olá do Slim\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
-            };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                payload.len()
-            );
+                // "use o quadro": a primeira resposta chama a ferramenta do quadro; depois do
+                // resultado dela, o texto de sempre.
+                let tool_turn = body.contains("use o quadro") && !body.contains("\"role\":\"tool\"");
+                crate::util::lock_unpoisoned(&bodies).push(body);
+                let payload = if tool_turn {
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"mcp__slim_swarm__board_post\",\"arguments\":\"{\\\"text\\\":\\\"@coordinator feito pelo Slim\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Olá do Slim\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+            }));
         }
-        bodies
+        for w in workers {
+            let _ = w.join();
+        }
+        crate::util::lock_unpoisoned(&bodies).clone()
     });
     (endpoint, handle)
 }
@@ -3532,7 +3594,7 @@ fn e2e_child() {
             .any(|e| e.session.as_deref() == Some(sid))
             && Instant::now() < until
         {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(5));
         }
         !lock(&POOL)
             .values()
@@ -3541,7 +3603,7 @@ fn e2e_child() {
     let wait_for = |what: &dyn Fn() -> bool| {
         let until = Instant::now() + Duration::from_secs(15);
         while !what() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(5));
         }
         what()
     };
@@ -3564,7 +3626,7 @@ fn e2e_child() {
     // A conversa foi para Planejar com o motor parado; um `!&` dela no automático passa o motor
     // para o automático antes (o Slim só roda comando em segundo plano nele).
     assert!(set_mode(&dir, &id, OperatingMode::Plan));
-    background_shell(on_id(Autonomy::Full, ""), "sleep 8".into());
+    background_shell(on_id(Autonomy::Full, ""), "sleep 2".into());
     assert!(
         wait_for(&|| jobs(&dir, &id).len() == 1),
         "o comando em segundo plano rodou: {:?}",
@@ -3880,6 +3942,15 @@ fn job_completed_toasts_are_omitted_and_thinking_started_updates_activity() {
     );
     project(UiEvent::ThinkingStarted, &mut st, &mut out);
     assert!(out.contains(&AgentEvent::Activity("Pensando".into())));
+    assert!(super::host::should_omit_idle_notification(
+        "shell-4 · concluído · 751ms"
+    ));
+    assert!(!super::host::should_omit_idle_notification(
+        "shell-4 · falhou · exit 2 · 420ms"
+    ));
+    assert!(!super::host::should_omit_idle_notification(
+        "Outro aviso normal"
+    ));
 }
 
 #[test]
@@ -3984,7 +4055,6 @@ fn live_model_command_covers_all_providers_including_anthropic_and_defaults() {
     assert!(live_model_command("", "gpt-5.6-luna", "high").is_none());
 }
 
-
 #[test]
 fn devin_effort_validation_uses_catalog_routes() {
     let entry = slim_core::provider::DevinCatalogEntry {
@@ -3995,13 +4065,59 @@ fn devin_effort_validation_uses_catalog_routes() {
         ],
         ..Default::default()
     };
-    assert!(devin_effort_supported(Some(&entry), slim_tui::api::ReasoningEffort::High));
-    assert!(!devin_effort_supported(Some(&entry), slim_tui::api::ReasoningEffort::Ultra));
-    assert!(devin_effort_supported(None, slim_tui::api::ReasoningEffort::Ultra));
+    assert!(devin_effort_supported(
+        Some(&entry),
+        slim_tui::api::ReasoningEffort::High
+    ));
+    assert!(!devin_effort_supported(
+        Some(&entry),
+        slim_tui::api::ReasoningEffort::Ultra
+    ));
+    assert!(devin_effort_supported(
+        None,
+        slim_tui::api::ReasoningEffort::Ultra
+    ));
 }
 
 #[test]
 fn can_live_switch_model_allows_cross_provider_anthropic_and_thinking_toggle() {
+    let dir = crate::util::TestDir::new("slim-live-switch-codex");
+    let auth_file = dir.path().join("auth.json");
+    std::fs::write(
+        &auth_file,
+        r#"{"version":1,"providers":{"openai-codex":{"oauth":{"access":"tok","refresh":"ref","expires":9999999999}}}}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "slim::tests::can_live_switch_model_allows_cross_provider_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HOME", dir.path())
+        .env("SLIM_AUTH_FILE", &auth_file)
+        .env_remove("SLIM_API_KEY")
+        .env_remove("CODEX_ACCESS_TOKEN")
+        .env_remove("ANTHROPIC_API_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[ignore]
+fn can_live_switch_model_allows_cross_provider_child() {
     let cfg = ConfigStamp::default();
     let entry = HostEntry {
         key: EngineKey {
@@ -4038,6 +4154,295 @@ fn can_live_switch_model_allows_cross_provider_anthropic_and_thinking_toggle() {
     assert!(can_live_switch_model(&entry, &to_codex, cfg));
     assert!(can_live_switch_model(&entry, &to_anthropic_low, cfg));
     assert!(can_live_switch_model(&entry, &to_anthropic_fast, cfg));
+}
+
+#[test]
+fn cross_provider_live_switch_disallows_env_var_and_incompatible_auth_providers() {
+    let dir = crate::util::TestDir::new("slim-cross-provider-env");
+    let empty_auth = dir.path().join("empty-auth.json");
+    let xai_oauth_auth = dir.path().join("xai-oauth-auth.json");
+    std::fs::write(&empty_auth, r#"{"version":1,"providers":{}}"#).unwrap();
+    std::fs::write(
+        &xai_oauth_auth,
+        r#"{"version":1,"providers":{"xai":{"oauth":{"access":"tok","refresh":"ref","expires":9999999999}}}}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&empty_auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&xai_oauth_auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let run_child = |name: &str, auth_file: &Path, extra_env: &[(&str, &str)]| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([name, "--exact", "--ignored", "--nocapture"])
+            .env("HOME", dir.path())
+            .env("SLIM_AUTH_FILE", auth_file);
+        for key in [
+            "SLIM_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENCODE_API_KEY",
+            "CLINEPASS_API_KEY",
+            "COMMANDCODE_API_KEY",
+            "CMD_API_KEY",
+            "XAI_API_KEY",
+            "OPEN_DESIGN_API_KEY",
+            "DEVIN_API_KEY",
+            "ANTIGRAVITY_CLI_TOKEN",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "child {name} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_child(
+        "slim::tests::cross_provider_env_vars_child",
+        &empty_auth,
+        &[
+            ("OPENCODE_API_KEY", "sk-opencode"),
+            ("CLINEPASS_API_KEY", "sk-cline"),
+            ("COMMANDCODE_API_KEY", "sk-cc"),
+            ("XAI_API_KEY", "sk-xai"),
+            ("OPEN_DESIGN_API_KEY", "sk-od"),
+            ("DEVIN_API_KEY", "sk-devin"),
+            ("CODEX_ACCESS_TOKEN", "tok-codex"),
+            ("ANTHROPIC_API_KEY", "sk-ant"),
+            ("ANTIGRAVITY_CLI_TOKEN", "tok-agy"),
+        ],
+    );
+    run_child(
+        "slim::tests::cross_provider_slim_api_key_child",
+        &empty_auth,
+        &[("SLIM_API_KEY", "sk-global")],
+    );
+    run_child(
+        "slim::tests::cross_provider_xai_oauth_only_child",
+        &xai_oauth_auth,
+        &[],
+    );
+}
+
+#[test]
+#[ignore]
+fn cross_provider_env_vars_child() {
+    use slim_core::provider as sp;
+    let cfg = ConfigStamp::default();
+    let anthropic_entry = HostEntry {
+        key: EngineKey {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            effort: "high".into(),
+            board: None,
+            thinking: true,
+            anthropic_fast: false,
+        },
+        config: cfg,
+        ..HostEntry::default()
+    };
+
+    let targets = [
+        ("openai-codex", "gpt-5.6-luna", "high"),
+        ("opencode-go", sp::OPENCODE_GO_DEFAULT_MODEL, ""),
+        ("opencode-zen", sp::OPENCODE_ZEN_DEFAULT_MODEL, ""),
+        ("clinepass", sp::CLINEPASS_DEFAULT_MODEL, ""),
+        ("command-code", sp::COMMANDCODE_DEFAULT_MODEL, ""),
+        ("xai", sp::XAI_DEFAULT_MODEL, ""),
+        ("open-design", sp::OPEN_DESIGN_DEFAULT_MODEL, ""),
+        ("devin", sp::DEVIN_DEFAULT_MODEL, ""),
+        ("antigravity-cli", sp::ANTIGRAVITY_DEFAULT_MODEL, ""),
+    ];
+    for (provider, model, effort) in targets {
+        let target_key = EngineKey {
+            provider: provider.into(),
+            model: model.into(),
+            effort: effort.into(),
+            board: None,
+            thinking: true,
+            anthropic_fast: false,
+        };
+        assert!(
+            !can_live_switch_model(&anthropic_entry, &target_key, cfg),
+            "cross-provider live switch para {provider} via env var deve exigir reabertura"
+        );
+    }
+
+    // Trocas no mesmo provedor autenticado por env var continuam usando troca ao vivo.
+    let opencode_entry = HostEntry {
+        key: EngineKey {
+            provider: "opencode-go".into(),
+            model: sp::OPENCODE_GO_DEFAULT_MODEL.into(),
+            effort: String::new(),
+            board: None,
+            thinking: true,
+            anthropic_fast: false,
+        },
+        config: cfg,
+        ..HostEntry::default()
+    };
+    let opencode_same_provider = EngineKey {
+        provider: "opencode-go".into(),
+        model: "glm-5.3".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    assert!(can_live_switch_model(
+        &opencode_entry,
+        &opencode_same_provider,
+        cfg
+    ));
+
+    let codex_entry = HostEntry {
+        key: EngineKey {
+            provider: "openai-codex".into(),
+            model: "gpt-5.6-sol".into(),
+            effort: "high".into(),
+            board: None,
+            thinking: true,
+            anthropic_fast: false,
+        },
+        config: cfg,
+        ..HostEntry::default()
+    };
+    let codex_same_provider = EngineKey {
+        provider: "openai-codex".into(),
+        model: "gpt-5.6-luna".into(),
+        effort: "medium".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    assert!(can_live_switch_model(
+        &codex_entry,
+        &codex_same_provider,
+        cfg
+    ));
+
+    // Host::advance_wait_prior não pode emitir SetOpenCodeModel/SetModel para alvo cross-provider via env.
+    for (target_provider, target_model, target_effort) in [
+        ("opencode-go", sp::OPENCODE_GO_DEFAULT_MODEL, "high"),
+        ("openai-codex", "gpt-5.6-luna", "medium"),
+    ] {
+        let mut rig = Host::fake_for_test(
+            u64::MAX - 9091,
+            PathBuf::from("/teste-advance-wait-prior-env"),
+            Some("s-awp-env".into()),
+        );
+        rig.host.set_key_for_test(anthropic_entry.key.clone());
+        let (handle, sub) = pair();
+        let mut st = State {
+            gate: Some(Gate {
+                wait_prior: Some(ModelTarget {
+                    provider: target_provider.into(),
+                    model: target_model.into(),
+                    effort: target_effort.into(),
+                }),
+                model: false,
+                effort: false,
+                mode: None,
+                images: 0,
+                pending_images: Vec::new(),
+                refused: false,
+                options: Vec::new(),
+                prompt: None,
+                since: Instant::now(),
+            }),
+            ..State::default()
+        };
+        let mut out = Vec::new();
+        rig.host.advance_wait_prior(&mut st, &mut out, true);
+        assert!(
+            st.cmds.is_empty(),
+            "advance_wait_prior não deve emitir Set*Model para {target_provider} via env: {:?}",
+            st.cmds
+        );
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, AgentEvent::Error(m) if m.contains("reabrir o Slim"))),
+            "esperava erro pedindo reabertura para {target_provider}: {out:?}"
+        );
+        drop((handle, sub));
+    }
+}
+
+#[test]
+#[ignore]
+fn cross_provider_slim_api_key_child() {
+    use slim_core::provider as sp;
+    let cfg = ConfigStamp::default();
+    let entry = HostEntry {
+        key: EngineKey {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            effort: "high".into(),
+            board: None,
+            thinking: true,
+            anthropic_fast: false,
+        },
+        config: cfg,
+        ..HostEntry::default()
+    };
+    let to_zen = EngineKey {
+        provider: "opencode-zen".into(),
+        model: sp::OPENCODE_ZEN_DEFAULT_MODEL.into(),
+        effort: String::new(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    assert!(!can_live_switch_model(&entry, &to_zen, cfg));
+}
+
+#[test]
+#[ignore]
+fn cross_provider_xai_oauth_only_child() {
+    use slim_core::provider as sp;
+    let cfg = ConfigStamp::default();
+    let entry = HostEntry {
+        key: EngineKey {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            effort: "high".into(),
+            board: None,
+            thinking: true,
+            anthropic_fast: false,
+        },
+        config: cfg,
+        ..HostEntry::default()
+    };
+    let to_xai = EngineKey {
+        provider: "xai".into(),
+        model: sp::XAI_DEFAULT_MODEL.into(),
+        effort: String::new(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    assert!(
+        can_live_switch_model(&entry, &to_xai, cfg),
+        "SetXaiModel agora suporta tanto OAuth quanto api_key para xAI"
+    );
+    let to_opencode_go = EngineKey {
+        provider: "opencode-go".into(),
+        model: sp::OPENCODE_GO_DEFAULT_MODEL.into(),
+        effort: String::new(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    assert!(!can_live_switch_model(&entry, &to_opencode_go, cfg));
 }
 
 #[test]
@@ -4124,14 +4529,26 @@ fn fast_speculative_compaction_reports_instant_notice() {
 fn anthropic_fast_mode_flag_and_live_switch_work_cleanly() {
     let mut r = req(None, Autonomy::Full, "claude-opus-5-5", "oi");
     r.provider = "anthropic".into();
-    assert!(!build_args(&r, None).unwrap().contains(&"--anthropic-fast".to_string()));
+    assert!(
+        !build_args(&r, None)
+            .unwrap()
+            .contains(&"--anthropic-fast".to_string())
+    );
     r.anthropic_fast = true;
-    assert!(build_args(&r, None).unwrap().contains(&"--anthropic-fast".to_string()));
+    assert!(
+        build_args(&r, None)
+            .unwrap()
+            .contains(&"--anthropic-fast".to_string())
+    );
 
     let mut d = req(None, Autonomy::Full, "swe-2", "oi");
     d.provider = "devin".into();
     d.anthropic_fast = true;
-    assert!(!build_args(&d, None).unwrap().contains(&"--anthropic-fast".to_string()));
+    assert!(
+        !build_args(&d, None)
+            .unwrap()
+            .contains(&"--anthropic-fast".to_string())
+    );
 }
 
 #[test]
@@ -4139,39 +4556,39 @@ fn maybe_keep_alive_skips_4m_ping_for_anthropic_1h_prefix() {
     let mut g = PoolTestGuard::new();
     let cwd = PathBuf::from("/tmp/slim-test-ka-anthropic-1h");
     let sid_ant = "ka-ant-1h-sess";
-    let sid_dev = "ka-dev-5m-sess";
+    let sid_dev = "ka-dev-stateful-sess";
+    let sid_xai = "ka-xai-5m-sess";
     g.track_ctx(cwd.clone(), sid_ant.into());
     g.track_ctx(cwd.clone(), sid_dev.into());
+    g.track_ctx(cwd.clone(), sid_xai.into());
     let (tx_ant, _rx_ant) = std::sync::mpsc::channel::<HostMsg>();
     let (cmd_tx_ant, cmd_rx_ant) = std::sync::mpsc::channel::<UiCommand>();
     let (tx_dev, _rx_dev) = std::sync::mpsc::channel::<HostMsg>();
     let (cmd_tx_dev, cmd_rx_dev) = std::sync::mpsc::channel::<UiCommand>();
+    let (tx_xai, _rx_xai) = std::sync::mpsc::channel::<HostMsg>();
+    let (cmd_tx_xai, cmd_rx_xai) = std::sync::mpsc::channel::<UiCommand>();
 
     let now = Instant::now();
     let old = now - Duration::from_secs(260);
     {
         let mut ctx = lock(&LIVE_CONTEXT);
-        ctx.insert(
-            (cwd.clone(), sid_ant.into()),
-            ContextTelemetry {
-                cache_read_tokens: 40_000,
-                last_cache_read_tokens: 40_000,
-                ..ContextTelemetry::default()
-            },
-        );
-        ctx.insert(
-            (cwd.clone(), sid_dev.into()),
-            ContextTelemetry {
-                cache_read_tokens: 40_000,
-                last_cache_read_tokens: 40_000,
-                ..ContextTelemetry::default()
-            },
-        );
+        for sid in [sid_ant, sid_dev, sid_xai] {
+            ctx.insert(
+                (cwd.clone(), sid.into()),
+                ContextTelemetry {
+                    cache_read_tokens: 40_000,
+                    last_cache_read_tokens: 40_000,
+                    ..ContextTelemetry::default()
+                },
+            );
+        }
     }
     let id_ant = 9_990_001;
     let id_dev = 9_990_002;
+    let id_xai = 9_990_003;
     g.track_id(id_ant);
     g.track_id(id_dev);
+    g.track_id(id_xai);
     {
         let mut pool = lock(&POOL);
         pool.insert(
@@ -4206,6 +4623,22 @@ fn maybe_keep_alive_skips_4m_ping_for_anthropic_1h_prefix() {
                 ..HostEntry::default()
             },
         );
+        pool.insert(
+            id_xai,
+            HostEntry {
+                tx: Some(tx_xai),
+                commands: Some(cmd_tx_xai),
+                key: EngineKey {
+                    provider: "xai".into(),
+                    ..EngineKey::default()
+                },
+                cwd: cwd.clone(),
+                session: Some(sid_xai.into()),
+                idle_since: Some(old),
+                last_provider_activity: Some(old),
+                ..HostEntry::default()
+            },
+        );
     }
 
     assert!(
@@ -4215,18 +4648,29 @@ fn maybe_keep_alive_skips_4m_ping_for_anthropic_1h_prefix() {
     assert!(cmd_rx_ant.try_recv().is_err());
 
     assert!(
-        maybe_keep_alive(&cwd, sid_dev, true, false).is_some(),
-        "Devin (5m TTL) must still trigger keep-alive in the 4m..5m window"
+        maybe_keep_alive(&cwd, sid_dev, true, false).is_none(),
+        "Devin (stateful Connect) must skip synthetic '.' keep-alive pings"
     );
-    assert!(matches!(cmd_rx_dev.try_recv(), Ok(UiCommand::CacheKeepAlive)));
+    assert!(cmd_rx_dev.try_recv().is_err());
+
+    assert!(
+        maybe_keep_alive(&cwd, sid_xai, true, false).is_some(),
+        "xAI (stateless 5m TTL) must trigger keep-alive in the 3m30s..5m window"
+    );
+    assert!(matches!(
+        cmd_rx_xai.try_recv(),
+        Ok(UiCommand::CacheKeepAlive)
+    ));
 
     // Clean up static test entries
     let mut pool = lock(&POOL);
     pool.remove(&id_ant);
     pool.remove(&id_dev);
+    pool.remove(&id_xai);
     let mut ctx = lock(&LIVE_CONTEXT);
     ctx.remove(&(cwd.clone(), sid_ant.into()));
-    ctx.remove(&(cwd, sid_dev.into()));
+    ctx.remove(&(cwd.clone(), sid_dev.into()));
+    ctx.remove(&(cwd, sid_xai.into()));
 }
 
 #[test]
@@ -4286,7 +4730,10 @@ fn page_push_preserves_order_when_utf8_crosses_half() {
         rendered.starts_with("abcd\n"),
         "head não deve receber bytes fora de ordem após o tail iniciar: {rendered:?}"
     );
-    assert!(rendered.ends_with("56789"), "tail deve preservar o fim: {rendered:?}");
+    assert!(
+        rendered.ends_with("56789"),
+        "tail deve preservar o fim: {rendered:?}"
+    );
 }
 
 #[test]
@@ -4421,7 +4868,9 @@ fn host_drive_discards_overtaken_run_started_and_preserves_next_run() {
 
     // RunCancelled(1) na fila de controle ultrapassa RunStarted(1) na fila de dados;
     // logo depois na fila de dados já vem RunStarted(2) de uma execução seguinte.
-    rig.ctrl_tx.send(UiEvent::RunCancelled { run_id: 1 }).unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::RunCancelled { run_id: 1 })
+        .unwrap();
     rig.data_tx.send(UiEvent::run_started(1)).unwrap();
     rig.data_tx.send(UiEvent::run_started(2)).unwrap();
 
@@ -4429,11 +4878,18 @@ fn host_drive_discards_overtaken_run_started_and_preserves_next_run() {
     assert!(matches!(next, Next::Idle));
     // RunStarted(1) foi descartado e RunStarted(2) foi preservado no peek_data.
     assert!(
-        matches!(rig.host.peek_data_for_test(), Some(UiEvent::RunStarted { run_id: 2, .. })),
+        matches!(
+            rig.host.peek_data_for_test(),
+            Some(UiEvent::RunStarted { run_id: 2, .. })
+        ),
         "RunStarted(1) deve ser descartado e RunStarted(2) preservado"
     );
     let events: Vec<_> = handle.rx.try_iter().collect();
-    assert!(events.iter().any(|e| matches!(e, AgentEvent::Exited { code: None, .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Exited { code: None, .. }))
+    );
 }
 
 #[test]
@@ -4441,7 +4897,11 @@ fn host_drive_pauses_events_data_while_deferred_and_handles_cancel_and_disconnec
     // 1) Cancelar enquanto `deferred` está pendente conclui localmente sem mandar `CancelRun`
     //    (que cancelaria uma execução autônoma seguinte já iniciada no Slim).
     let id1 = u64::MAX - 9003;
-    let mut rig = Host::fake_for_test(id1, PathBuf::from("/teste-deferred-cancel"), Some("s1".into()));
+    let mut rig = Host::fake_for_test(
+        id1,
+        PathBuf::from("/teste-deferred-cancel"),
+        Some("s1".into()),
+    );
     let (handle, sub) = pair();
     let mut st = State {
         running: true,
@@ -4460,7 +4920,9 @@ fn host_drive_pauses_events_data_while_deferred_and_handles_cancel_and_disconnec
     rig.data_tx
         .send(UiEvent::AssistantDelta { text: "ok".into() })
         .unwrap();
-    rig.data_tx.send(UiEvent::RunCompleted { run_id: 10 }).unwrap();
+    rig.data_tx
+        .send(UiEvent::RunCompleted { run_id: 10 })
+        .unwrap();
     rig.data_tx.send(UiEvent::run_started(11)).unwrap();
 
     let cancel_thread = std::thread::spawn(move || {
@@ -4479,14 +4941,21 @@ fn host_drive_pauses_events_data_while_deferred_and_handles_cancel_and_disconnec
         "cancelar durante espera de página não pode mandar CancelRun para a próxima execução"
     );
     assert!(
-        matches!(rig.host.peek_data_for_test(), Some(UiEvent::RunStarted { run_id: 11, .. })),
+        matches!(
+            rig.host.peek_data_for_test(),
+            Some(UiEvent::RunStarted { run_id: 11, .. })
+        ),
         "RunStarted(11) da execução autônoma seguinte deve permanecer intacto"
     );
     let _ = handle.rx.try_iter().count();
 
     // 2) Desconexão (`dead`) com RunCompleted adiado libera prévias e conclui sem falha sintética.
     let id2 = u64::MAX - 9004;
-    let mut rig2 = Host::fake_for_test(id2, PathBuf::from("/teste-deferred-dead"), Some("s2".into()));
+    let mut rig2 = Host::fake_for_test(
+        id2,
+        PathBuf::from("/teste-deferred-dead"),
+        Some("s2".into()),
+    );
     let (handle2, sub2) = pair();
     let mut st2 = State {
         running: true,
@@ -4502,7 +4971,9 @@ fn host_drive_pauses_events_data_while_deferred_and_handles_cancel_and_disconnec
     st2.tools.outputs.insert("c2".into(), "previa ok".into());
     st2.tools.held.insert("c2".into(), ("read".into(), true));
     let mut run2 = Run::new(sub2, st2);
-    rig2.data_tx.send(UiEvent::RunCompleted { run_id: 20 }).unwrap();
+    rig2.data_tx
+        .send(UiEvent::RunCompleted { run_id: 20 })
+        .unwrap();
     drop(rig2.ctrl_tx);
     drop(rig2.data_tx);
 
@@ -4514,7 +4985,13 @@ fn host_drive_pauses_events_data_while_deferred_and_handles_cancel_and_disconnec
             .any(|e| matches!(e, AgentEvent::ToolEnd { id, output, .. } if id == "c2" && output == "previa ok")),
         "prévia da ferramenta retida deve ser emitida na desconexão"
     );
-    assert!(evs2.iter().any(|e| matches!(e, AgentEvent::Done { is_error: false, .. })));
+    assert!(evs2.iter().any(|e| matches!(
+        e,
+        AgentEvent::Done {
+            is_error: false,
+            ..
+        }
+    )));
     assert!(
         !evs2.iter().any(|e| matches!(e, AgentEvent::Error(_))),
         "execução já concluída não deve virar falha sintética"
@@ -4566,7 +5043,10 @@ fn host_drive_stop_grace_detaches_and_blocks_join_and_headless_after() {
     let _h2 = driver.join().unwrap();
     assert!(matches!(next, Next::Idle));
     assert!(run.detached, "STOP_GRACE deve marcar run.detached");
-    assert!(run.after.is_none(), "run.after cancelado deve ser descartado");
+    assert!(
+        run.after.is_none(),
+        "run.after cancelado deve ser descartado"
+    );
     assert_eq!(
         rig.host.pending_len_for_test(),
         1,
@@ -4616,7 +5096,10 @@ fn reload_live_mcp_falls_back_when_first_engine_channel_closed() {
         );
     }
     let sent = reload_live_mcp(Some(&cwd));
-    assert_eq!(sent, 1, "deve entregar McpRefresh ao motor vivo mesmo com o primeiro fechado");
+    assert_eq!(
+        sent, 1,
+        "deve entregar McpRefresh ao motor vivo mesmo com o primeiro fechado"
+    );
     assert!(matches!(live_cmd_rx.try_recv(), Ok(UiCommand::McpRefresh)));
     let mut pool = lock(&POOL);
     pool.remove(&id1);
@@ -4634,5 +5117,6856 @@ fn live_effort_for_anthropic_allows_xhigh_only_on_supported_models() {
         live_effort_for("anthropic", "claude-opus-4-6", "xhigh"),
         None,
         "Claude 4.6 não lista xhigh e deve recusar troca ao vivo"
+    );
+}
+
+#[test]
+fn idle_events_ignores_run_started_overtaken_by_run_cancelled() {
+    let id = u64::MAX - 9010;
+    let mut rig = Host::fake_for_test(id, PathBuf::from("/teste-idle-cancel"), Some("s1".into()));
+
+    // RunCancelled(7) na fila de controle ultrapassa RunStarted(7) na fila de dados.
+    rig.ctrl_tx
+        .send(UiEvent::RunCancelled { run_id: 7 })
+        .unwrap();
+    rig.data_tx.send(UiEvent::run_started(7)).unwrap();
+    let (adopted, dead) = rig.host.idle_events();
+    assert!(!dead);
+    assert!(
+        adopted.is_none(),
+        "RunStarted(7) já cancelado em ch.events não pode ser adotado"
+    );
+
+    // Se houver uma execução seguinte (8) não cancelada logo depois, ela ainda é adotada.
+    rig.ctrl_tx
+        .send(UiEvent::RunCancelled { run_id: 9 })
+        .unwrap();
+    rig.data_tx.send(UiEvent::run_started(9)).unwrap();
+    rig.data_tx.send(UiEvent::run_started(10)).unwrap();
+    let (adopted2, dead2) = rig.host.idle_events();
+    assert!(!dead2);
+    assert!(
+        adopted2.is_some(),
+        "RunStarted(10) válido depois de RunStarted(9) cancelado deve ser adotado"
+    );
+}
+
+#[test]
+fn host_drive_flushes_tool_ended_in_tail_after_run_cancelled() {
+    let id = u64::MAX - 9011;
+    let mut rig = Host::fake_for_test(id, PathBuf::from("/teste-tail-held"), Some("s1".into()));
+    let (handle, sub) = pair();
+    let mut run = Run::new(
+        sub,
+        State {
+            running: true,
+            ..State::default()
+        },
+    );
+
+    rig.ctrl_tx
+        .send(UiEvent::RunCancelled { run_id: 1 })
+        .unwrap();
+    rig.data_tx
+        .send(UiEvent::ToolStarted {
+            batch_id: slim_tui::api::ToolBatchId("b1".into()),
+            call_id: slim_tui::api::ToolCallId("c1".into()),
+            name: "shell".into(),
+            arguments_summary: "ls".into(),
+        })
+        .unwrap();
+    rig.data_tx
+        .send(UiEvent::ToolOutput {
+            batch_id: slim_tui::api::ToolBatchId("b1".into()),
+            call_id: slim_tui::api::ToolCallId("c1".into()),
+            name: "shell".into(),
+            output: "preview".into(),
+            content_handle: Some(slim_tui::api::ContentHandle("h1".into())),
+        })
+        .unwrap();
+    rig.data_tx
+        .send(UiEvent::ToolEnded {
+            batch_id: slim_tui::api::ToolBatchId("b1".into()),
+            call_id: slim_tui::api::ToolCallId("c1".into()),
+            name: "shell".into(),
+            success: true,
+            duration_ms: 10,
+        })
+        .unwrap();
+
+    let next = rig.host.drive_for_test(&mut run);
+    assert!(matches!(next, Next::Idle));
+    let events: Vec<_> = handle.rx.try_iter().collect();
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { id, output, .. } if id == "c1" && output == "preview")),
+        "ToolEnded drenado na cauda pós-RunCancelled deve emitir ToolEnd com a prévia: {events:?}"
+    );
+    assert!(
+        rig.cmds_rx.try_recv().is_err(),
+        "não deve enviar RequestContentHeadTail órfão após RunCancelled"
+    );
+}
+
+#[test]
+fn retire_idle_engines_marks_default_provider_and_xai_as_keeping_old_key() {
+    let _guard = PoolTestGuard::new();
+    let base = u64::MAX - 9020;
+    let entry = |provider: &str| HostEntry {
+        tx: Some(channel::<HostMsg>().0),
+        key: EngineKey {
+            provider: provider.into(),
+            ..EngineKey::default()
+        },
+        cwd: PathBuf::from("/teste-relogin-key"),
+        idle_since: Some(Instant::now()),
+        jobs: 1,
+        ..HostEntry::default()
+    };
+    {
+        let mut pool = lock(&POOL);
+        pool.insert(base, entry(""));
+        pool.insert(base + 1, entry("xai"));
+    }
+    retire_idle_engines("opencode-go");
+    {
+        let pool = lock(&POOL);
+        assert!(
+            keeps_old_key(&pool[&base]),
+            "motor aberto com provedor padrão (\"\") deve recusar reutilização após troca de chave de API"
+        );
+    }
+    retire_idle_engines("xai");
+    {
+        let mut pool = lock(&POOL);
+        assert!(
+            keeps_old_key(&pool[&(base + 1)]),
+            "motor xAI com chave de API deve recusar reutilização após troca de credencial"
+        );
+        pool.remove(&base);
+        pool.remove(&(base + 1));
+    }
+}
+
+#[test]
+fn host_drive_ignores_future_run_cancelled_across_run_boundary() {
+    // Caso 1: RunCompleted(1) e RunStarted(2) em events_data com RunCancelled(2) já em events.
+    let id1 = u64::MAX - 9030;
+    let mut rig1 = Host::fake_for_test(
+        id1,
+        PathBuf::from("/teste-cancel-cross-1"),
+        Some("s1".into()),
+    );
+    let (handle1, sub1) = pair();
+    let mut run1 = Run::new(sub1, State::default());
+
+    rig1.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig1.data_tx
+        .send(UiEvent::AssistantDelta { text: "r1".into() })
+        .unwrap();
+    rig1.data_tx
+        .send(UiEvent::RunCompleted { run_id: 1 })
+        .unwrap();
+    rig1.data_tx.send(UiEvent::run_started(2)).unwrap();
+    rig1.ctrl_tx
+        .send(UiEvent::RunCancelled { run_id: 2 })
+        .unwrap();
+
+    let next1 = rig1.host.drive_for_test(&mut run1);
+    assert!(matches!(next1, Next::Idle));
+    let events1: Vec<_> = handle1.rx.try_iter().collect();
+    assert!(
+        events1.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                is_error: false,
+                ..
+            }
+        )),
+        "Run 1 deve concluir normalmente: {events1:?}"
+    );
+    assert!(
+        events1
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Exited { code: Some(0), .. })),
+        "Run 1 deve encerrar com código 0: {events1:?}"
+    );
+    let (adopted1, dead1) = rig1.host.idle_events();
+    assert!(!dead1);
+    assert!(
+        adopted1.is_none(),
+        "idle_events não pode adotar Run 2 já cancelado por RunCancelled(2)"
+    );
+
+    // Caso 2: RunCancelled(2) chega na cauda após RunCompleted(1), com RunStarted(2) e delta de Run 2 na fila de dados.
+    let id2 = u64::MAX - 9031;
+    let mut rig2 = Host::fake_for_test(
+        id2,
+        PathBuf::from("/teste-cancel-cross-2"),
+        Some("s1".into()),
+    );
+    let (handle2, sub2) = pair();
+    let mut run2 = Run::new(
+        sub2,
+        State {
+            running: true,
+            end: Some(End::Completed),
+            ended_run_id: Some(1),
+            ..State::default()
+        },
+    );
+
+    rig2.ctrl_tx
+        .send(UiEvent::RunCancelled { run_id: 2 })
+        .unwrap();
+    rig2.data_tx.send(UiEvent::run_started(2)).unwrap();
+    rig2.data_tx
+        .send(UiEvent::AssistantDelta {
+            text: "from-run-2".into(),
+        })
+        .unwrap();
+
+    let next2 = rig2.host.drive_for_test(&mut run2);
+    assert!(matches!(next2, Next::Idle));
+    assert_eq!(run2.st.end, Some(End::Completed));
+    assert_eq!(run2.st.ended_run_id, Some(1));
+    let events2: Vec<_> = handle2.rx.try_iter().collect();
+    assert!(
+        !events2.iter().any(|e| match e {
+            AgentEvent::Text(t) | AgentEvent::TextDelta(t) => t.contains("from-run-2"),
+            _ => false,
+        }),
+        "cauda de Run 1 não pode vazar eventos de Run 2: {events2:?}"
+    );
+    assert!(
+        events2
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Exited { code: Some(0), .. })),
+        "Run 1 deve manter conclusão limpa: {events2:?}"
+    );
+    let (adopted2, dead2) = rig2.host.idle_events();
+    assert!(!dead2);
+    assert!(
+        adopted2.is_none(),
+        "idle_events não pode adotar Run 2 após drenagem da cauda de Run 1"
+    );
+}
+
+#[test]
+fn steer_during_autonomous_run_collision_is_not_consumed_as_prompt_echo() {
+    let id = u64::MAX - 9032;
+    let mut rig = Host::fake_for_test(id, PathBuf::from("/teste-steer-echo"), Some("s1".into()));
+    let (handle, sub) = pair();
+    let mut r = req(None, Autonomy::Full, "", "P");
+    r.show_thinking = false;
+    let mut run = rig
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r, sub })
+        .unwrap();
+
+    let adm1 = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        UiCommand::PreparePrompt { admission, .. } => admission,
+        other => panic!("esperava PreparePrompt inicial, veio {other:?}"),
+    };
+
+    rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig.data_tx
+        .send(UiEvent::PromptPreparationFailed {
+            admission: adm1,
+            message: BUSY_PROMPT.into(),
+        })
+        .unwrap();
+    rig.data_tx
+        .send(UiEvent::AssistantDelta {
+            text: "auto".into(),
+        })
+        .unwrap();
+
+    let data_tx = rig.data_tx.clone();
+    let cmds_rx = rig.cmds_rx;
+    let wake = rig.wake.clone();
+    let driver = std::thread::spawn(move || {
+        let mut events = Vec::new();
+        while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+            let saw_auto = matches!(&ev, AgentEvent::TextDelta(t) if t == "auto");
+            events.push(ev);
+            if saw_auto {
+                break;
+            }
+        }
+        handle.steer("s".into());
+
+        match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::Steer(text) => assert_eq!(text, "s"),
+            other => panic!("esperava UiCommand::Steer(\"s\"), veio {other:?}"),
+        }
+        data_tx
+            .send(UiEvent::UserMessageAdded { text: "s".into() })
+            .unwrap();
+        data_tx.send(UiEvent::RunCompleted { run_id: 1 }).unwrap();
+        wake.notify();
+
+        let adm2 = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt após execução autônoma, veio {other:?}"),
+        };
+        data_tx
+            .send(UiEvent::PromptRunStarted {
+                admission: adm2,
+                run_id: 2,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        data_tx
+            .send(UiEvent::UserMessageAdded {
+                text: "P\n\n[arquivo · a.rs · 10 B]".into(),
+            })
+            .unwrap();
+        data_tx
+            .send(UiEvent::AssistantDelta {
+                text: "resp".into(),
+            })
+            .unwrap();
+        data_tx
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm2,
+                run_id: 2,
+            })
+            .unwrap();
+        wake.notify();
+
+        while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+            let done = matches!(ev, AgentEvent::Exited { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        events
+    });
+
+    let next = rig.host.drive_for_test(&mut run);
+    let events = driver.join().unwrap();
+    assert!(matches!(next, Next::Idle));
+    assert!(
+        run.st.steers.is_empty(),
+        "steer entregue na execução autônoma deve sair de st.steers"
+    );
+    assert!(
+        events.iter().any(|e| *e == AgentEvent::Steered("s".into())),
+        "UserMessageAdded da mensagem em trânsito deve emitir Steered(\"s\"): {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Requeue { text, .. } if text == "s")),
+        "mensagem em trânsito já entregue não pode ser reenfileirada: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Raw(t) if t.starts_with("Foi junto com a mensagem:"))),
+        "eco de P após PromptRunStarted ainda deve ser consumido normalmente: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                is_error: false,
+                ..
+            }
+        )),
+        "execução de P deve concluir: {events:?}"
+    );
+}
+
+#[test]
+fn live_switch_collision_with_autonomous_run_and_gate_retries_without_dropping_image_slots() {
+    let mut guard = PoolTestGuard::new();
+    let id = u64::MAX - 9033;
+    guard.track_id(id);
+    let dir = std::env::temp_dir().join(format!("slim-live-switch-gate-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("a.png"), b"png").unwrap();
+
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    lock(&POOL).insert(
+        id,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: dir.clone(),
+            session: Some("s-live-gate".into()),
+            ..HostEntry::default()
+        },
+    );
+
+    let mut rig = Host::fake_for_test(id, dir.clone(), Some("s-live-gate".into()));
+    rig.host.set_key_for_test(initial_key.clone());
+
+    let (handle, sub) = pair();
+    let mut r = req(
+        Some("s-live-gate"),
+        Autonomy::Plan,
+        "gpt-5.6-luna",
+        "oi @a.png",
+    );
+    r.cwd = dir.clone();
+    r.provider = "openai-codex".into();
+    r.effort = "medium".into();
+    r.show_thinking = false;
+    r.anthropic_fast = true;
+
+    let mut run = rig
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r, sub })
+        .unwrap();
+
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetModel { ref model, effort: ReasoningEffort::Medium, fast: false }
+            if model == "gpt-5.6-luna"
+    ));
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetMode(OperatingMode::Plan)
+    ));
+    assert!(
+        rig.cmds_rx.try_recv().is_err(),
+        "AttachImage, opções silenciosas e PreparePrompt aguardam confirmação do modelo no gate"
+    );
+    assert_eq!(lock(&POOL)[&id].key, initial_key);
+    assert_eq!(rig.host.key_for_test(), &initial_key);
+
+    // Colisão com execução autônoma: a troca de modelo e o modo recebem BUSY / BUSY_MODE.
+    rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::Notification {
+            message: BUSY.into(),
+        })
+        .unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::Notification {
+            message: BUSY_MODE.into(),
+        })
+        .unwrap();
+    rig.data_tx
+        .send(UiEvent::AssistantDelta {
+            text: "auto".into(),
+        })
+        .unwrap();
+    rig.data_tx
+        .send(UiEvent::RunCompleted { run_id: 1 })
+        .unwrap();
+
+    let ctrl_tx = rig.ctrl_tx.clone();
+    let data_tx = rig.data_tx.clone();
+    let cmds_rx = rig.cmds_rx;
+    let wake = rig.wake.clone();
+    let initial_for_thread = initial_key.clone();
+    let driver = std::thread::spawn(move || {
+        // Após RunCompleted(1), Host::drive deve reenviar o gate (modelo e modo; imagem ainda pendente).
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetModel { ref model, effort: ReasoningEffort::Medium, fast: false }
+                if model == "gpt-5.6-luna"
+        ));
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetMode(OperatingMode::Plan)
+        ));
+        assert!(
+            cmds_rx.try_recv().is_err(),
+            "AttachImage e opções silenciosas aguardam ModelChanged/EffortChanged"
+        );
+        assert_eq!(
+            lock(&POOL)[&id].key,
+            initial_for_thread,
+            "POOL HostEntry::key não pode mudar antes de ModelChanged/EffortChanged"
+        );
+
+        ctrl_tx
+            .send(UiEvent::ModelChanged {
+                model: "gpt-5.6-luna".into(),
+            })
+            .unwrap();
+        wake.notify();
+        assert!(
+            cmds_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "falta EffortChanged, ModeChanged e AttachmentsChanged"
+        );
+        assert_eq!(lock(&POOL)[&id].key, initial_for_thread);
+
+        ctrl_tx
+            .send(UiEvent::EffortChanged {
+                effort: ReasoningEffort::Medium,
+            })
+            .unwrap();
+        wake.notify();
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::AttachImage(_)
+        ));
+        assert!(
+            cmds_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "falta ModeChanged e AttachmentsChanged"
+        );
+
+        ctrl_tx
+            .send(UiEvent::ModeChanged {
+                mode: OperatingMode::Plan,
+            })
+            .unwrap();
+        wake.notify();
+        assert!(
+            cmds_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "slot de AttachImage não pode ter sido perdido"
+        );
+
+        ctrl_tx
+            .send(UiEvent::AttachmentsChanged {
+                labels: vec!["a.png".into()],
+            })
+            .unwrap();
+        wake.notify();
+
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetThinkingDisplay { show: false }
+        ));
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetAnthropicFast { fast: true }
+        ));
+        let adm = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt após confirmar todo o gate, veio {other:?}"),
+        };
+        assert_eq!(
+            lock(&POOL)[&id].key,
+            EngineKey {
+                provider: "openai-codex".into(),
+                model: "gpt-5.6-luna".into(),
+                effort: "medium".into(),
+                board: None,
+                thinking: true,
+                anthropic_fast: false,
+            },
+            "modelo/provedor/esforço confirmam no POOL, mas thinking/fast aguardam PromptRunStarted"
+        );
+
+        data_tx
+            .send(UiEvent::PromptRunStarted {
+                admission: adm,
+                run_id: 2,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        data_tx
+            .send(UiEvent::AssistantDelta { text: "ok".into() })
+            .unwrap();
+        data_tx
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm,
+                run_id: 2,
+            })
+            .unwrap();
+        wake.notify();
+
+        let mut events = Vec::new();
+        while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+            let done = matches!(ev, AgentEvent::Exited { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        events
+    });
+
+    let next = rig.host.drive_for_test(&mut run);
+    let events = driver.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(matches!(next, Next::Idle));
+    let expected_final = EngineKey {
+        provider: "openai-codex".into(),
+        model: "gpt-5.6-luna".into(),
+        effort: "medium".into(),
+        board: None,
+        thinking: false,
+        anthropic_fast: true,
+    };
+    assert_eq!(rig.host.key_for_test(), &expected_final);
+    assert_eq!(lock(&POOL)[&id].key, expected_final);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Raw(t) if t == BUSY || t == BUSY_MODE)),
+        "notificações BUSY da colisão não podem vazar para a conversa: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                is_error: false,
+                ..
+            }
+        )),
+        "execução após retry deve concluir: {events:?}"
+    );
+}
+
+#[test]
+fn live_option_toggle_without_gate_retries_on_busy_and_suppresses_raw_busy() {
+    let mut guard = PoolTestGuard::new();
+    let id = u64::MAX - 9034;
+    guard.track_id(id);
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    lock(&POOL).insert(
+        id,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-opt-busy"),
+            session: Some("s-opt-busy".into()),
+            ..HostEntry::default()
+        },
+    );
+
+    let mut rig = Host::fake_for_test(
+        id,
+        PathBuf::from("/teste-opt-busy"),
+        Some("s-opt-busy".into()),
+    );
+    rig.host.set_key_for_test(initial_key.clone());
+
+    let (handle, sub) = pair();
+    let mut r = req(
+        Some("s-opt-busy"),
+        Autonomy::Full,
+        "claude-sonnet-4-6",
+        "oi",
+    );
+    r.provider = "anthropic".into();
+    r.effort = "high".into();
+    r.show_thinking = false;
+    r.anthropic_fast = true;
+
+    let mut run = rig
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r, sub })
+        .unwrap();
+
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetThinkingDisplay { show: false }
+    ));
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetAnthropicFast { fast: true }
+    ));
+    let adm1 = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        UiCommand::PreparePrompt { admission, .. } => admission,
+        other => panic!("esperava PreparePrompt, veio {other:?}"),
+    };
+    assert_eq!(lock(&POOL)[&id].key, initial_key);
+
+    rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::Notification {
+            message: BUSY.into(),
+        })
+        .unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::Notification {
+            message: BUSY.into(),
+        })
+        .unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::PromptPreparationFailed {
+            admission: adm1,
+            message: BUSY_PROMPT.into(),
+        })
+        .unwrap();
+    rig.data_tx
+        .send(UiEvent::RunCompleted { run_id: 1 })
+        .unwrap();
+
+    let data_tx = rig.data_tx.clone();
+    let cmds_rx = rig.cmds_rx;
+    let wake = rig.wake.clone();
+    let initial_for_thread = initial_key.clone();
+    let driver = std::thread::spawn(move || {
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetThinkingDisplay { show: false }
+        ));
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetAnthropicFast { fast: true }
+        ));
+        let adm2 = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt no retry, veio {other:?}"),
+        };
+        assert_eq!(lock(&POOL)[&id].key, initial_for_thread);
+
+        data_tx
+            .send(UiEvent::PromptRunStarted {
+                admission: adm2,
+                run_id: 2,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        data_tx
+            .send(UiEvent::AssistantDelta { text: "ok".into() })
+            .unwrap();
+        data_tx
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm2,
+                run_id: 2,
+            })
+            .unwrap();
+        wake.notify();
+
+        let mut events = Vec::new();
+        while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+            let done = matches!(ev, AgentEvent::Exited { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        events
+    });
+
+    let next = rig.host.drive_for_test(&mut run);
+    let events = driver.join().unwrap();
+
+    assert!(matches!(next, Next::Idle));
+    let expected_final = EngineKey {
+        thinking: false,
+        anthropic_fast: true,
+        ..initial_key
+    };
+    assert_eq!(rig.host.key_for_test(), &expected_final);
+    assert_eq!(lock(&POOL)[&id].key, expected_final);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Raw(t) if t == BUSY)),
+        "BUSY sem gate também deve ser suprimido: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                is_error: false,
+                ..
+            }
+        )),
+        "execução após retry deve concluir: {events:?}"
+    );
+}
+
+#[test]
+fn idle_live_model_switch_rejection_fails_without_prepare_prompt_or_mutating_key() {
+    let mut guard = PoolTestGuard::new();
+    let id1 = u64::MAX - 9035;
+    let id2 = u64::MAX - 9036;
+    guard.track_id(id1);
+    guard.track_id(id2);
+
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+
+    // 1) Rejeição por falta de login ao trocar provedor.
+    lock(&POOL).insert(
+        id1,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-reject-login"),
+            session: Some("s-reject-1".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig1 = Host::fake_for_test(
+        id1,
+        PathBuf::from("/teste-reject-login"),
+        Some("s-reject-1".into()),
+    );
+    rig1.host.set_key_for_test(initial_key.clone());
+    let (handle1, sub1) = pair();
+    let mut r1 = req(Some("s-reject-1"), Autonomy::Full, "gpt-5.6-luna", "oi");
+    r1.provider = "openai-codex".into();
+    r1.effort = "high".into();
+    let mut run1 = rig1
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r1, sub: sub1 })
+        .unwrap();
+    assert!(matches!(
+        rig1.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetModel { .. }
+    ));
+    assert!(rig1.cmds_rx.try_recv().is_err());
+
+    rig1.ctrl_tx
+        .send(UiEvent::Notification {
+            message: "OpenAI Codex login is not saved. Use /login.".into(),
+        })
+        .unwrap();
+    let next1 = rig1.host.drive_for_test(&mut run1);
+    let events1: Vec<_> = handle1.rx.try_iter().collect();
+    assert!(matches!(next1, Next::Idle));
+    assert!(
+        rig1.cmds_rx.try_recv().is_err(),
+        "PreparePrompt não pode ser enviado após rejeição do SetModel"
+    );
+    assert_eq!(rig1.host.key_for_test(), &initial_key);
+    assert_eq!(lock(&POOL)[&id1].key, initial_key);
+    assert!(lock(&POOL)[&id1].no_login);
+    assert!(events1.iter().any(|e| matches!(
+        e,
+        AgentEvent::Error(m) if m == "OpenAI Codex login is not saved. Use /login."
+    )));
+
+    // 2) Rejeição por modelo/esforço incompatível mantém no_login = false e aborta PreparePrompt.
+    lock(&POOL).insert(
+        id2,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-reject-effort"),
+            session: Some("s-reject-2".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig2 = Host::fake_for_test(
+        id2,
+        PathBuf::from("/teste-reject-effort"),
+        Some("s-reject-2".into()),
+    );
+    rig2.host.set_key_for_test(initial_key.clone());
+    let (handle2, sub2) = pair();
+    let mut r2 = req(Some("s-reject-2"), Autonomy::Full, "claude-opus-4-6", "oi");
+    r2.provider = "anthropic".into();
+    r2.effort = "low".into();
+    let mut run2 = rig2
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r2, sub: sub2 })
+        .unwrap();
+    assert!(matches!(
+        rig2.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetAnthropicModel { .. }
+    ));
+    assert!(rig2.cmds_rx.try_recv().is_err());
+
+    rig2.ctrl_tx
+        .send(UiEvent::Notification {
+            message: "Unsupported reasoning effort for this model".into(),
+        })
+        .unwrap();
+    let next2 = rig2.host.drive_for_test(&mut run2);
+    let events2: Vec<_> = handle2.rx.try_iter().collect();
+    assert!(matches!(next2, Next::Idle));
+    assert!(rig2.cmds_rx.try_recv().is_err());
+    assert_eq!(rig2.host.key_for_test(), &initial_key);
+    assert_eq!(lock(&POOL)[&id2].key, initial_key);
+    assert!(!lock(&POOL)[&id2].no_login);
+    assert!(events2.iter().any(|e| matches!(
+        e,
+        AgentEvent::Error(m) if m == "Unsupported reasoning effort for this model"
+    )));
+}
+
+#[test]
+fn live_option_toggle_commits_when_prepare_terminates_without_run_started() {
+    let mut guard = PoolTestGuard::new();
+    let cases = [
+        ("handled", u64::MAX - 9037),
+        ("cancelled", u64::MAX - 9038),
+        ("failed", u64::MAX - 9039),
+    ];
+
+    for (kind, id) in cases {
+        guard.track_id(id);
+        let initial_key = EngineKey {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            effort: "high".into(),
+            board: None,
+            thinking: true,
+            anthropic_fast: false,
+        };
+        let cwd = PathBuf::from(format!("/teste-opt-{kind}"));
+        lock(&POOL).insert(
+            id,
+            HostEntry {
+                key: initial_key.clone(),
+                cwd: cwd.clone(),
+                session: Some(format!("s-opt-{kind}")),
+                ..HostEntry::default()
+            },
+        );
+
+        let mut rig = Host::fake_for_test(id, cwd, Some(format!("s-opt-{kind}")));
+        rig.host.set_key_for_test(initial_key.clone());
+
+        let (handle1, sub1) = pair();
+        let mut r1 = req(
+            Some(&format!("s-opt-{kind}")),
+            Autonomy::Full,
+            "claude-sonnet-4-6",
+            "/revisar",
+        );
+        r1.provider = "anthropic".into();
+        r1.effort = "high".into();
+        r1.show_thinking = false;
+        r1.anthropic_fast = true;
+
+        let mut run1 = rig
+            .host
+            .begin_for_test(HostMsg::Prompt { req: r1, sub: sub1 })
+            .unwrap();
+
+        assert!(matches!(
+            rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetThinkingDisplay { show: false }
+        ));
+        assert!(matches!(
+            rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetAnthropicFast { fast: true }
+        ));
+        let adm1 = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt ({kind}), veio {other:?}"),
+        };
+
+        match kind {
+            "handled" => {
+                rig.ctrl_tx
+                    .send(UiEvent::PromptPreparationHandled {
+                        admission: adm1,
+                        restore_draft: None,
+                    })
+                    .unwrap();
+                rig.ctrl_tx
+                    .send(UiEvent::Notification {
+                        message: "Usage: /revisar <task>".into(),
+                    })
+                    .unwrap();
+            }
+            "cancelled" => {
+                rig.ctrl_tx
+                    .send(UiEvent::PromptPreparationCancelled { admission: adm1 })
+                    .unwrap();
+            }
+            "failed" => {
+                rig.ctrl_tx
+                    .send(UiEvent::PromptPreparationFailed {
+                        admission: adm1,
+                        message: "Prompt rejected before run".into(),
+                    })
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let next1 = rig.host.drive_for_test(&mut run1);
+        let _events1: Vec<_> = handle1.rx.try_iter().collect();
+        assert!(matches!(next1, Next::Idle), "{kind}");
+
+        let updated_key = EngineKey {
+            thinking: false,
+            anthropic_fast: true,
+            ..initial_key.clone()
+        };
+        assert_eq!(rig.host.key_for_test(), &updated_key, "{kind}");
+        assert_eq!(lock(&POOL)[&id].key, updated_key, "{kind}");
+
+        // Ao reverter as opções na próxima mensagem, ambos os comandos devem ser reenviados.
+        let (handle2, sub2) = pair();
+        let mut r2 = req(
+            Some(&format!("s-opt-{kind}")),
+            Autonomy::Full,
+            "claude-sonnet-4-6",
+            "oi",
+        );
+        r2.provider = "anthropic".into();
+        r2.effort = "high".into();
+        r2.show_thinking = true;
+        r2.anthropic_fast = false;
+
+        let mut run2 = rig
+            .host
+            .begin_for_test(HostMsg::Prompt { req: r2, sub: sub2 })
+            .unwrap();
+
+        assert!(matches!(
+            rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetThinkingDisplay { show: true }
+        ));
+        assert!(matches!(
+            rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetAnthropicFast { fast: false }
+        ));
+        let adm2 = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt no retorno ({kind}), veio {other:?}"),
+        };
+        rig.data_tx
+            .send(UiEvent::PromptRunStarted {
+                admission: adm2,
+                run_id: 2,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        rig.data_tx
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm2,
+                run_id: 2,
+            })
+            .unwrap();
+        let next2 = rig.host.drive_for_test(&mut run2);
+        let _events2: Vec<_> = handle2.rx.try_iter().collect();
+        assert!(matches!(next2, Next::Idle), "{kind}");
+        assert_eq!(rig.host.key_for_test(), &initial_key, "{kind}");
+        assert_eq!(lock(&POOL)[&id].key, initial_key, "{kind}");
+    }
+}
+
+#[test]
+fn live_option_toggle_with_model_switch_defers_until_gate_opens_and_skips_on_refusal() {
+    let mut guard = PoolTestGuard::new();
+    let id_refused = u64::MAX - 9040;
+    let id_ok = u64::MAX - 9041;
+    guard.track_id(id_refused);
+    guard.track_id(id_ok);
+
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+
+    // 1) Troca de modelo recusada: opções silenciosas adiadas no Gate nunca são enviadas.
+    lock(&POOL).insert(
+        id_refused,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-opt-gate-refused"),
+            session: Some("s-opt-gate-1".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig1 = Host::fake_for_test(
+        id_refused,
+        PathBuf::from("/teste-opt-gate-refused"),
+        Some("s-opt-gate-1".into()),
+    );
+    rig1.host.set_key_for_test(initial_key.clone());
+
+    let (handle1, sub1) = pair();
+    let mut r1 = req(Some("s-opt-gate-1"), Autonomy::Full, "gpt-5.6-luna", "oi");
+    r1.provider = "openai-codex".into();
+    r1.effort = "high".into();
+    r1.show_thinking = false;
+    r1.anthropic_fast = true;
+
+    let mut run1 = rig1
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r1, sub: sub1 })
+        .unwrap();
+
+    assert!(matches!(
+        rig1.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetModel { .. }
+    ));
+    assert!(
+        rig1.cmds_rx.try_recv().is_err(),
+        "SetThinkingDisplay/SetAnthropicFast devem esperar o Gate abrir"
+    );
+
+    rig1.ctrl_tx
+        .send(UiEvent::Notification {
+            message: "OpenAI Codex login is not saved. Use /login.".into(),
+        })
+        .unwrap();
+    let next1 = rig1.host.drive_for_test(&mut run1);
+    let _events1: Vec<_> = handle1.rx.try_iter().collect();
+    assert!(matches!(next1, Next::Idle));
+    assert!(
+        rig1.cmds_rx.try_recv().is_err(),
+        "após recusa do modelo, nem opções nem PreparePrompt podem ser enviados"
+    );
+    assert_eq!(rig1.host.key_for_test(), &initial_key);
+    assert_eq!(lock(&POOL)[&id_refused].key, initial_key);
+
+    // 2) Quando o modelo confirma, SetThinkingDisplay/SetAnthropicFast saem logo antes do PreparePrompt.
+    lock(&POOL).insert(
+        id_ok,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-opt-gate-ok"),
+            session: Some("s-opt-gate-2".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig2 = Host::fake_for_test(
+        id_ok,
+        PathBuf::from("/teste-opt-gate-ok"),
+        Some("s-opt-gate-2".into()),
+    );
+    rig2.host.set_key_for_test(initial_key.clone());
+
+    let (handle2, sub2) = pair();
+    let mut r2 = req(
+        Some("s-opt-gate-2"),
+        Autonomy::Full,
+        "claude-opus-4-6",
+        "oi",
+    );
+    r2.provider = "anthropic".into();
+    r2.effort = "high".into();
+    r2.show_thinking = false;
+    r2.anthropic_fast = true;
+
+    let mut run2 = rig2
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r2, sub: sub2 })
+        .unwrap();
+
+    assert!(matches!(
+        rig2.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetAnthropicModel { .. }
+    ));
+    assert!(rig2.cmds_rx.try_recv().is_err());
+
+    rig2.ctrl_tx
+        .send(UiEvent::ModelChanged {
+            model: "claude-opus-4-6".into(),
+        })
+        .unwrap();
+    rig2.ctrl_tx
+        .send(UiEvent::EffortChanged {
+            effort: ReasoningEffort::High,
+        })
+        .unwrap();
+
+    let data_tx = rig2.data_tx.clone();
+    let cmds_rx = rig2.cmds_rx;
+    let wake = rig2.wake.clone();
+    let driver = std::thread::spawn(move || {
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetThinkingDisplay { show: false }
+        ));
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetAnthropicFast { fast: true }
+        ));
+        let adm = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt após opções no gate, veio {other:?}"),
+        };
+        data_tx
+            .send(UiEvent::PromptRunStarted {
+                admission: adm,
+                run_id: 1,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        data_tx
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm,
+                run_id: 1,
+            })
+            .unwrap();
+        wake.notify();
+        while let Ok(ev) = handle2.rx.recv_timeout(Duration::from_secs(2)) {
+            if matches!(ev, AgentEvent::Exited { .. }) {
+                break;
+            }
+        }
+    });
+
+    let next2 = rig2.host.drive_for_test(&mut run2);
+    driver.join().unwrap();
+    assert!(matches!(next2, Next::Idle));
+    let final_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-opus-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: false,
+        anthropic_fast: true,
+    };
+    assert_eq!(rig2.host.key_for_test(), &final_key);
+    assert_eq!(lock(&POOL)[&id_ok].key, final_key);
+}
+
+#[test]
+fn gate_cancel_and_timeout_preserve_in_flight_model_and_sync_key_in_idle_events() {
+    use slim_tui::api::LoginProvider;
+
+    let mut guard = PoolTestGuard::new();
+    let id_cancel = u64::MAX - 9040;
+    let id_timeout = u64::MAX - 9041;
+    let id_refuse = u64::MAX - 9042;
+    guard.track_id(id_cancel);
+    guard.track_id(id_timeout);
+    guard.track_id(id_refuse);
+
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    let switched_key = EngineKey {
+        provider: "openai-codex".into(),
+        model: "gpt-5.6-luna".into(),
+        effort: "medium".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+
+    // 1) Ctl::Cancel no Gate antes de ModelChanged/EffortChanged: idle_events sincroniza Host::key e POOL.
+    lock(&POOL).insert(
+        id_cancel,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-gate-cancel-sync"),
+            session: Some("s-gate-cancel-sync".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig = Host::fake_for_test(
+        id_cancel,
+        PathBuf::from("/teste-gate-cancel-sync"),
+        Some("s-gate-cancel-sync".into()),
+    );
+    rig.host.set_key_for_test(initial_key.clone());
+
+    let (handle1, sub1) = pair();
+    let mut r1 = req(
+        Some("s-gate-cancel-sync"),
+        Autonomy::Full,
+        "gpt-5.6-luna",
+        "oi",
+    );
+    r1.provider = "openai-codex".into();
+    r1.effort = "medium".into();
+    let mut run1 = rig
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r1, sub: sub1 })
+        .unwrap();
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetModel { ref model, effort: ReasoningEffort::Medium, fast: false }
+            if model == "gpt-5.6-luna"
+    ));
+    assert!(rig.cmds_rx.try_recv().is_err());
+
+    handle1.stop();
+    let next1 = rig.host.drive_for_test(&mut run1);
+    assert!(matches!(next1, Next::Idle));
+    assert_eq!(rig.host.key_for_test(), &initial_key);
+    assert_eq!(lock(&POOL)[&id_cancel].key, initial_key);
+
+    rig.ctrl_tx
+        .send(UiEvent::AuthStateChanged {
+            provider: Some(LoginProvider::OpenAiCodex),
+            authenticated: true,
+        })
+        .unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::ModelChanged {
+            model: "gpt-5.6-luna".into(),
+        })
+        .unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::EffortChanged {
+            effort: ReasoningEffort::Medium,
+        })
+        .unwrap();
+    let (adopted, dead) = rig.host.idle_events();
+    assert!(adopted.is_none() && !dead);
+    assert_eq!(rig.host.key_for_test(), &switched_key);
+    assert_eq!(lock(&POOL)[&id_cancel].key, switched_key);
+    assert!(
+        !serves_prompt(
+            &lock(&POOL)[&id_cancel],
+            &initial_key,
+            ConfigStamp::default()
+        ),
+        "serves_prompt deve rejeitar a chave antiga após SetModel concluir no idle"
+    );
+
+    let (handle_back, sub_back) = pair();
+    let mut r_back = req(
+        Some("s-gate-cancel-sync"),
+        Autonomy::Full,
+        "claude-sonnet-4-6",
+        "volta",
+    );
+    r_back.provider = "anthropic".into();
+    r_back.effort = "high".into();
+    let mut run_back = rig
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_back,
+            sub: sub_back,
+        })
+        .unwrap();
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetAnthropicModel { ref model, effort: ReasoningEffort::High }
+            if model == "claude-sonnet-4-6"
+    ));
+    assert!(rig.cmds_rx.try_recv().is_err());
+    handle_back.stop();
+    assert!(matches!(rig.host.drive_for_test(&mut run_back), Next::Idle));
+
+    // 2) GATE_WAIT expirado: idle_events também sincroniza Host::key e POOL quando confirmação atrasada chega.
+    lock(&POOL).insert(
+        id_timeout,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-gate-timeout-sync"),
+            session: Some("s-gate-timeout-sync".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig_to = Host::fake_for_test(
+        id_timeout,
+        PathBuf::from("/teste-gate-timeout-sync"),
+        Some("s-gate-timeout-sync".into()),
+    );
+    rig_to.host.set_key_for_test(initial_key.clone());
+    let (handle_to, sub_to) = pair();
+    let mut r_to = req(
+        Some("s-gate-timeout-sync"),
+        Autonomy::Full,
+        "gpt-5.6-luna",
+        "oi",
+    );
+    r_to.provider = "openai-codex".into();
+    r_to.effort = "medium".into();
+    let mut run_to = rig_to
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_to,
+            sub: sub_to,
+        })
+        .unwrap();
+    assert!(matches!(
+        rig_to.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetModel { .. }
+    ));
+    rig_to.host.expire_gate_for_test(&mut run_to);
+    assert!(matches!(
+        rig_to.host.drive_for_test(&mut run_to),
+        Next::Idle
+    ));
+    let events_to: Vec<_> = handle_to.rx.try_iter().collect();
+    assert!(events_to.iter().any(|e| matches!(e, AgentEvent::Error(_))));
+    assert_eq!(rig_to.host.key_for_test(), &initial_key);
+
+    rig_to
+        .ctrl_tx
+        .send(UiEvent::AuthStateChanged {
+            provider: Some(LoginProvider::OpenAiCodex),
+            authenticated: true,
+        })
+        .unwrap();
+    rig_to
+        .ctrl_tx
+        .send(UiEvent::ModelChanged {
+            model: "gpt-5.6-luna".into(),
+        })
+        .unwrap();
+    rig_to
+        .ctrl_tx
+        .send(UiEvent::EffortChanged {
+            effort: ReasoningEffort::Medium,
+        })
+        .unwrap();
+    let (adopted_to, dead_to) = rig_to.host.idle_events();
+    assert!(adopted_to.is_none() && !dead_to);
+    assert_eq!(rig_to.host.key_for_test(), &switched_key);
+    assert_eq!(lock(&POOL)[&id_timeout].key, switched_key);
+
+    // 3) Recusa tardia ou BUSY no idle limpa in_flight_model sem alterar Host::key / POOL.
+    lock(&POOL).insert(
+        id_refuse,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-gate-refuse-idle"),
+            session: Some("s-gate-refuse-idle".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig_ref = Host::fake_for_test(
+        id_refuse,
+        PathBuf::from("/teste-gate-refuse-idle"),
+        Some("s-gate-refuse-idle".into()),
+    );
+    rig_ref.host.set_key_for_test(initial_key.clone());
+    let (handle_ref, sub_ref) = pair();
+    let mut r_ref = req(
+        Some("s-gate-refuse-idle"),
+        Autonomy::Full,
+        "gpt-5.6-luna",
+        "oi",
+    );
+    r_ref.provider = "openai-codex".into();
+    r_ref.effort = "medium".into();
+    let mut run_ref = rig_ref
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_ref,
+            sub: sub_ref,
+        })
+        .unwrap();
+    assert!(matches!(
+        rig_ref
+            .cmds_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap(),
+        UiCommand::SetModel { .. }
+    ));
+    handle_ref.stop();
+    assert!(matches!(
+        rig_ref.host.drive_for_test(&mut run_ref),
+        Next::Idle
+    ));
+
+    rig_ref
+        .ctrl_tx
+        .send(UiEvent::Notification {
+            message: BUSY.into(),
+        })
+        .unwrap();
+    let (adopted_ref, dead_ref) = rig_ref.host.idle_events();
+    assert!(adopted_ref.is_none() && !dead_ref);
+    assert_eq!(rig_ref.host.key_for_test(), &initial_key);
+    assert_eq!(lock(&POOL)[&id_refuse].key, initial_key);
+}
+
+#[test]
+fn rapid_cancel_and_resend_chains_after_prior_in_flight_model_settles() {
+    use slim_tui::api::LoginProvider;
+
+    let mut guard = PoolTestGuard::new();
+    let id = u64::MAX - 9043;
+    guard.track_id(id);
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    lock(&POOL).insert(
+        id,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-rapid-chain"),
+            session: Some("s-rapid-chain".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig = Host::fake_for_test(
+        id,
+        PathBuf::from("/teste-rapid-chain"),
+        Some("s-rapid-chain".into()),
+    );
+    rig.host.set_key_for_test(initial_key.clone());
+
+    // Prompt 1 pede troca para Codex, mas é cancelado antes da confirmação.
+    let (handle1, sub1) = pair();
+    let mut r1 = req(Some("s-rapid-chain"), Autonomy::Full, "gpt-5.6-luna", "p1");
+    r1.provider = "openai-codex".into();
+    r1.effort = "medium".into();
+    let mut run1 = rig
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r1, sub: sub1 })
+        .unwrap();
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetModel { .. }
+    ));
+    handle1.stop();
+    assert!(matches!(rig.host.drive_for_test(&mut run1), Next::Idle));
+
+    // Prompt 2 volta imediatamente para a chave original antes de o SetModel anterior assentar.
+    let (handle2, sub2) = pair();
+    let mut r2 = req(
+        Some("s-rapid-chain"),
+        Autonomy::Full,
+        "claude-sonnet-4-6",
+        "p2",
+    );
+    r2.provider = "anthropic".into();
+    r2.effort = "high".into();
+    let mut run2 = rig
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r2, sub: sub2 })
+        .unwrap();
+    assert!(
+        rig.cmds_rx.try_recv().is_err(),
+        "PreparePrompt e novo Set*Model devem aguardar o SetModel FIFO anterior assentar"
+    );
+
+    let ctrl_tx = rig.ctrl_tx.clone();
+    let data_tx = rig.data_tx.clone();
+    let cmds_rx = rig.cmds_rx;
+    let wake = rig.wake.clone();
+    let driver = std::thread::spawn(move || {
+        // Confirma o SetModel anterior (Prompt 1) com atraso.
+        ctrl_tx
+            .send(UiEvent::AuthStateChanged {
+                provider: Some(LoginProvider::OpenAiCodex),
+                authenticated: true,
+            })
+            .unwrap();
+        ctrl_tx
+            .send(UiEvent::ModelChanged {
+                model: "gpt-5.6-luna".into(),
+            })
+            .unwrap();
+        ctrl_tx
+            .send(UiEvent::EffortChanged {
+                effort: ReasoningEffort::Medium,
+            })
+            .unwrap();
+        wake.notify();
+
+        // Agora o host deve encadear SetAnthropicModel antes de mandar PreparePrompt.
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetAnthropicModel { ref model, effort: ReasoningEffort::High }
+                if model == "claude-sonnet-4-6"
+        ));
+        assert!(
+            cmds_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "PreparePrompt deve esperar SetAnthropicModel confirmar"
+        );
+
+        ctrl_tx
+            .send(UiEvent::AuthStateChanged {
+                provider: Some(LoginProvider::Anthropic),
+                authenticated: true,
+            })
+            .unwrap();
+        ctrl_tx
+            .send(UiEvent::ModelChanged {
+                model: "claude-sonnet-4-6".into(),
+            })
+            .unwrap();
+        ctrl_tx
+            .send(UiEvent::EffortChanged {
+                effort: ReasoningEffort::High,
+            })
+            .unwrap();
+        wake.notify();
+
+        let adm2 = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt após SetAnthropicModel, veio {other:?}"),
+        };
+        data_tx
+            .send(UiEvent::PromptRunStarted {
+                admission: adm2,
+                run_id: 2,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        data_tx
+            .send(UiEvent::AssistantDelta { text: "ok".into() })
+            .unwrap();
+        data_tx
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm2,
+                run_id: 2,
+            })
+            .unwrap();
+        wake.notify();
+
+        let mut events = Vec::new();
+        while let Ok(ev) = handle2.rx.recv_timeout(Duration::from_secs(2)) {
+            let done = matches!(ev, AgentEvent::Exited { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        events
+    });
+
+    let next2 = rig.host.drive_for_test(&mut run2);
+    let events = driver.join().unwrap();
+    assert!(matches!(next2, Next::Idle));
+    assert_eq!(rig.host.key_for_test(), &initial_key);
+    assert_eq!(lock(&POOL)[&id].key, initial_key);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                is_error: false,
+                ..
+            }
+        )),
+        "Prompt 2 deve concluir na chave restaurada: {events:?}"
+    );
+}
+
+#[test]
+fn live_option_toggle_without_gate_does_not_duplicate_when_autonomous_run_finishes_first() {
+    let mut guard = PoolTestGuard::new();
+    let id = u64::MAX - 9044;
+    guard.track_id(id);
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    lock(&POOL).insert(
+        id,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-opt-no-dup"),
+            session: Some("s-opt-no-dup".into()),
+            ..HostEntry::default()
+        },
+    );
+
+    let mut rig = Host::fake_for_test(
+        id,
+        PathBuf::from("/teste-opt-no-dup"),
+        Some("s-opt-no-dup".into()),
+    );
+    rig.host.set_key_for_test(initial_key.clone());
+
+    let (handle, sub) = pair();
+    let mut r = req(
+        Some("s-opt-no-dup"),
+        Autonomy::Full,
+        "claude-sonnet-4-6",
+        "oi",
+    );
+    r.provider = "anthropic".into();
+    r.effort = "high".into();
+    r.show_thinking = false;
+    r.anthropic_fast = true;
+
+    let mut run = rig
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r, sub })
+        .unwrap();
+
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetThinkingDisplay { show: false }
+    ));
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetAnthropicFast { fast: true }
+    ));
+    let adm1 = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        UiCommand::PreparePrompt { admission, .. } => admission,
+        other => panic!("esperava PreparePrompt, veio {other:?}"),
+    };
+
+    // Execução autônoma recusa SetThinkingDisplay/SetAnthropicFast com BUSY, mas termina antes
+    // de ler PreparePrompt(adm1), então PromptRunStarted(adm1) roda direto sem BUSY_PROMPT.
+    rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::Notification {
+            message: BUSY.into(),
+        })
+        .unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::Notification {
+            message: BUSY.into(),
+        })
+        .unwrap();
+    rig.data_tx
+        .send(UiEvent::RunCompleted { run_id: 1 })
+        .unwrap();
+
+    let data_tx = rig.data_tx.clone();
+    let cmds_rx = rig.cmds_rx;
+    let wake = rig.wake.clone();
+    let driver = std::thread::spawn(move || {
+        data_tx
+            .send(UiEvent::PromptRunStarted {
+                admission: adm1,
+                run_id: 2,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        data_tx
+            .send(UiEvent::AssistantDelta { text: "ok".into() })
+            .unwrap();
+        data_tx
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm1,
+                run_id: 2,
+            })
+            .unwrap();
+        wake.notify();
+
+        let mut events = Vec::new();
+        while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+            let done = matches!(ev, AgentEvent::Exited { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        (events, cmds_rx.try_recv().ok())
+    });
+
+    let next = rig.host.drive_for_test(&mut run);
+    let (events, extra_cmd) = driver.join().unwrap();
+
+    assert!(matches!(next, Next::Idle));
+    assert!(
+        extra_cmd.is_none(),
+        "não pode reenviar PreparePrompt nem opções quando adm1 já vai rodar: {extra_cmd:?}"
+    );
+    assert_eq!(rig.host.key_for_test(), &initial_key);
+    assert_eq!(
+        lock(&POOL)[&id].key,
+        initial_key,
+        "opções recusadas por BUSY não podem ser gravadas em Host::key nem no POOL"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Raw(t) if t == BUSY)),
+        "notificações BUSY devem ser suprimidas: {events:?}"
+    );
+    let done_count = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                AgentEvent::Done {
+                    is_error: false,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        done_count, 1,
+        "Done da execução autônoma deve ser suprimido e adm1 deve concluir uma única vez: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "ok")),
+        "resposta de adm1 deve chegar na conversa: {events:?}"
+    );
+}
+
+#[test]
+fn delayed_model_confirmation_syncs_key_during_subsequent_run_in_host_drive() {
+    use slim_tui::api::LoginProvider;
+
+    let mut guard = PoolTestGuard::new();
+    let id = u64::MAX - 9045;
+    guard.track_id(id);
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    let switched_key = EngineKey {
+        provider: "openai-codex".into(),
+        model: "gpt-5.6-luna".into(),
+        effort: "medium".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    lock(&POOL).insert(
+        id,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-drive-delayed-sync"),
+            session: Some("s-drive-delayed-sync".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig = Host::fake_for_test(
+        id,
+        PathBuf::from("/teste-drive-delayed-sync"),
+        Some("s-drive-delayed-sync".into()),
+    );
+    rig.host.set_key_for_test(initial_key.clone());
+
+    let (handle1, sub1) = pair();
+    let mut r1 = req(
+        Some("s-drive-delayed-sync"),
+        Autonomy::Full,
+        "gpt-5.6-luna",
+        "oi",
+    );
+    r1.provider = "openai-codex".into();
+    r1.effort = "medium".into();
+    let mut run1 = rig
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r1, sub: sub1 })
+        .unwrap();
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetModel { .. }
+    ));
+    handle1.stop();
+    assert!(matches!(rig.host.drive_for_test(&mut run1), Next::Idle));
+    assert_eq!(rig.host.key_for_test(), &initial_key);
+
+    // Uma execução autônoma começa antes da confirmação atrasada de SetModel chegar.
+    rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+    let (adopted, dead) = rig.host.idle_events();
+    assert!(!dead);
+    let (st, out) = adopted.expect("execução autônoma deve ser adotada");
+    let mut auto_run = rig.host.adopt_for_test(st, out);
+
+    rig.ctrl_tx
+        .send(UiEvent::AuthStateChanged {
+            provider: Some(LoginProvider::OpenAiCodex),
+            authenticated: true,
+        })
+        .unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::ModelChanged {
+            model: "gpt-5.6-luna".into(),
+        })
+        .unwrap();
+    rig.ctrl_tx
+        .send(UiEvent::EffortChanged {
+            effort: ReasoningEffort::Medium,
+        })
+        .unwrap();
+    rig.data_tx
+        .send(UiEvent::RunCompleted { run_id: 1 })
+        .unwrap();
+
+    assert!(matches!(rig.host.drive_for_test(&mut auto_run), Next::Idle));
+    assert_eq!(rig.host.key_for_test(), &switched_key);
+    assert_eq!(lock(&POOL)[&id].key, switched_key);
+}
+
+#[test]
+fn gated_prompt_survives_autonomous_run_completion_before_gate_settles() {
+    let mut guard = PoolTestGuard::new();
+    let id1 = u64::MAX - 9046;
+    let id2 = u64::MAX - 9047;
+    guard.track_id(id1);
+    guard.track_id(id2);
+
+    let dir = std::env::temp_dir().join(format!("slim-gated-auto-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("a.png"), b"png").unwrap();
+
+    // 1) Execução autônoma conclui em events_data antes de ModeChanged/AttachmentsChanged chegarem.
+    let mut rig = Host::fake_for_test(id1, dir.clone(), Some("s-gated-auto-1".into()));
+    let (handle, sub) = pair();
+    let mut r = req(Some("s-gated-auto-1"), Autonomy::Plan, "", "oi @a.png");
+    r.cwd = dir.clone();
+    r.show_thinking = false;
+    let mut run = rig
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r, sub })
+        .unwrap();
+
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetMode(OperatingMode::Plan)
+    ));
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::AttachImage(_)
+    ));
+    assert!(rig.cmds_rx.try_recv().is_err());
+
+    // RunStarted(1) + RunCompleted(1) chegam antes da resposta do gate.
+    rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig.data_tx
+        .send(UiEvent::AssistantDelta {
+            text: "auto".into(),
+        })
+        .unwrap();
+    rig.data_tx
+        .send(UiEvent::RunCompleted { run_id: 1 })
+        .unwrap();
+
+    let ctrl_tx = rig.ctrl_tx.clone();
+    let data_tx = rig.data_tx.clone();
+    let cmds_rx = rig.cmds_rx;
+    let wake = rig.wake.clone();
+    let driver = std::thread::spawn(move || {
+        // Aguarda um ciclo para garantir que Host::drive processou RunCompleted(1) mantendo o gate.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            cmds_rx.try_recv().is_err(),
+            "PreparePrompt não pode ir antes de ModeChanged/AttachmentsChanged"
+        );
+
+        ctrl_tx
+            .send(UiEvent::ModeChanged {
+                mode: OperatingMode::Plan,
+            })
+            .unwrap();
+        ctrl_tx
+            .send(UiEvent::AttachmentsChanged {
+                labels: vec!["a.png".into()],
+            })
+            .unwrap();
+        wake.notify();
+
+        let adm = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt após confirmar gate, veio {other:?}"),
+        };
+        data_tx
+            .send(UiEvent::PromptRunStarted {
+                admission: adm,
+                run_id: 2,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        data_tx
+            .send(UiEvent::AssistantDelta { text: "ok".into() })
+            .unwrap();
+        data_tx
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm,
+                run_id: 2,
+            })
+            .unwrap();
+        wake.notify();
+
+        let mut events = Vec::new();
+        while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+            let done = matches!(ev, AgentEvent::Exited { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        events
+    });
+
+    let next = rig.host.drive_for_test(&mut run);
+    let events = driver.join().unwrap();
+    assert!(matches!(next, Next::Idle));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Done { .. }))
+            .count(),
+        1,
+        "Done da execução autônoma deve ser suprimido e o prompt deve concluir uma única vez: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "ok")),
+        "resposta do prompt deve chegar: {events:?}"
+    );
+
+    // 2) Execução autônoma falha (RunStopped -> End::Failed) com BUSY_MODE na fila de controle:
+    // st.busy deve ser marcado mesmo com End::Failed da execução autônoma para reenviar o prompt.
+    let mut rig2 = Host::fake_for_test(id2, dir.clone(), Some("s-gated-auto-2".into()));
+    let (handle2, sub2) = pair();
+    let mut r2 = req(Some("s-gated-auto-2"), Autonomy::Plan, "", "oi");
+    r2.cwd = dir.clone();
+    r2.show_thinking = false;
+    let mut run2 = rig2
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r2, sub: sub2 })
+        .unwrap();
+    assert!(matches!(
+        rig2.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetMode(OperatingMode::Plan)
+    ));
+
+    rig2.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig2.data_tx
+        .send(UiEvent::RunStopped {
+            run_id: 1,
+            message: "stopped".into(),
+        })
+        .unwrap();
+    rig2.ctrl_tx
+        .send(UiEvent::Notification {
+            message: BUSY_MODE.into(),
+        })
+        .unwrap();
+
+    let ctrl_tx2 = rig2.ctrl_tx.clone();
+    let data_tx2 = rig2.data_tx.clone();
+    let cmds_rx2 = rig2.cmds_rx;
+    let wake2 = rig2.wake.clone();
+    let driver2 = std::thread::spawn(move || {
+        assert!(matches!(
+            cmds_rx2.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetMode(OperatingMode::Plan)
+        ));
+        ctrl_tx2
+            .send(UiEvent::ModeChanged {
+                mode: OperatingMode::Plan,
+            })
+            .unwrap();
+        wake2.notify();
+        let adm = match cmds_rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt no retry, veio {other:?}"),
+        };
+        data_tx2
+            .send(UiEvent::PromptRunStarted {
+                admission: adm,
+                run_id: 2,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        data_tx2
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm,
+                run_id: 2,
+            })
+            .unwrap();
+        wake2.notify();
+        let mut events = Vec::new();
+        while let Ok(ev) = handle2.rx.recv_timeout(Duration::from_secs(2)) {
+            let done = matches!(ev, AgentEvent::Exited { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        events
+    });
+
+    let next2 = rig2.host.drive_for_test(&mut run2);
+    let events2 = driver2.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(matches!(next2, Next::Idle));
+    assert!(
+        events2.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                is_error: false,
+                ..
+            }
+        )),
+        "prompt deve reenviar e concluir mesmo após RunStopped autônomo + BUSY_MODE: {events2:?}"
+    );
+}
+
+#[test]
+fn autonomous_run_ending_with_prompt_preparation_or_gate_refusal_does_not_hang() {
+    let mut guard = PoolTestGuard::new();
+    let id_a = u64::MAX - 9048;
+    let id_b1 = u64::MAX - 9049;
+    let id_b2 = u64::MAX - 9050;
+    let id_c = u64::MAX - 9051;
+    let id_d = u64::MAX - 9052;
+    for id in [id_a, id_b1, id_b2, id_c, id_d] {
+        guard.track_id(id);
+    }
+
+    // (a) RunStarted(1)+RunCompleted(1) em data_tx + PromptPreparationFailed em ctrl_tx.
+    let mut rig_a = Host::fake_for_test(
+        id_a,
+        PathBuf::from("/teste-hang-a"),
+        Some("s-hang-a".into()),
+    );
+    let (handle_a, sub_a) = pair();
+    let mut r_a = req(Some("s-hang-a"), Autonomy::Full, "", "oi");
+    r_a.show_thinking = false;
+    let mut run_a = rig_a
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_a,
+            sub: sub_a,
+        })
+        .unwrap();
+    let adm_a = match rig_a.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        UiCommand::PreparePrompt { admission, .. } => admission,
+        other => panic!("esperava PreparePrompt, veio {other:?}"),
+    };
+    rig_a.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig_a
+        .data_tx
+        .send(UiEvent::RunCompleted { run_id: 1 })
+        .unwrap();
+    rig_a
+        .ctrl_tx
+        .send(UiEvent::PromptPreparationFailed {
+            admission: adm_a,
+            message: NO_PROVIDER.into(),
+        })
+        .unwrap();
+    assert!(matches!(rig_a.host.drive_for_test(&mut run_a), Next::Idle));
+    let events_a: Vec<_> = handle_a.rx.try_iter().collect();
+    assert!(
+        events_a
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error(m) if m == NO_PROVIDER_PT)),
+        "(a) deve falhar sem pendurar: {events_a:?}"
+    );
+    assert!(
+        !events_a
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Done { .. })),
+        "(a) não deve emitir Done da execução autônoma: {events_a:?}"
+    );
+
+    // (b1) RunStarted(1)+RunCompleted(1) + PromptPreparationHandled + Notification no mesmo ciclo.
+    let mut rig_b1 = Host::fake_for_test(
+        id_b1,
+        PathBuf::from("/teste-hang-b1"),
+        Some("s-hang-b1".into()),
+    );
+    let (handle_b1, sub_b1) = pair();
+    let mut r_b1 = req(Some("s-hang-b1"), Autonomy::Full, "", "/revisar");
+    r_b1.show_thinking = false;
+    let mut run_b1 = rig_b1
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_b1,
+            sub: sub_b1,
+        })
+        .unwrap();
+    let adm_b1 = match rig_b1.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        UiCommand::PreparePrompt { admission, .. } => admission,
+        other => panic!("esperava PreparePrompt, veio {other:?}"),
+    };
+    rig_b1.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig_b1
+        .data_tx
+        .send(UiEvent::RunCompleted { run_id: 1 })
+        .unwrap();
+    rig_b1
+        .ctrl_tx
+        .send(UiEvent::PromptPreparationHandled {
+            admission: adm_b1,
+            restore_draft: None,
+        })
+        .unwrap();
+    rig_b1
+        .ctrl_tx
+        .send(UiEvent::Notification {
+            message: "Skill /revisar selected; type a task".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        rig_b1.host.drive_for_test(&mut run_b1),
+        Next::Idle
+    ));
+    let events_b1: Vec<_> = handle_b1.rx.try_iter().collect();
+    assert!(
+        events_b1.iter().any(
+            |e| matches!(e, AgentEvent::Error(m) if m == "Skill /revisar selected; type a task")
+        ),
+        "(b1) deve falhar com a notificação da skill: {events_b1:?}"
+    );
+    assert!(
+        !events_b1
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Done { .. })),
+        "(b1) não deve emitir Done da execução autônoma: {events_b1:?}"
+    );
+
+    // (b2) PromptPreparationHandled chega com RunCompleted(1) e Notification chega no ciclo seguinte.
+    let mut rig_b2 = Host::fake_for_test(
+        id_b2,
+        PathBuf::from("/teste-hang-b2"),
+        Some("s-hang-b2".into()),
+    );
+    let (handle_b2, sub_b2) = pair();
+    let mut r_b2 = req(Some("s-hang-b2"), Autonomy::Full, "", "/revisar");
+    r_b2.show_thinking = false;
+    let mut run_b2 = rig_b2
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_b2,
+            sub: sub_b2,
+        })
+        .unwrap();
+    let adm_b2 = match rig_b2.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        UiCommand::PreparePrompt { admission, .. } => admission,
+        other => panic!("esperava PreparePrompt, veio {other:?}"),
+    };
+    rig_b2.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig_b2
+        .data_tx
+        .send(UiEvent::RunCompleted { run_id: 1 })
+        .unwrap();
+    rig_b2
+        .ctrl_tx
+        .send(UiEvent::PromptPreparationHandled {
+            admission: adm_b2,
+            restore_draft: None,
+        })
+        .unwrap();
+    let ctrl_b2 = rig_b2.ctrl_tx.clone();
+    let wake_b2 = rig_b2.wake.clone();
+    let notifier_b2 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        ctrl_b2
+            .send(UiEvent::Notification {
+                message: "Usage: /revisar <task>".into(),
+            })
+            .unwrap();
+        wake_b2.notify();
+    });
+    assert!(matches!(
+        rig_b2.host.drive_for_test(&mut run_b2),
+        Next::Idle
+    ));
+    notifier_b2.join().unwrap();
+    let events_b2: Vec<_> = handle_b2.rx.try_iter().collect();
+    assert!(
+        events_b2
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error(m) if m == "Usage: /revisar <task>")),
+        "(b2) deve esperar a notificação tardia sem fechar com Done antes dela: {events_b2:?}"
+    );
+    assert!(
+        !events_b2
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Done { .. })),
+        "(b2) não deve emitir Done da execução autônoma: {events_b2:?}"
+    );
+
+    // (c) Gate refusal (troca de modelo recusada) no mesmo ciclo que RunCompleted(1).
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    let mut rig_c = Host::fake_for_test(
+        id_c,
+        PathBuf::from("/teste-hang-c"),
+        Some("s-hang-c".into()),
+    );
+    rig_c.host.set_key_for_test(initial_key);
+    let (handle_c, sub_c) = pair();
+    let mut r_c = req(Some("s-hang-c"), Autonomy::Full, "gpt-5.6-luna", "oi");
+    r_c.provider = "openai-codex".into();
+    r_c.effort = "high".into();
+    let mut run_c = rig_c
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_c,
+            sub: sub_c,
+        })
+        .unwrap();
+    assert!(matches!(
+        rig_c.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetModel { .. }
+    ));
+    rig_c.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig_c
+        .data_tx
+        .send(UiEvent::RunCompleted { run_id: 1 })
+        .unwrap();
+    rig_c
+        .ctrl_tx
+        .send(UiEvent::Notification {
+            message: "OpenAI Codex login is not saved. Use /login.".into(),
+        })
+        .unwrap();
+    assert!(matches!(rig_c.host.drive_for_test(&mut run_c), Next::Idle));
+    let events_c: Vec<_> = handle_c.rx.try_iter().collect();
+    assert!(
+        events_c.iter().any(|e| matches!(
+            e,
+            AgentEvent::Error(m) if m == "OpenAI Codex login is not saved. Use /login."
+        )),
+        "(c) deve falhar com recusa do gate sem pendurar: {events_c:?}"
+    );
+    assert!(
+        !events_c
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Done { .. })),
+        "(c) não deve emitir Done da execução autônoma: {events_c:?}"
+    );
+
+    // (d) RunStarted(1) no ciclo 1, depois PromptPreparationFailed em ctrl_tx + RunCompleted(1) em data_tx no ciclo 2.
+    let mut rig_d = Host::fake_for_test(
+        id_d,
+        PathBuf::from("/teste-hang-d"),
+        Some("s-hang-d".into()),
+    );
+    let (handle_d, sub_d) = pair();
+    let mut r_d = req(Some("s-hang-d"), Autonomy::Full, "", "oi");
+    r_d.show_thinking = false;
+    let mut run_d = rig_d
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_d,
+            sub: sub_d,
+        })
+        .unwrap();
+    let adm_d = match rig_d.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        UiCommand::PreparePrompt { admission, .. } => admission,
+        other => panic!("esperava PreparePrompt, veio {other:?}"),
+    };
+    rig_d.data_tx.send(UiEvent::run_started(1)).unwrap();
+    let ctrl_d = rig_d.ctrl_tx.clone();
+    let data_d = rig_d.data_tx.clone();
+    let wake_d = rig_d.wake.clone();
+    let sender_d = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        ctrl_d
+            .send(UiEvent::PromptPreparationFailed {
+                admission: adm_d,
+                message: "Skill desconhecida".into(),
+            })
+            .unwrap();
+        data_d.send(UiEvent::RunCompleted { run_id: 1 }).unwrap();
+        wake_d.notify();
+    });
+    assert!(matches!(rig_d.host.drive_for_test(&mut run_d), Next::Idle));
+    sender_d.join().unwrap();
+    let events_d: Vec<_> = handle_d.rx.try_iter().collect();
+    assert!(
+        events_d
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error(m) if m == "Skill desconhecida")),
+        "(d) não pode sobrescrever End::Failed com End::Completed nem pendurar: {events_d:?}"
+    );
+    assert!(
+        !events_d
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Done { .. })),
+        "(d) não pode emitir Done quando PromptPreparationFailed já falhou: {events_d:?}"
+    );
+}
+
+#[test]
+fn attach_image_waits_for_prior_in_flight_model_and_live_switch_to_settle() {
+    use slim_tui::api::LoginProvider;
+
+    let mut guard = PoolTestGuard::new();
+    let id = u64::MAX - 9053;
+    guard.track_id(id);
+    let dir = std::env::temp_dir().join(format!("slim-wait-prior-img-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("a.png"), b"png").unwrap();
+
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    lock(&POOL).insert(
+        id,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: dir.clone(),
+            session: Some("s-wait-img".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig = Host::fake_for_test(id, dir.clone(), Some("s-wait-img".into()));
+    rig.host.set_key_for_test(initial_key.clone());
+
+    // Prompt 1 troca para modelo somente texto (opencode-zen/big-pickle) e é cancelado no Gate.
+    let (handle1, sub1) = pair();
+    let mut r1 = req(Some("s-wait-img"), Autonomy::Full, "big-pickle", "p1");
+    r1.cwd = dir.clone();
+    r1.provider = "opencode-zen".into();
+    r1.effort = "high".into();
+    let mut run1 = rig
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r1, sub: sub1 })
+        .unwrap();
+    assert!(matches!(
+        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetZenModel { ref model, .. } if model == "big-pickle"
+    ));
+    handle1.stop();
+    assert!(matches!(rig.host.drive_for_test(&mut run1), Next::Idle));
+
+    // Prompt 2 volta para anthropic/claude-sonnet-4-6 com @a.png antes de big-pickle assentar.
+    let (handle2, sub2) = pair();
+    let mut r2 = req(
+        Some("s-wait-img"),
+        Autonomy::Full,
+        "claude-sonnet-4-6",
+        "oi @a.png",
+    );
+    r2.cwd = dir.clone();
+    r2.provider = "anthropic".into();
+    r2.effort = "high".into();
+    let mut run2 = rig
+        .host
+        .begin_for_test(HostMsg::Prompt { req: r2, sub: sub2 })
+        .unwrap();
+    assert!(
+        rig.cmds_rx.try_recv().is_err(),
+        "AttachImage e SetAnthropicModel não podem ir antes do SetZenModel em voo assentar"
+    );
+
+    let ctrl_tx = rig.ctrl_tx.clone();
+    let data_tx = rig.data_tx.clone();
+    let cmds_rx = rig.cmds_rx;
+    let wake = rig.wake.clone();
+    let driver = std::thread::spawn(move || {
+        // Prompt 1 confirma no Slim (big-pickle, que não aceita imagens).
+        ctrl_tx
+            .send(UiEvent::AuthStateChanged {
+                provider: Some(LoginProvider::OpenCodeZen),
+                authenticated: true,
+            })
+            .unwrap();
+        ctrl_tx
+            .send(UiEvent::ModelChanged {
+                model: "big-pickle".into(),
+            })
+            .unwrap();
+        ctrl_tx
+            .send(UiEvent::EffortChanged {
+                effort: ReasoningEffort::High,
+            })
+            .unwrap();
+        wake.notify();
+
+        // Agora o host deve enviar SetAnthropicModel, ainda SEM AttachImage.
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetAnthropicModel { ref model, effort: ReasoningEffort::High }
+                if model == "claude-sonnet-4-6"
+        ));
+        assert!(
+            cmds_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "AttachImage não pode ir antes de SetAnthropicModel confirmar"
+        );
+
+        ctrl_tx
+            .send(UiEvent::AuthStateChanged {
+                provider: Some(LoginProvider::Anthropic),
+                authenticated: true,
+            })
+            .unwrap();
+        ctrl_tx
+            .send(UiEvent::ModelChanged {
+                model: "claude-sonnet-4-6".into(),
+            })
+            .unwrap();
+        ctrl_tx
+            .send(UiEvent::EffortChanged {
+                effort: ReasoningEffort::High,
+            })
+            .unwrap();
+        wake.notify();
+
+        // Só após ModelChanged + EffortChanged o AttachImage é enviado.
+        assert!(matches!(
+            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::AttachImage(_)
+        ));
+        assert!(
+            cmds_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "PreparePrompt deve esperar AttachmentsChanged"
+        );
+
+        ctrl_tx
+            .send(UiEvent::AttachmentsChanged {
+                labels: vec!["a.png".into()],
+            })
+            .unwrap();
+        wake.notify();
+
+        let adm2 = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt após AttachmentsChanged, veio {other:?}"),
+        };
+        data_tx
+            .send(UiEvent::PromptRunStarted {
+                admission: adm2,
+                run_id: 2,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        data_tx
+            .send(UiEvent::AssistantDelta { text: "ok".into() })
+            .unwrap();
+        data_tx
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm2,
+                run_id: 2,
+            })
+            .unwrap();
+        wake.notify();
+
+        let mut events = Vec::new();
+        while let Ok(ev) = handle2.rx.recv_timeout(Duration::from_secs(2)) {
+            let done = matches!(ev, AgentEvent::Exited { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        events
+    });
+
+    let next2 = rig.host.drive_for_test(&mut run2);
+    let events = driver.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(matches!(next2, Next::Idle));
+    assert_eq!(rig.host.key_for_test(), &initial_key);
+    assert_eq!(lock(&POOL)[&id].key, initial_key);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                is_error: false,
+                ..
+            }
+        )),
+        "Prompt 2 com imagem deve concluir após SetAnthropicModel assentar: {events:?}"
+    );
+}
+
+#[test]
+fn wait_prior_refusal_when_autonomous_run_stops_or_fails_surfaces_or_chains() {
+    let mut guard = PoolTestGuard::new();
+    let id1 = u64::MAX - 9054;
+    let id2 = u64::MAX - 9055;
+    guard.track_id(id1);
+    guard.track_id(id2);
+
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+
+    // 1) same_target = true: RunStopped autônomo + recusa na cauda da fila de controle devem
+    // falhar imediatamente com o aviso de login e marcar no_login, sem esperar GATE_WAIT.
+    lock(&POOL).insert(
+        id1,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-wait-prior-stop-same"),
+            session: Some("s-wp-stop-same".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig1 = Host::fake_for_test(
+        id1,
+        PathBuf::from("/teste-wait-prior-stop-same"),
+        Some("s-wp-stop-same".into()),
+    );
+    rig1.host.set_key_for_test(initial_key.clone());
+
+    let (handle1a, sub1a) = pair();
+    let mut r1a = req(Some("s-wp-stop-same"), Autonomy::Full, "gpt-5.6-luna", "p1");
+    r1a.provider = "openai-codex".into();
+    r1a.effort = "medium".into();
+    let mut run1a = rig1
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r1a,
+            sub: sub1a,
+        })
+        .unwrap();
+    assert!(matches!(
+        rig1.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetModel { .. }
+    ));
+    handle1a.stop();
+    assert!(matches!(rig1.host.drive_for_test(&mut run1a), Next::Idle));
+
+    let (handle1b, sub1b) = pair();
+    let mut r1b = req(Some("s-wp-stop-same"), Autonomy::Full, "gpt-5.6-luna", "p2");
+    r1b.provider = "openai-codex".into();
+    r1b.effort = "medium".into();
+    let mut run1b = rig1
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r1b,
+            sub: sub1b,
+        })
+        .unwrap();
+    assert!(
+        rig1.cmds_rx.try_recv().is_err(),
+        "Prompt 2 deve aguardar SetModel anterior no wait_prior"
+    );
+
+    rig1.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig1.data_tx
+        .send(UiEvent::RunStopped {
+            run_id: 1,
+            message: "stopped".into(),
+        })
+        .unwrap();
+    rig1.ctrl_tx
+        .send(UiEvent::Notification {
+            message: "OpenAI Codex login is not saved. Use /login.".into(),
+        })
+        .unwrap();
+
+    let started1 = Instant::now();
+    let next1 = rig1.host.drive_for_test(&mut run1b);
+    assert!(
+        started1.elapsed() < Duration::from_secs(2),
+        "não deve esperar GATE_WAIT de 5s após recusa do wait_prior"
+    );
+    assert!(matches!(next1, Next::Idle));
+    let events1: Vec<_> = handle1b.rx.try_iter().collect();
+    assert!(
+        events1.iter().any(|e| matches!(
+            e,
+            AgentEvent::Error(m) if m == "OpenAI Codex login is not saved. Use /login."
+        )),
+        "deve exibir a recusa de login do modelo alvo: {events1:?}"
+    );
+    assert!(
+        !events1.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+        "não deve emitir Done da execução autônoma parada: {events1:?}"
+    );
+    assert!(lock(&POOL)[&id1].no_login);
+
+    // 2) same_target = false: RunFailed autônomo + recusa do modelo B devem preservar wait_prior
+    // e encadear o modelo C após resetar run.st.
+    lock(&POOL).insert(
+        id2,
+        HostEntry {
+            key: initial_key.clone(),
+            cwd: PathBuf::from("/teste-wait-prior-fail-chain"),
+            session: Some("s-wp-fail-chain".into()),
+            ..HostEntry::default()
+        },
+    );
+    let mut rig2 = Host::fake_for_test(
+        id2,
+        PathBuf::from("/teste-wait-prior-fail-chain"),
+        Some("s-wp-fail-chain".into()),
+    );
+    rig2.host.set_key_for_test(initial_key);
+
+    let (handle2a, sub2a) = pair();
+    let mut r2a = req(
+        Some("s-wp-fail-chain"),
+        Autonomy::Full,
+        "gpt-5.6-luna",
+        "p1",
+    );
+    r2a.provider = "openai-codex".into();
+    r2a.effort = "medium".into();
+    let mut run2a = rig2
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r2a,
+            sub: sub2a,
+        })
+        .unwrap();
+    assert!(matches!(
+        rig2.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        UiCommand::SetModel { .. }
+    ));
+    handle2a.stop();
+    assert!(matches!(rig2.host.drive_for_test(&mut run2a), Next::Idle));
+
+    let (handle2b, sub2b) = pair();
+    let mut r2b = req(Some("s-wp-fail-chain"), Autonomy::Full, "big-pickle", "p2");
+    r2b.provider = "opencode-zen".into();
+    r2b.effort = "high".into();
+    let mut run2b = rig2
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r2b,
+            sub: sub2b,
+        })
+        .unwrap();
+    assert!(
+        rig2.cmds_rx.try_recv().is_err(),
+        "SetZenModel deve esperar o SetModel em voo assentar"
+    );
+
+    rig2.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig2.data_tx
+        .send(UiEvent::RunFailed {
+            run_id: Some(1),
+            message: "auto failed".into(),
+        })
+        .unwrap();
+    rig2.ctrl_tx
+        .send(UiEvent::Notification {
+            message: "OpenAI Codex login is not saved. Use /login.".into(),
+        })
+        .unwrap();
+
+    let ctrl_tx2 = rig2.ctrl_tx.clone();
+    let data_tx2 = rig2.data_tx.clone();
+    let cmds_rx2 = rig2.cmds_rx;
+    let wake2 = rig2.wake.clone();
+    let driver2 = std::thread::spawn(move || {
+        assert!(matches!(
+            cmds_rx2.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetZenModel { ref model, effort: ReasoningEffort::High }
+                if model == "big-pickle"
+        ));
+        ctrl_tx2
+            .send(UiEvent::AuthStateChanged {
+                provider: Some(slim_tui::api::LoginProvider::OpenCodeZen),
+                authenticated: true,
+            })
+            .unwrap();
+        ctrl_tx2
+            .send(UiEvent::ModelChanged {
+                model: "big-pickle".into(),
+            })
+            .unwrap();
+        ctrl_tx2
+            .send(UiEvent::EffortChanged {
+                effort: ReasoningEffort::High,
+            })
+            .unwrap();
+        wake2.notify();
+
+        let adm2 = match cmds_rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt após SetZenModel, veio {other:?}"),
+        };
+        data_tx2
+            .send(UiEvent::PromptRunStarted {
+                admission: adm2,
+                run_id: 2,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        data_tx2
+            .send(UiEvent::AssistantDelta { text: "ok".into() })
+            .unwrap();
+        data_tx2
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm2,
+                run_id: 2,
+            })
+            .unwrap();
+        wake2.notify();
+
+        let mut events = Vec::new();
+        while let Ok(ev) = handle2b.rx.recv_timeout(Duration::from_secs(2)) {
+            let done = matches!(ev, AgentEvent::Exited { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        events
+    });
+
+    let next2 = rig2.host.drive_for_test(&mut run2b);
+    let events2 = driver2.join().unwrap();
+    assert!(matches!(next2, Next::Idle));
+    assert!(
+        events2.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                is_error: false,
+                ..
+            }
+        )),
+        "Prompt 2 deve encadear SetZenModel e concluir após RunFailed autônomo: {events2:?}"
+    );
+    assert!(
+        !events2.iter().any(|e| matches!(
+            e,
+            AgentEvent::Error(m) if m.contains("OpenAI Codex login") || m.contains("a tempo")
+        )),
+        "recusa de outro modelo não deve falhar nem dar timeout no Prompt 2: {events2:?}"
+    );
+}
+
+#[test]
+fn autonomous_run_stopped_or_failed_with_refusal_does_not_overwrite_or_duplicate_errors() {
+    let mut guard = PoolTestGuard::new();
+    let id_stop = u64::MAX - 9055;
+    let id_fail = u64::MAX - 9056;
+    let id_dup_stop = u64::MAX - 9057;
+    let id_dup_gate = u64::MAX - 9058;
+    for id in [id_stop, id_fail, id_dup_stop, id_dup_gate] {
+        guard.track_id(id);
+    }
+
+    // (1a) RunStarted(1)+RunStopped(1) em data_tx + PromptPreparationHandled em ctrl_tx,
+    // com Notification da skill chegando depois: não pode sair antes da Notification.
+    let mut rig_stop = Host::fake_for_test(
+        id_stop,
+        PathBuf::from("/teste-stop-refusal"),
+        Some("s-stop".into()),
+    );
+    let (handle_stop, sub_stop) = pair();
+    let mut r_stop = req(Some("s-stop"), Autonomy::Full, "", "/revisar");
+    r_stop.show_thinking = false;
+    let mut run_stop = rig_stop
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_stop,
+            sub: sub_stop,
+        })
+        .unwrap();
+    let adm_stop = match rig_stop
+        .cmds_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+    {
+        UiCommand::PreparePrompt { admission, .. } => admission,
+        other => panic!("esperava PreparePrompt, veio {other:?}"),
+    };
+    rig_stop.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig_stop
+        .data_tx
+        .send(UiEvent::RunStopped {
+            run_id: 1,
+            message: "limit".into(),
+        })
+        .unwrap();
+    rig_stop
+        .ctrl_tx
+        .send(UiEvent::PromptPreparationHandled {
+            admission: adm_stop,
+            restore_draft: None,
+        })
+        .unwrap();
+    let ctrl_stop = rig_stop.ctrl_tx.clone();
+    let wake_stop = rig_stop.wake.clone();
+    let notifier_stop = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        ctrl_stop
+            .send(UiEvent::Notification {
+                message: "Usage: /revisar <task>".into(),
+            })
+            .unwrap();
+        wake_stop.notify();
+    });
+    assert!(matches!(
+        rig_stop.host.drive_for_test(&mut run_stop),
+        Next::Idle
+    ));
+    notifier_stop.join().unwrap();
+    let events_stop: Vec<_> = handle_stop.rx.try_iter().collect();
+    let errors_stop: Vec<_> = events_stop
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Error(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        errors_stop,
+        ["Usage: /revisar <task>"],
+        "(1a) RunStopped autônomo não pode sobrescrever recusa pendente: {events_stop:?}"
+    );
+
+    // (1b) Mesmo cenário com RunFailed(1) em data_tx.
+    let mut rig_fail = Host::fake_for_test(
+        id_fail,
+        PathBuf::from("/teste-fail-refusal"),
+        Some("s-fail".into()),
+    );
+    let (handle_fail, sub_fail) = pair();
+    let mut r_fail = req(Some("s-fail"), Autonomy::Full, "", "/revisar");
+    r_fail.show_thinking = false;
+    let mut run_fail = rig_fail
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_fail,
+            sub: sub_fail,
+        })
+        .unwrap();
+    let adm_fail = match rig_fail
+        .cmds_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+    {
+        UiCommand::PreparePrompt { admission, .. } => admission,
+        other => panic!("esperava PreparePrompt, veio {other:?}"),
+    };
+    rig_fail.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig_fail
+        .data_tx
+        .send(UiEvent::RunFailed {
+            run_id: Some(1),
+            message: "boom".into(),
+        })
+        .unwrap();
+    rig_fail
+        .ctrl_tx
+        .send(UiEvent::PromptPreparationHandled {
+            admission: adm_fail,
+            restore_draft: None,
+        })
+        .unwrap();
+    let ctrl_fail = rig_fail.ctrl_tx.clone();
+    let wake_fail = rig_fail.wake.clone();
+    let notifier_fail = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        ctrl_fail
+            .send(UiEvent::Notification {
+                message: "Usage: /revisar <task>".into(),
+            })
+            .unwrap();
+        wake_fail.notify();
+    });
+    assert!(matches!(
+        rig_fail.host.drive_for_test(&mut run_fail),
+        Next::Idle
+    ));
+    notifier_fail.join().unwrap();
+    let events_fail: Vec<_> = handle_fail.rx.try_iter().collect();
+    let errors_fail: Vec<_> = events_fail
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Error(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        errors_fail,
+        ["Usage: /revisar <task>"],
+        "(1b) RunFailed autônomo não pode sobrescrever recusa pendente: {events_fail:?}"
+    );
+
+    // (2a) PromptPreparationFailed em ctrl_tx + RunStopped(1) em data_tx no mesmo ciclo: um único erro.
+    let mut rig_dup_stop = Host::fake_for_test(
+        id_dup_stop,
+        PathBuf::from("/teste-dup-stop"),
+        Some("s-dup-stop".into()),
+    );
+    let (handle_dup_stop, sub_dup_stop) = pair();
+    let mut r_dup_stop = req(Some("s-dup-stop"), Autonomy::Full, "", "oi");
+    r_dup_stop.show_thinking = false;
+    let mut run_dup_stop = rig_dup_stop
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_dup_stop,
+            sub: sub_dup_stop,
+        })
+        .unwrap();
+    let adm_dup_stop = match rig_dup_stop
+        .cmds_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+    {
+        UiCommand::PreparePrompt { admission, .. } => admission,
+        other => panic!("esperava PreparePrompt, veio {other:?}"),
+    };
+    rig_dup_stop.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig_dup_stop
+        .data_tx
+        .send(UiEvent::RunStopped {
+            run_id: 1,
+            message: "limit".into(),
+        })
+        .unwrap();
+    rig_dup_stop
+        .ctrl_tx
+        .send(UiEvent::PromptPreparationFailed {
+            admission: adm_dup_stop,
+            message: NO_PROVIDER.into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        rig_dup_stop.host.drive_for_test(&mut run_dup_stop),
+        Next::Idle
+    ));
+    let events_dup_stop: Vec<_> = handle_dup_stop.rx.try_iter().collect();
+    let errors_dup_stop: Vec<_> = events_dup_stop
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Error(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        errors_dup_stop,
+        [NO_PROVIDER_PT],
+        "(2a) RunStopped na cauda após PromptPreparationFailed não pode duplicar erro: {events_dup_stop:?}"
+    );
+
+    // (2b) Gate model_switch_refused em ctrl_tx + RunFailed(1) em data_tx no mesmo ciclo: um único erro.
+    let initial_key = EngineKey {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        effort: "high".into(),
+        board: None,
+        thinking: true,
+        anthropic_fast: false,
+    };
+    let mut rig_dup_gate = Host::fake_for_test(
+        id_dup_gate,
+        PathBuf::from("/teste-dup-gate"),
+        Some("s-dup-gate".into()),
+    );
+    rig_dup_gate.host.set_key_for_test(initial_key);
+    let (handle_dup_gate, sub_dup_gate) = pair();
+    let mut r_dup_gate = req(Some("s-dup-gate"), Autonomy::Full, "gpt-5.6-luna", "oi");
+    r_dup_gate.provider = "openai-codex".into();
+    r_dup_gate.effort = "high".into();
+    let mut run_dup_gate = rig_dup_gate
+        .host
+        .begin_for_test(HostMsg::Prompt {
+            req: r_dup_gate,
+            sub: sub_dup_gate,
+        })
+        .unwrap();
+    assert!(matches!(
+        rig_dup_gate
+            .cmds_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap(),
+        UiCommand::SetModel { .. }
+    ));
+    rig_dup_gate.data_tx.send(UiEvent::run_started(1)).unwrap();
+    rig_dup_gate
+        .data_tx
+        .send(UiEvent::RunFailed {
+            run_id: Some(1),
+            message: "boom".into(),
+        })
+        .unwrap();
+    rig_dup_gate
+        .ctrl_tx
+        .send(UiEvent::Notification {
+            message: "OpenAI Codex login is not saved. Use /login.".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        rig_dup_gate.host.drive_for_test(&mut run_dup_gate),
+        Next::Idle
+    ));
+    let events_dup_gate: Vec<_> = handle_dup_gate.rx.try_iter().collect();
+    let errors_dup_gate: Vec<_> = events_dup_gate
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Error(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        errors_dup_gate,
+        ["OpenAI Codex login is not saved. Use /login."],
+        "(2b) RunFailed na cauda após recusa do gate não pode duplicar erro: {events_dup_gate:?}"
+    );
+}
+
+#[test]
+fn trust_changed_notification_during_drive_bumps_epoch_and_marks_workspace_engines_stale() {
+    let mut guard = PoolTestGuard::new();
+    let id_active = u64::MAX - 9059;
+    let id_sibling = u64::MAX - 9060;
+    guard.track_id(id_active);
+    guard.track_id(id_sibling);
+
+    let cwd = PathBuf::from("/teste-trust-during-drive");
+    let mut sibling_entry = HostEntry {
+        tx: Some(channel::<HostMsg>().0),
+        cwd: cwd.clone(),
+        idle_since: Some(Instant::now()),
+        stale: false,
+        ..HostEntry::default()
+    };
+    sibling_entry.canonical_cwd = cwd.clone();
+    {
+        let mut pool = lock(&POOL);
+        pool.insert(
+            id_active,
+            HostEntry {
+                tx: Some(channel::<HostMsg>().0),
+                cwd: cwd.clone(),
+                session: Some("s-trust-drive".into()),
+                ..HostEntry::default()
+            },
+        );
+        pool.insert(id_sibling, sibling_entry);
+    }
+
+    let mut rig = Host::fake_for_test(id_active, cwd.clone(), Some("s-trust-drive".into()));
+    let messages = [
+        "mcp: projeto confiável; vale para todos os projetos da pasta.",
+        "mcp: projeto marcado como nunca confiar.",
+    ];
+
+    for (idx, msg) in messages.into_iter().enumerate() {
+        lock(&POOL).get_mut(&id_sibling).unwrap().stale = false;
+        let epoch_before = super::pool::HUB_TRUST_EPOCH.load(Ordering::Acquire);
+
+        let (handle, sub) = pair();
+        let mut r = req(Some("s-trust-drive"), Autonomy::Full, "", "oi");
+        r.cwd = cwd.clone();
+        r.show_thinking = false;
+        let mut run = rig
+            .host
+            .begin_for_test(HostMsg::Prompt { req: r, sub })
+            .unwrap();
+        let adm = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            UiCommand::PreparePrompt { admission, .. } => admission,
+            other => panic!("esperava PreparePrompt, veio {other:?}"),
+        };
+        let run_id = (idx as u64) + 1;
+        rig.ctrl_tx
+            .send(UiEvent::Notification {
+                message: msg.into(),
+            })
+            .unwrap();
+        rig.data_tx
+            .send(UiEvent::PromptRunStarted {
+                admission: adm,
+                run_id,
+                max_mutating_tool_calls: 0,
+                max_read_tool_calls: 0,
+                max_turns: 0,
+            })
+            .unwrap();
+        rig.data_tx
+            .send(UiEvent::PromptRunCompleted {
+                admission: adm,
+                run_id,
+            })
+            .unwrap();
+
+        assert!(matches!(rig.host.drive_for_test(&mut run), Next::Idle));
+        let events: Vec<_> = handle.rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Raw(m) if m == msg)),
+            "notificação TRUST_CHANGED deve ser entregue em AgentEvent::Raw: {events:?}"
+        );
+        assert!(
+            super::pool::HUB_TRUST_EPOCH.load(Ordering::Acquire) > epoch_before,
+            "HUB_TRUST_EPOCH deve subir para {msg}"
+        );
+        assert!(
+            lock(&POOL)[&id_sibling].stale,
+            "motor irmão do mesmo workspace deve ficar stale para {msg}"
+        );
+    }
+}
+
+// =============================================================================
+// Property-Based Tests — Batch Z2 (Slim Runtime)
+// =============================================================================
+
+#[test]
+fn prop_r2_z2_1_host_drive_isolates_run_cancelled_across_run_boundary() {
+    #[derive(Clone, Debug)]
+    struct Case {
+        r_active: u64,
+        r_other: u64,
+        r_next: u64,
+        tail_only: bool,
+        prompt_cancel: bool,
+        prompt_other_start: bool,
+        include_next: bool,
+        active_text: String,
+        leak_marker: String,
+    }
+
+    crate::prop_harness::check(
+        "prop_r2_z2_1",
+        64,
+        |r| {
+            let r_active = r.range(1, 50) as u64;
+            let r_other = r_active + r.range(1, 20) as u64;
+            let r_next = r_other + r.range(1, 20) as u64;
+            let tail_only = r.bool();
+            let prompt_cancel = r.bool();
+            let prompt_other_start = r.bool();
+            let include_next = r.bool();
+            let active_text = format!("act-{}", r.ident(6));
+            let leak_marker = format!("LEAK-{}-{}", r_other, r.ident(6));
+            Case {
+                r_active,
+                r_other,
+                r_next,
+                tail_only,
+                prompt_cancel,
+                prompt_other_start,
+                include_next,
+                active_text,
+                leak_marker,
+            }
+        },
+        |c| {
+            let mut out = Vec::new();
+            if c.include_next {
+                out.push(Case {
+                    include_next: false,
+                    ..c.clone()
+                });
+            }
+            if !c.tail_only {
+                out.push(Case {
+                    tail_only: true,
+                    ..c.clone()
+                });
+            }
+            out
+        },
+        |c| {
+            let id = u64::MAX - 20_000 - (c.r_active % 100);
+            let mut rig = Host::fake_for_test(
+                id,
+                PathBuf::from(format!("/prop-r2-z2-1-{}", c.r_active)),
+                Some("s-r2-z2-1".into()),
+            );
+            let (handle, sub) = pair();
+            let mut run = if c.tail_only {
+                Run::new(
+                    sub,
+                    State {
+                        running: true,
+                        run_id: Some(c.r_active),
+                        end: Some(End::Completed),
+                        ended_run_id: Some(c.r_active),
+                        ..State::default()
+                    },
+                )
+            } else {
+                rig.data_tx.send(UiEvent::run_started(c.r_active)).unwrap();
+                rig.data_tx
+                    .send(UiEvent::AssistantDelta {
+                        text: c.active_text.clone(),
+                    })
+                    .unwrap();
+                rig.data_tx
+                    .send(UiEvent::RunCompleted { run_id: c.r_active })
+                    .unwrap();
+                Run::new(sub, State::default())
+            };
+
+            let adm_other = PromptAdmission {
+                id: PromptId(c.r_other),
+                generation: PromptGeneration(0),
+                origin: PromptOrigin::Direct,
+            };
+            let cancel_ev = if c.prompt_cancel {
+                UiEvent::PromptRunCancelled {
+                    admission: adm_other,
+                    run_id: c.r_other,
+                }
+            } else {
+                UiEvent::RunCancelled { run_id: c.r_other }
+            };
+            rig.ctrl_tx.send(cancel_ev).unwrap();
+
+            let other_start = if c.prompt_other_start {
+                UiEvent::PromptRunStarted {
+                    admission: adm_other,
+                    run_id: c.r_other,
+                    max_mutating_tool_calls: 0,
+                    max_read_tool_calls: 0,
+                    max_turns: 0,
+                }
+            } else {
+                UiEvent::run_started(c.r_other)
+            };
+            rig.data_tx.send(other_start).unwrap();
+            rig.data_tx
+                .send(UiEvent::AssistantDelta {
+                    text: c.leak_marker.clone(),
+                })
+                .unwrap();
+            if c.include_next {
+                rig.data_tx.send(UiEvent::run_started(c.r_next)).unwrap();
+            }
+
+            let next = rig.host.drive_for_test(&mut run);
+            if !matches!(next, Next::Idle) {
+                return Err("expected Next::Idle".into());
+            }
+            if run.st.end != Some(End::Completed) || run.st.ended_run_id != Some(c.r_active) {
+                return Err(format!(
+                    "active run end corrupted: end={:?} ended_run_id={:?}",
+                    run.st.end, run.st.ended_run_id
+                ));
+            }
+            let events: Vec<_> = handle.rx.try_iter().collect();
+            if events.iter().any(|e| match e {
+                AgentEvent::Text(t) | AgentEvent::TextDelta(t) => t.contains(&c.leak_marker),
+                _ => false,
+            }) {
+                return Err(format!(
+                    "future run delta leaked into active run: {events:?}"
+                ));
+            }
+            if !c.tail_only
+                && !events.iter().any(|e| {
+                    matches!(
+                        e,
+                        AgentEvent::Done {
+                            is_error: false,
+                            ..
+                        }
+                    )
+                })
+            {
+                return Err(format!("active run missing Done: {events:?}"));
+            }
+            if !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Exited { code: Some(0), .. }))
+            {
+                return Err(format!("active run missing Exited(0): {events:?}"));
+            }
+
+            let (adopted, dead) = rig.host.idle_events();
+            if dead {
+                return Err("idle_events unexpectedly reported dead".into());
+            }
+            if c.include_next {
+                match adopted {
+                    Some((st, _)) if st.run_id == Some(c.r_next) => {}
+                    other => {
+                        return Err(format!(
+                            "expected idle_events to skip cancelled {} and adopt {}, got run_id={:?}",
+                            c.r_other,
+                            c.r_next,
+                            other.map(|(st, _)| st.run_id)
+                        ));
+                    }
+                }
+            } else if adopted.is_some() {
+                return Err(format!(
+                    "idle_events must not adopt cancelled run {}",
+                    c.r_other
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r2_z2_2_steer_during_autonomous_run_collision_not_consumed_as_echo() {
+    #[derive(Clone, Debug)]
+    struct Case {
+        prompt_text: String,
+        steers: Vec<String>,
+        delivered_count: usize,
+        show_thinking: bool,
+        auto_run_id: u64,
+        prompt_run_id: u64,
+    }
+
+    crate::prop_harness::check(
+        "prop_r2_z2_2",
+        32,
+        |r| {
+            let prompt_text = format!("P-{}-{}", r.ident(5), r.utf8_str(3).replace('\0', ""));
+            let steer_count = r.range(1, 3);
+            let steers: Vec<String> = (0..steer_count)
+                .map(|i| {
+                    format!(
+                        "steer-{i}-{}-{}",
+                        r.ident(4),
+                        r.utf8_str(2).replace('\0', "")
+                    )
+                })
+                .collect();
+            let delivered_count = r.range(1, steer_count);
+            let show_thinking = r.bool();
+            let auto_run_id = r.range(1, 20) as u64;
+            let prompt_run_id = auto_run_id + r.range(1, 20) as u64;
+            Case {
+                prompt_text,
+                steers,
+                delivered_count,
+                show_thinking,
+                auto_run_id,
+                prompt_run_id,
+            }
+        },
+        |c| {
+            if c.steers.len() > 1 {
+                let mut smaller = c.steers.clone();
+                smaller.pop();
+                let delivered_count = c.delivered_count.min(smaller.len()).max(1);
+                vec![Case {
+                    steers: smaller,
+                    delivered_count,
+                    ..c.clone()
+                }]
+            } else {
+                Vec::new()
+            }
+        },
+        |c| {
+            let id = u64::MAX - 20_200 - (c.auto_run_id % 100);
+            let mut rig = Host::fake_for_test(
+                id,
+                PathBuf::from(format!("/prop-r2-z2-2-{}", c.auto_run_id)),
+                Some("s-r2-z2-2".into()),
+            );
+            let (handle, sub) = pair();
+            let mut r = req(None, Autonomy::Full, "", &c.prompt_text);
+            r.show_thinking = c.show_thinking;
+            let mut run = rig
+                .host
+                .begin_for_test(HostMsg::Prompt { req: r, sub })
+                .ok_or_else(|| "begin_for_test returned None".to_string())?;
+
+            if c.show_thinking {
+                assert!(matches!(
+                    rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    UiCommand::SetThinkingDisplay { show: true }
+                ));
+            }
+            let adm1 = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(UiCommand::PreparePrompt { admission, .. }) => admission,
+                other => return Err(format!("expected initial PreparePrompt, got {other:?}")),
+            };
+
+            rig.data_tx
+                .send(UiEvent::run_started(c.auto_run_id))
+                .unwrap();
+            rig.data_tx
+                .send(UiEvent::PromptPreparationFailed {
+                    admission: adm1,
+                    message: BUSY_PROMPT.into(),
+                })
+                .unwrap();
+            rig.data_tx
+                .send(UiEvent::AssistantDelta {
+                    text: "auto".into(),
+                })
+                .unwrap();
+
+            let data_tx = rig.data_tx.clone();
+            let cmds_rx = rig.cmds_rx;
+            let wake = rig.wake.clone();
+            let steers = c.steers.clone();
+            let delivered_count = c.delivered_count;
+            let auto_run_id = c.auto_run_id;
+            let prompt_run_id = c.prompt_run_id;
+            let prompt_text = c.prompt_text.clone();
+            let show_thinking = c.show_thinking;
+
+            let driver = std::thread::spawn(move || {
+                let mut events = Vec::new();
+                while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+                    let saw_auto = matches!(&ev, AgentEvent::TextDelta(t) if t == "auto");
+                    events.push(ev);
+                    if saw_auto {
+                        break;
+                    }
+                }
+                for s in &steers {
+                    handle.steer(s.clone());
+                }
+                for s in steers.iter().take(delivered_count) {
+                    match cmds_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(UiCommand::Steer(text)) => assert_eq!(&text, s),
+                        other => panic!("expected UiCommand::Steer({s:?}), got {other:?}"),
+                    }
+                    data_tx
+                        .send(UiEvent::UserMessageAdded { text: s.clone() })
+                        .unwrap();
+                }
+                for s in steers.iter().skip(delivered_count) {
+                    match cmds_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(UiCommand::Steer(text)) => assert_eq!(&text, s),
+                        other => panic!("expected UiCommand::Steer({s:?}), got {other:?}"),
+                    }
+                }
+                data_tx
+                    .send(UiEvent::RunCompleted {
+                        run_id: auto_run_id,
+                    })
+                    .unwrap();
+                wake.notify();
+
+                if show_thinking {
+                    assert!(matches!(
+                        cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        UiCommand::SetThinkingDisplay { show: true }
+                    ));
+                }
+                let adm2 = match cmds_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(UiCommand::PreparePrompt { admission, .. }) => admission,
+                    other => panic!("expected retry PreparePrompt, got {other:?}"),
+                };
+                data_tx
+                    .send(UiEvent::PromptRunStarted {
+                        admission: adm2,
+                        run_id: prompt_run_id,
+                        max_mutating_tool_calls: 0,
+                        max_read_tool_calls: 0,
+                        max_turns: 0,
+                    })
+                    .unwrap();
+                data_tx
+                    .send(UiEvent::UserMessageAdded {
+                        text: format!("{prompt_text}\n\n[arquivo · a.rs · 10 B]"),
+                    })
+                    .unwrap();
+                data_tx
+                    .send(UiEvent::AssistantDelta {
+                        text: "resp".into(),
+                    })
+                    .unwrap();
+                data_tx
+                    .send(UiEvent::PromptRunCompleted {
+                        admission: adm2,
+                        run_id: prompt_run_id,
+                    })
+                    .unwrap();
+                wake.notify();
+
+                while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+                    let done = matches!(ev, AgentEvent::Exited { .. });
+                    events.push(ev);
+                    if done {
+                        break;
+                    }
+                }
+                events
+            });
+
+            let next = rig.host.drive_for_test(&mut run);
+            let events = driver
+                .join()
+                .map_err(|_| "driver thread panicked".to_string())?;
+            if !matches!(next, Next::Idle) {
+                return Err("expected Next::Idle".into());
+            }
+            for s in c.steers.iter().take(c.delivered_count) {
+                if !events.iter().any(|e| *e == AgentEvent::Steered(s.clone())) {
+                    return Err(format!(
+                        "delivered steer {s:?} missing AgentEvent::Steered: {events:?}"
+                    ));
+                }
+                if events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::Requeue { text, .. } if text == s))
+                {
+                    return Err(format!(
+                        "delivered steer {s:?} falsely requeued: {events:?}"
+                    ));
+                }
+            }
+            for s in c.steers.iter().skip(c.delivered_count) {
+                if !events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::Requeue { text, .. } if text == s))
+                {
+                    return Err(format!(
+                        "undelivered steer {s:?} should be requeued: {events:?}"
+                    ));
+                }
+            }
+            if !events.iter().any(
+                |e| matches!(e, AgentEvent::Raw(t) if t.starts_with("Foi junto com a mensagem:")),
+            ) {
+                return Err(format!(
+                    "prompt echo not consumed after PromptRunStarted: {events:?}"
+                ));
+            }
+            if !events.iter().any(|e| {
+                matches!(
+                    e,
+                    AgentEvent::Done {
+                        is_error: false,
+                        ..
+                    }
+                )
+            }) {
+                return Err(format!("prompt did not emit Done: {events:?}"));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r4_z2_1_send_prompt_never_mutates_key_optimistically_and_retries_live_switch() {
+    #[derive(Clone, Debug)]
+    struct Case {
+        target_idx: usize,
+        mode_idx: usize,
+        with_image: bool,
+        new_thinking: bool,
+        new_fast: bool,
+        missing_login_reject: bool,
+        confirm_order_rev: bool,
+    }
+
+    const TARGETS: &[(&str, &str, &str)] = &[
+        ("openai-codex", "gpt-5.6-luna", "medium"),
+        ("anthropic", "claude-opus-4-6", "low"),
+        ("opencode-zen", "big-pickle", "high"),
+    ];
+    const MODES: &[Autonomy] = &[Autonomy::Full, Autonomy::Plan, Autonomy::ReadOnly];
+
+    let mut guard = PoolTestGuard::new();
+    let dir = crate::util::TestDir::new("prop-r4-z2-1");
+    std::fs::write(dir.path().join("a.png"), b"png").unwrap();
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r4_z2_1",
+        32,
+        |r| Case {
+            target_idx: r.usize(TARGETS.len()),
+            mode_idx: r.usize(MODES.len()),
+            with_image: r.bool(),
+            new_thinking: r.bool(),
+            new_fast: r.bool(),
+            missing_login_reject: r.bool(),
+            confirm_order_rev: r.bool(),
+        },
+        |c| {
+            let initial_key = EngineKey {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                effort: "high".into(),
+                board: None,
+                thinking: !c.new_thinking,
+                anthropic_fast: !c.new_fast,
+            };
+            let (t_prov, t_model, t_eff) = TARGETS[c.target_idx];
+            let autonomy = MODES[c.mode_idx];
+            let expected_mode = match autonomy {
+                Autonomy::Plan => Some(OperatingMode::Plan),
+                Autonomy::ReadOnly => Some(OperatingMode::ReadOnly),
+                _ => None,
+            };
+
+            // Parte A: Colisão autônoma com gate -> retry sem mutar key nem perder imagem.
+            let id_a = u64::MAX - 20_400;
+            guard.track_id(id_a);
+            lock(&POOL).insert(
+                id_a,
+                HostEntry {
+                    key: initial_key.clone(),
+                    cwd: dir.path().to_path_buf(),
+                    session: Some("s-r4-a".into()),
+                    ..HostEntry::default()
+                },
+            );
+            let mut rig =
+                Host::fake_for_test(id_a, dir.path().to_path_buf(), Some("s-r4-a".into()));
+            rig.host.set_key_for_test(initial_key.clone());
+
+            let (handle, sub) = pair();
+            let prompt_txt = if c.with_image { "oi @a.png" } else { "oi" };
+            let mut r = req(Some("s-r4-a"), autonomy, t_model, prompt_txt);
+            r.cwd = dir.path().to_path_buf();
+            r.provider = t_prov.into();
+            r.effort = t_eff.into();
+            r.show_thinking = c.new_thinking;
+            r.anthropic_fast = c.new_fast;
+
+            let mut run = rig
+                .host
+                .begin_for_test(HostMsg::Prompt { req: r, sub })
+                .ok_or_else(|| "begin_for_test None".to_string())?;
+
+            // Antes de qualquer confirmação, Host::key e POOL[id].key devem permanecer intactos.
+            if rig.host.key_for_test() != &initial_key || lock(&POOL)[&id_a].key != initial_key {
+                return Err("key mutated optimistically in begin/send_prompt".into());
+            }
+            let _model_cmd = rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            if expected_mode.is_some() {
+                let _mode_cmd = rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            if rig.cmds_rx.try_recv().is_ok() {
+                return Err("options/images/PreparePrompt sent before gate model settled".into());
+            }
+
+            // Colisão com execução autônoma: BUSY + BUSY_MODE.
+            rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+            rig.ctrl_tx
+                .send(UiEvent::Notification {
+                    message: BUSY.into(),
+                })
+                .unwrap();
+            if expected_mode.is_some() {
+                rig.ctrl_tx
+                    .send(UiEvent::Notification {
+                        message: BUSY_MODE.into(),
+                    })
+                    .unwrap();
+            }
+            rig.data_tx
+                .send(UiEvent::RunCompleted { run_id: 1 })
+                .unwrap();
+
+            let ctrl_tx = rig.ctrl_tx.clone();
+            let data_tx = rig.data_tx.clone();
+            let cmds_rx = rig.cmds_rx;
+            let wake = rig.wake.clone();
+            let init_for_thr = initial_key.clone();
+            let with_image = c.with_image;
+            let rev = c.confirm_order_rev;
+            let t_model_s = t_model.to_string();
+            let t_eff_parsed = ReasoningEffort::parse(t_eff).unwrap();
+
+            let driver = std::thread::spawn(move || {
+                let _ = cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                if expected_mode.is_some() {
+                    let _ = cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                assert_eq!(lock(&POOL)[&id_a].key, init_for_thr);
+
+                if rev {
+                    ctrl_tx
+                        .send(UiEvent::EffortChanged {
+                            effort: t_eff_parsed,
+                        })
+                        .unwrap();
+                    ctrl_tx
+                        .send(UiEvent::ModelChanged {
+                            model: t_model_s.clone(),
+                        })
+                        .unwrap();
+                } else {
+                    ctrl_tx
+                        .send(UiEvent::ModelChanged {
+                            model: t_model_s.clone(),
+                        })
+                        .unwrap();
+                    ctrl_tx
+                        .send(UiEvent::EffortChanged {
+                            effort: t_eff_parsed,
+                        })
+                        .unwrap();
+                }
+                wake.notify();
+
+                if with_image {
+                    assert!(matches!(
+                        cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        UiCommand::AttachImage(_)
+                    ));
+                }
+                if let Some(m) = expected_mode {
+                    ctrl_tx.send(UiEvent::ModeChanged { mode: m }).unwrap();
+                }
+                if with_image {
+                    ctrl_tx
+                        .send(UiEvent::AttachmentsChanged {
+                            labels: vec!["a.png".into()],
+                        })
+                        .unwrap();
+                }
+                wake.notify();
+
+                assert!(matches!(
+                    cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    UiCommand::SetThinkingDisplay { .. }
+                ));
+                assert!(matches!(
+                    cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    UiCommand::SetAnthropicFast { .. }
+                ));
+                let adm = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                    UiCommand::PreparePrompt { admission, .. } => admission,
+                    other => panic!("expected PreparePrompt, got {other:?}"),
+                };
+                // Modelo confirmou no POOL, mas thinking/fast ainda aguardam PromptRunStarted.
+                assert_eq!(lock(&POOL)[&id_a].key.model, t_model_s);
+                assert_eq!(lock(&POOL)[&id_a].key.thinking, init_for_thr.thinking);
+                assert_eq!(
+                    lock(&POOL)[&id_a].key.anthropic_fast,
+                    init_for_thr.anthropic_fast
+                );
+
+                data_tx
+                    .send(UiEvent::PromptRunStarted {
+                        admission: adm,
+                        run_id: 2,
+                        max_mutating_tool_calls: 0,
+                        max_read_tool_calls: 0,
+                        max_turns: 0,
+                    })
+                    .unwrap();
+                data_tx
+                    .send(UiEvent::PromptRunCompleted {
+                        admission: adm,
+                        run_id: 2,
+                    })
+                    .unwrap();
+                wake.notify();
+
+                let mut events = Vec::new();
+                while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+                    let done = matches!(ev, AgentEvent::Exited { .. });
+                    events.push(ev);
+                    if done {
+                        break;
+                    }
+                }
+                events
+            });
+
+            let next = rig.host.drive_for_test(&mut run);
+            let events = driver.join().map_err(|_| "driver panicked".to_string())?;
+            let expected_final = EngineKey {
+                provider: t_prov.into(),
+                model: t_model.into(),
+                effort: t_eff.into(),
+                board: None,
+                thinking: c.new_thinking,
+                anthropic_fast: c.new_fast,
+            };
+            if !matches!(next, Next::Idle) {
+                return Err("expected Next::Idle".into());
+            }
+            if rig.host.key_for_test() != &expected_final
+                || lock(&POOL)[&id_a].key != expected_final
+            {
+                return Err(format!(
+                    "final key mismatch: host={:?}, pool={:?}, expected={expected_final:?}",
+                    rig.host.key_for_test(),
+                    lock(&POOL)[&id_a].key
+                ));
+            }
+            if events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Raw(t) if t == BUSY || t == BUSY_MODE))
+            {
+                return Err(format!("raw BUSY leaked: {events:?}"));
+            }
+            lock(&POOL).remove(&id_a);
+
+            // Parte B: Rejeição no idle aborta antes de PreparePrompt e mantém key intacta.
+            let id_b = u64::MAX - 20_401;
+            guard.track_id(id_b);
+            lock(&POOL).insert(
+                id_b,
+                HostEntry {
+                    key: initial_key.clone(),
+                    cwd: dir.path().to_path_buf(),
+                    session: Some("s-r4-b".into()),
+                    ..HostEntry::default()
+                },
+            );
+            let mut rig_b =
+                Host::fake_for_test(id_b, dir.path().to_path_buf(), Some("s-r4-b".into()));
+            rig_b.host.set_key_for_test(initial_key.clone());
+            let (handle_b, sub_b) = pair();
+            let mut r_b = req(Some("s-r4-b"), Autonomy::Full, t_model, "oi");
+            r_b.provider = t_prov.into();
+            r_b.effort = t_eff.into();
+            r_b.show_thinking = c.new_thinking;
+            r_b.anthropic_fast = c.new_fast;
+            let mut run_b = rig_b
+                .host
+                .begin_for_test(HostMsg::Prompt {
+                    req: r_b,
+                    sub: sub_b,
+                })
+                .unwrap();
+            let _ = rig_b.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let msg = if c.missing_login_reject {
+                "OpenAI Codex login is not saved. Use /login."
+            } else {
+                "Unsupported reasoning effort for this model"
+            };
+            rig_b
+                .ctrl_tx
+                .send(UiEvent::Notification {
+                    message: msg.into(),
+                })
+                .unwrap();
+            let next_b = rig_b.host.drive_for_test(&mut run_b);
+            let events_b: Vec<_> = handle_b.rx.try_iter().collect();
+            if !matches!(next_b, Next::Idle) {
+                return Err("expected Next::Idle on idle rejection".into());
+            }
+            if rig_b.cmds_rx.try_recv().is_ok() {
+                return Err("PreparePrompt or options sent after idle rejection".into());
+            }
+            if rig_b.host.key_for_test() != &initial_key || lock(&POOL)[&id_b].key != initial_key {
+                return Err("key mutated on idle rejection".into());
+            }
+            if lock(&POOL)[&id_b].no_login != c.missing_login_reject {
+                return Err("no_login flag mismatch on idle rejection".into());
+            }
+            if !events_b
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Error(m) if m == msg))
+            {
+                return Err(format!("expected error {msg:?}, got {events_b:?}"));
+            }
+            lock(&POOL).remove(&id_b);
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r5_z2_1_live_options_defer_until_gate_and_commit_on_prepare_termination() {
+    #[derive(Clone, Debug)]
+    enum Outcome {
+        Handled,
+        Cancelled,
+        Failed,
+        ModelRefused,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Case {
+        init_thinking: bool,
+        init_fast: bool,
+        new_thinking: bool,
+        new_fast: bool,
+        with_model_switch: bool,
+        outcome: Outcome,
+    }
+
+    let mut guard = PoolTestGuard::new();
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r5_z2_1",
+        48,
+        |r| {
+            let init_thinking = r.bool();
+            let init_fast = r.bool();
+            let mut new_thinking = r.bool();
+            let new_fast = r.bool();
+            if new_thinking == init_thinking && new_fast == init_fast {
+                new_thinking = !init_thinking;
+            }
+            let with_model_switch = r.bool();
+            let outcome = match r.usize(if with_model_switch { 4 } else { 3 }) {
+                0 => Outcome::Handled,
+                1 => Outcome::Cancelled,
+                2 => Outcome::Failed,
+                _ => Outcome::ModelRefused,
+            };
+            Case {
+                init_thinking,
+                init_fast,
+                new_thinking,
+                new_fast,
+                with_model_switch,
+                outcome,
+            }
+        },
+        |c| {
+            let id = u64::MAX - 20_500;
+            guard.track_id(id);
+            let initial_key = EngineKey {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                effort: "high".into(),
+                board: None,
+                thinking: c.init_thinking,
+                anthropic_fast: c.init_fast,
+            };
+            lock(&POOL).insert(
+                id,
+                HostEntry {
+                    key: initial_key.clone(),
+                    cwd: PathBuf::from("/prop-r5-z2-1"),
+                    session: Some("s-r5-z2-1".into()),
+                    ..HostEntry::default()
+                },
+            );
+            let mut rig =
+                Host::fake_for_test(id, PathBuf::from("/prop-r5-z2-1"), Some("s-r5-z2-1".into()));
+            rig.host.set_key_for_test(initial_key.clone());
+
+            let (target_prov, target_model) = if c.with_model_switch {
+                ("openai-codex", "gpt-5.6-luna")
+            } else {
+                ("anthropic", "claude-sonnet-4-6")
+            };
+
+            let (handle1, sub1) = pair();
+            let mut r1 = req(Some("s-r5-z2-1"), Autonomy::Full, target_model, "/revisar");
+            r1.provider = target_prov.into();
+            r1.effort = "high".into();
+            r1.show_thinking = c.new_thinking;
+            r1.anthropic_fast = c.new_fast;
+
+            let mut run1 = rig
+                .host
+                .begin_for_test(HostMsg::Prompt { req: r1, sub: sub1 })
+                .unwrap();
+
+            let opt_count = usize::from(c.init_thinking != c.new_thinking)
+                + usize::from(c.init_fast != c.new_fast);
+
+            if c.with_model_switch {
+                if !matches!(
+                    rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    UiCommand::SetModel { .. }
+                ) {
+                    return Err("expected SetModel first".into());
+                }
+                if rig.cmds_rx.try_recv().is_ok() {
+                    return Err("options must defer until gate opens".into());
+                }
+                if matches!(c.outcome, Outcome::ModelRefused) {
+                    rig.ctrl_tx
+                        .send(UiEvent::Notification {
+                            message: "OpenAI Codex login is not saved. Use /login.".into(),
+                        })
+                        .unwrap();
+                    let next = rig.host.drive_for_test(&mut run1);
+                    let _ev: Vec<_> = handle1.rx.try_iter().collect();
+                    if !matches!(next, Next::Idle) {
+                        return Err("expected Next::Idle on refusal".into());
+                    }
+                    if rig.cmds_rx.try_recv().is_ok() {
+                        return Err("options/PreparePrompt leaked on model refusal".into());
+                    }
+                    if rig.host.key_for_test() != &initial_key
+                        || lock(&POOL)[&id].key != initial_key
+                    {
+                        return Err("options committed despite model refusal".into());
+                    }
+                    lock(&POOL).remove(&id);
+                    return Ok(());
+                }
+                rig.ctrl_tx
+                    .send(UiEvent::ModelChanged {
+                        model: target_model.into(),
+                    })
+                    .unwrap();
+                rig.ctrl_tx
+                    .send(UiEvent::EffortChanged {
+                        effort: ReasoningEffort::High,
+                    })
+                    .unwrap();
+                let ctrl_tx = rig.ctrl_tx.clone();
+                let wake = rig.wake.clone();
+                let cmds_rx = rig.cmds_rx;
+                let outcome = c.outcome.clone();
+                let driver = std::thread::spawn(move || {
+                    for _ in 0..opt_count {
+                        let cmd = cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        assert!(matches!(
+                            cmd,
+                            UiCommand::SetThinkingDisplay { .. }
+                                | UiCommand::SetAnthropicFast { .. }
+                        ));
+                    }
+                    let adm = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                        UiCommand::PreparePrompt { admission, .. } => admission,
+                        other => panic!("expected PreparePrompt, got {other:?}"),
+                    };
+                    match outcome {
+                        Outcome::Handled => {
+                            ctrl_tx
+                                .send(UiEvent::PromptPreparationHandled {
+                                    admission: adm,
+                                    restore_draft: None,
+                                })
+                                .unwrap();
+                            ctrl_tx
+                                .send(UiEvent::Notification {
+                                    message: "Usage: /revisar <task>".into(),
+                                })
+                                .unwrap();
+                        }
+                        Outcome::Cancelled => {
+                            ctrl_tx
+                                .send(UiEvent::PromptPreparationCancelled { admission: adm })
+                                .unwrap();
+                        }
+                        Outcome::Failed => {
+                            ctrl_tx
+                                .send(UiEvent::PromptPreparationFailed {
+                                    admission: adm,
+                                    message: "Prompt rejected".into(),
+                                })
+                                .unwrap();
+                        }
+                        Outcome::ModelRefused => unreachable!(),
+                    }
+                    wake.notify();
+                    while let Ok(ev) = handle1.rx.recv_timeout(Duration::from_secs(2)) {
+                        if matches!(ev, AgentEvent::Exited { .. }) {
+                            break;
+                        }
+                    }
+                    cmds_rx
+                });
+                let next1 = rig.host.drive_for_test(&mut run1);
+                rig.cmds_rx = driver.join().map_err(|_| "driver panicked".to_string())?;
+                if !matches!(next1, Next::Idle) {
+                    return Err("expected Next::Idle".into());
+                }
+            } else {
+                for _ in 0..opt_count {
+                    let cmd = rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    if !matches!(
+                        cmd,
+                        UiCommand::SetThinkingDisplay { .. } | UiCommand::SetAnthropicFast { .. }
+                    ) {
+                        return Err(format!("expected option command, got {cmd:?}"));
+                    }
+                }
+                let adm1 = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                    UiCommand::PreparePrompt { admission, .. } => admission,
+                    other => return Err(format!("expected PreparePrompt, got {other:?}")),
+                };
+                match c.outcome {
+                    Outcome::Handled => {
+                        rig.ctrl_tx
+                            .send(UiEvent::PromptPreparationHandled {
+                                admission: adm1,
+                                restore_draft: None,
+                            })
+                            .unwrap();
+                        rig.ctrl_tx
+                            .send(UiEvent::Notification {
+                                message: "Usage: /revisar <task>".into(),
+                            })
+                            .unwrap();
+                    }
+                    Outcome::Cancelled => {
+                        rig.ctrl_tx
+                            .send(UiEvent::PromptPreparationCancelled { admission: adm1 })
+                            .unwrap();
+                    }
+                    Outcome::Failed => {
+                        rig.ctrl_tx
+                            .send(UiEvent::PromptPreparationFailed {
+                                admission: adm1,
+                                message: "Prompt rejected".into(),
+                            })
+                            .unwrap();
+                    }
+                    Outcome::ModelRefused => unreachable!(),
+                }
+                let next1 = rig.host.drive_for_test(&mut run1);
+                let _ev1: Vec<_> = handle1.rx.try_iter().collect();
+                if !matches!(next1, Next::Idle) {
+                    return Err("expected Next::Idle".into());
+                }
+            }
+
+            let updated_key = EngineKey {
+                provider: target_prov.into(),
+                model: target_model.into(),
+                effort: "high".into(),
+                board: None,
+                thinking: c.new_thinking,
+                anthropic_fast: c.new_fast,
+            };
+            if rig.host.key_for_test() != &updated_key || lock(&POOL)[&id].key != updated_key {
+                return Err(format!(
+                    "expected committed options on key={updated_key:?}, got host={:?} pool={:?}",
+                    rig.host.key_for_test(),
+                    lock(&POOL)[&id].key
+                ));
+            }
+            lock(&POOL).remove(&id);
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r6_z2_1_in_flight_model_preserved_across_gate_cancel_timeout_and_re_send() {
+    use slim_tui::api::LoginProvider;
+
+    #[derive(Clone, Debug)]
+    enum Mode {
+        CancelConfirmIdle,
+        TimeoutConfirmIdle,
+        CancelRefuseIdle,
+        CancelConfirmDuringAdoptedRun,
+        RapidCancelAndResend { same_as_initial: bool },
+    }
+
+    #[derive(Clone, Debug)]
+    struct Case {
+        mode: Mode,
+        effort_first: bool,
+    }
+
+    let mut guard = PoolTestGuard::new();
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r6_z2_1",
+        40,
+        |r| {
+            let mode = match r.usize(5) {
+                0 => Mode::CancelConfirmIdle,
+                1 => Mode::TimeoutConfirmIdle,
+                2 => Mode::CancelRefuseIdle,
+                3 => Mode::CancelConfirmDuringAdoptedRun,
+                _ => Mode::RapidCancelAndResend {
+                    same_as_initial: r.bool(),
+                },
+            };
+            Case {
+                mode,
+                effort_first: r.bool(),
+            }
+        },
+        |c| {
+            let id = u64::MAX - 20_600;
+            guard.track_id(id);
+            let initial_key = EngineKey {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                effort: "high".into(),
+                board: None,
+                thinking: true,
+                anthropic_fast: false,
+            };
+            let t1_key = EngineKey {
+                provider: "openai-codex".into(),
+                model: "gpt-5.6-luna".into(),
+                effort: "medium".into(),
+                board: None,
+                thinking: true,
+                anthropic_fast: false,
+            };
+            lock(&POOL).insert(
+                id,
+                HostEntry {
+                    key: initial_key.clone(),
+                    cwd: PathBuf::from("/prop-r6-z2-1"),
+                    session: Some("s-r6-z2-1".into()),
+                    ..HostEntry::default()
+                },
+            );
+            let mut rig =
+                Host::fake_for_test(id, PathBuf::from("/prop-r6-z2-1"), Some("s-r6-z2-1".into()));
+            rig.host.set_key_for_test(initial_key.clone());
+
+            let (handle1, sub1) = pair();
+            let mut r1 = req(Some("s-r6-z2-1"), Autonomy::Full, &t1_key.model, "p1");
+            r1.provider = t1_key.provider.clone();
+            r1.effort = t1_key.effort.clone();
+            let mut run1 = rig
+                .host
+                .begin_for_test(HostMsg::Prompt { req: r1, sub: sub1 })
+                .unwrap();
+            assert!(matches!(
+                rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                UiCommand::SetModel { .. }
+            ));
+
+            if matches!(c.mode, Mode::TimeoutConfirmIdle) {
+                rig.host.expire_gate_for_test(&mut run1);
+            } else {
+                handle1.stop();
+            }
+            if !matches!(rig.host.drive_for_test(&mut run1), Next::Idle) {
+                return Err("run1 did not return Next::Idle".into());
+            }
+            if rig.host.key_for_test() != &initial_key || lock(&POOL)[&id].key != initial_key {
+                return Err("key changed before delayed confirmation".into());
+            }
+
+            let send_confirm =
+                |tx: &Sender<UiEvent>, prov: LoginProvider, m: &str, eff: ReasoningEffort| {
+                    tx.send(UiEvent::AuthStateChanged {
+                        provider: Some(prov),
+                        authenticated: true,
+                    })
+                    .unwrap();
+                    if c.effort_first {
+                        tx.send(UiEvent::EffortChanged { effort: eff }).unwrap();
+                        tx.send(UiEvent::ModelChanged { model: m.into() }).unwrap();
+                    } else {
+                        tx.send(UiEvent::ModelChanged { model: m.into() }).unwrap();
+                        tx.send(UiEvent::EffortChanged { effort: eff }).unwrap();
+                    }
+                };
+
+            match &c.mode {
+                Mode::CancelConfirmIdle | Mode::TimeoutConfirmIdle => {
+                    send_confirm(
+                        &rig.ctrl_tx,
+                        LoginProvider::OpenAiCodex,
+                        &t1_key.model,
+                        ReasoningEffort::Medium,
+                    );
+                    let (adopted, dead) = rig.host.idle_events();
+                    if adopted.is_some() || dead {
+                        return Err("unexpected adopt/dead on idle confirm".into());
+                    }
+                    if rig.host.key_for_test() != &t1_key || lock(&POOL)[&id].key != t1_key {
+                        return Err("delayed idle confirm did not sync key".into());
+                    }
+                    if serves_prompt(&lock(&POOL)[&id], &initial_key, ConfigStamp::default()) {
+                        return Err("serves_prompt accepted stale initial_key".into());
+                    }
+                }
+                Mode::CancelRefuseIdle => {
+                    rig.ctrl_tx
+                        .send(UiEvent::Notification {
+                            message: BUSY.into(),
+                        })
+                        .unwrap();
+                    let (adopted, dead) = rig.host.idle_events();
+                    if adopted.is_some() || dead {
+                        return Err("unexpected adopt/dead on idle refusal".into());
+                    }
+                    if rig.host.key_for_test() != &initial_key
+                        || lock(&POOL)[&id].key != initial_key
+                    {
+                        return Err("idle refusal mutated key".into());
+                    }
+                }
+                Mode::CancelConfirmDuringAdoptedRun => {
+                    rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+                    let (adopted, dead) = rig.host.idle_events();
+                    if dead {
+                        return Err("dead during adopt".into());
+                    }
+                    let (st, out) = adopted.ok_or_else(|| "expected adopted run".to_string())?;
+                    let mut auto_run = rig.host.adopt_for_test(st, out);
+                    send_confirm(
+                        &rig.ctrl_tx,
+                        LoginProvider::OpenAiCodex,
+                        &t1_key.model,
+                        ReasoningEffort::Medium,
+                    );
+                    rig.data_tx
+                        .send(UiEvent::RunCompleted { run_id: 1 })
+                        .unwrap();
+                    if !matches!(rig.host.drive_for_test(&mut auto_run), Next::Idle) {
+                        return Err("adopted run did not return Next::Idle".into());
+                    }
+                    if rig.host.key_for_test() != &t1_key || lock(&POOL)[&id].key != t1_key {
+                        return Err("delayed confirm during Host::drive did not sync key".into());
+                    }
+                }
+                Mode::RapidCancelAndResend { same_as_initial } => {
+                    let t2_key = if *same_as_initial {
+                        initial_key.clone()
+                    } else {
+                        EngineKey {
+                            provider: "opencode-zen".into(),
+                            model: "big-pickle".into(),
+                            effort: "high".into(),
+                            board: None,
+                            thinking: true,
+                            anthropic_fast: false,
+                        }
+                    };
+                    let (handle2, sub2) = pair();
+                    let mut r2 = req(Some("s-r6-z2-1"), Autonomy::Full, &t2_key.model, "p2");
+                    r2.provider = t2_key.provider.clone();
+                    r2.effort = t2_key.effort.clone();
+                    let mut run2 = rig
+                        .host
+                        .begin_for_test(HostMsg::Prompt { req: r2, sub: sub2 })
+                        .unwrap();
+                    if rig.cmds_rx.try_recv().is_ok() {
+                        return Err("prompt 2 bypassed prior in-flight FIFO wait".into());
+                    }
+
+                    let ctrl_tx = rig.ctrl_tx.clone();
+                    let data_tx = rig.data_tx.clone();
+                    let cmds_rx = rig.cmds_rx;
+                    let wake = rig.wake.clone();
+                    let t1_model = t1_key.model.clone();
+                    let t2_model = t2_key.model.clone();
+                    let t2_is_init = *same_as_initial;
+                    let eff_first = c.effort_first;
+
+                    let driver = std::thread::spawn(move || {
+                        let send_c = |prov: LoginProvider, m: &str, eff: ReasoningEffort| {
+                            ctrl_tx
+                                .send(UiEvent::AuthStateChanged {
+                                    provider: Some(prov),
+                                    authenticated: true,
+                                })
+                                .unwrap();
+                            if eff_first {
+                                ctrl_tx
+                                    .send(UiEvent::EffortChanged { effort: eff })
+                                    .unwrap();
+                                ctrl_tx
+                                    .send(UiEvent::ModelChanged { model: m.into() })
+                                    .unwrap();
+                            } else {
+                                ctrl_tx
+                                    .send(UiEvent::ModelChanged { model: m.into() })
+                                    .unwrap();
+                                ctrl_tx
+                                    .send(UiEvent::EffortChanged { effort: eff })
+                                    .unwrap();
+                            }
+                            wake.notify();
+                        };
+                        send_c(
+                            LoginProvider::OpenAiCodex,
+                            &t1_model,
+                            ReasoningEffort::Medium,
+                        );
+                        let cmd = cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        if t2_is_init {
+                            assert!(matches!(cmd, UiCommand::SetAnthropicModel { .. }));
+                            send_c(LoginProvider::Anthropic, &t2_model, ReasoningEffort::High);
+                        } else {
+                            assert!(matches!(cmd, UiCommand::SetZenModel { .. }));
+                            send_c(LoginProvider::OpenCodeZen, &t2_model, ReasoningEffort::High);
+                        }
+                        let adm2 = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                            UiCommand::PreparePrompt { admission, .. } => admission,
+                            other => panic!("expected PreparePrompt, got {other:?}"),
+                        };
+                        data_tx
+                            .send(UiEvent::PromptRunStarted {
+                                admission: adm2,
+                                run_id: 2,
+                                max_mutating_tool_calls: 0,
+                                max_read_tool_calls: 0,
+                                max_turns: 0,
+                            })
+                            .unwrap();
+                        data_tx
+                            .send(UiEvent::PromptRunCompleted {
+                                admission: adm2,
+                                run_id: 2,
+                            })
+                            .unwrap();
+                        wake.notify();
+                        let mut events = Vec::new();
+                        while let Ok(ev) = handle2.rx.recv_timeout(Duration::from_secs(2)) {
+                            let done = matches!(ev, AgentEvent::Exited { .. });
+                            events.push(ev);
+                            if done {
+                                break;
+                            }
+                        }
+                        events
+                    });
+                    let next2 = rig.host.drive_for_test(&mut run2);
+                    let events = driver.join().map_err(|_| "driver panicked".to_string())?;
+                    if !matches!(next2, Next::Idle) {
+                        return Err("run2 did not return Next::Idle".into());
+                    }
+                    if rig.host.key_for_test() != &t2_key || lock(&POOL)[&id].key != t2_key {
+                        return Err(format!(
+                            "rapid resend final key mismatch: {:?} vs {:?}",
+                            rig.host.key_for_test(),
+                            t2_key
+                        ));
+                    }
+                    if !events.iter().any(|e| {
+                        matches!(
+                            e,
+                            AgentEvent::Done {
+                                is_error: false,
+                                ..
+                            }
+                        )
+                    }) {
+                        return Err("rapid resend missing Done".into());
+                    }
+                }
+            }
+            lock(&POOL).remove(&id);
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r6_z2_2_ungated_options_with_finishing_autonomous_run_never_duplicate_or_commit_refused() {
+    #[derive(Clone, Debug)]
+    struct Case {
+        init_thinking: bool,
+        init_fast: bool,
+        new_thinking: bool,
+        new_fast: bool,
+        auto_stops: bool,
+    }
+
+    let mut guard = PoolTestGuard::new();
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r6_z2_2",
+        32,
+        |r| {
+            let init_thinking = r.bool();
+            let init_fast = r.bool();
+            let mut new_thinking = r.bool();
+            let new_fast = r.bool();
+            if new_thinking == init_thinking && new_fast == init_fast {
+                new_thinking = !init_thinking;
+            }
+            Case {
+                init_thinking,
+                init_fast,
+                new_thinking,
+                new_fast,
+                auto_stops: r.bool(),
+            }
+        },
+        |c| {
+            let id = u64::MAX - 20_700;
+            guard.track_id(id);
+            let initial_key = EngineKey {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                effort: "high".into(),
+                board: None,
+                thinking: c.init_thinking,
+                anthropic_fast: c.init_fast,
+            };
+            lock(&POOL).insert(
+                id,
+                HostEntry {
+                    key: initial_key.clone(),
+                    cwd: PathBuf::from("/prop-r6-z2-2"),
+                    session: Some("s-r6-z2-2".into()),
+                    ..HostEntry::default()
+                },
+            );
+            let mut rig =
+                Host::fake_for_test(id, PathBuf::from("/prop-r6-z2-2"), Some("s-r6-z2-2".into()));
+            rig.host.set_key_for_test(initial_key.clone());
+
+            let (handle, sub) = pair();
+            let mut r = req(Some("s-r6-z2-2"), Autonomy::Full, "claude-sonnet-4-6", "oi");
+            r.provider = "anthropic".into();
+            r.effort = "high".into();
+            r.show_thinking = c.new_thinking;
+            r.anthropic_fast = c.new_fast;
+
+            let mut run = rig
+                .host
+                .begin_for_test(HostMsg::Prompt { req: r, sub })
+                .unwrap();
+
+            let opt_count = usize::from(c.init_thinking != c.new_thinking)
+                + usize::from(c.init_fast != c.new_fast);
+            for _ in 0..opt_count {
+                let cmd = rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(
+                    cmd,
+                    UiCommand::SetThinkingDisplay { .. } | UiCommand::SetAnthropicFast { .. }
+                ));
+            }
+            let adm1 = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                UiCommand::PreparePrompt { admission, .. } => admission,
+                other => panic!("expected PreparePrompt, got {other:?}"),
+            };
+
+            rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+            for _ in 0..opt_count {
+                rig.ctrl_tx
+                    .send(UiEvent::Notification {
+                        message: BUSY.into(),
+                    })
+                    .unwrap();
+            }
+            if c.auto_stops {
+                rig.data_tx
+                    .send(UiEvent::RunStopped {
+                        run_id: 1,
+                        message: "stopped".into(),
+                    })
+                    .unwrap();
+            } else {
+                rig.data_tx
+                    .send(UiEvent::RunCompleted { run_id: 1 })
+                    .unwrap();
+            }
+
+            let data_tx = rig.data_tx.clone();
+            let cmds_rx = rig.cmds_rx;
+            let wake = rig.wake.clone();
+            let driver = std::thread::spawn(move || {
+                data_tx
+                    .send(UiEvent::PromptRunStarted {
+                        admission: adm1,
+                        run_id: 2,
+                        max_mutating_tool_calls: 0,
+                        max_read_tool_calls: 0,
+                        max_turns: 0,
+                    })
+                    .unwrap();
+                data_tx
+                    .send(UiEvent::AssistantDelta { text: "ok".into() })
+                    .unwrap();
+                data_tx
+                    .send(UiEvent::PromptRunCompleted {
+                        admission: adm1,
+                        run_id: 2,
+                    })
+                    .unwrap();
+                wake.notify();
+                let mut events = Vec::new();
+                while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+                    let done = matches!(ev, AgentEvent::Exited { .. });
+                    events.push(ev);
+                    if done {
+                        break;
+                    }
+                }
+                (events, cmds_rx.try_recv().ok())
+            });
+
+            let next = rig.host.drive_for_test(&mut run);
+            let (events, extra_cmd) = driver.join().map_err(|_| "driver panicked".to_string())?;
+            lock(&POOL).remove(&id);
+
+            if !matches!(next, Next::Idle) {
+                return Err("expected Next::Idle".into());
+            }
+            if extra_cmd.is_some() {
+                return Err(format!("duplicated command: {extra_cmd:?}"));
+            }
+            if rig.host.key_for_test() != &initial_key {
+                return Err(format!(
+                    "refused options committed to key: {:?}",
+                    rig.host.key_for_test()
+                ));
+            }
+            if events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Raw(t) if t == BUSY))
+            {
+                return Err(format!("raw BUSY leaked: {events:?}"));
+            }
+            let done_count = events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        AgentEvent::Done {
+                            is_error: false,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            if done_count != 1 {
+                return Err(format!("expected 1 Done, got {done_count}: {events:?}"));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r7_z2_1_gated_prompt_survives_autonomous_run_end_and_retries_on_busy() {
+    #[derive(Clone, Debug)]
+    enum AutoEnd {
+        Completed,
+        Stopped,
+        Failed,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Case {
+        autonomy_plan: bool,
+        with_image: bool,
+        auto_end: AutoEnd,
+        refused_by_busy: bool,
+    }
+
+    let mut guard = PoolTestGuard::new();
+    let dir = crate::util::TestDir::new("prop-r7-z2-1");
+    std::fs::write(dir.path().join("a.png"), b"png").unwrap();
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r7_z2_1",
+        32,
+        |r| Case {
+            autonomy_plan: r.bool(),
+            with_image: r.bool(),
+            auto_end: match r.usize(3) {
+                0 => AutoEnd::Completed,
+                1 => AutoEnd::Stopped,
+                _ => AutoEnd::Failed,
+            },
+            refused_by_busy: r.bool(),
+        },
+        |c| {
+            let id = u64::MAX - 20_800;
+            guard.track_id(id);
+            let mut rig = Host::fake_for_test(id, dir.path().to_path_buf(), Some("s-r7-1".into()));
+            let (handle, sub) = pair();
+            let autonomy = if c.autonomy_plan {
+                Autonomy::Plan
+            } else {
+                Autonomy::ReadOnly
+            };
+            let op_mode = if c.autonomy_plan {
+                OperatingMode::Plan
+            } else {
+                OperatingMode::ReadOnly
+            };
+            let prompt_txt = if c.with_image { "oi @a.png" } else { "oi" };
+            let mut r = req(Some("s-r7-1"), autonomy, "", prompt_txt);
+            r.cwd = dir.path().to_path_buf();
+            r.show_thinking = false;
+            let mut run = rig
+                .host
+                .begin_for_test(HostMsg::Prompt { req: r, sub })
+                .unwrap();
+
+            assert!(matches!(
+                rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                UiCommand::SetMode(m) if m == op_mode
+            ));
+            if c.with_image {
+                assert!(matches!(
+                    rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    UiCommand::AttachImage(_)
+                ));
+            }
+            if rig.cmds_rx.try_recv().is_ok() {
+                return Err("PreparePrompt sent before gate confirmation".into());
+            }
+
+            rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+            rig.data_tx
+                .send(UiEvent::AssistantDelta {
+                    text: "auto-marker".into(),
+                })
+                .unwrap();
+            match c.auto_end {
+                AutoEnd::Completed => rig
+                    .data_tx
+                    .send(UiEvent::RunCompleted { run_id: 1 })
+                    .unwrap(),
+                AutoEnd::Stopped => rig
+                    .data_tx
+                    .send(UiEvent::RunStopped {
+                        run_id: 1,
+                        message: "stopped".into(),
+                    })
+                    .unwrap(),
+                AutoEnd::Failed => rig
+                    .data_tx
+                    .send(UiEvent::RunFailed {
+                        run_id: Some(1),
+                        message: "failed".into(),
+                    })
+                    .unwrap(),
+            }
+            if c.refused_by_busy {
+                rig.ctrl_tx
+                    .send(UiEvent::Notification {
+                        message: BUSY_MODE.into(),
+                    })
+                    .unwrap();
+            }
+
+            let ctrl_tx = rig.ctrl_tx.clone();
+            let data_tx = rig.data_tx.clone();
+            let cmds_rx = rig.cmds_rx;
+            let wake = rig.wake.clone();
+            let with_image = c.with_image;
+            let refused_by_busy = c.refused_by_busy;
+
+            let driver = std::thread::spawn(move || {
+                let mut events = Vec::new();
+                if refused_by_busy {
+                    assert!(matches!(
+                        cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        UiCommand::SetMode(m) if m == op_mode
+                    ));
+                    if with_image {
+                        assert!(matches!(
+                            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                            UiCommand::AttachImage(_)
+                        ));
+                    }
+                } else {
+                    while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+                        let saw_auto =
+                            matches!(&ev, AgentEvent::TextDelta(t) if t == "auto-marker");
+                        events.push(ev);
+                        if saw_auto {
+                            break;
+                        }
+                    }
+                    assert!(
+                        cmds_rx.try_recv().is_err(),
+                        "PreparePrompt must wait for ModeChanged/AttachmentsChanged after autonomous end"
+                    );
+                }
+
+                ctrl_tx
+                    .send(UiEvent::ModeChanged { mode: op_mode })
+                    .unwrap();
+                if with_image {
+                    ctrl_tx
+                        .send(UiEvent::AttachmentsChanged {
+                            labels: vec!["a.png".into()],
+                        })
+                        .unwrap();
+                }
+                wake.notify();
+
+                let adm = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                    UiCommand::PreparePrompt { admission, .. } => admission,
+                    other => panic!("expected PreparePrompt, got {other:?}"),
+                };
+                data_tx
+                    .send(UiEvent::PromptRunStarted {
+                        admission: adm,
+                        run_id: 2,
+                        max_mutating_tool_calls: 0,
+                        max_read_tool_calls: 0,
+                        max_turns: 0,
+                    })
+                    .unwrap();
+                data_tx
+                    .send(UiEvent::AssistantDelta { text: "ok".into() })
+                    .unwrap();
+                data_tx
+                    .send(UiEvent::PromptRunCompleted {
+                        admission: adm,
+                        run_id: 2,
+                    })
+                    .unwrap();
+                wake.notify();
+
+                while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+                    let done = matches!(ev, AgentEvent::Exited { .. });
+                    events.push(ev);
+                    if done {
+                        break;
+                    }
+                }
+                events
+            });
+
+            let next = rig.host.drive_for_test(&mut run);
+            let events = driver.join().map_err(|_| "driver panicked".to_string())?;
+            lock(&POOL).remove(&id);
+
+            if !matches!(next, Next::Idle) {
+                return Err("expected Next::Idle".into());
+            }
+            let done_count = events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        AgentEvent::Done {
+                            is_error: false,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            if done_count != 1 {
+                return Err(format!("expected 1 Done, got {done_count}: {events:?}"));
+            }
+            if !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "ok"))
+            {
+                return Err(format!("missing prompt response: {events:?}"));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r7_z2_2_autonomous_run_ending_with_prepare_or_gate_refusal_never_hangs() {
+    #[derive(Clone, Debug)]
+    enum RefusalKind {
+        PrepFailed(String),
+        PrepHandledSameCycle(String),
+        PrepHandledNextCycle(String),
+        PrepCancelled,
+        GateModelRefused(String),
+    }
+
+    #[derive(Clone, Debug)]
+    struct Case {
+        kind: RefusalKind,
+        auto_end_kind: u8,
+        run_id: u64,
+    }
+
+    let mut guard = PoolTestGuard::new();
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r7_z2_2",
+        48,
+        |r| {
+            let run_id = r.range(1, 50) as u64;
+            let auto_end_kind = r.usize(3) as u8;
+            let tag = r.ident(5);
+            let kind = match r.usize(5) {
+                0 => RefusalKind::PrepFailed(if r.bool() {
+                    NO_PROVIDER.into()
+                } else {
+                    format!("Skill {tag} failed")
+                }),
+                1 => RefusalKind::PrepHandledSameCycle(format!("Skill /{tag} selected")),
+                2 => RefusalKind::PrepHandledNextCycle(format!("Usage: /{tag} <task>")),
+                3 => RefusalKind::PrepCancelled,
+                _ => RefusalKind::GateModelRefused(if r.bool() {
+                    "OpenAI Codex login is not saved. Use /login.".into()
+                } else {
+                    "Unsupported model selected".into()
+                }),
+            };
+            Case {
+                kind,
+                auto_end_kind,
+                run_id,
+            }
+        },
+        |c| {
+            let id = u64::MAX - 20_900;
+            guard.track_id(id);
+            let initial_key = EngineKey {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                effort: "high".into(),
+                board: None,
+                thinking: true,
+                anthropic_fast: false,
+            };
+            let mut rig =
+                Host::fake_for_test(id, PathBuf::from("/prop-r7-z2-2"), Some("s-r7-2".into()));
+            rig.host.set_key_for_test(initial_key);
+            let (handle, sub) = pair();
+
+            let is_gate = matches!(c.kind, RefusalKind::GateModelRefused(_));
+            let mut r = if is_gate {
+                let mut req_g = req(Some("s-r7-2"), Autonomy::Full, "gpt-5.6-luna", "oi");
+                req_g.provider = "openai-codex".into();
+                req_g.effort = "high".into();
+                req_g
+            } else {
+                let mut req_p = req(Some("s-r7-2"), Autonomy::Full, "", "/revisar");
+                req_p.show_thinking = true;
+                req_p
+            };
+            r.cwd = PathBuf::from("/prop-r7-z2-2");
+
+            let mut run = rig
+                .host
+                .begin_for_test(HostMsg::Prompt { req: r, sub })
+                .unwrap();
+
+            let send_auto_end = |tx: &Sender<UiEvent>| match c.auto_end_kind {
+                0 => tx.send(UiEvent::RunCompleted { run_id: c.run_id }).unwrap(),
+                1 => tx
+                    .send(UiEvent::RunStopped {
+                        run_id: c.run_id,
+                        message: "auto stopped".into(),
+                    })
+                    .unwrap(),
+                _ => tx
+                    .send(UiEvent::RunFailed {
+                        run_id: Some(c.run_id),
+                        message: "auto failed".into(),
+                    })
+                    .unwrap(),
+            };
+
+            let mut expected_error: Option<String> = None;
+            let mut notifier = None;
+
+            match &c.kind {
+                RefusalKind::GateModelRefused(msg) => {
+                    assert!(matches!(
+                        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        UiCommand::SetModel { .. }
+                    ));
+                    rig.data_tx.send(UiEvent::run_started(c.run_id)).unwrap();
+                    send_auto_end(&rig.data_tx);
+                    rig.ctrl_tx
+                        .send(UiEvent::Notification {
+                            message: msg.clone(),
+                        })
+                        .unwrap();
+                    expected_error = Some(msg.clone());
+                }
+                other => {
+                    let adm = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                        UiCommand::PreparePrompt { admission, .. } => admission,
+                        other_cmd => panic!("expected PreparePrompt, got {other_cmd:?}"),
+                    };
+                    rig.data_tx.send(UiEvent::run_started(c.run_id)).unwrap();
+                    rig.data_tx
+                        .send(UiEvent::AssistantDelta {
+                            text: "auto-c1".into(),
+                        })
+                        .unwrap();
+                    send_auto_end(&rig.data_tx);
+                    match other {
+                        RefusalKind::PrepFailed(msg) => {
+                            let want = if msg == NO_PROVIDER {
+                                NO_PROVIDER_PT.to_string()
+                            } else {
+                                msg.clone()
+                            };
+                            rig.ctrl_tx
+                                .send(UiEvent::PromptPreparationFailed {
+                                    admission: adm,
+                                    message: msg.clone(),
+                                })
+                                .unwrap();
+                            expected_error = Some(want);
+                        }
+                        RefusalKind::PrepHandledSameCycle(msg) => {
+                            rig.ctrl_tx
+                                .send(UiEvent::PromptPreparationHandled {
+                                    admission: adm,
+                                    restore_draft: None,
+                                })
+                                .unwrap();
+                            rig.ctrl_tx
+                                .send(UiEvent::Notification {
+                                    message: msg.clone(),
+                                })
+                                .unwrap();
+                            expected_error = Some(msg.clone());
+                        }
+                        RefusalKind::PrepHandledNextCycle(msg) => {
+                            rig.ctrl_tx
+                                .send(UiEvent::PromptPreparationHandled {
+                                    admission: adm,
+                                    restore_draft: None,
+                                })
+                                .unwrap();
+                            let ctrl_tx = rig.ctrl_tx.clone();
+                            let wake = rig.wake.clone();
+                            let msg_c = msg.clone();
+                            expected_error = Some(msg.clone());
+                            // Sincroniza via TextDelta("auto-c1") emitido no ciclo 1 antes de enviar a Notification.
+                            notifier = Some((ctrl_tx, wake, msg_c));
+                        }
+                        RefusalKind::PrepCancelled => {
+                            rig.ctrl_tx
+                                .send(UiEvent::PromptPreparationCancelled { admission: adm })
+                                .unwrap();
+                        }
+                        RefusalKind::GateModelRefused(_) => unreachable!(),
+                    }
+                }
+            }
+
+            let started = Instant::now();
+            let (next, events) = if let Some((ctrl_tx, wake, msg_c)) = notifier {
+                let thr = std::thread::spawn(move || {
+                    let mut collected = Vec::new();
+                    while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+                        let saw = matches!(&ev, AgentEvent::TextDelta(t) if t == "auto-c1");
+                        collected.push(ev);
+                        if saw {
+                            break;
+                        }
+                    }
+                    ctrl_tx
+                        .send(UiEvent::Notification { message: msg_c })
+                        .unwrap();
+                    wake.notify();
+                    while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+                        let done = matches!(ev, AgentEvent::Exited { .. });
+                        collected.push(ev);
+                        if done {
+                            break;
+                        }
+                    }
+                    collected
+                });
+                let next = rig.host.drive_for_test(&mut run);
+                let evs = thr.join().map_err(|_| "notifier panicked".to_string())?;
+                (next, evs)
+            } else {
+                let next = rig.host.drive_for_test(&mut run);
+                let evs: Vec<_> = handle.rx.try_iter().collect();
+                (next, evs)
+            };
+            lock(&POOL).remove(&id);
+
+            if started.elapsed() >= Duration::from_secs(2) {
+                return Err("drive_for_test took too long / risked hanging".into());
+            }
+            if !matches!(next, Next::Idle) {
+                return Err("expected Next::Idle".into());
+            }
+            if events.iter().any(|e| matches!(e, AgentEvent::Done { .. })) {
+                return Err(format!("autonomous Done must not be emitted: {events:?}"));
+            }
+            if let Some(exp) = expected_error
+                && !events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::Error(m) if m == &exp))
+            {
+                return Err(format!("missing expected error {exp:?}: {events:?}"));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r7_z2_3_attach_image_waits_for_wait_prior_and_live_switch() {
+    use slim_tui::api::LoginProvider;
+
+    #[derive(Clone, Debug)]
+    struct Case {
+        image_count: usize,
+        has_wait_prior: bool,
+        same_as_prior: bool,
+        plan_mode: bool,
+        show_thinking: bool,
+    }
+
+    let mut guard = PoolTestGuard::new();
+    let dir = crate::util::TestDir::new("prop-r7-z2-3");
+    for i in 0..3 {
+        std::fs::write(dir.path().join(format!("img{i}.png")), b"png").unwrap();
+    }
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r7_z2_3",
+        24,
+        |r| {
+            let has_wait_prior = r.bool();
+            let same_as_prior = has_wait_prior && r.bool();
+            Case {
+                image_count: r.range(1, 3),
+                has_wait_prior,
+                same_as_prior,
+                plan_mode: r.bool(),
+                show_thinking: r.bool(),
+            }
+        },
+        |c| {
+            let id = u64::MAX - 21_000;
+            guard.track_id(id);
+            let initial_key = EngineKey {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                effort: "high".into(),
+                board: None,
+                thinking: true,
+                anthropic_fast: false,
+            };
+            let prior_key = EngineKey {
+                provider: "opencode-zen".into(),
+                model: "big-pickle".into(),
+                effort: "high".into(),
+                board: None,
+                thinking: true,
+                anthropic_fast: false,
+            };
+            lock(&POOL).insert(
+                id,
+                HostEntry {
+                    key: initial_key.clone(),
+                    cwd: dir.path().to_path_buf(),
+                    session: Some("s-r7-3".into()),
+                    ..HostEntry::default()
+                },
+            );
+            let mut rig = Host::fake_for_test(id, dir.path().to_path_buf(), Some("s-r7-3".into()));
+            rig.host.set_key_for_test(initial_key.clone());
+
+            if c.has_wait_prior {
+                let (h1, s1) = pair();
+                let mut r1 = req(Some("s-r7-3"), Autonomy::Full, &prior_key.model, "p1");
+                r1.cwd = dir.path().to_path_buf();
+                r1.provider = prior_key.provider.clone();
+                r1.effort = prior_key.effort.clone();
+                let mut run1 = rig
+                    .host
+                    .begin_for_test(HostMsg::Prompt { req: r1, sub: s1 })
+                    .unwrap();
+                assert!(matches!(
+                    rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    UiCommand::SetZenModel { .. }
+                ));
+                h1.stop();
+                assert!(matches!(rig.host.drive_for_test(&mut run1), Next::Idle));
+            }
+
+            let target_key = if c.same_as_prior {
+                EngineKey {
+                    thinking: c.show_thinking,
+                    ..prior_key.clone()
+                }
+            } else {
+                EngineKey {
+                    provider: "anthropic".into(),
+                    model: "claude-opus-4-6".into(),
+                    effort: "medium".into(),
+                    board: None,
+                    thinking: c.show_thinking,
+                    anthropic_fast: false,
+                }
+            };
+
+            let refs: Vec<String> = (0..c.image_count).map(|i| format!("@img{i}.png")).collect();
+            let prompt_txt = format!("oi {}", refs.join(" "));
+            let autonomy = if c.plan_mode {
+                Autonomy::Plan
+            } else {
+                Autonomy::Full
+            };
+            let (handle2, sub2) = pair();
+            let mut r2 = req(Some("s-r7-3"), autonomy, &target_key.model, &prompt_txt);
+            r2.cwd = dir.path().to_path_buf();
+            r2.provider = target_key.provider.clone();
+            r2.effort = target_key.effort.clone();
+            r2.show_thinking = c.show_thinking;
+
+            let mut run2 = rig
+                .host
+                .begin_for_test(HostMsg::Prompt { req: r2, sub: sub2 })
+                .unwrap();
+
+            if c.has_wait_prior {
+                if c.plan_mode {
+                    assert!(matches!(
+                        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        UiCommand::SetMode(OperatingMode::Plan)
+                    ));
+                }
+                if rig.cmds_rx.try_recv().is_ok() {
+                    return Err("AttachImage or Set*Model sent while wait_prior active".into());
+                }
+            } else {
+                assert!(matches!(
+                    rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    UiCommand::SetAnthropicModel { .. }
+                ));
+                if c.plan_mode {
+                    assert!(matches!(
+                        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        UiCommand::SetMode(OperatingMode::Plan)
+                    ));
+                }
+                if rig.cmds_rx.try_recv().is_ok() {
+                    return Err("AttachImage sent before SetAnthropicModel confirmed".into());
+                }
+            }
+
+            let ctrl_tx = rig.ctrl_tx.clone();
+            let data_tx = rig.data_tx.clone();
+            let cmds_rx = rig.cmds_rx;
+            let wake = rig.wake.clone();
+            let has_wp = c.has_wait_prior;
+            let same_prior = c.same_as_prior;
+            let img_n = c.image_count;
+            let plan = c.plan_mode;
+            let show_t = c.show_thinking;
+            let t_model = target_key.model.clone();
+
+            let driver = std::thread::spawn(move || {
+                if has_wp {
+                    ctrl_tx
+                        .send(UiEvent::AuthStateChanged {
+                            provider: Some(LoginProvider::OpenCodeZen),
+                            authenticated: true,
+                        })
+                        .unwrap();
+                    ctrl_tx
+                        .send(UiEvent::ModelChanged {
+                            model: "big-pickle".into(),
+                        })
+                        .unwrap();
+                    ctrl_tx
+                        .send(UiEvent::EffortChanged {
+                            effort: ReasoningEffort::High,
+                        })
+                        .unwrap();
+                    wake.notify();
+                    if !same_prior {
+                        assert!(matches!(
+                            cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                            UiCommand::SetAnthropicModel { .. }
+                        ));
+                        ctrl_tx
+                            .send(UiEvent::AuthStateChanged {
+                                provider: Some(LoginProvider::Anthropic),
+                                authenticated: true,
+                            })
+                            .unwrap();
+                        ctrl_tx
+                            .send(UiEvent::ModelChanged { model: t_model })
+                            .unwrap();
+                        ctrl_tx
+                            .send(UiEvent::EffortChanged {
+                                effort: ReasoningEffort::Medium,
+                            })
+                            .unwrap();
+                        wake.notify();
+                    }
+                } else {
+                    ctrl_tx
+                        .send(UiEvent::ModelChanged { model: t_model })
+                        .unwrap();
+                    ctrl_tx
+                        .send(UiEvent::EffortChanged {
+                            effort: ReasoningEffort::Medium,
+                        })
+                        .unwrap();
+                    wake.notify();
+                }
+
+                for _ in 0..img_n {
+                    assert!(matches!(
+                        cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        UiCommand::AttachImage(_)
+                    ));
+                }
+                if plan {
+                    ctrl_tx
+                        .send(UiEvent::ModeChanged {
+                            mode: OperatingMode::Plan,
+                        })
+                        .unwrap();
+                }
+                for i in 0..img_n {
+                    let labels: Vec<String> = (0..=i).map(|j| format!("img{j}.png")).collect();
+                    ctrl_tx
+                        .send(UiEvent::AttachmentsChanged { labels })
+                        .unwrap();
+                }
+                wake.notify();
+
+                if !show_t {
+                    assert!(matches!(
+                        cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        UiCommand::SetThinkingDisplay { show: false }
+                    ));
+                }
+                let adm2 = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                    UiCommand::PreparePrompt { admission, .. } => admission,
+                    other => panic!("expected PreparePrompt, got {other:?}"),
+                };
+                data_tx
+                    .send(UiEvent::PromptRunStarted {
+                        admission: adm2,
+                        run_id: 2,
+                        max_mutating_tool_calls: 0,
+                        max_read_tool_calls: 0,
+                        max_turns: 0,
+                    })
+                    .unwrap();
+                data_tx
+                    .send(UiEvent::PromptRunCompleted {
+                        admission: adm2,
+                        run_id: 2,
+                    })
+                    .unwrap();
+                wake.notify();
+                let mut events = Vec::new();
+                while let Ok(ev) = handle2.rx.recv_timeout(Duration::from_secs(2)) {
+                    let done = matches!(ev, AgentEvent::Exited { .. });
+                    events.push(ev);
+                    if done {
+                        break;
+                    }
+                }
+                events
+            });
+
+            let next = rig.host.drive_for_test(&mut run2);
+            let events = driver.join().map_err(|_| "driver panicked".to_string())?;
+            let pool_key = lock(&POOL).remove(&id).map(|e| e.key);
+
+            if !matches!(next, Next::Idle) {
+                return Err("expected Next::Idle".into());
+            }
+            if rig.host.key_for_test() != &target_key || pool_key.as_ref() != Some(&target_key) {
+                return Err(format!(
+                    "key mismatch: host={:?} pool={:?} vs {:?}",
+                    rig.host.key_for_test(),
+                    pool_key,
+                    target_key
+                ));
+            }
+            if !events.iter().any(|e| {
+                matches!(
+                    e,
+                    AgentEvent::Done {
+                        is_error: false,
+                        ..
+                    }
+                )
+            }) {
+                return Err(format!("missing Done: {events:?}"));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r8_z2_1_wait_prior_refusal_on_autonomous_stop_or_fail_surfaces_or_chains() {
+    #[derive(Clone, Debug)]
+    struct Case {
+        same_target: bool,
+        use_run_stopped: bool,
+        missing_login_msg: bool,
+    }
+
+    let mut guard = PoolTestGuard::new();
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r8_z2_1",
+        24,
+        |r| Case {
+            same_target: r.bool(),
+            use_run_stopped: r.bool(),
+            missing_login_msg: r.bool(),
+        },
+        |c| {
+            let id = u64::MAX - 21_100;
+            guard.track_id(id);
+            let initial_key = EngineKey {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                effort: "high".into(),
+                board: None,
+                thinking: true,
+                anthropic_fast: false,
+            };
+            lock(&POOL).insert(
+                id,
+                HostEntry {
+                    key: initial_key.clone(),
+                    cwd: PathBuf::from("/prop-r8-z2-1"),
+                    session: Some("s-r8-1".into()),
+                    ..HostEntry::default()
+                },
+            );
+            let mut rig =
+                Host::fake_for_test(id, PathBuf::from("/prop-r8-z2-1"), Some("s-r8-1".into()));
+            rig.host.set_key_for_test(initial_key);
+
+            let (h1, s1) = pair();
+            let mut r1 = req(Some("s-r8-1"), Autonomy::Full, "gpt-5.6-luna", "p1");
+            r1.provider = "openai-codex".into();
+            r1.effort = "medium".into();
+            let mut run1 = rig
+                .host
+                .begin_for_test(HostMsg::Prompt { req: r1, sub: s1 })
+                .unwrap();
+            assert!(matches!(
+                rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                UiCommand::SetModel { .. }
+            ));
+            h1.stop();
+            assert!(matches!(rig.host.drive_for_test(&mut run1), Next::Idle));
+
+            let (h2, s2) = pair();
+            let mut r2 = if c.same_target {
+                let mut req_same = req(Some("s-r8-1"), Autonomy::Full, "gpt-5.6-luna", "p2");
+                req_same.provider = "openai-codex".into();
+                req_same.effort = "medium".into();
+                req_same
+            } else {
+                let mut req_diff = req(Some("s-r8-1"), Autonomy::Full, "big-pickle", "p2");
+                req_diff.provider = "opencode-zen".into();
+                req_diff.effort = "high".into();
+                req_diff
+            };
+            r2.cwd = PathBuf::from("/prop-r8-z2-1");
+            let mut run2 = rig
+                .host
+                .begin_for_test(HostMsg::Prompt { req: r2, sub: s2 })
+                .unwrap();
+            if rig.cmds_rx.try_recv().is_ok() {
+                return Err("prompt 2 bypassed wait_prior".into());
+            }
+
+            rig.data_tx.send(UiEvent::run_started(1)).unwrap();
+            if c.use_run_stopped {
+                rig.data_tx
+                    .send(UiEvent::RunStopped {
+                        run_id: 1,
+                        message: "stopped".into(),
+                    })
+                    .unwrap();
+            } else {
+                rig.data_tx
+                    .send(UiEvent::RunFailed {
+                        run_id: Some(1),
+                        message: "auto failed".into(),
+                    })
+                    .unwrap();
+            }
+            let refusal_msg = if c.missing_login_msg {
+                "OpenAI Codex login is not saved. Use /login."
+            } else {
+                "Unsupported reasoning effort for gpt-5.6-luna"
+            };
+            rig.ctrl_tx
+                .send(UiEvent::Notification {
+                    message: refusal_msg.into(),
+                })
+                .unwrap();
+
+            if c.same_target {
+                let started = Instant::now();
+                let next = rig.host.drive_for_test(&mut run2);
+                let events: Vec<_> = h2.rx.try_iter().collect();
+                let no_login = lock(&POOL)[&id].no_login;
+                lock(&POOL).remove(&id);
+
+                if started.elapsed() >= Duration::from_secs(2) {
+                    return Err("same_target waited GATE_WAIT instead of surfacing refusal".into());
+                }
+                if !matches!(next, Next::Idle) {
+                    return Err("expected Next::Idle".into());
+                }
+                if no_login != c.missing_login_msg {
+                    return Err(format!("no_login mismatch: {no_login}"));
+                }
+                if !events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::Error(m) if m == refusal_msg))
+                {
+                    return Err(format!("missing refusal error {refusal_msg:?}: {events:?}"));
+                }
+                if events.iter().any(|e| matches!(e, AgentEvent::Done { .. })) {
+                    return Err(format!("unexpected Done: {events:?}"));
+                }
+            } else {
+                let ctrl_tx = rig.ctrl_tx.clone();
+                let data_tx = rig.data_tx.clone();
+                let cmds_rx = rig.cmds_rx;
+                let wake = rig.wake.clone();
+                let driver = std::thread::spawn(move || {
+                    assert!(matches!(
+                        cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        UiCommand::SetZenModel { ref model, effort: ReasoningEffort::High }
+                            if model == "big-pickle"
+                    ));
+                    ctrl_tx
+                        .send(UiEvent::AuthStateChanged {
+                            provider: Some(slim_tui::api::LoginProvider::OpenCodeZen),
+                            authenticated: true,
+                        })
+                        .unwrap();
+                    ctrl_tx
+                        .send(UiEvent::ModelChanged {
+                            model: "big-pickle".into(),
+                        })
+                        .unwrap();
+                    ctrl_tx
+                        .send(UiEvent::EffortChanged {
+                            effort: ReasoningEffort::High,
+                        })
+                        .unwrap();
+                    wake.notify();
+                    let adm = match cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                        UiCommand::PreparePrompt { admission, .. } => admission,
+                        other => panic!("expected PreparePrompt, got {other:?}"),
+                    };
+                    data_tx
+                        .send(UiEvent::PromptRunStarted {
+                            admission: adm,
+                            run_id: 2,
+                            max_mutating_tool_calls: 0,
+                            max_read_tool_calls: 0,
+                            max_turns: 0,
+                        })
+                        .unwrap();
+                    data_tx
+                        .send(UiEvent::PromptRunCompleted {
+                            admission: adm,
+                            run_id: 2,
+                        })
+                        .unwrap();
+                    wake.notify();
+                    let mut events = Vec::new();
+                    while let Ok(ev) = h2.rx.recv_timeout(Duration::from_secs(2)) {
+                        let done = matches!(ev, AgentEvent::Exited { .. });
+                        events.push(ev);
+                        if done {
+                            break;
+                        }
+                    }
+                    events
+                });
+                let next = rig.host.drive_for_test(&mut run2);
+                let events = driver.join().map_err(|_| "driver panicked".to_string())?;
+                lock(&POOL).remove(&id);
+
+                if !matches!(next, Next::Idle) {
+                    return Err("expected Next::Idle".into());
+                }
+                if !events.iter().any(|e| {
+                    matches!(
+                        e,
+                        AgentEvent::Done {
+                            is_error: false,
+                            ..
+                        }
+                    )
+                }) {
+                    return Err(format!("chained model missing Done: {events:?}"));
+                }
+                if events.iter().any(|e| {
+                    matches!(
+                        e,
+                        AgentEvent::Error(m)
+                            if m.contains("OpenAI Codex")
+                                || m.contains("Unsupported")
+                                || m.contains("a tempo")
+                    )
+                }) {
+                    return Err(format!(
+                        "prior refusal leaked into chained prompt: {events:?}"
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r9_z2_1_cross_provider_live_switch_blocks_env_and_incompatible_auth() {
+    let dir = crate::util::TestDir::new("prop-r9-z2-1");
+    let auth_file = dir.path().join("auth.json");
+    std::fs::write(&auth_file, r#"{"version":1,"providers":{}}"#).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let run_profile = |profile: &str, extra_env: &[(&str, &str)]| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "slim::tests::prop_r9_z2_1_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HOME", dir.path())
+        .env("SLIM_AUTH_FILE", &auth_file)
+        .env("SLIM_PROP_PROFILE", profile);
+        if let Ok(seed) = std::env::var("SLIM_PROP_SEED") {
+            cmd.env("SLIM_PROP_SEED", seed);
+        }
+        for key in [
+            "SLIM_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENCODE_API_KEY",
+            "CLINEPASS_API_KEY",
+            "COMMANDCODE_API_KEY",
+            "CMD_API_KEY",
+            "XAI_API_KEY",
+            "OPEN_DESIGN_API_KEY",
+            "DEVIN_API_KEY",
+            "ANTIGRAVITY_CLI_TOKEN",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "profile {profile} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_profile("clean", &[]);
+    run_profile("slim_global", &[("SLIM_API_KEY", "sk-global")]);
+    run_profile(
+        "all_provider_envs",
+        &[
+            ("CODEX_ACCESS_TOKEN", "tok-codex"),
+            ("ANTHROPIC_API_KEY", "sk-ant"),
+            ("OPENCODE_API_KEY", "sk-oc"),
+            ("CLINEPASS_API_KEY", "sk-cp"),
+            ("COMMANDCODE_API_KEY", "sk-cc"),
+            ("XAI_API_KEY", "sk-xai"),
+            ("OPEN_DESIGN_API_KEY", "sk-od"),
+            ("DEVIN_API_KEY", "sk-devin"),
+            ("ANTIGRAVITY_CLI_TOKEN", "tok-agy"),
+        ],
+    );
+}
+
+#[test]
+#[ignore]
+fn prop_r9_z2_1_child() {
+    use slim_core::provider as sp;
+
+    #[derive(Clone, Debug)]
+    struct Case {
+        src_idx: usize,
+        dst_idx: usize,
+        codex_oauth: bool,
+        gw_api_key: bool,
+        gw_oauth_only: bool,
+        same_board: bool,
+        stale: bool,
+        jobs: usize,
+    }
+
+    let profile = std::env::var("SLIM_PROP_PROFILE").unwrap_or_default();
+    let auth_path = std::env::var_os("SLIM_AUTH_FILE")
+        .map(PathBuf::from)
+        .expect("SLIM_AUTH_FILE");
+
+    let providers: &[(&str, &str, &str)] = &[
+        ("anthropic", "claude-sonnet-4-6", "high"),
+        ("openai-codex", "gpt-5.6-luna", "high"),
+        ("opencode-go", sp::OPENCODE_GO_DEFAULT_MODEL, ""),
+        ("opencode-zen", sp::OPENCODE_ZEN_DEFAULT_MODEL, ""),
+        ("clinepass", sp::CLINEPASS_DEFAULT_MODEL, ""),
+        ("command-code", sp::COMMANDCODE_DEFAULT_MODEL, ""),
+        ("xai", sp::XAI_DEFAULT_MODEL, ""),
+        ("open-design", sp::OPEN_DESIGN_DEFAULT_MODEL, ""),
+        ("devin", sp::DEVIN_DEFAULT_MODEL, ""),
+        ("antigravity-cli", sp::ANTIGRAVITY_DEFAULT_MODEL, ""),
+    ];
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r9_z2_1_child",
+        48,
+        |r| Case {
+            src_idx: r.usize(providers.len()),
+            dst_idx: r.usize(providers.len()),
+            codex_oauth: r.bool(),
+            gw_api_key: r.bool(),
+            gw_oauth_only: r.bool(),
+            same_board: r.bool(),
+            stale: r.bool(),
+            jobs: if r.bool() { 1 } else { 0 },
+        },
+        |c| {
+            let mut entries = Vec::new();
+            if c.codex_oauth {
+                entries.push(r#""openai-codex":{"oauth":{"access":"tok","refresh":"ref","expires":9999999999}}"#);
+            }
+            for gw in [
+                "opencode-go",
+                "clinepass",
+                "command-code",
+                "open-design",
+                "devin",
+            ] {
+                if c.gw_api_key {
+                    entries.push(match gw {
+                        "opencode-go" => r#""opencode-go":{"api_key":"sk-1"}"#,
+                        "clinepass" => r#""clinepass":{"api_key":"sk-1"}"#,
+                        "command-code" => r#""command-code":{"api_key":"sk-1"}"#,
+                        "open-design" => r#""open-design":{"api_key":"sk-1"}"#,
+                        _ => r#""devin":{"api_key":"sk-1"}"#,
+                    });
+                }
+            }
+            if c.gw_oauth_only {
+                entries.push(
+                    r#""xai":{"oauth":{"access":"tok","refresh":"ref","expires":9999999999}}"#,
+                );
+            } else if c.gw_api_key {
+                entries.push(r#""xai":{"api_key":"sk-xai"}"#);
+            }
+            let json = format!(r#"{{"version":1,"providers":{{{}}}}}"#, entries.join(","));
+            std::fs::write(&auth_path, json).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+
+            let cfg = ConfigStamp::default();
+            let (s_prov, s_model, s_eff) = providers[c.src_idx];
+            let (d_prov, d_model, d_eff) = providers[c.dst_idx];
+            let entry = HostEntry {
+                key: EngineKey {
+                    provider: s_prov.into(),
+                    model: s_model.into(),
+                    effort: s_eff.into(),
+                    board: None,
+                    thinking: true,
+                    anthropic_fast: false,
+                },
+                config: cfg,
+                stale: c.stale,
+                jobs: c.jobs,
+                ..HostEntry::default()
+            };
+            let target = EngineKey {
+                provider: d_prov.into(),
+                model: d_model.into(),
+                effort: d_eff.into(),
+                board: if c.same_board {
+                    None
+                } else {
+                    Some(("slim_swarm".into(), "/board".into(), Vec::new()))
+                },
+                thinking: s_prov == d_prov && s_model == d_model && s_eff == d_eff,
+                anthropic_fast: false,
+            };
+
+            let got = can_live_switch_model(&entry, &target, cfg);
+            let same_prov = s_prov == d_prov;
+            let cross_ok = if same_prov {
+                true
+            } else if profile == "slim_global" || profile == "all_provider_envs" {
+                false
+            } else {
+                match d_prov {
+                    "anthropic" | "antigravity-cli" | "opencode-zen" => true,
+                    "openai-codex" => c.codex_oauth,
+                    "xai" => c.gw_oauth_only || c.gw_api_key,
+                    _ => c.gw_api_key,
+                }
+            };
+            let changed = s_prov != d_prov
+                || s_model != d_model
+                || s_eff != d_eff
+                || target.thinking != entry.key.thinking;
+            let expected = changed
+                && c.same_board
+                && (!c.stale || c.jobs > 0)
+                && cross_ok
+                && live_model_command(d_prov, d_model, d_eff).is_some();
+            if got != expected {
+                return Err(format!(
+                    "profile={profile} src={s_prov} dst={d_prov} got={got} expected={expected} case={c:?}"
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r10_z2_2_autonomous_stop_or_fail_never_overwrites_refusal_or_duplicates_errors() {
+    #[derive(Clone, Debug)]
+    enum Scenario {
+        HandledThenDelayedNotice,
+        PrepFailedWithAutoEnd,
+        GateRefusedWithAutoEnd,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Case {
+        scenario: Scenario,
+        auto_stops: bool,
+        auto_run_id: u64,
+        msg: String,
+    }
+
+    let mut guard = PoolTestGuard::new();
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r10_z2_2",
+        48,
+        |r| {
+            let scenario = match r.usize(3) {
+                0 => Scenario::HandledThenDelayedNotice,
+                1 => Scenario::PrepFailedWithAutoEnd,
+                _ => Scenario::GateRefusedWithAutoEnd,
+            };
+            Case {
+                scenario,
+                auto_stops: r.bool(),
+                auto_run_id: r.range(1, 30) as u64,
+                msg: format!("msg-{}", r.ident(6)),
+            }
+        },
+        |c| {
+            let id = u64::MAX - 21_200;
+            guard.track_id(id);
+            let initial_key = EngineKey {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                effort: "high".into(),
+                board: None,
+                thinking: true,
+                anthropic_fast: false,
+            };
+            let mut rig =
+                Host::fake_for_test(id, PathBuf::from("/prop-r10-2"), Some("s-r10-2".into()));
+            rig.host.set_key_for_test(initial_key);
+            let (handle, sub) = pair();
+
+            let mut r = if matches!(c.scenario, Scenario::GateRefusedWithAutoEnd) {
+                let mut req_g = req(Some("s-r10-2"), Autonomy::Full, "gpt-5.6-luna", "oi");
+                req_g.provider = "openai-codex".into();
+                req_g.effort = "high".into();
+                req_g
+            } else {
+                let mut req_p = req(Some("s-r10-2"), Autonomy::Full, "", "/revisar");
+                req_p.show_thinking = true;
+                req_p
+            };
+            r.cwd = PathBuf::from("/prop-r10-2");
+            let mut run = rig
+                .host
+                .begin_for_test(HostMsg::Prompt { req: r, sub })
+                .unwrap();
+
+            let send_auto = |tx: &Sender<UiEvent>| {
+                tx.send(UiEvent::run_started(c.auto_run_id)).unwrap();
+                tx.send(UiEvent::AssistantDelta {
+                    text: "auto-c1".into(),
+                })
+                .unwrap();
+                if c.auto_stops {
+                    tx.send(UiEvent::RunStopped {
+                        run_id: c.auto_run_id,
+                        message: "limit".into(),
+                    })
+                    .unwrap();
+                } else {
+                    tx.send(UiEvent::RunFailed {
+                        run_id: Some(c.auto_run_id),
+                        message: "boom".into(),
+                    })
+                    .unwrap();
+                }
+            };
+
+            let (next, events, expected_err) = match c.scenario {
+                Scenario::HandledThenDelayedNotice => {
+                    let adm = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                        UiCommand::PreparePrompt { admission, .. } => admission,
+                        other => panic!("expected PreparePrompt, got {other:?}"),
+                    };
+                    send_auto(&rig.data_tx);
+                    rig.ctrl_tx
+                        .send(UiEvent::PromptPreparationHandled {
+                            admission: adm,
+                            restore_draft: None,
+                        })
+                        .unwrap();
+                    let notice = format!("Usage: /revisar {}", c.msg);
+                    let notice_c = notice.clone();
+                    let ctrl_tx = rig.ctrl_tx.clone();
+                    let wake = rig.wake.clone();
+                    let thr = std::thread::spawn(move || {
+                        let mut collected = Vec::new();
+                        while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+                            let saw = matches!(&ev, AgentEvent::TextDelta(t) if t == "auto-c1");
+                            collected.push(ev);
+                            if saw {
+                                break;
+                            }
+                        }
+                        ctrl_tx
+                            .send(UiEvent::Notification { message: notice_c })
+                            .unwrap();
+                        wake.notify();
+                        while let Ok(ev) = handle.rx.recv_timeout(Duration::from_secs(2)) {
+                            let done = matches!(ev, AgentEvent::Exited { .. });
+                            collected.push(ev);
+                            if done {
+                                break;
+                            }
+                        }
+                        collected
+                    });
+                    let next = rig.host.drive_for_test(&mut run);
+                    let evs = thr.join().map_err(|_| "notifier panicked".to_string())?;
+                    (next, evs, notice)
+                }
+                Scenario::PrepFailedWithAutoEnd => {
+                    let adm = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                        UiCommand::PreparePrompt { admission, .. } => admission,
+                        other => panic!("expected PreparePrompt, got {other:?}"),
+                    };
+                    send_auto(&rig.data_tx);
+                    rig.ctrl_tx
+                        .send(UiEvent::PromptPreparationFailed {
+                            admission: adm,
+                            message: NO_PROVIDER.into(),
+                        })
+                        .unwrap();
+                    let next = rig.host.drive_for_test(&mut run);
+                    let evs: Vec<_> = handle.rx.try_iter().collect();
+                    (next, evs, NO_PROVIDER_PT.to_string())
+                }
+                Scenario::GateRefusedWithAutoEnd => {
+                    assert!(matches!(
+                        rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        UiCommand::SetModel { .. }
+                    ));
+                    send_auto(&rig.data_tx);
+                    let err_msg = "OpenAI Codex login is not saved. Use /login.".to_string();
+                    rig.ctrl_tx
+                        .send(UiEvent::Notification {
+                            message: err_msg.clone(),
+                        })
+                        .unwrap();
+                    let next = rig.host.drive_for_test(&mut run);
+                    let evs: Vec<_> = handle.rx.try_iter().collect();
+                    (next, evs, err_msg)
+                }
+            };
+            lock(&POOL).remove(&id);
+
+            if !matches!(next, Next::Idle) {
+                return Err("expected Next::Idle".into());
+            }
+            let errs: Vec<&str> = events
+                .iter()
+                .filter_map(|e| match e {
+                    AgentEvent::Error(m) => Some(m.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if errs != [expected_err.as_str()] {
+                return Err(format!(
+                    "expected single error [{expected_err:?}], got {errs:?}"
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r10_z2_3_trust_changed_during_drive_and_idle_bumps_epoch_and_stales_siblings() {
+    #[derive(Clone, Debug)]
+    enum ContextMode {
+        DriveNormal,
+        DriveWhileRefused,
+        IdleEvents,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Case {
+        msg: &'static str,
+        siblings: usize,
+        unrelated: usize,
+        mode: ContextMode,
+    }
+
+    const TRUST_MSGS: &[&str] = &[
+        "mcp: projeto confiável; vale para todos os projetos da pasta.",
+        "mcp: projeto marcado como nunca confiar.",
+    ];
+
+    let mut guard = PoolTestGuard::new();
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r10_z2_3",
+        36,
+        |r| Case {
+            msg: r.pick(TRUST_MSGS),
+            siblings: r.range(1, 3),
+            unrelated: r.range(0, 2),
+            mode: match r.usize(3) {
+                0 => ContextMode::DriveNormal,
+                1 => ContextMode::DriveWhileRefused,
+                _ => ContextMode::IdleEvents,
+            },
+        },
+        |c| {
+            let base = u64::MAX - 21_500;
+            let cwd = PathBuf::from("/prop-r10-z2-3-ws");
+            let other_cwd = PathBuf::from("/prop-r10-z2-3-other");
+            let mut sib_ids = Vec::new();
+            let mut oth_ids = Vec::new();
+            {
+                let mut pool = lock(&POOL);
+                guard.track_id(base);
+                pool.insert(
+                    base,
+                    HostEntry {
+                        tx: Some(channel::<HostMsg>().0),
+                        cwd: cwd.clone(),
+                        canonical_cwd: cwd.clone(),
+                        session: Some("s-r10-3".into()),
+                        ..HostEntry::default()
+                    },
+                );
+                for i in 0..c.siblings {
+                    let sid = base + 1 + i as u64;
+                    guard.track_id(sid);
+                    sib_ids.push(sid);
+                    pool.insert(
+                        sid,
+                        HostEntry {
+                            tx: Some(channel::<HostMsg>().0),
+                            cwd: cwd.clone(),
+                            canonical_cwd: cwd.clone(),
+                            idle_since: Some(Instant::now()),
+                            stale: false,
+                            ..HostEntry::default()
+                        },
+                    );
+                }
+                for j in 0..c.unrelated {
+                    let oid = base + 10 + j as u64;
+                    guard.track_id(oid);
+                    oth_ids.push(oid);
+                    pool.insert(
+                        oid,
+                        HostEntry {
+                            tx: Some(channel::<HostMsg>().0),
+                            cwd: other_cwd.clone(),
+                            canonical_cwd: other_cwd.clone(),
+                            idle_since: Some(Instant::now()),
+                            stale: false,
+                            ..HostEntry::default()
+                        },
+                    );
+                }
+            }
+
+            let epoch_before = super::pool::HUB_TRUST_EPOCH.load(Ordering::Acquire);
+            let mut rig = Host::fake_for_test(base, cwd.clone(), Some("s-r10-3".into()));
+
+            match c.mode {
+                ContextMode::IdleEvents => {
+                    rig.ctrl_tx
+                        .send(UiEvent::Notification {
+                            message: c.msg.into(),
+                        })
+                        .unwrap();
+                    let (_adopted, dead) = rig.host.idle_events();
+                    if dead {
+                        return Err("idle_events returned dead".into());
+                    }
+                }
+                ContextMode::DriveNormal => {
+                    let (handle, sub) = pair();
+                    let mut r = req(Some("s-r10-3"), Autonomy::Full, "", "oi");
+                    r.cwd = cwd.clone();
+                    r.show_thinking = false;
+                    let mut run = rig
+                        .host
+                        .begin_for_test(HostMsg::Prompt { req: r, sub })
+                        .unwrap();
+                    let adm = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                        UiCommand::PreparePrompt { admission, .. } => admission,
+                        other => panic!("expected PreparePrompt, got {other:?}"),
+                    };
+                    rig.ctrl_tx
+                        .send(UiEvent::Notification {
+                            message: c.msg.into(),
+                        })
+                        .unwrap();
+                    rig.data_tx
+                        .send(UiEvent::PromptRunStarted {
+                            admission: adm,
+                            run_id: 1,
+                            max_mutating_tool_calls: 0,
+                            max_read_tool_calls: 0,
+                            max_turns: 0,
+                        })
+                        .unwrap();
+                    rig.data_tx
+                        .send(UiEvent::PromptRunCompleted {
+                            admission: adm,
+                            run_id: 1,
+                        })
+                        .unwrap();
+                    let next = rig.host.drive_for_test(&mut run);
+                    let events: Vec<_> = handle.rx.try_iter().collect();
+                    if !matches!(next, Next::Idle) {
+                        return Err("expected Next::Idle".into());
+                    }
+                    if !events
+                        .iter()
+                        .any(|e| matches!(e, AgentEvent::Raw(m) if m == c.msg))
+                    {
+                        return Err(format!("TRUST_CHANGED raw message missing: {events:?}"));
+                    }
+                }
+                ContextMode::DriveWhileRefused => {
+                    let (handle, sub) = pair();
+                    let mut r = req(Some("s-r10-3"), Autonomy::Full, "", "/revisar");
+                    r.cwd = cwd.clone();
+                    r.show_thinking = false;
+                    let mut run = rig
+                        .host
+                        .begin_for_test(HostMsg::Prompt { req: r, sub })
+                        .unwrap();
+                    let adm = match rig.cmds_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                        UiCommand::PreparePrompt { admission, .. } => admission,
+                        other => panic!("expected PreparePrompt, got {other:?}"),
+                    };
+                    rig.ctrl_tx
+                        .send(UiEvent::PromptPreparationHandled {
+                            admission: adm,
+                            restore_draft: None,
+                        })
+                        .unwrap();
+                    rig.ctrl_tx
+                        .send(UiEvent::Notification {
+                            message: c.msg.into(),
+                        })
+                        .unwrap();
+                    rig.ctrl_tx
+                        .send(UiEvent::Notification {
+                            message: "Usage: /revisar <task>".into(),
+                        })
+                        .unwrap();
+                    let next = rig.host.drive_for_test(&mut run);
+                    let events: Vec<_> = handle.rx.try_iter().collect();
+                    if !matches!(next, Next::Idle) {
+                        return Err("expected Next::Idle".into());
+                    }
+                    if !events
+                        .iter()
+                        .any(|e| matches!(e, AgentEvent::Raw(m) if m == c.msg))
+                    {
+                        return Err(format!(
+                            "TRUST_CHANGED swallowed during st.refused: {events:?}"
+                        ));
+                    }
+                }
+            }
+
+            let epoch_after = super::pool::HUB_TRUST_EPOCH.load(Ordering::Acquire);
+            let pool = lock(&POOL);
+            let sib_stale = sib_ids.iter().all(|sid| pool[sid].stale);
+            let oth_clean = oth_ids.iter().all(|oid| !pool[oid].stale);
+            drop(pool);
+            {
+                let mut pool = lock(&POOL);
+                pool.remove(&base);
+                for sid in sib_ids {
+                    pool.remove(&sid);
+                }
+                for oid in oth_ids {
+                    pool.remove(&oid);
+                }
+            }
+
+            if epoch_after <= epoch_before {
+                return Err(format!(
+                    "HUB_TRUST_EPOCH did not bump: {epoch_before} -> {epoch_after}"
+                ));
+            }
+            if !sib_stale {
+                return Err("sibling engine in same workspace was not marked stale".into());
+            }
+            if !oth_clean {
+                return Err("unrelated workspace engine was falsely marked stale".into());
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn compaction_state_emits_updated_context_and_clears_stale_byte_breakdown() {
+    let mut st = State::default();
+    st.usage.context = (184_000, 200_000);
+    let mut out = Vec::new();
+    project(
+        UiEvent::CompactionState {
+            state: slim_core::context::CompactionStatus::Applied,
+            reason: slim_core::context::CompactionReason::Manual,
+            tokens_before: 184_000,
+            tokens_after: 22_000,
+            duration_ms: 900,
+        },
+        &mut st,
+        &mut out,
+    );
+    assert_eq!(st.usage.context, (22_000, 200_000));
+    assert_eq!(
+        out,
+        vec![AgentEvent::Context {
+            used: 22_000,
+            window: 200_000,
+        }]
+    );
+
+    // Cold `/compact`: `window` pode ser 0 no State recém-criado, mas `st.compact == true` ainda emite.
+    let mut cold = State {
+        compact: true,
+        ..Default::default()
+    };
+    let mut cold_out = Vec::new();
+    project(
+        UiEvent::CompactionState {
+            state: slim_core::context::CompactionStatus::Applied,
+            reason: slim_core::context::CompactionReason::Manual,
+            tokens_before: 90_000,
+            tokens_after: 15_000,
+            duration_ms: 400,
+        },
+        &mut cold,
+        &mut cold_out,
+    );
+    assert_eq!(
+        cold_out,
+        vec![AgentEvent::Context {
+            used: 15_000,
+            window: 0,
+        }]
+    );
+
+    let mut ct = ContextTelemetry {
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        system_bytes: 1_200,
+        tool_schema_bytes: 3_400,
+        history_bytes: 40_000,
+        tool_result_bytes: 20_000,
+        estimated_tokens: 184_000,
+        context_window_tokens: 200_000,
+        last_uncached_input_tokens: 5_000,
+        last_cache_read_tokens: 90_000,
+        last_cache_write_tokens: 1_000,
+        speculative_ready: true,
+        drift: Some(CacheDriftInfo {
+            hit_ratio_pct: 10,
+            cause: "tools".into(),
+        }),
+        ..ContextTelemetry::default()
+    };
+    apply_context_update(&mut ct, ContextUpdate::Compacted(184_000, 22_000, 900));
+    assert_eq!(ct.estimated_tokens, 22_000);
+    assert_eq!(ct.context_window_tokens, 200_000);
+    assert_eq!(ct.provider, "anthropic");
+    assert_eq!(ct.model, "claude-sonnet-4-6");
+    assert_eq!(ct.system_bytes, 0);
+    assert_eq!(ct.tool_schema_bytes, 0);
+    assert_eq!(ct.history_bytes, 0);
+    assert_eq!(ct.tool_result_bytes, 0);
+    assert_eq!(ct.last_uncached_input_tokens, 0);
+    assert_eq!(ct.last_cache_read_tokens, 0);
+    assert_eq!(ct.last_cache_write_tokens, 0);
+    assert!(!ct.speculative_ready);
+    assert!(ct.drift.is_none());
+}
+
+#[test]
+fn context_telemetry_tracks_last_turn_cache_hit_and_window_update() {
+    let mut ct = ContextTelemetry::default();
+    apply_context_update(
+        &mut ct,
+        ContextUpdate::Usage {
+            uncached_input_tokens: 9_000,
+            cache_read_tokens: 1_000,
+            cache_write_tokens: 0,
+            output_tokens: 200,
+        },
+    );
+    assert_eq!(ct.last_cache_hit_pct(), Some(10));
+    assert_eq!(ct.cache_hit_pct(), Some(10));
+
+    apply_context_update(
+        &mut ct,
+        ContextUpdate::Usage {
+            uncached_input_tokens: 1_000,
+            cache_read_tokens: 9_000,
+            cache_write_tokens: 0,
+            output_tokens: 200,
+        },
+    );
+    assert_eq!(ct.last_cache_hit_pct(), Some(90));
+    assert_eq!(ct.cache_hit_pct(), Some(50));
+
+    let dir = std::env::temp_dir().join(format!("slim-window-sync-{}", std::process::id()));
+    update_live_context(
+        &dir,
+        Some("sess-win"),
+        vec![
+            ContextUpdate::Snapshot {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                sizes: ContextSizes {
+                    estimated_tokens: 50_000,
+                    context_window_tokens: 200_000,
+                    ..ContextSizes::default()
+                },
+            },
+            ContextUpdate::SpeculativeReady(true),
+        ],
+    );
+    assert!(
+        context_telemetry_snapshot(&dir, "sess-win")
+            .unwrap()
+            .speculative_ready
+    );
+
+    update_live_context_window(&dir, "sess-win", "openai-codex", "gpt-5.4", 400_000);
+    let snap = context_telemetry_snapshot(&dir, "sess-win").unwrap();
+    assert_eq!(snap.context_window_tokens, 400_000);
+    assert_eq!(snap.provider, "openai-codex");
+    assert_eq!(snap.model, "gpt-5.4");
+    assert!(!snap.speculative_ready);
+    lock(&LIVE_CONTEXT).remove(&(dir, "sess-win".to_string()));
+}
+
+#[test]
+fn session_handoff_summary_counts_entries_after_checkpoint() {
+    use slim_core::session::{
+        CompactionCheckpoint, DurableEntry, DurableEntryRole, DurableRecord, DurableRepo,
+        DurableSessionHeader, JsonlRepo,
+    };
+
+    let dir = std::env::temp_dir().join(format!("slim-handoff-entries-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sessions_dir = dir.join(".slim").join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let sid = "sess_count_test";
+    let path = super::attachments::session_path(&dir, sid).unwrap();
+    let mut repo = JsonlRepo::create(
+        &path,
+        DurableSessionHeader::new(
+            sid,
+            "2026-01-01T00:00:00Z",
+            dir.display().to_string(),
+            None,
+            None,
+        ),
+    )
+    .unwrap();
+    repo.append(DurableRecord::Compaction {
+        seq: 0,
+        checkpoint: CompactionCheckpoint {
+            checkpoint_id: "cp-1".into(),
+            summary: "## Goal\nOld checkpoint".into(),
+            first_kept_entry_id: "e1".into(),
+            prefix_fingerprint: "0123456789abcdef".into(),
+            previous_checkpoint_id: None,
+            tokens_before: 50_000,
+            tokens_after: 5_000,
+            input_tokens: Some(500),
+            output_tokens: Some(100),
+            duration_ms: 200,
+            reason: slim_core::context::CompactionReason::Threshold,
+            read_files: vec!["src/a.rs".into()],
+            modified_files: vec!["src/b.rs".into()],
+        },
+    })
+    .unwrap();
+    for seq in 1..=6 {
+        repo.append(DurableRecord::Entry {
+            seq,
+            entry: DurableEntry {
+                entry_id: format!("e{seq}"),
+                role: DurableEntryRole::User,
+                content: format!("turn {seq}"),
+                parent_entry_id: None,
+                operation_id: "op-1".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                content_blocks: Vec::new(),
+            },
+        })
+        .unwrap();
+    }
+    let summary = session_handoff_summary(&dir, sid).expect("handoff summary");
+    assert!(!summary.is_speculative);
+    assert_eq!(summary.entries_after, 6);
+    assert_eq!(summary.read_files, vec!["src/a.rs".to_string()]);
+    assert_eq!(summary.modified_files, vec!["src/b.rs".to_string()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn project_keeps_activity_synced_across_turns_emits_beats_and_defers_retry_wait() {
+    use slim_core::ProviderPhase;
+
+    // 1. After ThinkingDelta / ToolStarted, st.activity must clear so Turn 2 ThinkingStarted
+    //    re-emits Activity("Pensando") instead of suppressing it.
+    let (_, out) = feed(vec![
+        UiEvent::ThinkingStarted,
+        UiEvent::ThinkingDelta {
+            text: "turn 1".into(),
+        },
+        UiEvent::ThinkingEnded,
+        UiEvent::ToolStarted {
+            batch_id: tool("c1").0,
+            call_id: tool("c1").1,
+            name: "read".into(),
+            arguments_summary: "path=a.rs".into(),
+        },
+        UiEvent::ToolEnded {
+            batch_id: tool("c1").0,
+            call_id: tool("c1").1,
+            name: "read".into(),
+            success: true,
+            duration_ms: 0,
+        },
+        UiEvent::ThinkingStarted,
+    ]);
+    let thinking_acts = out
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::Activity(a) if a == "Pensando"))
+        .count();
+    assert_eq!(
+        thinking_acts, 2,
+        "Turn 2 ThinkingStarted must emit Activity(\"Pensando\") again: {out:?}"
+    );
+
+    // 2. Repeated PreparingTool with identical rounded KB and elapsed_ms=0 must still emit Beat.
+    let (_, out) = feed(vec![
+        UiEvent::ProviderPhaseChanged {
+            phase: ProviderPhase::PreparingTool,
+            label: "Preparing tool · write · 12,3 KB".into(),
+            elapsed_ms: 0,
+        },
+        UiEvent::ProviderPhaseChanged {
+            phase: ProviderPhase::PreparingTool,
+            label: "Preparing tool · write · 12,3 KB".into(),
+            elapsed_ms: 0,
+        },
+    ]);
+    assert_eq!(
+        out,
+        [
+            AgentEvent::Activity("Preparando ferramenta · write · 12,3 KB".into()),
+            AgentEvent::Beat,
+        ]
+    );
+
+    // 3. FirstSemantic with "Thinking" maps to "Pensando" and emits Beat on heartbeat repeat.
+    let (_, out) = feed(vec![
+        UiEvent::ProviderPhaseChanged {
+            phase: ProviderPhase::FirstSemantic,
+            label: "Thinking".into(),
+            elapsed_ms: 2100,
+        },
+        UiEvent::ProviderPhaseChanged {
+            phase: ProviderPhase::FirstSemantic,
+            label: "Thinking".into(),
+            elapsed_ms: 4200,
+        },
+    ]);
+    assert_eq!(
+        out,
+        [AgentEvent::Activity("Pensando".into()), AgentEvent::Beat]
+    );
+
+    // 4. RetryScheduled with wait_ms > 0 emits live wait activity and RetryWait deferral.
+    let (_, out) = feed(vec![UiEvent::RetryScheduled {
+        attempt: 1,
+        limit: 3,
+        wait_ms: 45_000,
+        reason: Some("HTTP 429".into()),
+    }]);
+    assert!(
+        out.contains(&AgentEvent::Activity(
+            "Aguardando nova tentativa em 45 s".into()
+        )),
+        "expected retry wait activity: {out:?}"
+    );
+    assert!(
+        out.contains(&AgentEvent::RetryWait(45_000)),
+        "expected RetryWait event: {out:?}"
+    );
+}
+
+#[test]
+fn routine_context_prune_notices_are_suppressed_but_emergency_trims_stay() {
+    let routine_mask =
+        "Context trimmed to fit the window: masked 3 stale tool outputs (9683 to 191 bytes)";
+    let routine_micro =
+        "Context trimmed to fit the window: pre-compaction micro-prune (12000 to 400 bytes)";
+    let emergency = "Context trimmed to fit the window: dropped 5 oldest turns";
+
+    assert!(is_routine_context_prune_notice(routine_mask));
+    assert!(is_routine_context_prune_notice(routine_micro));
+    assert!(!is_routine_context_prune_notice(emergency));
+    assert!(!is_routine_context_prune_notice("Compaction completed"));
+
+    assert!(should_omit_idle_notification(routine_mask));
+    assert!(should_omit_idle_notification(routine_micro));
+    assert!(!should_omit_idle_notification(emergency));
+
+    let (_, out_routine) = feed(vec![
+        UiEvent::Notification {
+            message: routine_mask.into(),
+        },
+        UiEvent::Notification {
+            message: routine_micro.into(),
+        },
+    ]);
+    assert!(
+        out_routine.is_empty(),
+        "routine prune notices must not emit AgentEvent::Raw: {out_routine:?}"
+    );
+
+    let (_, out_emergency) = feed(vec![UiEvent::Notification {
+        message: emergency.into(),
+    }]);
+    assert_eq!(out_emergency, [AgentEvent::Raw(emergency.into())]);
+}
+
+#[test]
+fn subagent_usage_delta_updates_weighted_tokens_without_corrupting_parent_prefix_or_cache() {
+    let mut ct = ContextTelemetry::default();
+    apply_context_update(
+        &mut ct,
+        ContextUpdate::Snapshot {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            sizes: ContextSizes {
+                estimated_tokens: 90_000,
+                context_window_tokens: 200_000,
+                ..ContextSizes::default()
+            },
+        },
+    );
+    apply_context_update(
+        &mut ct,
+        ContextUpdate::Usage {
+            uncached_input_tokens: 15_000,
+            cache_read_tokens: 80_000,
+            cache_write_tokens: 5_000,
+            output_tokens: 1_000,
+        },
+    );
+    let prefix_before = ct.prefix_tokens();
+    let last_cache_before = ct.last_cache_hit_pct();
+    let est_before = ct.estimated_tokens;
+    let weighted_before = ct.weighted_tokens();
+
+    apply_context_update(
+        &mut ct,
+        ContextUpdate::SubagentUsage {
+            uncached_input_tokens: 4_000,
+            cache_read_tokens: 20_000,
+            cache_write_tokens: 1_000,
+            output_tokens: 2_000,
+        },
+    );
+
+    assert_eq!(ct.prefix_tokens(), prefix_before);
+    assert_eq!(ct.last_cache_hit_pct(), last_cache_before);
+    assert_eq!(ct.estimated_tokens, est_before);
+    assert_eq!(ct.total_subagent_tokens(), 27_000);
+    // weighted delta = 4_000 + 20_000/10 + 1_000*5/4 + 2_000*4 = 15_250
+    assert_eq!(ct.weighted_tokens(), weighted_before + 15_250);
+}
+
+#[test]
+fn subagent_pulse_changes_on_update_seq_and_pending_keys_isolate_new_sessions() {
+    let big_text = "x".repeat(16 * 1024);
+    let mut s1 = SubagentInfo {
+        id: "sa-1".into(),
+        role: "Auditar".into(),
+        prompt_summary: String::new(),
+        mode: slim_core::OperatingMode::Auto,
+        status: SubagentStatus::Running,
+        activity: "thinking".into(),
+        steps: Vec::new(),
+        live_text: big_text.clone(),
+        thinking: false,
+        live_thinking: String::new(),
+        result: None,
+        error: None,
+        elapsed_ms: 5_000,
+        input_tokens: 100,
+        output_tokens: 50,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        model: None,
+        model_tier: Default::default(),
+        worktree_path: None,
+        pending_steers: 0,
+        queued_messages: 0,
+        uncached_input_tokens: 0,
+        reasoning_tokens: 0,
+        turns_used: 1,
+        max_turns: 40,
+        total_steps: 0,
+        update_seq: 1,
+        tool_call_id: None,
+    };
+    let p1 = SubagentPulse::of(std::slice::from_ref(&s1));
+    s1.update_seq = 2;
+    let p2 = SubagentPulse::of(std::slice::from_ref(&s1));
+    assert_ne!(
+        p1.mark, p2.mark,
+        "SubagentPulse must advance when update_seq changes even at capped live_text"
+    );
+
+    let dir = crate::util::TestDir::new("slim-pending-key-isolation");
+    record_live_subagents(dir.path(), None, Some("__local_1"), vec![s1.clone()]);
+    let mut s2 = s1.clone();
+    s2.id = "sa-2".into();
+    record_live_subagents(dir.path(), None, Some("__local_2"), vec![s2]);
+
+    let a1 = subagents_arc(dir.path(), "__local_1").unwrap().1;
+    let a2 = subagents_arc(dir.path(), "__local_2").unwrap().1;
+    assert_eq!(a1.len(), 1);
+    assert_eq!(a1[0].id, "sa-1");
+    assert_eq!(a2.len(), 1);
+    assert_eq!(a2[0].id, "sa-2");
+
+    assert!(promote_session_entry_from(
+        &mut lock(&LIVE_SUBAGENTS),
+        dir.path(),
+        "__local_1",
+        "real-sess-1",
+    ));
+    assert!(subagents_arc(dir.path(), "__local_1").is_none());
+    assert_eq!(
+        subagents_arc(dir.path(), "real-sess-1").unwrap().1[0].id,
+        "sa-1"
+    );
+    assert_eq!(
+        subagents_arc(dir.path(), "__local_2").unwrap().1[0].id,
+        "sa-2",
+        "promoting session 1 must not touch session 2"
+    );
+
+    clear_live_subagents(dir.path(), Some("real-sess-1"), None);
+    clear_live_subagents(dir.path(), None, Some("__local_2"));
+    assert!(subagents_arc(dir.path(), "real-sess-1").is_none());
+    assert!(subagents_arc(dir.path(), "__local_2").is_none());
+}
+
+#[test]
+fn done_summary_uses_breakdown_denominator_so_cache_pct_never_fakes_100() {
+    let (st, _) = feed(vec![
+        UiEvent::UsageBreakdown {
+            uncached_input_tokens: 6_846,
+            cache_write_tokens: 0,
+            cache_read_tokens: 149_655,
+            output_tokens: 1_567,
+            reasoning_tokens: 200,
+        },
+        // Mesmo se o evento Usage vier com entrada menor ou zerada (Anthropic/Devin/ACP legado),
+        // done_summary usa o total real do breakdown (156.501 -> 95% cache, nunca 100%).
+        UiEvent::Usage {
+            input_tokens: 6_846,
+            output_tokens: 1_567,
+        },
+    ]);
+    let summary = done_summary(&st);
+    assert_eq!(
+        summary,
+        "156.501 tokens de entrada, 1.567 de saída · 95% cache"
+    );
+}
+
+#[test]
+fn eviction_rank_respects_anthropic_1h_and_openai_24h_ttl_and_keep_alive_skips_stateful() {
+    let now = Instant::now();
+    let ten_min_ago = now - Duration::from_secs(600);
+    let ant = HostEntry {
+        key: EngineKey {
+            provider: "anthropic".into(),
+            ..EngineKey::default()
+        },
+        session: Some("s-ant".into()),
+        cached_prefix_tokens: 30_000,
+        last_provider_activity: Some(ten_min_ago),
+        ..HostEntry::default()
+    };
+    let codex = HostEntry {
+        key: EngineKey {
+            provider: "openai-codex".into(),
+            ..EngineKey::default()
+        },
+        session: Some("s-codex".into()),
+        cached_prefix_tokens: 30_000,
+        last_provider_activity: Some(ten_min_ago),
+        ..HostEntry::default()
+    };
+    let oai = HostEntry {
+        key: EngineKey {
+            provider: "openai".into(),
+            ..EngineKey::default()
+        },
+        session: Some("s-oai".into()),
+        cached_prefix_tokens: 30_000,
+        last_provider_activity: Some(ten_min_ago),
+        ..HostEntry::default()
+    };
+    assert_eq!(
+        eviction_rank(&ant, now).3,
+        1,
+        "Anthropic 1h cache stays warm at 10m"
+    );
+    assert_eq!(
+        eviction_rank(&oai, now).3,
+        1,
+        "OpenAI 24h cache stays warm at 10m"
+    );
+    assert_eq!(
+        eviction_rank(&codex, now).3,
+        0,
+        "Codex 5m cache expires before 10m"
     );
 }

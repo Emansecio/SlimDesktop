@@ -135,7 +135,7 @@ impl Drop for Control {
     }
 }
 
-pub(super) fn route(f: impl FnOnce() + Send + 'static) {
+pub(super) fn route(f: impl FnOnce() + Send + 'static) -> bool {
     if std::thread::Builder::new()
         .name("slim-desktop-motor".into())
         .spawn(f)
@@ -143,7 +143,9 @@ pub(super) fn route(f: impl FnOnce() + Send + 'static) {
     {
         // A closure caiu sem rodar: a execução já recebeu o erro e o fim.
         crate::agent::wake();
+        return false;
     }
+    true
 }
 
 pub(super) enum Peek<T> {

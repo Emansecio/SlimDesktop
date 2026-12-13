@@ -25,7 +25,7 @@ pub fn prompt_text(req: &RunRequest) -> String {
         return req.prompt.clone();
     };
     let mut out = String::new();
-    if req.resume.is_none() && !sw.system_prompt.is_empty() {
+    if (req.resume.is_none() || sw.include_system_prompt) && !sw.system_prompt.is_empty() {
         out.push_str(&sw.system_prompt);
         out.push_str("\n\n---\n\n");
     }
@@ -121,6 +121,12 @@ pub(super) fn trailing_punctuation(c: char) -> bool {
 }
 
 pub(super) fn split_attachments(cwd: &Path, prompt: &str) -> Attachments {
+    if !prompt.contains('@') {
+        return Attachments {
+            text: prompt.to_owned(),
+            ..Attachments::default()
+        };
+    }
     let mut out = Attachments::default();
     let root = cwd.canonicalize().ok();
     let mut kept = 0;
@@ -207,6 +213,7 @@ pub struct SessionHandoffSummary {
     pub read_files: Vec<String>,
     pub modified_files: Vec<String>,
     pub is_speculative: bool,
+    pub entries_after: usize,
 }
 
 /// Lê o JSONL da sessão Slim e retorna o checkpoint de compactação mais recente
@@ -218,8 +225,12 @@ pub fn session_handoff_summary(cwd: &Path, session_id: &str) -> Option<SessionHa
     }
     let path = session_path(cwd, session_id)?;
     let preflight = slim_core::session::preflight_session(&path).ok()?;
+    let mut entries_after = 0usize;
     for record in preflight.records.iter().rev() {
         match record {
+            slim_core::session::DurableRecord::Entry { .. } => {
+                entries_after += 1;
+            }
             slim_core::session::DurableRecord::Fact { fact, .. }
                 if fact.namespace == "compaction.speculative.v1" && fact.key == "latest" =>
             {
@@ -232,6 +243,7 @@ pub fn session_handoff_summary(cwd: &Path, session_id: &str) -> Option<SessionHa
                         read_files: spec.read_files,
                         modified_files: spec.modified_files,
                         is_speculative: true,
+                        entries_after,
                     });
                 }
             }
@@ -243,6 +255,7 @@ pub fn session_handoff_summary(cwd: &Path, session_id: &str) -> Option<SessionHa
                     read_files: checkpoint.read_files.clone(),
                     modified_files: checkpoint.modified_files.clone(),
                     is_speculative: false,
+                    entries_after,
                 });
             }
             _ => {}
@@ -300,6 +313,7 @@ pub(super) fn config_stamp(cwd: &Path) -> ConfigStamp {
 
 /// O servidor do quadro no formato do `--mcp-config` do Slim. Os valores são TOML: uma string
 /// JSON é uma string TOML válida (aspas, barras e controles escapados do mesmo jeito).
+#[cfg(test)]
 pub(super) fn mcp_toml(sw: &SwarmRun) -> String {
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
     let args = sw.args.iter().map(|a| q(a)).collect::<Vec<_>>().join(", ");

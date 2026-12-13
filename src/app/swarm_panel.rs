@@ -1,6 +1,6 @@
 //! Painel do swarm (no lugar do painel do projeto): Quadro, Agentes, Grafo com replay, Resumo e
 //! Dados. O que cada aba mostra é calculado em `crate::swarm::view`; aqui fica só o desenho e as
-//! ações da pessoa (responder um pedido, trocar modelo, integrar, remover). Plano em `SWARM.md`.
+//! ações da pessoa (responder um pedido, trocar modelo, integrar, remover).
 
 use super::*;
 use crate::swarm::board::{Entry as Line, Kind as LineKind};
@@ -9,10 +9,15 @@ use crate::swarm::mentions::COORDINATOR;
 use crate::swarm::roster::{LandState, Role, Workspace};
 use crate::swarm::view::{self, FrontState, Graph, View};
 use crate::swarm::worktree::FileStat;
+use eframe::egui::{
+    Align2, CursorIcon, Label, Painter, Popup, PopupCloseBehavior, Pos2, Rect, ScrollArea, Shape,
+    TextFormat, WidgetInfo, pos2,
+};
 use std::rc::Rc;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SwarmTab {
+    #[default]
     Board,
     Agents,
     Graph,
@@ -24,13 +29,23 @@ mod agents;
 mod board;
 mod graph;
 #[cfg(test)]
-mod tests;
+pub(in crate::app) mod tests;
 mod widgets;
 
 use widgets::*;
-pub(in crate::app) use widgets::{appear, paint_live_pulse, paint_state_dot, state_label, tabular};
+pub(in crate::app) use widgets::{
+    alloc_dot_pulse, appear, f_cap, f_sm, lbl, lbl_m, lbl_t, lbl_w, ltr, paint_live_pulse,
+    paint_state_dot, row_hover, rtl, state_label, tabular,
+};
 
 pub(super) type DataRosterLinesCache = ((String, usize, usize, bool, u64), Rc<[String]>);
+pub(super) struct BoardMetaCache {
+    pub(super) swarm: String,
+    pub(super) head: u64,
+    pub(super) post_count: usize,
+    pub(super) narrators: Rc<HashSet<String>>,
+    pub(super) parsed_views: Rc<HashMap<u64, Option<View>>>,
+}
 
 pub(super) struct SwarmUi {
     /// De que swarm é o estado abaixo (busca, filtro, replay…).
@@ -74,12 +89,16 @@ pub(super) struct SwarmUi {
     /// Agente para onde a lista de agentes rola (ir ao próximo pedido pendente).
     pub(super) scroll_to: Option<String>,
     /// Aba desenhada no último quadro (os testes conferem por aqui).
+    #[cfg(test)]
     pub drawn: Option<SwarmTab>,
+    #[cfg(test)]
     pub drawn_rows: usize,
     /// Número do primeiro post desenhado no Quadro.
+    #[cfg(test)]
     pub drawn_first: u64,
-    /// Prévia do que entra ao integrar, por (sessão, commit pedido): roda `git` uma vez só.
+    /// Prévia do que entra ao integrar, por (sessão, commit pedido): roda `git` uma vez só em background.
     pub(super) diffs: HashMap<(u64, String), DiffStat>,
+    pub(super) diff_rx: HashMap<(u64, String), std::sync::mpsc::Receiver<DiffStat>>,
     /// Sessões com a lista de arquivos da prévia aberta.
     pub(super) diff_open: HashSet<u64>,
     /// Swarms que já avisaram que estão perto do teto.
@@ -88,14 +107,16 @@ pub(super) struct SwarmUi {
     pub(super) limits: Option<[String; 2]>,
     /// Posts e novos por canal ("" = quadro aberto), por (swarm, último post, divisor "Novas").
     chan_counts: Option<(String, u64, u64, Rc<[ChannelCount]>)>,
+    /// Cache por `(swarm, head)` de contagem de posts, narradores e resumos parseados.
+    pub(super) board_meta: Option<BoardMetaCache>,
     /// Quem tem trabalho por integrar, para o cartão de concluído, por (swarm, último post):
-    /// roda `git` por agente, então não a cada quadro.
+    /// roda `git` por agente em background, então não trava a UI.
     pub(super) done_left: Option<(String, u64, Rc<[String]>)>,
+    pub(super) done_left_rx: Option<(String, u64, std::sync::mpsc::Receiver<Vec<String>>)>,
     /// A pessoa escondeu o cartão de concluído.
     pub(super) done_hidden: bool,
 }
 
-/// Prévia do que entra: os arquivos (até `DIFFSTAT_MAX`) e quantos são, ou o erro do `git`.
 type DiffStat = Result<(Vec<FileStat>, usize), String>;
 
 impl SwarmUi {
@@ -117,11 +138,18 @@ impl SwarmUi {
             ..SwarmUi::default()
         };
     }
+
+    pub(super) fn clear_filters(&mut self) {
+        self.query.clear();
+        self.agent = None;
+        self.pair = None;
+        self.channel = None;
+    }
 }
 
 impl Default for SwarmUi {
     fn default() -> Self {
-        SwarmUi {
+        Self {
             swarm: String::new(),
             open: false,
             tab: SwarmTab::Board,
@@ -153,15 +181,21 @@ impl Default for SwarmUi {
             data_roster_lines: None,
             summary: None,
             scroll_to: None,
+            #[cfg(test)]
             drawn: None,
+            #[cfg(test)]
             drawn_rows: 0,
+            #[cfg(test)]
             drawn_first: 0,
             diffs: HashMap::new(),
+            diff_rx: HashMap::new(),
             diff_open: HashSet::new(),
             warned: HashSet::new(),
             limits: None,
             chan_counts: None,
+            board_meta: None,
             done_left: None,
+            done_left_rx: None,
             done_hidden: false,
         }
     }
@@ -178,14 +212,50 @@ pub(super) struct AgentLiveInfo {
 
 use crate::fmt::fmt_elapsed;
 
+/// As sessões na ordem da sidebar, com os agentes de cada swarm (ativo ou encerrado em
+/// `past_swarms`) logo abaixo da conversa que os coordenou.
+pub(super) fn agents_under_coordinators<'a>(
+    ids: &[u64],
+    coord_swarms: impl Fn(u64) -> &'a [String],
+    worker_swarm: impl Fn(u64) -> Option<&'a str>,
+) -> Vec<u64> {
+    let coords: HashSet<&str> = ids
+        .iter()
+        .flat_map(|id| coord_swarms(*id).iter().map(String::as_str))
+        .collect();
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if let Some(sw) = worker_swarm(id)
+            && coords.contains(sw)
+        {
+            continue;
+        }
+        out.push(id);
+        let owned = coord_swarms(id);
+        if !owned.is_empty() {
+            let mut team: Vec<u64> = ids
+                .iter()
+                .copied()
+                .filter(|&cid| {
+                    worker_swarm(cid).is_some_and(|w| owned.iter().any(|o| o.as_str() == w))
+                })
+                .collect();
+            team.sort_unstable();
+            out.extend(team);
+        }
+    }
+    out
+}
+
 /// As sessões na ordem da sidebar, com os agentes de cada swarm logo abaixo do coordenador
 /// deles (na ordem em que foram criados). `link`: (swarm, é o coordenador) de uma sessão de swarm.
 /// Agente cujo coordenador não está na lista fica onde estava.
+#[cfg(test)]
 pub(super) fn agents_under_coordinator(
     ids: &[u64],
     link: impl Fn(u64) -> Option<(String, bool)>,
 ) -> Vec<u64> {
-    let links: Vec<Option<(String, bool)>> = ids.iter().map(|id| link(*id)).collect();
+    let links: Vec<_> = ids.iter().map(|id| link(*id)).collect();
     let coords: HashSet<&str> = links
         .iter()
         .flatten()

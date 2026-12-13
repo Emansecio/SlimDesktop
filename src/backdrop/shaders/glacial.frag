@@ -11,8 +11,8 @@ void main() {
     vec2 p = uv + (vec2(w1, w2) - 0.5) * 0.12;
 
     // Três faixas diagonais fluidas inspiradas na referência.
-    float diag_top_right = exp(-pow(((p.x * 0.78 - p.y * 0.62) - 0.42) / 0.22, 2.0));
-    float diag_mid = exp(-pow(((p.x * 0.68 + p.y * 0.74) - 0.84) / 0.24, 2.0));
+    float diag_top_right = exp(-bd_sq(((p.x * 0.78 - p.y * 0.62) - 0.42) / 0.22));
+    float diag_mid = exp(-bd_sq(((p.x * 0.68 + p.y * 0.74) - 0.84) / 0.24));
     float core_ice = exp(-dot((p - vec2(0.46, 0.64)) / vec2(0.30, 0.23), (p - vec2(0.46, 0.64)) / vec2(0.30, 0.23)));
     float upper_ice = exp(-dot((p - vec2(0.76, 0.12)) / vec2(0.28, 0.20), (p - vec2(0.76, 0.12)) / vec2(0.28, 0.20)));
     float left_sheen = exp(-dot((p - vec2(0.10, 0.44)) / vec2(0.24, 0.30), (p - vec2(0.10, 0.44)) / vec2(0.24, 0.30)));

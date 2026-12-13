@@ -144,32 +144,51 @@ impl fmt::Display for BoardError {
     }
 }
 
-/// O que `read_from` trouxe.
+fn empty_batch(offset: u64, restarted: bool) -> Batch {
+    Batch {
+        offset,
+        restarted,
+        ..Batch::default()
+    }
+}
 #[derive(Debug, Default)]
 pub struct Batch {
     pub entries: Vec<Entry>,
     /// Posição para a próxima leitura (logo depois da última linha completa).
     pub offset: u64,
     /// Linhas que não eram JSON válido (uma escrita cortada no meio, por exemplo).
+    #[cfg(test)]
     pub skipped: usize,
     /// O arquivo encolheu (foi trocado): a leitura recomeçou do início.
     pub restarted: bool,
 }
 
+#[cfg(unix)]
+type IdleKey = (u64, u64, u64, i64, i64);
+
 pub struct Board {
     path: PathBuf,
+    #[cfg(unix)]
+    cached_idle: std::sync::Mutex<Option<IdleKey>>,
 }
 
 impl Board {
     pub fn at(dir: &Path) -> Board {
         Board {
             path: dir.join("board.jsonl"),
+            #[cfg(unix)]
+            cached_idle: std::sync::Mutex::new(None),
         }
     }
 
     #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[cfg(unix)]
+    fn set_idle_cache(&self, key: Option<IdleKey>) {
+        *crate::util::lock_unpoisoned(&self.cached_idle) = key;
     }
 
     /// Acrescenta a linha e devolve-a com o número e a hora dados pelo quadro.
@@ -206,33 +225,64 @@ impl Board {
         }
         line.push(b'\n');
         f.write_all(&line)?;
+        #[cfg(unix)]
+        self.set_idle_cache(None);
         Ok(e)
     }
 
     /// Linhas completas a partir de `offset` (0 = do começo). Sem nada novo, não lê o arquivo.
     pub fn read_from(&self, offset: u64) -> io::Result<Batch> {
+        #[cfg(unix)]
+        if offset > 0 {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(&self.path) {
+                Ok(meta) => {
+                    let key = (
+                        offset,
+                        meta.len(),
+                        meta.ino(),
+                        meta.mtime(),
+                        meta.mtime_nsec(),
+                    );
+                    if *crate::util::lock_unpoisoned(&self.cached_idle) == Some(key) {
+                        return Ok(empty_batch(offset, false));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.set_idle_cache(None);
+                    return Ok(empty_batch(offset, false));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let mut f = match File::open(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Batch {
-                    offset,
-                    ..Batch::default()
-                });
+                #[cfg(unix)]
+                self.set_idle_cache(None);
+                return Ok(empty_batch(offset, false));
             }
             Err(e) => return Err(e),
         };
-        let len = f.metadata()?.len();
+        let meta = f.metadata()?;
+        let len = meta.len();
         // Encolheu, ou foi trocado por outro maior (a posição não cai logo depois de uma quebra
         // de linha): recomeça do início.
         let restarted = offset > len || (offset > 0 && !newline_before(&mut f, offset)?);
         let offset = if restarted { 0 } else { offset };
         if offset == len {
-            return Ok(Batch {
-                offset,
-                restarted,
-                ..Batch::default()
-            });
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                self.set_idle_cache(
+                    (offset > 0 && !restarted)
+                        .then(|| (offset, len, meta.ino(), meta.mtime(), meta.mtime_nsec())),
+                );
+            }
+            return Ok(empty_batch(offset, restarted));
         }
+        #[cfg(unix)]
+        self.set_idle_cache(None);
         f.seek(SeekFrom::Start(offset))?;
         let want = (len - offset).min(READ_MAX);
         let mut buf = Vec::with_capacity(want as usize);
@@ -252,6 +302,7 @@ impl Board {
                     if let Some(nl) = probe[..n].iter().position(|b| *b == b'\n') {
                         return Ok(Batch {
                             offset: pos + nl as u64 + 1,
+                            #[cfg(test)]
                             skipped: 1,
                             restarted,
                             ..Batch::default()
@@ -260,11 +311,7 @@ impl Board {
                     pos += n as u64;
                 }
             }
-            return Ok(Batch {
-                offset,
-                restarted,
-                ..Batch::default()
-            });
+            return Ok(empty_batch(offset, restarted));
         };
         let mut out = Batch {
             offset: offset + end as u64 + 1,
@@ -278,7 +325,12 @@ impl Board {
             match serde_json::from_slice::<Entry>(line) {
                 // O quadro nunca escreve linha maior que `LINE_MAX`: uma maior veio por fora.
                 Ok(e) if line.len() <= LINE_MAX + 1 => out.entries.push(e),
-                _ => out.skipped += 1,
+                _ => {
+                    #[cfg(test)]
+                    {
+                        out.skipped += 1;
+                    }
+                }
             }
         }
         Ok(out)

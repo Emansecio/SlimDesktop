@@ -29,8 +29,12 @@ use user_store::{USER_PREFIX, UserWallpaper, UserWallpapers};
 const ANIM_FRAME: Duration = Duration::from_millis(33);
 /// Intervalo mais leve (~15 fps) enquanto o agente trabalha, reduzindo pressão de GPU durante streaming.
 const ANIM_FRAME_WORKING: Duration = Duration::from_millis(66);
-/// Tempo ocioso antes de iniciar a desaceleração suave até 0% de GPU.
+/// Tempo ocioso antes de iniciar a desaceleração suave até 0% de GPU (tela inicial).
 const IDLE_REST_DELAY: Duration = Duration::from_secs(20);
+/// Tempo ocioso reduzido em conversa ativa, onde o fundo fica velado atrás do chat.
+const IDLE_REST_DELAY_IN_SESSION: Duration = Duration::from_secs(10);
+/// Deslocamento mínimo ao quadrado (px²) para acordar um shader já em repouso.
+const POINTER_WAKE_MIN_SQ: f32 = 16.0;
 /// Duração da rampa de desaceleração do relógio dos shaders até o repouso total.
 const IDLE_REST_RAMP_S: f32 = 2.0;
 /// Aceleração discreta da deriva dos shaders enquanto o agente está trabalhando.
@@ -107,8 +111,7 @@ pub enum ResolvedBackdrop {
     },
     Image {
         id: &'static str,
-        dark: &'static [u8],
-        light: Option<&'static [u8]>,
+        bytes: &'static [u8],
         focal_point: [f32; 2],
         tone: BackdropTone,
     },
@@ -244,7 +247,7 @@ impl BackdropState {
     }
 
     /// Registra interação ou atividade recente, acordando imediatamente um fundo em repouso.
-    pub fn note_activity(&mut self) {
+    fn note_activity(&mut self) {
         self.note_activity_at(Instant::now());
     }
 
@@ -296,12 +299,24 @@ impl BackdropState {
         }
     }
 
+    #[cfg(test)]
     fn step_shader_frame(
         &mut self,
         now: Instant,
         settings: &BackdropSettings,
         preview_time: f32,
         reduce_motion: bool,
+    ) -> ShaderFrame {
+        self.step_shader_frame_scoped(now, settings, preview_time, reduce_motion, false)
+    }
+
+    fn step_shader_frame_scoped(
+        &mut self,
+        now: Instant,
+        settings: &BackdropSettings,
+        preview_time: f32,
+        reduce_motion: bool,
+        in_session: bool,
     ) -> ShaderFrame {
         if let Some(ft) = self.motion.fixed_time {
             return self.paused_frame(ft, 0.0, [0.0; 4], false);
@@ -345,9 +360,14 @@ impl BackdropState {
         if self.motion.agent_state == AgentBackdropState::Working {
             self.note_activity_at(now);
         }
+        let rest_delay = if in_session {
+            IDLE_REST_DELAY_IN_SESSION
+        } else {
+            IDLE_REST_DELAY
+        };
         let idle = now.saturating_duration_since(self.motion.last_activity);
-        if idle >= IDLE_REST_DELAY {
-            let over_s = (idle - IDLE_REST_DELAY).as_secs_f32();
+        if idle >= rest_delay {
+            let over_s = (idle - rest_delay).as_secs_f32();
             self.motion.rest_factor = (1.0 - over_s / IDLE_REST_RAMP_S).clamp(0.0, 1.0);
         } else {
             self.motion.rest_factor = 1.0;
@@ -403,14 +423,9 @@ impl BackdropState {
                 frag,
                 preview_time,
             },
-            BackdropKind::Image {
-                dark,
-                light,
-                focal_point,
-            } => ResolvedBackdrop::Image {
+            BackdropKind::Image { bytes, focal_point } => ResolvedBackdrop::Image {
                 id: spec.id,
-                dark,
-                light,
+                bytes,
                 focal_point,
                 tone: spec.tone,
             },
@@ -510,22 +525,27 @@ impl BackdropState {
     ) {
         let now = ui.ctx().input(|i| i.time);
         let has_input = ui.input(|i| {
-            i.pointer.delta() != Vec2::ZERO
+            let resting = self.motion.rest_factor <= 0.0;
+            let moved_enough = if resting {
+                i.pointer.delta().length_sq() >= POINTER_WAKE_MIN_SQ
+            } else {
+                i.pointer.delta() != Vec2::ZERO
+            };
+            moved_enough
                 || i.pointer.any_pressed()
                 || i.pointer.any_released()
                 || i.smooth_scroll_delta != Vec2::ZERO
                 || i.events.iter().any(|e| {
                     matches!(
                         e,
-                        egui::Event::PointerMoved(_)
-                            | egui::Event::PointerButton { .. }
+                        egui::Event::PointerButton { .. }
                             | egui::Event::MouseWheel { .. }
                             | egui::Event::Key { .. }
                             | egui::Event::Text(_)
                             | egui::Event::Paste(_)
                             | egui::Event::Touch { .. }
                             | egui::Event::Zoom(_)
-                    )
+                    ) || (!resting && matches!(e, egui::Event::PointerMoved(_)))
                 })
         });
         if has_input {
@@ -566,8 +586,13 @@ impl BackdropState {
                 frag,
                 preview_time,
             } => {
-                let frame =
-                    self.step_shader_frame(Instant::now(), settings, preview_time, reduce_motion);
+                let frame = self.step_shader_frame_scoped(
+                    Instant::now(),
+                    settings,
+                    preview_time,
+                    reduce_motion,
+                    in_session,
+                );
                 if frame.should_repaint {
                     let interval = if self.motion.agent_state == AgentBackdropState::Working {
                         ANIM_FRAME_WORKING
@@ -598,16 +623,13 @@ impl BackdropState {
             }
             ResolvedBackdrop::Image {
                 id,
-                dark,
-                light,
+                bytes,
                 focal_point,
                 tone,
             } => {
-                let (key_suffix, bytes) = image_variant(dark, light, p.dark);
-                let src_id = format!("{id}:{key_suffix}");
                 if let Some((tex, size)) = self.images.get_full(
                     ui.ctx(),
-                    &src_id,
+                    &format!("{id}:dark"),
                     ImageSource::StaticBytes(bytes),
                     settings.blur,
                 ) {
@@ -719,15 +741,7 @@ impl BackdropState {
         match spec.kind {
             BackdropKind::Solid => {
                 painter.rect_filled(rect, CornerRadius::same(radius), p.page);
-                // Desenho minimalista de uma "página limpa" para diferenciar do Clássico.
-                let inner = rect.shrink2(Vec2::new(rect.width() * 0.22, rect.height() * 0.34));
-                painter.rect(
-                    inner,
-                    CornerRadius::same(4),
-                    p.raised.gamma_multiply(0.55),
-                    Stroke::new(1.0, p.border),
-                    egui::StrokeKind::Inside,
-                );
+                paint_thumb_card(painter, rect, p, 0.34, 0.55);
             }
             BackdropKind::MeshGlow => {
                 painter.rect_filled(rect, CornerRadius::same(radius), p.page);
@@ -745,14 +759,7 @@ impl BackdropState {
                     glow,
                     strength,
                 )));
-                let inner = rect.shrink2(Vec2::new(rect.width() * 0.22, rect.height() * 0.36));
-                painter.rect(
-                    inner,
-                    CornerRadius::same(4),
-                    p.raised.gamma_multiply(0.85),
-                    Stroke::new(1.0, p.border),
-                    egui::StrokeKind::Inside,
-                );
+                paint_thumb_card(painter, rect, p, 0.36, 0.85);
             }
             BackdropKind::Shader { .. } => {
                 if let Some(tex) = self.thumbs.ready.get(&(spec.id, p.dark)) {
@@ -776,13 +783,8 @@ impl BackdropState {
                     painter.rect_filled(rect, CornerRadius::same(radius), bg);
                 }
             }
-            BackdropKind::Image {
-                dark,
-                light,
-                focal_point,
-            } => {
-                let (suffix, bytes) = image_variant(dark, light, p.dark);
-                let src_id = format!("{}:{suffix}", spec.id);
+            BackdropKind::Image { bytes, focal_point } => {
+                let src_id = format!("{}:dark", spec.id);
                 if let Some((tex, size)) =
                     self.images
                         .get_thumb(ui.ctx(), &src_id, ImageSource::StaticBytes(bytes))
@@ -823,6 +825,23 @@ impl BackdropState {
     }
 }
 
+fn paint_thumb_card(
+    painter: &egui::Painter,
+    rect: Rect,
+    p: &Palette,
+    h_frac: f32,
+    fill_alpha: f32,
+) {
+    let inner = rect.shrink2(Vec2::new(rect.width() * 0.22, rect.height() * h_frac));
+    painter.rect(
+        inner,
+        CornerRadius::same(4),
+        p.raised.gamma_multiply(fill_alpha),
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+}
+
 fn rgb_f32(c: Color32) -> [f32; 3] {
     [
         c.r() as f32 / 255.0,
@@ -831,20 +850,9 @@ fn rgb_f32(c: Color32) -> [f32; 3] {
     ]
 }
 
-fn image_variant(
-    dark: &'static [u8],
-    light: Option<&'static [u8]>,
-    is_dark: bool,
-) -> (&'static str, &'static [u8]) {
-    if !is_dark && let Some(l) = light {
-        ("light", l)
-    } else {
-        ("dark", dark)
-    }
-}
-
-/// Véu adaptativo de contraste sobre imagens raster: preserva leitura confortável na conversa e
-/// respeita a intensidade escolhida.
+/// Véu adaptativo de contraste sobre imagens raster: mantém a arte viva nas margens e cria um
+/// canal de leitura suave sobre a coluna do chat (contraste WCAG AA sem escurecer tudo de forma
+/// chapada).
 fn paint_image_veil(
     painter: &egui::Painter,
     rect: Rect,
@@ -854,23 +862,144 @@ fn paint_image_veil(
     tone: BackdropTone,
 ) {
     let base_veil = 1.0 - intensity.clamp(0.15, 1.0);
-    let session_extra = if in_session { 0.34 } else { 0.08 };
     let mismatch_extra = match (p.dark, tone) {
-        (false, BackdropTone::DarkFirst) => 0.16,
-        (true, BackdropTone::LightFirst) => 0.20,
+        (false, BackdropTone::DarkFirst) => 0.18,
+        (true, BackdropTone::LightFirst) => 0.22,
         _ => 0.0,
     };
-    let alpha = (base_veil * 0.85 + session_extra + mismatch_extra).clamp(0.0, 0.92);
-    if alpha > 0.01 {
-        let c = p.page;
-        let veil =
-            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0).round() as u8);
-        painter.rect_filled(rect, CornerRadius::ZERO, veil);
+    let c = p.page;
+    let rgba = |a: f32| {
+        Color32::from_rgba_unmultiplied(
+            c.r(),
+            c.g(),
+            c.b(),
+            (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+        )
+    };
+
+    if !in_session {
+        let outer = (base_veil * 0.78 + 0.06 + mismatch_extra * 0.65).clamp(0.0, 0.88);
+        if outer > 0.01 {
+            painter.rect_filled(rect, CornerRadius::ZERO, rgba(outer));
+        }
+        // Clareira radial suave atrás do título, composer e atalhos na tela de nova sessão.
+        let clearing = ((0.48 + mismatch_extra * 0.45) * (1.0 - outer)).clamp(0.0, 0.64);
+        if clearing > 0.01 {
+            painter.add(egui::Shape::mesh(radial_glow(
+                egui::pos2(rect.center().x, rect.top() + rect.height() * 0.46),
+                Vec2::new(
+                    (rect.width() * 0.48).min(480.0),
+                    (rect.height() * 0.40).min(290.0),
+                ),
+                (c.r(), c.g(), c.b()),
+                clearing,
+            )));
+        }
+        // Ancoragem discreta da barra superior.
+        let top_a = (0.42 * (1.0 - outer)).clamp(0.0, 0.45);
+        if top_a > 0.01 {
+            paint_vertical_scrim(
+                painter,
+                rect.top(),
+                rect.top() + 56.0,
+                rect.x_range(),
+                rgba(top_a),
+                Color32::TRANSPARENT,
+            );
+        }
+        return;
+    }
+
+    // Na conversa: margens mantêm a atmosfera da arte; coluna central suaviza em curva smoothstep
+    // (sem vinco linear / Mach banding) até contraste confortável de leitura.
+    let outer = (base_veil * 0.72 + 0.16 + mismatch_extra * 0.65).clamp(0.0, 0.88);
+    if outer > 0.01 {
+        painter.rect_filled(rect, CornerRadius::ZERO, rgba(outer));
+    }
+    let target_center = (0.82 + mismatch_extra * 0.32 + base_veil * 0.14).clamp(0.76, 0.94);
+    let center_extra = ((target_center - outer) / (1.0 - outer).max(0.05)).clamp(0.0, 0.92);
+    if center_extra > 0.01 {
+        let core_w = (theme::TRANSCRIPT_MAX + 24.0).min(rect.width());
+        let wing_w = ((rect.width() - core_w) * 0.5).clamp(0.0, 220.0);
+        let cx = rect.center().x;
+        let x_left_core = (cx - core_w * 0.5).max(rect.left());
+        let x_right_core = (cx + core_w * 0.5).min(rect.right());
+        let x_left_out = (x_left_core - wing_w).max(rect.left());
+        let x_right_out = (x_right_core + wing_w).min(rect.right());
+        let top = rect.top();
+        let bot = rect.bottom();
+        let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+        const STEPS: usize = 4;
+        let mut stops: Vec<(f32, f32)> = Vec::with_capacity(STEPS * 2 + 2);
+        for i in 0..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let x = x_left_out + (x_left_core - x_left_out) * t;
+            stops.push((x, smooth(t) * center_extra));
+        }
+        for i in 0..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let x = x_right_core + (x_right_out - x_right_core) * t;
+            stops.push((x, smooth(1.0 - t) * center_extra));
+        }
+        let mut mesh = egui::Mesh::default();
+        for &(x, a) in &stops {
+            let col = rgba(a);
+            mesh.colored_vertex(egui::pos2(x, top), col);
+            mesh.colored_vertex(egui::pos2(x, bot), col);
+        }
+        for i in 0..(stops.len() - 1) as u32 {
+            let b = i * 2;
+            mesh.add_triangle(b, b + 2, b + 1);
+            mesh.add_triangle(b + 2, b + 3, b + 1);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    // Ancoragem suave no topo (cabeçalho da conversa) e na base (campo de mensagem).
+    let edge_a = (0.50 * (1.0 - outer)).clamp(0.0, 0.52);
+    if edge_a > 0.01 {
+        paint_vertical_scrim(
+            painter,
+            rect.top(),
+            (rect.top() + 60.0).min(rect.bottom()),
+            rect.x_range(),
+            rgba(edge_a),
+            Color32::TRANSPARENT,
+        );
+        paint_vertical_scrim(
+            painter,
+            (rect.bottom() - 96.0).max(rect.top()),
+            rect.bottom(),
+            rect.x_range(),
+            Color32::TRANSPARENT,
+            rgba(edge_a),
+        );
     }
 }
 
+fn paint_vertical_scrim(
+    painter: &egui::Painter,
+    y_top: f32,
+    y_bot: f32,
+    x: egui::Rangef,
+    top_col: Color32,
+    bot_col: Color32,
+) {
+    if y_bot <= y_top {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(egui::pos2(x.min, y_top), top_col);
+    mesh.colored_vertex(egui::pos2(x.max, y_top), top_col);
+    mesh.colored_vertex(egui::pos2(x.max, y_bot), bot_col);
+    mesh.colored_vertex(egui::pos2(x.min, y_bot), bot_col);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// Fundo clássico da tela de nova sessão: degradê vertical leve e brilho radial atrás do composer.
-pub fn paint_classic_glow(ui: &mut Ui, p: &Palette, glow_y: f32) {
+fn paint_classic_glow(ui: &mut Ui, p: &Palette, glow_y: f32) {
     let rect = ui.max_rect();
     let (top, bottom, glow, strength) = if p.dark {
         (
@@ -966,10 +1095,10 @@ mod tests {
                     );
                 }
                 BackdropKind::Image { .. } => match state.resolve(spec.id) {
-                    ResolvedBackdrop::Image { id: got, dark, .. } => {
+                    ResolvedBackdrop::Image { id: got, bytes, .. } => {
                         assert_eq!(got, spec.id);
                         assert!(
-                            ::image::load_from_memory(dark).is_ok(),
+                            ::image::load_from_memory(bytes).is_ok(),
                             "imagem embutida inválida para '{}'",
                             spec.id
                         );
@@ -978,10 +1107,57 @@ mod tests {
                 },
             }
         }
+        for id in [
+            "gravura-dolar",
+            "mirante-solar",
+            "enseada-serena",
+            "luz-eterea",
+            "pulso-cobalto",
+            "crepusculo-violeta",
+        ] {
+            assert!(
+                catalog::find_builtin(id).is_some(),
+                "wallpaper embutido ausente: {id}"
+            );
+        }
         assert!(matches!(
             state.resolve("id-que-nao-existe"),
             ResolvedBackdrop::MeshGlow
         ));
+    }
+
+    #[test]
+    fn catalog_includes_three_animated_ascii_matrix_backdrops() {
+        let dir = crate::util::TestDir::new("bd-ascii");
+        let state = BackdropState::new(dir.path().to_path_buf(), Some(5.0));
+        let common = include_str!("shaders/common.glsl");
+        assert!(common.contains("bd_ascii_glyph("));
+        assert!(common.contains("bd_ascii_bits("));
+
+        for id in ["ascii-espectro", "ascii-aurora", "ascii-solar"] {
+            let spec = catalog::find_builtin(id)
+                .unwrap_or_else(|| panic!("esperava preset animado '{id}' no catálogo"));
+            assert_eq!(spec.category, BackdropCategory::Animated);
+            assert!(spec.is_animated());
+            match state.resolve(id) {
+                ResolvedBackdrop::Shader {
+                    id: resolved_id,
+                    frag,
+                    ..
+                } => {
+                    assert_eq!(resolved_id, id);
+                    assert!(
+                        frag.contains("bd_ascii_glyph("),
+                        "shader '{id}' deve renderizar glifos ASCII"
+                    );
+                    assert!(
+                        frag.contains("bd_finalize("),
+                        "shader '{id}' deve chamar bd_finalize"
+                    );
+                }
+                other => panic!("esperava shader para '{id}', veio {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -1161,5 +1337,200 @@ mod tests {
 
         assert!(!state.thumbs.inflight.load(Ordering::Acquire));
         assert!(state.thumbs.failed.contains(&("antigravity", true)));
+    }
+
+    fn extract_pow_args(src: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while let Some(rel) = src[i..].find("pow(") {
+            let start = i + rel;
+            let prev_ok = start == 0
+                || !matches!(bytes[start - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_');
+            if !prev_ok {
+                i = start + 4;
+                continue;
+            }
+            let args_start = start + 4;
+            let mut depth = 1usize;
+            let mut comma_at = None;
+            let mut pos = args_start;
+            while pos < bytes.len() && depth > 0 {
+                match bytes[pos] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    b',' if depth == 1 && comma_at.is_none() => {
+                        comma_at = Some(pos);
+                    }
+                    _ => {}
+                }
+                pos += 1;
+            }
+            assert_eq!(depth, 0, "parênteses desbalanceados em pow(...)");
+            let comma = comma_at.expect("pow(...) deve ter dois argumentos");
+            let base = src[args_start..comma].trim().to_string();
+            let exp = src[comma + 1..pos].trim().to_string();
+            out.push((base, exp));
+            i = pos + 1;
+        }
+        out
+    }
+
+    fn is_guarded_non_negative(frag: &str, base: &str) -> bool {
+        if ["max(", "clamp(", "smoothstep(", "exp("]
+            .iter()
+            .any(|prefix| base.starts_with(prefix))
+        {
+            return true;
+        }
+        // Variável local cujo valor vem de clamp/smoothstep/exp.
+        let is_ident = !base.is_empty()
+            && base
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'));
+        if !is_ident {
+            return false;
+        }
+        frag.lines().any(|line| {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix(&format!("float {base}")) else {
+                return false;
+            };
+            let rhs = rest.trim_start().strip_prefix('=').map(str::trim_start);
+            rhs.is_some_and(|expr| {
+                ["clamp(", "smoothstep(", "exp("]
+                    .iter()
+                    .any(|prefix| expr.starts_with(prefix))
+            })
+        })
+    }
+
+    #[test]
+    fn backdrop_shaders_avoid_pow_squaring_and_guard_all_pow_bases() {
+        let common = include_str!("shaders/common.glsl");
+        assert!(
+            common.contains("bd_sq("),
+            "common.glsl deve expor bd_sq(float)"
+        );
+        assert!(
+            extract_pow_args(common).is_empty(),
+            "common.glsl não deve chamar pow()"
+        );
+
+        let mut shader_count = 0usize;
+        for spec in catalog::BUILTINS {
+            let BackdropKind::Shader { frag, .. } = spec.kind else {
+                continue;
+            };
+            shader_count += 1;
+            for (base, exp) in extract_pow_args(frag) {
+                assert!(
+                    exp != "2.0" && exp != "2",
+                    "shader '{}' usa pow({base}, {exp}); substitua por bd_sq(...) para evitar NaN em GLSL quando base < 0",
+                    spec.id
+                );
+                assert!(
+                    is_guarded_non_negative(frag, &base),
+                    "shader '{}' passa base possivelmente negativa `{base}` para pow(..., {exp})",
+                    spec.id
+                );
+            }
+        }
+        assert!(
+            shader_count >= 10,
+            "esperava ao menos 10 shaders no catálogo"
+        );
+    }
+
+    #[test]
+    fn prop_r5_z6_1_backdrop_shaders_and_pow_guard_classifier_reject_unsafe_pow() {
+        // 1. Invariante global em todos os shaders embutidos.
+        let common = include_str!("shaders/common.glsl");
+        assert!(common.contains("bd_sq("));
+        assert!(extract_pow_args(common).is_empty());
+        for spec in catalog::BUILTINS {
+            let BackdropKind::Shader { frag, .. } = spec.kind else {
+                continue;
+            };
+            for (base, exp) in extract_pow_args(frag) {
+                assert!(exp != "2.0" && exp != "2", "shader {}", spec.id);
+                assert!(is_guarded_non_negative(frag, &base), "shader {}", spec.id);
+            }
+        }
+
+        // 2. Propriedade sobre trechos GLSL sintéticos: pow(..., 2.0) / base sem guarda devem ser detectados;
+        //    bases protegidas por max/clamp/smoothstep/exp ou bd_sq(...) devem passar.
+        crate::prop_harness::check_no_shrink(
+            "prop_r5_z6_1_shader_pow_guard",
+            128,
+            |r| {
+                let var = format!("v_{}", r.range(100, 999));
+                let signed_offset = format!("{var} - 0.5");
+                let guard_fn = *r.pick(&["max(", "clamp(", "smoothstep(", "exp("]);
+                let exp = *r.pick(&["2.0", "2", "1.5", "3.0"]);
+                let mode = r.usize(4);
+                (var, signed_offset, guard_fn, exp, mode)
+            },
+            |(var, signed_offset, guard_fn, exp, mode)| {
+                let (frag, expect_safe) = match mode {
+                    // Modo 0: pow com expoente 2.0 sobre offset potencialmente negativo (inseguro)
+                    0 => (
+                        format!("void main() {{ float y = pow({signed_offset}, 2.0); }}"),
+                        false,
+                    ),
+                    // Modo 1: pow sobre base sem guarda (inseguro mesmo com outro expoente)
+                    1 => (
+                        format!("void main() {{ float y = pow({signed_offset}, {exp}); }}"),
+                        false,
+                    ),
+                    // Modo 2: bd_sq(...) com qualquer offset assinado (seguro, sem pow)
+                    2 => (
+                        format!("void main() {{ float y = bd_sq({signed_offset}); }}"),
+                        true,
+                    ),
+                    // Modo 3: variável local inicializada por clamp/smoothstep/exp + pow(..., != 2)
+                    _ => {
+                        let init = if *guard_fn == "max(" {
+                            format!("max({signed_offset}, 0.0)")
+                        } else if *guard_fn == "clamp(" {
+                            format!("clamp({signed_offset}, 0.0, 1.0)")
+                        } else if *guard_fn == "smoothstep(" {
+                            format!("smoothstep(0.0, 1.0, {var})")
+                        } else {
+                            format!("exp(-{var})")
+                        };
+                        let non_sq_exp = if *exp == "2.0" || *exp == "2" {
+                            "2.5"
+                        } else {
+                            *exp
+                        };
+                        let expr = if *guard_fn == "max(" {
+                            format!("void main() {{ float y = pow({init}, {non_sq_exp}); }}")
+                        } else {
+                            format!(
+                                "void main() {{\n    float {var} = {init};\n    float y = pow({var}, {non_sq_exp});\n}}"
+                            )
+                        };
+                        (expr, true)
+                    }
+                };
+
+                let args = extract_pow_args(&frag);
+                let safe = args
+                    .iter()
+                    .all(|(b, e)| e != "2.0" && e != "2" && is_guarded_non_negative(&frag, b));
+                if safe != expect_safe {
+                    return Err(format!(
+                        "classifier mismatch (expected safe={expect_safe}, got {safe}) for:\n{frag}"
+                    ));
+                }
+                Ok(())
+            },
+        );
     }
 }

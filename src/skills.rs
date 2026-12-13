@@ -69,20 +69,13 @@ fn write_agent_browser_skill(root: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    fn temp_root(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "slim-desktop-skills-{tag}-{}-{}",
-            std::process::id(),
-            crate::store::now_ms()
-        ))
-    }
-
     #[test]
     fn the_skill_is_one_the_slim_finds_and_loads() {
-        let root = temp_root("nova");
+        let root = crate::util::TestDir::new("skills-nova");
         write_agent_browser_skill(&root).expect("grava a skill");
-        let found = slim_core::skills::discover(&[slim_core::skills::SkillRoot::new(&root, 0)])
-            .expect("descoberta");
+        let found =
+            slim_core::skills::discover(&[slim_core::skills::SkillRoot::new(root.path(), 0)])
+                .expect("descoberta");
         let entry = found
             .active(AGENT_BROWSER)
             .expect("o Slim acha a skill pelo nome");
@@ -94,18 +87,16 @@ mod tests {
         )
         .expect("instruções");
         assert!(body.contains("agent-browser skills get core"));
-        std::fs::remove_dir_all(root).expect("limpeza");
     }
 
     #[test]
     fn a_skill_already_there_is_left_alone() {
-        let root = temp_root("existente");
+        let root = crate::util::TestDir::new("skills-existente");
         let file = root.join(AGENT_BROWSER).join("SKILL.md");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "a minha versão").unwrap();
         write_agent_browser_skill(&root).expect("não é erro");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "a minha versão");
-        std::fs::remove_dir_all(root).expect("limpeza");
     }
 
     #[test]

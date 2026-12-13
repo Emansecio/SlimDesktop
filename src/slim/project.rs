@@ -131,9 +131,13 @@ pub(super) struct UsageState {
     pub(super) tokens: (u64, u64),
     /// Contexto usado e janela do modelo, como o Slim estima.
     pub(super) context: (u64, u64),
-    /// Tokens lidos e escritos em prompt cache nesta execução.
+    /// Tokens lidos em prompt cache nesta execução.
     pub(super) cache_read: u64,
-    pub(super) cache_write: u64,
+    /// Total de entrada/saída reportado via `UsageBreakdown` (para nunca subestimar o denominador).
+    pub(super) breakdown_input: u64,
+    pub(super) breakdown_output: u64,
+    /// Tokens totais consumidos por subagentes nativos nesta execução.
+    pub(super) subagent_tokens: u64,
     /// Última compactação aplicada nesta execução: `(tokens_before, tokens_after, duration_ms)`.
     pub(super) last_compaction: Option<(u64, u64, u64)>,
     pub(super) context_updates: Vec<ContextUpdate>,
@@ -152,6 +156,10 @@ pub(super) struct State {
     /// Pedidos já respondidos, até o Slim confirmar.
     pub(super) answered: HashMap<String, Asked>,
     pub(super) end: Option<End>,
+    /// Identificação da execução em curso (ou `None` antes do `RunStarted`).
+    pub(super) run_id: Option<u64>,
+    /// Ignora eventos da execução já cancelada na fila de controle até o próximo `RunStarted`.
+    pub(super) skip_cancelled_run: bool,
     /// Identificação da execução que encerrou (para descartar `RunStarted` atrasado na fila de dados).
     pub(super) ended_run_id: Option<u64>,
     pub(super) ended_admission: Option<PromptAdmission>,
@@ -178,8 +186,20 @@ pub(super) struct State {
     /// A mensagem mandada ao Slim (cada uma tem o seu número) e se a execução dela começou.
     pub(super) admission: Option<PromptAdmission>,
     pub(super) ours: bool,
-    /// A mensagem esperando o Slim confirmar o modo e as imagens.
+    /// A mensagem esperando o Slim confirmar o modelo, o modo e as imagens.
     pub(super) gate: Option<Gate>,
+    /// Troca ao vivo de modelo/esforço/provedor mandada antes da mensagem, aguardando confirmação.
+    pub(super) pending_model: Option<PendingModel>,
+    /// Trocas silenciosas de exibição de raciocínio / fast mode aguardando o início da execução.
+    pub(super) pending_thinking: Option<bool>,
+    pub(super) pending_fast: Option<bool>,
+    /// Quantos comandos de troca ao vivo foram mandados e ainda podem responder `BUSY`.
+    pub(super) live_busy_expected: usize,
+    /// A execução desta mensagem começou sem colisão: `pending_thinking`/`pending_fast` podem
+    /// atualizar a chave do motor.
+    pub(super) commit_options: bool,
+    /// Troca ao vivo recusada por `BUSY` depois de o `PreparePrompt` já ter saído do portão.
+    pub(super) options_refused: bool,
     /// O Slim recusou a mensagem porque estava numa execução que começou sozinho.
     pub(super) busy: bool,
     /// Modo e imagens anexadas que o Slim informou (o motor guarda).
@@ -196,32 +216,100 @@ pub(super) struct State {
     pub(super) thinking_ended: bool,
     /// A mensagem falhou porque o Slim abriu sem login do provedor (o motor guarda).
     pub(super) no_provider: bool,
+    /// O `/mcp trust` ou `/mcp untrust` mudou a confiança do projeto durante a execução.
+    pub(super) trust_changed: bool,
 }
 
-/// A mensagem só vai ao Slim depois que ele confirma o modo pedido (`ModeChanged`) e responde a
-/// cada imagem (`AttachmentsChanged` ou o aviso do erro): uma troca recusada não deixa a
-/// mensagem rodar no modo errado, e uma imagem que não entrou falha a mensagem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ModelTarget {
+    pub(super) provider: String,
+    pub(super) model: String,
+    pub(super) effort: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingModel {
+    pub(super) provider: String,
+    pub(super) model: String,
+    pub(super) effort: String,
+    pub(super) need_model: bool,
+    pub(super) need_effort: bool,
+    pub(super) confirmed: bool,
+}
+
+impl PendingModel {
+    pub(super) fn matches_target(&self, target: &ModelTarget) -> bool {
+        self.provider == target.provider
+            && self.model == target.model
+            && self.effort == target.effort
+    }
+}
+
+/// A mensagem só vai ao Slim depois que ele confirma a troca de modelo (`ModelChanged`/
+/// `EffortChanged`), o modo pedido (`ModeChanged`) e responde a cada imagem (`AttachmentsChanged`
+/// ou o aviso do erro): uma troca recusada não deixa a mensagem rodar no modelo ou modo errado, e
+/// uma imagem que não entrou falha a mensagem.
 pub(super) struct Gate {
+    pub(super) wait_prior: Option<ModelTarget>,
+    pub(super) model: bool,
+    pub(super) effort: bool,
     pub(super) mode: Option<OperatingMode>,
     pub(super) images: usize,
+    /// Imagens aguardando o modelo anterior/atual assentar antes de enviar `AttachImage`.
+    pub(super) pending_images: Vec<String>,
     /// O Slim estava ocupado: as respostas que faltam são contadas, mas a mensagem não vai.
     pub(super) refused: bool,
+    /// Opções silenciosas (`SetThinkingDisplay`/`SetAnthropicFast`) adiadas até o portão abrir.
+    pub(super) options: Vec<UiCommand>,
     pub(super) prompt: Option<UiCommand>,
     pub(super) since: Instant,
 }
 
 /// Respondeu tudo o que a mensagem esperava: ela vai (a menos que o Slim tenha recusado).
 pub(super) fn open_gate(st: &mut State) {
-    if st
-        .gate
-        .as_ref()
-        .is_some_and(|g| g.mode.is_none() && g.images == 0)
-        && let Some(g) = st.gate.take()
+    if let Some(g) = st.gate.as_mut()
+        && g.wait_prior.is_none()
+        && !g.model
+        && !g.effort
         && !g.refused
-        && let Some(prompt) = g.prompt
+        && !g.pending_images.is_empty()
     {
-        st.cmds.push(prompt);
+        let pending = std::mem::take(&mut g.pending_images);
+        g.images += pending.len();
+        for path in pending {
+            st.cmds.push(UiCommand::AttachImage(path));
+        }
+        g.since = Instant::now();
     }
+    if st.gate.as_ref().is_some_and(|g| {
+        g.wait_prior.is_none()
+            && !g.model
+            && !g.effort
+            && g.mode.is_none()
+            && g.images == 0
+            && g.pending_images.is_empty()
+    }) && let Some(g) = st.gate.take()
+        && !g.refused
+    {
+        st.live_busy_expected += g.options.len();
+        st.cmds.extend(g.options);
+        if let Some(prompt) = g.prompt {
+            st.cmds.push(prompt);
+        }
+    }
+}
+
+pub(super) fn missing_login_notice(message: &str) -> bool {
+    message == NO_PROVIDER || message.ends_with("login is not saved. Use /login.")
+}
+
+pub(super) fn model_switch_refused(message: &str) -> bool {
+    missing_login_notice(message)
+        || message.starts_with("Unsupported ")
+        || message.starts_with("Authentication: ")
+        || message.starts_with("authentication: ")
+        || message == "API-key login is unavailable for this provider."
+        || message == "Codex OAuth account id is missing"
 }
 
 /// Avisos do Slim quando não anexa uma imagem (`AttachImage`).
@@ -233,7 +321,9 @@ pub(super) fn image_refused(message: &str) -> bool {
 
 /// Fim da linha "Concluído": os tokens da mensagem, no formato que `session_tokens` lê.
 pub(super) fn done_summary(st: &State) -> String {
-    match st.usage.tokens {
+    let i = st.usage.tokens.0.max(st.usage.breakdown_input);
+    let o = st.usage.tokens.1.max(st.usage.breakdown_output);
+    match (i, o) {
         (0, 0) => String::new(),
         (i, o) => {
             let mut base = format!("{} tokens de entrada, {} de saída", int_br(i), int_br(o));
@@ -241,14 +331,286 @@ pub(super) fn done_summary(st: &State) -> String {
                 let pct = ((u128::from(st.usage.cache_read) * 100) / u128::from(i)).min(100);
                 base.push_str(&format!(" · {pct}% cache"));
             }
+            if st.usage.subagent_tokens > 0 {
+                base.push_str(&format!(
+                    " · +{} subagentes",
+                    int_br(st.usage.subagent_tokens)
+                ));
+            }
             base
         }
     }
 }
 
+/// Podas rotineiras de economia de contexto (observation masking / micro-prune) não são
+/// cortes de emergência por estouro de janela e nunca devem poluir o chat pós-tarefa.
+pub(crate) fn is_routine_context_prune_notice(message: &str) -> bool {
+    message
+        .strip_prefix("Context trimmed to fit the window: ")
+        .is_some_and(|rest| {
+            rest.starts_with("masked ")
+                || rest.starts_with("pruned ")
+                || rest.starts_with("pre-compaction")
+        })
+}
+
+pub(super) fn settle_options(st: &mut State) {
+    if !st.busy {
+        st.live_busy_expected = 0;
+        if st.options_refused {
+            st.pending_thinking = None;
+            st.pending_fast = None;
+        } else {
+            st.commit_options = true;
+        }
+    }
+}
+
+pub(super) fn is_trust_changed(message: &str) -> bool {
+    TRUST_CHANGED.iter().any(|t| message.starts_with(t))
+}
+
 pub(super) fn fail(st: &mut State, out: &mut Vec<AgentEvent>, message: String) {
     out.push(AgentEvent::Error(message));
     st.end = Some(End::Failed);
+}
+
+pub(super) fn abort_gate(
+    st: &mut State,
+    out: &mut Vec<AgentEvent>,
+    clear_model: bool,
+    message: String,
+) {
+    st.gate = None;
+    st.admission = None;
+    st.pending_thinking = None;
+    st.pending_fast = None;
+    if clear_model {
+        st.pending_model = None;
+    }
+    fail(st, out, message);
+}
+
+fn confirm_pending_model(st: &mut State, is_model: bool) {
+    if let Some(pm) = st.pending_model.as_mut() {
+        let need = if is_model {
+            &mut pm.need_model
+        } else {
+            &mut pm.need_effort
+        };
+        if *need {
+            *need = false;
+            if is_model {
+                st.live_busy_expected = st.live_busy_expected.saturating_sub(1);
+            }
+            if !pm.need_model && !pm.need_effort {
+                pm.confirmed = true;
+            }
+        }
+    }
+    if let Some(g) = st.gate.as_mut() {
+        if is_model {
+            g.model = false;
+        } else {
+            g.effort = false;
+        }
+    }
+    open_gate(st);
+}
+
+enum RunOutcome {
+    Completed,
+    Stopped(String),
+    Cancelled,
+    Failed(String),
+}
+
+fn finish_run(
+    st: &mut State,
+    out: &mut Vec<AgentEvent>,
+    run_id: Option<u64>,
+    admission: Option<PromptAdmission>,
+    outcome: RunOutcome,
+) {
+    st.ended_run_id = run_id;
+    if let Some(admission) = admission {
+        st.ended_admission = Some(admission);
+    }
+    if matches!(outcome, RunOutcome::Cancelled) {
+        cancelled(st, out);
+        return;
+    }
+    if matches!(st.end, Some(End::Failed | End::Cancelled)) || st.refused.is_some() {
+        return;
+    }
+    match outcome {
+        RunOutcome::Completed => {
+            // Como o terminal: o fim com tarefas da lista ainda abertas não passa calado.
+            let open = if st.compact { 0 } else { open_todos(st) };
+            if open > 0 {
+                out.push(AgentEvent::Raw(format!(
+                    "Execução encerrada; {open} tarefa(s) registrada(s) continuam pendentes."
+                )));
+            }
+            complete(st, out, done_summary(st));
+        }
+        RunOutcome::Stopped(message) => {
+            let msg = if message.contains("Provider safety filter refused")
+                || message.contains("Provider response was filtered")
+            {
+                "O filtro de segurança deste modelo bloqueou a resposta com base no contexto da conversa. Troque para outro modelo ou compacte/inicie uma nova sessão — tentar de novo no mesmo modelo costuma bater no mesmo filtro e reescrever o cache à toa.".into()
+            } else {
+                format!("O Slim parou antes de concluir: {message}")
+            };
+            fail(st, out, msg);
+        }
+        RunOutcome::Failed(message) => fail(st, out, message),
+        RunOutcome::Cancelled => unreachable!(),
+    }
+}
+
+fn push_tool_output(
+    st: &mut State,
+    out: &mut Vec<AgentEvent>,
+    id: String,
+    output: &str,
+    content_handle: Option<ContentHandle>,
+) {
+    st.tools.live_tools.remove(&id);
+    st.tools
+        .outputs
+        .insert(id.clone(), clip_ends(output, MAX_TOOL_OUTPUT));
+    // O evento traz só a primeira linha: a saída inteira vem do Slim em páginas.
+    if st.end.is_none()
+        && let Some(handle) = content_handle
+    {
+        request_page(
+            st,
+            Page {
+                call: id,
+                ..Page::default()
+            },
+            handle,
+            None,
+        );
+    }
+    out.push(AgentEvent::Beat);
+}
+
+fn push_tool_diff(
+    st: &State,
+    out: &mut Vec<AgentEvent>,
+    id: String,
+    diff: &slim_core::ToolEditDiff,
+) {
+    let input = diff_input(diff, st.tools.edit_stats.get(&id).copied());
+    out.push(AgentEvent::ToolInput { id, input });
+}
+
+fn finish_tool_call(
+    st: &mut State,
+    out: &mut Vec<AgentEvent>,
+    id: String,
+    name: String,
+    success: bool,
+) {
+    st.tools.live_tools.remove(&id);
+    if st.tools.pages.values().any(|p| p.call == id) {
+        st.tools.held.insert(id, (name, success));
+    } else {
+        end_tool(st, out, id, name, success);
+    }
+}
+
+fn handle_notification(st: &mut State, out: &mut Vec<AgentEvent>, message: String) {
+    if st
+        .gate
+        .as_ref()
+        .is_some_and(|g| (g.model || g.effort) && !g.refused)
+        && model_switch_refused(&message)
+    {
+        st.live_busy_expected = st.live_busy_expected.saturating_sub(1);
+        if missing_login_notice(&message) {
+            st.no_provider = true;
+        }
+        abort_gate(st, out, true, message);
+    } else if st.gate.as_ref().is_some_and(|g| g.images > 0 && !g.refused)
+        && image_refused(&message)
+    {
+        abort_gate(
+            st,
+            out,
+            false,
+            format!("O Slim não anexou a imagem da mensagem: {message}"),
+        );
+    } else if message == BUSY_MODE && st.gate.is_some() {
+        if let Some(g) = st.gate.as_mut() {
+            g.refused = true;
+            g.mode = None;
+        }
+        if st.end != Some(End::Failed) || (!st.ours && st.admission.is_some()) {
+            st.busy = true;
+        }
+        open_gate(st);
+    } else if message == BUSY && (st.live_busy_expected > 0 || st.gate.is_some()) {
+        let gated = st.gate.is_some();
+        if st.live_busy_expected > 0 {
+            st.live_busy_expected -= 1;
+            if let Some(g) = st.gate.as_mut() {
+                g.refused = true;
+                if g.model || g.effort {
+                    g.model = false;
+                    g.effort = false;
+                    st.pending_model = None;
+                }
+            }
+        } else if let Some(g) = st.gate.as_mut() {
+            g.refused = true;
+            g.images = g.images.saturating_sub(1);
+        }
+        if gated {
+            if st.end != Some(End::Failed) || (!st.ours && st.admission.is_some()) {
+                st.busy = true;
+            }
+        } else {
+            st.options_refused = true;
+        }
+        open_gate(st);
+    } else if message == STEER_LIMIT {
+        // O Slim recusou uma mensagem em trânsito (caixa cheia): ela volta para a fila do app.
+        if let Some(text) = st.steers.pop_front() {
+            out.push(AgentEvent::Requeue { text, shown: false });
+        }
+    } else if message == RESUMED {
+        // A retomada pelo `ResumeSession` já foi confirmada antes (ver `Host::resume_cold`).
+    } else if message == NO_PROVIDER && !st.running && (st.refused.is_some() || st.compact) {
+        // O `/compact` (ou a mensagem) sem login do provedor.
+        st.admission = None;
+        fail_no_provider(st, out);
+    } else if st.refused.is_some() && !is_trust_changed(&message) {
+        st.admission = None;
+        fail(st, out, message);
+    } else if st.compact && !st.running && !opening_notice(&message) {
+        // `/compact` que não chegou a rodar ("Already compacted", "Nothing to compact"). O aviso
+        // do MCP que chega sozinho depois de abrir não é a resposta dele.
+        out.push(AgentEvent::Raw(message));
+        complete(st, out, String::new());
+    } else if st.shell.pending.is_some() && !st.shell.ran && !opening_notice(&message) {
+        st.shell.note = Some(message);
+    } else if message == "No prompt preparation is active"
+        || message == "No matching prompt preparation is active"
+        || message.starts_with(JOB_WAKE)
+        || is_job_completed_toast(&message)
+        || message.starts_with(MODEL_APPLIED_PREFIX)
+        || is_routine_context_prune_notice(&message)
+    {
+        // Respostas a parada fora de hora, despertar de job já visível ou confirmação de modelo do CLI.
+    } else {
+        if is_trust_changed(&message) {
+            st.trust_changed = true;
+        }
+        out.push(AgentEvent::Raw(message));
+    }
 }
 
 /// Fins que esperam a saída completa das ferramentas (o cancelamento não espera).
@@ -309,16 +671,23 @@ pub(super) fn phase_label(phase: slim_core::ProviderPhase, label: &str) -> Strin
         P::Connecting if label == "Connecting to provider" => "Conectando ao provedor".into(),
         P::HeadersReceived => "Esperando o primeiro byte do provedor".into(),
         P::FirstByte => "Conexão aberta, esperando o conteúdo".into(),
-        P::FirstSemantic => "O provedor está respondendo".into(),
+        P::FirstSemantic => match label {
+            "Thinking" => "Pensando".into(),
+            "Provider responding" => "O provedor está respondendo".into(),
+            other => other.into(),
+        },
         P::PreparingTool => match label.strip_prefix("Preparing tool") {
             // O programa do modo Code, como o terminal diz ("Preparando programa · 1,2 KB").
-            Some(rest) if rest.starts_with(" · codemode") => {
-                format!("Preparando programa{}", &rest[" · codemode".len()..])
+            Some(rest) => {
+                if let Some(tail) = rest
+                    .strip_prefix(" · codemode")
+                    .or_else(|| rest.strip_prefix(" · batch_code"))
+                {
+                    format!("Preparando programa{tail}")
+                } else {
+                    format!("Preparando ferramenta{rest}")
+                }
             }
-            Some(rest) if rest.starts_with(" · batch_code") => {
-                format!("Preparando programa{}", &rest[" · batch_code".len()..])
-            }
-            Some(rest) => format!("Preparando ferramenta{rest}"),
             None => label.into(),
         },
         _ => label.into(),
@@ -514,7 +883,9 @@ pub(super) fn steer(st: &mut State, text: String) {
 /// A execução começou: as mensagens em trânsito escritas antes vão agora.
 pub(super) fn started(st: &mut State, out: &mut Vec<AgentEvent>) {
     st.running = true;
-    st.refused = None;
+    if st.ours {
+        st.refused = None;
+    }
     for text in std::mem::take(&mut st.steer_backlog) {
         steer(st, text);
     }
@@ -533,6 +904,9 @@ pub(super) fn take_item(list: &mut Vec<String>, text: &str) -> bool {
 
 /// Traduz um evento do Slim em eventos da conversa.
 pub(super) fn complete(st: &mut State, out: &mut Vec<AgentEvent>, summary: String) {
+    if matches!(st.end, Some(End::Failed | End::Cancelled)) || st.refused.is_some() {
+        return;
+    }
     out.push(AgentEvent::Done {
         summary,
         is_error: false,
@@ -576,32 +950,61 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             st.session = Some(id.clone());
             out.push(AgentEvent::SessionId(id));
         }
-        UiEvent::PromptRunStarted { admission, .. } => {
+        UiEvent::PromptRunStarted {
+            admission, run_id, ..
+        } => {
+            st.run_id = Some(run_id);
             if st.admission == Some(admission) {
                 st.ours = true;
+                st.echo = true;
+                settle_options(st);
             }
             // A mensagem leva a saída dos "!" que esperava (o despertar de um job não leva).
             st.shell.notes = Some(false);
             started(st, out);
         }
-        UiEvent::RunStarted { .. } => started(st, out),
+        UiEvent::RunStarted { run_id, .. } => {
+            st.run_id = Some(run_id);
+            if st.admission.is_some() && !st.ours {
+                st.echo = false;
+            }
+            started(st, out);
+        }
         // Texto de um turno novo (sem ferramenta entre os dois): outra mensagem, como no terminal.
         UiEvent::AssistantDelta { text } if st.text_ended && !text.is_empty() => {
             st.text_ended = false;
+            st.activity = None;
             out.push(AgentEvent::Text(text));
         }
-        UiEvent::AssistantDelta { text } => out.push(AgentEvent::TextDelta(text)),
-        UiEvent::AssistantEnded => st.text_ended = true,
+        UiEvent::AssistantDelta { text } => {
+            if !text.is_empty() {
+                st.activity = None;
+            }
+            out.push(AgentEvent::TextDelta(text));
+        }
+        UiEvent::AssistantEnded => {
+            st.text_ended = true;
+            st.activity = None;
+        }
         // Raciocínio de um ciclo novo (o turno anterior fechou o dele sem ferramenta no meio, como
         // no reparo de argumentos): outro bloco, como no terminal. Só espaço não abre bloco.
         UiEvent::ThinkingDelta { text } if st.thinking_ended => {
             if !text.trim().is_empty() {
                 st.thinking_ended = false;
+                st.activity = None;
                 out.push(AgentEvent::Thinking(text));
             }
         }
-        UiEvent::ThinkingDelta { text } => out.push(AgentEvent::ThinkingDelta(text)),
-        UiEvent::ThinkingEnded => st.thinking_ended = true,
+        UiEvent::ThinkingDelta { text } => {
+            if !text.is_empty() {
+                st.activity = None;
+            }
+            out.push(AgentEvent::ThinkingDelta(text));
+        }
+        UiEvent::ThinkingEnded => {
+            st.thinking_ended = true;
+            st.activity = None;
+        }
         UiEvent::ToolStarted {
             call_id,
             name,
@@ -618,6 +1021,7 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             arguments_summary,
             ..
         } => {
+            st.activity = None;
             let id = call_id.0.to_string();
             st.tools.live_tools.insert(id.clone());
             if st.shell.pending.is_some() {
@@ -629,96 +1033,49 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             }
             out.push(AgentEvent::ToolStart { id, name, input });
         }
+        UiEvent::ToolSource {
+            call_id, source, ..
+        } => {
+            if !source.is_empty() {
+                out.push(AgentEvent::ToolInput {
+                    id: call_id.0.to_string(),
+                    input: source,
+                });
+            }
+        }
         UiEvent::ToolOutput {
             call_id,
             output,
             content_handle,
             ..
-        } => {
-            let id = call_id.0.to_string();
-            st.tools.live_tools.remove(&id);
-            st.tools
-                .outputs
-                .insert(id.clone(), clip_ends(&output, MAX_TOOL_OUTPUT));
-            // O evento traz só a primeira linha: a saída inteira vem do Slim em páginas.
-            if let Some(handle) = content_handle {
-                request_page(
-                    st,
-                    Page {
-                        call: id,
-                        ..Page::default()
-                    },
-                    handle,
-                    None,
-                );
-            }
-            out.push(AgentEvent::Beat);
-        }
+        } => push_tool_output(st, out, call_id.0.to_string(), &output, content_handle),
         UiEvent::ToolDiff { call_id, diff, .. } => {
-            let id = call_id.0.to_string();
-            let input = diff_input(&diff, st.tools.edit_stats.get(&id).copied());
-            out.push(AgentEvent::ToolInput { id, input });
+            push_tool_diff(st, out, call_id.0.to_string(), &diff)
         }
         // Uma chamada que o programa do modo Code fez (`slim.read`, `mcp.servidor.tool`): a linha
         // dela abriu com `ToolStarted`; o fim traz a saída, o diff de uma edição e o resultado,
         // como o terminal aplica (saída, diff, fim).
         UiEvent::ToolStepEnded {
-            batch_id,
             call_id,
             name,
             success,
-            duration_ms,
             output,
             diff,
+            ..
         } => {
-            project(
-                UiEvent::ToolOutput {
-                    batch_id: batch_id.clone(),
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    output,
-                    content_handle: None,
-                },
-                st,
-                out,
-            );
+            let id = call_id.0.to_string();
+            push_tool_output(st, out, id.clone(), &output, None);
             if let Some(diff) = diff {
-                project(
-                    UiEvent::ToolDiff {
-                        batch_id: batch_id.clone(),
-                        call_id: call_id.clone(),
-                        diff,
-                    },
-                    st,
-                    out,
-                );
+                push_tool_diff(st, out, id.clone(), &diff);
             }
-            project(
-                UiEvent::ToolEnded {
-                    batch_id,
-                    call_id,
-                    name,
-                    success,
-                    duration_ms,
-                },
-                st,
-                out,
-            );
+            finish_tool_call(st, out, id, name, success);
         }
         UiEvent::ToolEnded {
             call_id,
             name,
             success,
             ..
-        } => {
-            let id = call_id.0.to_string();
-            st.tools.live_tools.remove(&id);
-            if st.tools.pages.values().any(|p| p.call == id) {
-                st.tools.held.insert(id, (name, success));
-            } else {
-                end_tool(st, out, id, name, success);
-            }
-        }
+        } => finish_tool_call(st, out, call_id.0.to_string(), name, success),
         UiEvent::ContentPageLoaded {
             handle,
             request_id,
@@ -748,95 +1105,57 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
         }
         UiEvent::TodoChanged { items } => todo_step(st, out, &items),
         UiEvent::RunCompleted { run_id } => {
-            st.ended_run_id = Some(run_id);
-            // Como o terminal: o fim com tarefas da lista ainda abertas não passa calado.
-            let open = if st.compact { 0 } else { open_todos(st) };
-            if open > 0 {
-                out.push(AgentEvent::Raw(format!(
-                    "Execução encerrada; {open} tarefa(s) registrada(s) continuam pendentes."
-                )));
-            }
-            complete(st, out, done_summary(st));
+            finish_run(st, out, Some(run_id), None, RunOutcome::Completed)
         }
-        UiEvent::PromptRunCompleted { admission, run_id } => {
-            st.ended_run_id = Some(run_id);
-            st.ended_admission = Some(admission);
-            // Como o terminal: o fim com tarefas da lista ainda abertas não passa calado.
-            let open = if st.compact { 0 } else { open_todos(st) };
-            if open > 0 {
-                out.push(AgentEvent::Raw(format!(
-                    "Execução encerrada; {open} tarefa(s) registrada(s) continuam pendentes."
-                )));
-            }
-            complete(st, out, done_summary(st));
-        }
+        UiEvent::PromptRunCompleted { admission, run_id } => finish_run(
+            st,
+            out,
+            Some(run_id),
+            Some(admission),
+            RunOutcome::Completed,
+        ),
         UiEvent::RunStopped { run_id, message } => {
-            st.ended_run_id = Some(run_id);
-            if message.contains("Provider safety filter refused")
-                || message.contains("Provider response was filtered")
-            {
-                fail(
-                    st,
-                    out,
-                    "O filtro de segurança deste modelo bloqueou a resposta com base no contexto da conversa. Troque para outro modelo ou compacte/inicie uma nova sessão — tentar de novo no mesmo modelo costuma bater no mesmo filtro e reescrever o cache à toa.".into(),
-                );
-            } else {
-                fail(
-                    st,
-                    out,
-                    format!("O Slim parou antes de concluir: {message}"),
-                );
-            }
+            finish_run(st, out, Some(run_id), None, RunOutcome::Stopped(message))
         }
         UiEvent::PromptRunStopped {
             admission,
             run_id,
             message,
-        } => {
-            st.ended_run_id = Some(run_id);
-            st.ended_admission = Some(admission);
-            if message.contains("Provider safety filter refused")
-                || message.contains("Provider response was filtered")
-            {
-                fail(
-                    st,
-                    out,
-                    "O filtro de segurança deste modelo bloqueou a resposta com base no contexto da conversa. Troque para outro modelo ou compacte/inicie uma nova sessão — tentar de novo no mesmo modelo costuma bater no mesmo filtro e reescrever o cache à toa.".into(),
-                );
-            } else {
-                fail(
-                    st,
-                    out,
-                    format!("O Slim parou antes de concluir: {message}"),
-                );
-            }
-        }
+        } => finish_run(
+            st,
+            out,
+            Some(run_id),
+            Some(admission),
+            RunOutcome::Stopped(message),
+        ),
         UiEvent::RunCancelled { run_id } => {
-            st.ended_run_id = Some(run_id);
-            cancelled(st, out);
+            finish_run(st, out, Some(run_id), None, RunOutcome::Cancelled)
         }
-        UiEvent::PromptRunCancelled { admission, run_id } => {
-            st.ended_run_id = Some(run_id);
-            st.ended_admission = Some(admission);
-            cancelled(st, out);
-        }
+        UiEvent::PromptRunCancelled { admission, run_id } => finish_run(
+            st,
+            out,
+            Some(run_id),
+            Some(admission),
+            RunOutcome::Cancelled,
+        ),
         UiEvent::FatalError { message, .. } => {
             st.dead = true;
             fail(st, out, message);
         }
         UiEvent::RunFailed { run_id, message } => {
-            st.ended_run_id = run_id;
-            fail(st, out, message);
+            finish_run(st, out, run_id, None, RunOutcome::Failed(message))
         }
         UiEvent::PromptRunFailed {
             admission,
             run_id,
             message,
-        } => {
-            st.ended_run_id = run_id;
-            st.ended_admission = Some(admission);
-            fail(st, out, message);
-        }
+        } => finish_run(
+            st,
+            out,
+            run_id,
+            Some(admission),
+            RunOutcome::Failed(message),
+        ),
         // A mensagem não chegou a rodar: o motivo é o erro dela. Ocupado com uma execução que
         // começou sozinho, o Slim recusa e a mensagem vai quando essa acabar.
         UiEvent::PromptPreparationFailed { admission, message }
@@ -844,19 +1163,34 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
         {
             if message == BUSY_PROMPT && !st.ours {
                 st.busy = true;
-            } else if message == NO_PROVIDER {
-                fail_no_provider(st, out);
             } else {
-                fail(st, out, message);
+                st.admission = None;
+                if message != BUSY_PROMPT {
+                    settle_options(st);
+                }
+                if message == NO_PROVIDER {
+                    fail_no_provider(st, out);
+                } else {
+                    fail(st, out, message);
+                }
             }
         }
         // Skill sem tarefa ("/revisar"): o motivo vem no aviso seguinte, como numa recusa.
         UiEvent::PromptPreparationHandled { admission, .. } if st.admission == Some(admission) => {
-            st.refused = Some(Instant::now())
+            st.admission = None;
+            settle_options(st);
+            st.refused = Some(Instant::now());
+            if !st.dead && !st.ours && st.ended_run_id.is_some() && st.ended_admission.is_none() {
+                st.end = None;
+            }
         }
         UiEvent::PromptPreparationCancelled { admission } if st.admission == Some(admission) => {
+            st.admission = None;
+            settle_options(st);
             cancelled(st, out)
         }
+        UiEvent::ModelChanged { .. } => confirm_pending_model(st, true),
+        UiEvent::EffortChanged { .. } => confirm_pending_model(st, false),
         UiEvent::ModeChanged { mode } => {
             st.mode = Some(mode);
             if let Some(g) = st.gate.as_mut()
@@ -875,31 +1209,7 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             st.attached = Some(labels);
             open_gate(st);
         }
-        UiEvent::Notification { message }
-            if st.gate.as_ref().is_some_and(|g| g.images > 0 && !g.refused)
-                && image_refused(&message) =>
-        {
-            st.gate = None;
-            fail(
-                st,
-                out,
-                format!("O Slim não anexou a imagem da mensagem: {message}"),
-            );
-        }
-        UiEvent::Notification { message }
-            if st.gate.is_some() && (message == BUSY_MODE || message == BUSY) =>
-        {
-            if let Some(g) = st.gate.as_mut() {
-                g.refused = true;
-                if message == BUSY_MODE {
-                    g.mode = None;
-                } else {
-                    g.images = g.images.saturating_sub(1);
-                }
-            }
-            st.busy = true;
-            open_gate(st);
-        }
+        UiEvent::Notification { message } => handle_notification(st, out, message),
         // Um "!" que terminou: sem ter rodado, o aviso de antes é a recusa.
         UiEvent::UserShellFinished { request_id } if st.shell.pending == Some(request_id) => {
             st.shell.pending = None;
@@ -938,44 +1248,6 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             opened: browser_opened,
         }),
         UiEvent::RestoreDraft { .. } if !st.running => st.refused = Some(Instant::now()),
-        // O Slim recusou uma mensagem em trânsito (caixa cheia): ela volta para a fila do app.
-        UiEvent::Notification { message } if message == STEER_LIMIT => {
-            if let Some(text) = st.steers.pop_front() {
-                out.push(AgentEvent::Requeue { text, shown: false });
-            }
-        }
-        // A retomada pelo `ResumeSession` já foi confirmada antes (ver `Host::resume_cold`).
-        UiEvent::Notification { message } if message == RESUMED => {}
-        // O `/compact` (ou a mensagem) sem login do provedor.
-        UiEvent::Notification { message }
-            if message == NO_PROVIDER && !st.running && (st.refused.is_some() || st.compact) =>
-        {
-            fail_no_provider(st, out)
-        }
-        UiEvent::Notification { message } if st.refused.is_some() => fail(st, out, message),
-        // `/compact` que não chegou a rodar ("Already compacted", "Nothing to compact"). O aviso
-        // do MCP que chega sozinho depois de abrir não é a resposta dele.
-        UiEvent::Notification { message }
-            if st.compact && !st.running && !opening_notice(&message) =>
-        {
-            out.push(AgentEvent::Raw(message));
-            complete(st, out, String::new());
-        }
-        UiEvent::Notification { message }
-            if st.shell.pending.is_some() && !st.shell.ran && !opening_notice(&message) =>
-        {
-            st.shell.note = Some(message)
-        }
-        // Respostas a um pedido de parada que chegou antes ou depois da preparação: nada a dizer.
-        UiEvent::Notification { message }
-            if message == "No prompt preparation is active"
-                || message == "No matching prompt preparation is active" => {}
-        // O app já diz isso ao mostrar a execução que o job acordou, e os concluídos já aparecem na barra de jobs.
-        UiEvent::Notification { message }
-            if message.starts_with(JOB_WAKE)
-                || is_job_completed_toast(&message)
-                || message.starts_with(MODEL_APPLIED_PREFIX) => {}
-        UiEvent::Notification { message } => out.push(AgentEvent::Raw(message)),
         // O Slim repete a mensagem que começou a execução, com o que foi junto dela (os arquivos
         // anexados, a saída dos "!"); as seguintes confirmam as em trânsito.
         UiEvent::UserMessageAdded { text } if st.echo => {
@@ -1025,11 +1297,15 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             wait_ms,
             reason,
         } => {
+            let secs = wait_ms.div_ceil(1000);
             let why = reason.map(|r| format!(" ({r})")).unwrap_or_default();
             out.push(AgentEvent::Raw(format!(
-                "O provedor falhou{why}; tentativa {attempt} de {limit} em {} s.",
-                wait_ms.div_ceil(1000)
+                "O provedor falhou{why}; tentativa {attempt} de {limit} em {secs} s.",
             )));
+            if wait_ms > 0 {
+                activity(st, out, format!("Aguardando nova tentativa em {secs} s"));
+                out.push(AgentEvent::RetryWait(wait_ms));
+            }
         }
         UiEvent::CompactionState {
             tokens_before,
@@ -1038,6 +1314,13 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             ..
         } => {
             st.usage.last_compaction = Some((tokens_before, tokens_after, duration_ms));
+            st.usage.context.0 = tokens_after;
+            if st.usage.context.1 > 0 || st.compact {
+                out.push(AgentEvent::Context {
+                    used: tokens_after,
+                    window: st.usage.context.1,
+                });
+            }
             st.usage.context_updates.push(ContextUpdate::Compacted(
                 tokens_before,
                 tokens_after,
@@ -1111,60 +1394,41 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             );
             out.push(AgentEvent::Beat);
         }
-        UiEvent::UsageBreakdown {
-            uncached_input_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-            output_tokens,
-            ..
-        } => {
-            st.usage.cache_read = st.usage.cache_read.saturating_add(cache_read_tokens);
-            st.usage.cache_write = st.usage.cache_write.saturating_add(cache_write_tokens);
-            st.usage.context_updates.push(ContextUpdate::Usage {
-                uncached_input_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                output_tokens,
-            });
-        }
-        UiEvent::ContextTelemetry {
-            provider,
-            model,
-            system_bytes,
-            tool_schema_bytes,
-            history_bytes,
-            tool_result_bytes,
-            estimated_tokens,
-            context_window_tokens,
-        } => {
-            st.usage.context_updates.push(ContextUpdate::Snapshot {
-                provider,
-                model,
-                sizes: ContextSizes {
-                    system_bytes,
-                    tool_schema_bytes,
-                    history_bytes,
-                    tool_result_bytes,
-                    estimated_tokens,
-                    context_window_tokens,
-                },
-            });
-        }
-        UiEvent::CacheDriftDetected {
-            hit_ratio_pct,
-            input_tokens,
-            cache_read_tokens,
-            cause,
-            ..
-        } => {
-            st.usage
-                .context_updates
-                .push(ContextUpdate::Drift(CacheDriftInfo {
-                    hit_ratio_pct,
-                    input_tokens,
+        _ if let Some(upd) = ContextUpdate::from_ui_event(&ev) => {
+            match &upd {
+                ContextUpdate::Usage {
+                    uncached_input_tokens,
                     cache_read_tokens,
-                    cause,
-                }));
+                    cache_write_tokens,
+                    output_tokens,
+                } => {
+                    st.usage.cache_read = st.usage.cache_read.saturating_add(*cache_read_tokens);
+                    st.usage.breakdown_input = st
+                        .usage
+                        .breakdown_input
+                        .saturating_add(*uncached_input_tokens)
+                        .saturating_add(*cache_write_tokens)
+                        .saturating_add(*cache_read_tokens);
+                    st.usage.breakdown_output =
+                        st.usage.breakdown_output.saturating_add(*output_tokens);
+                }
+                ContextUpdate::SubagentUsage {
+                    uncached_input_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    output_tokens,
+                } => {
+                    st.usage.subagent_tokens = st
+                        .usage
+                        .subagent_tokens
+                        .saturating_add(*uncached_input_tokens)
+                        .saturating_add(*cache_read_tokens)
+                        .saturating_add(*cache_write_tokens)
+                        .saturating_add(*output_tokens);
+                }
+                _ => {}
+            }
+            st.usage.context_updates.push(upd);
         }
         UiEvent::UsageEstimate {
             context_tokens,
@@ -1197,8 +1461,12 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             Some(_) => {}
             None => {
                 if activity_or_beat(st, out, phase_label(phase, &label))
-                    && elapsed_ms > 0
-                    && phase == slim_core::ProviderPhase::PreparingTool
+                    && (elapsed_ms > 0
+                        || matches!(
+                            phase,
+                            slim_core::ProviderPhase::PreparingTool
+                                | slim_core::ProviderPhase::Compacting
+                        ))
                 {
                     out.push(AgentEvent::Beat);
                 }

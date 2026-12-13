@@ -22,7 +22,7 @@ void main() {
 
     // Faixa vertical de brilho: forte no topo ultravioleta e na metade inferior turquesa,
     // um degrau mais escuro e calmo na faixa central-superior (ótimo para leitura).
-    float top_glow = exp(-pow(uv.y / 0.34, 2.0)) * 0.78;
+    float top_glow = exp(-bd_sq(uv.y / 0.34)) * 0.78;
     float bot_glow = smoothstep(0.38, 0.84, uv.y) * (1.0 - smoothstep(0.95, 1.06, uv.y) * 0.25);
     float energy = clamp(max(top_glow, bot_glow) * (0.45 + 0.95 * shimmer) * (0.65 + 0.55 * twinkle), 0.0, 1.25);
 

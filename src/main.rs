@@ -7,6 +7,8 @@ mod awake;
 mod backdrop;
 mod fmt;
 mod project_hub;
+#[cfg(test)]
+pub(crate) mod prop_harness;
 mod skills;
 mod slim;
 mod store;
@@ -26,7 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use store::{Msg, Store};
 
+#[derive(Debug, PartialEq, Eq)]
 enum Mode {
+    Help,
     Normal,
     Screenshot {
         out: PathBuf,
@@ -47,11 +51,165 @@ enum Mode {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShotTheme {
+    Light,
+    Dark,
+}
+
+impl ShotTheme {
+    fn parse(raw: &str) -> Result<Option<Self>, String> {
+        match raw.trim() {
+            "" => Ok(None),
+            "light" => Ok(Some(Self::Light)),
+            "dark" => Ok(Some(Self::Dark)),
+            other => Err(format!(
+                "SLIM_DESKTOP_SHOT_THEME inválido: {other:?} (use light ou dark)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShotView {
+    New,
+    Empty,
+    Panel,
+    Rail,
+    Turns,
+    Code,
+    Error,
+    Dialog,
+    Toast,
+    Stall,
+    Settings(&'static str),
+    Providers(&'static str),
+    Demo(&'static str),
+    Subagents(&'static str),
+    Swarm(&'static str),
+}
+
+const SHOT_VIEWS: [(&str, ShotView); 47] = [
+    ("new", ShotView::New),
+    ("empty", ShotView::Empty),
+    ("panel", ShotView::Panel),
+    ("panel-changes", ShotView::Demo("panel-changes")),
+    ("panel-context", ShotView::Demo("panel-context")),
+    ("rail", ShotView::Rail),
+    ("turns", ShotView::Turns),
+    ("code", ShotView::Code),
+    ("error", ShotView::Error),
+    ("dialog", ShotView::Dialog),
+    ("toast", ShotView::Toast),
+    ("stall", ShotView::Stall),
+    ("settings", ShotView::Settings("general")),
+    ("settings-general", ShotView::Settings("general")),
+    ("settings-backdrop", ShotView::Settings("backdrop")),
+    ("settings-shortcuts", ShotView::Settings("shortcuts")),
+    ("settings-providers", ShotView::Settings("providers")),
+    ("settings-mcp", ShotView::Settings("mcp")),
+    ("settings-projects", ShotView::Settings("projects")),
+    ("settings-about", ShotView::Settings("about")),
+    ("providers", ShotView::Providers("providers")),
+    ("providers-login", ShotView::Providers("providers-login")),
+    ("providers-key", ShotView::Providers("providers-key")),
+    (
+        "providers-loading",
+        ShotView::Providers("providers-loading"),
+    ),
+    ("find", ShotView::Demo("find")),
+    ("search", ShotView::Demo("search")),
+    ("search-filter", ShotView::Demo("search-filter")),
+    ("ask", ShotView::Demo("ask")),
+    ("question", ShotView::Demo("question")),
+    ("context", ShotView::Demo("context")),
+    ("plan", ShotView::Demo("plan")),
+    ("plan-open", ShotView::Demo("plan-open")),
+    ("terminal", ShotView::Demo("terminal")),
+    ("terminal-empty", ShotView::Demo("terminal-empty")),
+    ("jobs", ShotView::Demo("jobs")),
+    ("jobs-many", ShotView::Demo("jobs-many")),
+    ("subagents", ShotView::Subagents("subagents")),
+    (
+        "subagents-selected",
+        ShotView::Subagents("subagents-selected"),
+    ),
+    (
+        "subagents-waiting",
+        ShotView::Subagents("subagents-waiting"),
+    ),
+    ("swarm-board", ShotView::Swarm("board")),
+    ("swarm-agents", ShotView::Swarm("agents")),
+    ("swarm-graph", ShotView::Swarm("graph")),
+    ("swarm-replay", ShotView::Swarm("replay")),
+    ("swarm-summary", ShotView::Swarm("summary")),
+    ("swarm-data", ShotView::Swarm("data")),
+    ("swarm-footer", ShotView::Swarm("footer")),
+    ("swarm-closed", ShotView::Swarm("closed")),
+];
+
+impl ShotView {
+    const ALL_NAMES: [&'static str; 47] = {
+        let mut out = [""; 47];
+        let mut i = 0;
+        while i < SHOT_VIEWS.len() {
+            out[i] = SHOT_VIEWS[i].0;
+            i += 1;
+        }
+        out
+    };
+
+    fn parse(raw: &str) -> Result<Option<Self>, String> {
+        let v = raw.trim();
+        if v.is_empty() {
+            return Ok(None);
+        }
+        SHOT_VIEWS
+            .iter()
+            .find(|(name, _)| *name == v)
+            .map(|(_, view)| Some(*view))
+            .ok_or_else(|| {
+                format!(
+                    "SLIM_DESKTOP_SHOT_VIEW inválido: {v:?}\nValores aceitos: {}",
+                    Self::ALL_NAMES.join(", ")
+                )
+            })
+    }
+}
+
+fn cli_help() -> String {
+    format!(
+        "Uso: slim-desktop [OPÇÃO]\n\
+         \n\
+         Opções:\n\
+         \x20 -h, --help                         Mostra esta ajuda\n\
+         \x20 --screenshot <arquivo.png>         Renderiza uma captura de conferência\n\
+         \x20 --self-test <arquivo.json>         Executa o autoteste da interface\n\
+         \x20 --swarm-mcp <pasta> <agente>       Inicia o servidor MCP stdio do swarm\n\
+         \x20 --swarm-live <out.json> <dir> <t>  Executa um swarm real no Slim\n\
+         \n\
+         Variáveis para --screenshot:\n\
+         \x20 SLIM_DESKTOP_SHOT_THEME            light | dark\n\
+         \x20 SLIM_DESKTOP_SHOT_VIEW             {}\n\
+         \x20 SLIM_DESKTOP_SHOT_BACKDROP         id do papel de parede\n\
+         \x20 SLIM_DESKTOP_SHOT_BACKDROP_SCOPE   new | all\n\
+         \x20 SLIM_DESKTOP_SHOT_POINTER          \"x,y\"\n\
+         \x20 SLIM_DESKTOP_SHOT_SCROLL           pontos de rolagem (> 0)\n\
+         \x20 SLIM_DESKTOP_SHOT_CLICK            \"x,y;r:x,y\" (r: botão direito)\n",
+        ShotView::ALL_NAMES.join("|")
+    )
+}
+
 fn parse_args() -> Result<Mode, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(&args)
+}
+
+fn parse_args_from(args: &[String]) -> Result<Mode, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => return Ok(Mode::Help),
             "--screenshot" => {
                 return args
                     .get(i + 1)
@@ -89,14 +247,33 @@ fn parse_args() -> Result<Mode, String> {
     Ok(Mode::Normal)
 }
 
-fn main() {
-    let mode = match parse_args() {
-        Ok(m) => m,
+fn unwrap_or_exit<T, E: std::fmt::Display>(res: Result<T, E>, code: i32) -> T {
+    match res {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
-            std::process::exit(2);
+            std::process::exit(code);
         }
-    };
+    }
+}
+
+fn main() {
+    let mode = unwrap_or_exit(parse_args(), 2);
+    if matches!(mode, Mode::Help) {
+        print!("{}", cli_help());
+        return;
+    }
+    let shot_cfg = matches!(mode, Mode::Screenshot { .. }).then(|| {
+        let view = unwrap_or_exit(
+            ShotView::parse(&std::env::var("SLIM_DESKTOP_SHOT_VIEW").unwrap_or_default()),
+            2,
+        );
+        let theme = unwrap_or_exit(
+            ShotTheme::parse(&std::env::var("SLIM_DESKTOP_SHOT_THEME").unwrap_or_default()),
+            2,
+        );
+        (view, theme)
+    });
     // Um sinal de fim (kill, logout, o sistema desligando) não roda os `Drop` que encerram os
     // processos das ferramentas e os jobs em segundo plano, cada um no próprio grupo: como o Slim
     // no terminal, eles morrem antes do app.
@@ -208,7 +385,9 @@ fn main() {
             agent::set_waker(move || waker.request_repaint());
             let shell: Box<dyn eframe::App> = match mode {
                 // Já saiu antes de abrir a janela.
-                Mode::SwarmMcp { .. } => unreachable!("o servidor do swarm não abre janela"),
+                Mode::Help | Mode::SwarmMcp { .. } => {
+                    unreachable!("modo sem janela já tratado antes do eframe")
+                }
                 Mode::Normal => {
                     let path = store::data_dir().join("state.json");
                     // O que foi lido antes só vale se o ambiente do shell não mudou a pasta de dados.
@@ -234,15 +413,12 @@ fn main() {
                     Box::new(Shell::new(app, None))
                 }
                 Mode::Screenshot { out } => {
-                    // Só para conferência: SLIM_DESKTOP_SHOT_VIEW=new|settings|panel|code|stall|dialog|error|providers[-login|-key|-loading] mostra outra tela,
-                    // SLIM_DESKTOP_SHOT_THEME=light|dark fixa o tema e SLIM_DESKTOP_SHOT_POINTER="x,y" deixa o mouse
-                    // parado nesse ponto (para ver o estado "mouse em cima").
-                    let view = std::env::var("SLIM_DESKTOP_SHOT_VIEW").unwrap_or_default();
+                    let (view, shot_theme) = shot_cfg.unwrap_or((None, None));
                     let mut st = demo_store();
-                    match std::env::var("SLIM_DESKTOP_SHOT_THEME").as_deref() {
-                        Ok("light") => st.settings.theme = store::ThemePref::Light,
-                        Ok("dark") => st.settings.theme = store::ThemePref::Dark,
-                        _ => {}
+                    match shot_theme {
+                        Some(ShotTheme::Light) => st.settings.theme = store::ThemePref::Light,
+                        Some(ShotTheme::Dark) => st.settings.theme = store::ThemePref::Dark,
+                        None => {}
                     }
                     if let Ok(bg) = std::env::var("SLIM_DESKTOP_SHOT_BACKDROP")
                         && !bg.trim().is_empty()
@@ -259,24 +435,19 @@ fn main() {
                     let pointer = std::env::var("SLIM_DESKTOP_SHOT_POINTER")
                         .ok()
                         .and_then(|v| parse_point(&v));
-                    match view.as_str() {
-                        "new" => st.selected_session = None,
-                        "empty" => {
+                    match view {
+                        Some(ShotView::New) => st.selected_session = None,
+                        Some(ShotView::Empty) => {
                             st.projects.clear();
                             st.sessions.clear();
                             st.selected_session = None;
                         }
-                        "panel" => st.settings.show_workspace = true,
+                        Some(ShotView::Panel) => st.settings.show_workspace = true,
                         // A sidebar recolhida: só o trilho com os pontos dos projetos.
-                        "rail" => st.settings.sidebar_collapsed = true,
+                        Some(ShotView::Rail) => st.settings.sidebar_collapsed = true,
                         // A conversa com seis turnos: os três mais antigos aparecem recolhidos.
-                        "turns" => {
-                            if let Some(s) = st
-                                .sessions
-                                .iter_mut()
-                                .find(|s| Some(s.id) == st.selected_session)
-                            {
-                                let s = std::sync::Arc::make_mut(s);
+                        Some(ShotView::Turns) => {
+                            if let Some(s) = st.selected_session.and_then(|id| st.session_mut(id)) {
                                 let turn = std::mem::take(&mut s.messages);
                                 for _ in 0..3 {
                                     s.messages.extend(turn.iter().cloned());
@@ -294,22 +465,16 @@ fn main() {
                             }
                         }
                         // O projeto no modo Código: um programa, as chamadas que ele fez e um que falhou.
-                        "code" => code_mode_demo(&mut st),
+                        Some(ShotView::Code) => code_mode_demo(&mut st),
                         // A sessão aberta termina num erro do provedor (o cartão de erro).
-                        "error" => {
-                            if let Some(s) = st
-                                .sessions
-                                .iter_mut()
-                                .find(|s| Some(s.id) == st.selected_session)
-                            {
+                        Some(ShotView::Error) => {
+                            if let Some(s) = st.selected_session.and_then(|id| st.session_mut(id)) {
                                 let text = "provider error: tools.2.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level\nTask remains pending verification; this run did not confirm completion.".to_string();
-                                std::sync::Arc::make_mut(s)
-                                    .messages
-                                    .push(store::Msg::Status {
-                                        text,
-                                        is_error: true,
-                                        at_ms: store::now_ms() - 4 * 3_600_000,
-                                    });
+                                s.messages.push(store::Msg::Status {
+                                    text,
+                                    is_error: true,
+                                    at_ms: store::now_ms() - 4 * 3_600_000,
+                                });
                             }
                         }
                         _ => {}
@@ -317,33 +482,32 @@ fn main() {
                     let mut app = App::new(st, None, None);
                     app.set_backdrop_fixed_time(Some(5.0));
                     app.use_demo_accounts();
-                    match view.as_str() {
-                        "settings" => app.open_settings(),
-                        v if v.starts_with("settings-") => {
-                            app.demo_settings(&v["settings-".len()..])
-                        }
-                        v if v.starts_with("providers") => app.demo_providers(v),
-                        "dialog" => app.open_new_project(),
-                        "find" | "search" | "search-filter" | "ask" | "question" | "context"
-                        | "plan" | "plan-open" | "terminal" | "terminal-empty" | "jobs"
-                        | "jobs-many" => app.demo_view(&view),
-                        v if v.starts_with("subagents") => app.demo_subagents(v),
-                        // swarm-board|agents|graph|replay|summary|data|footer: o painel do swarm com um swarm de exemplo.
-                        v if v.starts_with("swarm-") => {
+                    match view {
+                        Some(ShotView::Settings("general")) => app.open_settings(),
+                        Some(ShotView::Settings(tab)) => app.demo_settings(tab),
+                        Some(ShotView::Providers(v)) => app.demo_providers(v),
+                        Some(ShotView::Dialog) => app.open_new_project(),
+                        Some(ShotView::Demo(v)) => app.demo_view(v),
+                        Some(ShotView::Subagents(v)) => app.demo_subagents(v),
+                        // swarm-board|agents|graph|replay|summary|data|footer|closed: o painel do swarm com um swarm de exemplo.
+                        Some(ShotView::Swarm(tab)) => {
                             let root = std::env::temp_dir()
                                 .join(format!("slim-desktop-shot-swarm-{}", std::process::id()));
-                            if app.demo_swarm(root, &v["swarm-".len()..]).is_none() {
+                            if app.demo_swarm(root, tab).is_none() {
                                 eprintln!("não consegui montar o swarm de exemplo");
                             }
                         }
-                        "toast" => {
+                        Some(ShotView::Toast) => {
                             app.toast("Mensagem na fila: vai para o agente quando ele terminar.");
                             app.toast_with("Conectado: OpenAI Codex", app::ToastIcon::Ok, None);
                         }
                         _ => {}
                     }
                     #[cfg(unix)]
-                    if view == "stall" || view == "subagents-waiting" {
+                    if matches!(
+                        view,
+                        Some(ShotView::Stall | ShotView::Subagents("subagents-waiting"))
+                    ) {
                         app.demo_stall();
                     }
                     // SLIM_DESKTOP_SHOT_SCROLL=px rola a área sob o ponteiro para baixo antes da foto.
@@ -686,14 +850,14 @@ impl Auto {
                     let c2 = ctx.clone();
                     ctx.request_screenshot(move |img| {
                         if let Err(e) = save_png(&out, &img) {
-                            *err.lock().unwrap() = Some(e);
+                            *util::lock_unpoisoned(&err) = Some(e);
                         }
                         done.store(true, Ordering::SeqCst);
                         c2.request_repaint();
                     });
                 }
                 if self.shot_done.load(Ordering::SeqCst) {
-                    if let Some(e) = self.shot_err.lock().unwrap().take() {
+                    if let Some(e) = util::lock_unpoisoned(&self.shot_err).take() {
                         eprintln!("Não consegui salvar a imagem: {e}");
                     }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -861,20 +1025,43 @@ pub(crate) fn save_png(out: &std::path::Path, img: &egui::ColorImage) -> Result<
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let [w, h] = img.size;
-    let file = std::fs::File::create(out).map_err(|e| e.to_string())?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
     let bytes: Vec<u8> = img
         .pixels
         .iter()
         .flat_map(|c| c.to_srgba_unmultiplied())
         .collect();
-    writer.write_image_data(&bytes).map_err(|e| e.to_string())
+    image::save_buffer_with_format(
+        out,
+        &bytes,
+        w as u32,
+        h as u32,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| e.to_string())
 }
 
 const DEMO_MODEL: &str = "GPT-5.6 Sol";
+
+fn demo_tool(
+    id: &str,
+    name: &str,
+    input: &str,
+    output: &str,
+    is_error: bool,
+    span_s: (u64, u64),
+    now: u64,
+) -> Msg {
+    Msg::Tool {
+        id: id.into(),
+        name: name.into(),
+        input: input.into(),
+        output: Some(output.into()),
+        is_error,
+        started_ms: now - span_s.0 * 1000,
+        ended_ms: now - span_s.1 * 1000,
+    }
+}
 
 /// Dados de exemplo só para a foto da tela (nada é salvo).
 fn demo_store() -> Store {
@@ -918,26 +1105,10 @@ fn demo_store() -> Store {
     s.messages = vec![
         Msg::User { text: "Adicione um modo escuro na tela de configurações e lembre a escolha.".into(), at_ms: now, model: DEMO_MODEL.into() },
         Msg::Assistant { text: "Vou ver como o tema é aplicado hoje em `src/theme.rs` antes de mexer.".into() },
-        Msg::Tool { id: "1".into(), name: "Read".into(), input: "{\"file_path\":\"src/theme.rs\"}".into(), output: Some("…".into()), is_error: false, started_ms: now - 48_000, ended_ms: now - 44_000 },
-        Msg::Tool {
-            id: "t".into(),
-            name: "TodoWrite".into(),
-            input: "{\"todos\":[{\"content\":\"Ler como o tema é aplicado\",\"status\":\"completed\"},{\"content\":\"Pôr o seletor nas Configurações\",\"status\":\"in_progress\"},{\"content\":\"Rodar os testes\",\"status\":\"pending\"}]}".into(),
-            output: Some("ok".into()),
-            is_error: false,
-            started_ms: now - 43_000,
-            ended_ms: now - 42_000,
-        },
-        Msg::Tool {
-            id: "2".into(),
-            name: "Edit".into(),
-            input: "{\"file_path\":\"src/app.rs\",\"old_string\":\"a\\nb\\nc\",\"new_string\":\"a\\nb\\nc\\nd\\ne\\nf\\ng\\nh\\ni\\nj\\nk\\nl\\nm\\nn\\no\"}".into(),
-            output: Some("ok".into()),
-            is_error: false,
-            started_ms: now - 40_000,
-            ended_ms: now - 30_000,
-        },
-        Msg::Tool { id: "3".into(), name: "Bash".into(), input: "{\"command\":\"cargo test\"}".into(), output: Some("test result: ok. 24 passed".into()), is_error: false, started_ms: now - 20_000, ended_ms: now - 6_000 },
+        demo_tool("1", "Read", "{\"file_path\":\"src/theme.rs\"}", "…", false, (48, 44), now),
+        demo_tool("t", "TodoWrite", "{\"todos\":[{\"content\":\"Ler como o tema é aplicado\",\"status\":\"completed\"},{\"content\":\"Pôr o seletor nas Configurações\",\"status\":\"in_progress\"},{\"content\":\"Rodar os testes\",\"status\":\"pending\"}]}", "ok", false, (43, 42), now),
+        demo_tool("2", "Edit", "{\"file_path\":\"src/app.rs\",\"old_string\":\"a\\nb\\nc\",\"new_string\":\"a\\nb\\nc\\nd\\ne\\nf\\ng\\nh\\ni\\nj\\nk\\nl\\nm\\nn\\no\"}", "ok", false, (40, 30), now),
+        demo_tool("3", "Bash", "{\"command\":\"cargo test\"}", "test result: ok. 24 passed", false, (20, 6), now),
         Msg::Assistant {
             text: "Pronto. O que mudou:\n- Um seletor **Sistema / Claro / Escuro** em Configurações\n- A escolha fica salva e volta quando o app abre\n\n```bash\ncargo test   # 24 testes passaram\n```".into(),
         },
@@ -960,33 +1131,18 @@ fn code_mode_demo(st: &mut Store) {
         pr.autonomy = Autonomy::Code;
     }
     let now = store::now_ms();
-    let tool = |id: &str,
-                name: &str,
-                input: &str,
-                output: &str,
-                is_error: bool,
-                from_s: u64,
-                to_s: u64| Msg::Tool {
-        id: id.into(),
-        name: name.into(),
-        input: input.into(),
-        output: Some(output.into()),
-        is_error,
-        started_ms: now - from_s * 1000,
-        ended_ms: now - to_s * 1000,
-    };
     let Some(s) = st.session_mut(sid) else { return };
     s.title = "Trocar o tema sem reiniciar".into();
     s.messages = vec![
         Msg::User { text: "Faça a troca de tema valer na hora, sem reiniciar o app.".into(), at_ms: now - 60_000, model: DEMO_MODEL.into() },
-        tool("c1", "codemode", "const [theme, app] = await Promise.all([…", "{\"theme\":\"src/theme.rs\",\"calls\":2}", false, 58, 52),
-        tool("c1:1", "read", "{\"path\":\"src/theme.rs\"}", "pub fn apply(ctx: &egui::Context) {", false, 57, 56),
-        tool("c1:2", "search", "{\"query\":\"set_visuals\"}", "src/app.rs\n412: ctx.set_visuals(v);", false, 57, 55),
-        tool("c1:3", "mcp", "github.search_issues", "[]", false, 56, 54),
-        tool("c2", "codemode", "await slim.patch({ path: \"src/app.rs\", edits: […", "codemode failed after 1 tool call(s); stored values and prior tool effects remain, do not replay the cell automatically.\nError: Unexpected identifier 'pathsFound'\n    at eval_script:3:9", true, 50, 49),
-        tool("c3", "codemode", "const r = await slim.patch({ path: \"src/app.rs\"…", "null\nconsole:\npatched src/app.rs; 2 edits applied", false, 46, 38),
-        tool("c3:1", "patch", "{\"path\":\"src/app.rs\",\"added\":6,\"removed\":2,\"patch\":\"@@ -410,2 +410,6 @@\\n-    ctx.set_visuals(v);\\n-    self.restart = true;\\n+    ctx.set_visuals(v);\\n+    ctx.request_repaint();\\n+    self.theme_changed_at = now;\\n+    // sem reiniciar\\n+    self.dirty = true;\\n+    return;\\n\"}", "ok", false, 45, 44),
-        tool("c3:2", "shell", "{\"command\":\"cargo test theme\"}", "test result: ok. 6 passed", false, 44, 39),
+        demo_tool("c1", "codemode", "const [theme, app] = await Promise.all([…", "{\"theme\":\"src/theme.rs\",\"calls\":2}", false, (58, 52), now),
+        demo_tool("c1:1", "read", "{\"path\":\"src/theme.rs\"}", "pub fn apply(ctx: &egui::Context) {", false, (57, 56), now),
+        demo_tool("c1:2", "search", "{\"query\":\"set_visuals\"}", "src/app.rs\n412: ctx.set_visuals(v);", false, (57, 55), now),
+        demo_tool("c1:3", "mcp", "github.search_issues", "[]", false, (56, 54), now),
+        demo_tool("c2", "codemode", "await slim.patch({ path: \"src/app.rs\", edits: […", "codemode failed after 1 tool call(s); stored values and prior tool effects remain, do not replay the cell automatically.\nError: Unexpected identifier 'pathsFound'\n    at eval_script:3:9", true, (50, 49), now),
+        demo_tool("c3", "codemode", "const r = await slim.patch({ path: \"src/app.rs\"…", "null\nconsole:\npatched src/app.rs; 2 edits applied", false, (46, 38), now),
+        demo_tool("c3:1", "patch", "{\"path\":\"src/app.rs\",\"added\":6,\"removed\":2,\"patch\":\"@@ -410,2 +410,6 @@\\n-    ctx.set_visuals(v);\\n-    self.restart = true;\\n+    ctx.set_visuals(v);\\n+    ctx.request_repaint();\\n+    self.theme_changed_at = now;\\n+    // sem reiniciar\\n+    self.dirty = true;\\n+    return;\\n\"}", "ok", false, (45, 44), now),
+        demo_tool("c3:2", "shell", "{\"command\":\"cargo test theme\"}", "test result: ok. 6 passed", false, (44, 39), now),
         Msg::Assistant { text: "Pronto: a troca de tema agora redesenha a janela na hora (`src/app.rs`), e os 6 testes de tema passam.".into() },
         Msg::Status { text: "Concluído: 9.120 tokens de entrada, 640 de saída".into(), is_error: false, at_ms: now - 30_000 },
     ];
@@ -1021,21 +1177,19 @@ fn self_test_store() -> (Store, PathBuf, (u64, u64, u64)) {
 
 /// Ícone do aplicativo no Dock e na barra de título, embutido de `assets/icon.png`.
 fn app_icon() -> Option<egui::IconData> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(
-        include_bytes!("../assets/icon.png").as_slice(),
-    ));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    if info.color_type != png::ColorType::Rgba {
+    let img = image::load_from_memory_with_format(
+        include_bytes!("../assets/icon.png"),
+        image::ImageFormat::Png,
+    )
+    .ok()?;
+    if !img.color().has_alpha() {
         return None;
     }
-    buf.truncate(info.buffer_size());
+    let rgba = img.into_rgba8();
     Some(egui::IconData {
-        rgba: buf,
-        width: info.width,
-        height: info.height,
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
     })
 }
 
@@ -1125,5 +1279,323 @@ mod tests {
             ]
         );
         assert!(parse_clicks("").is_empty());
+    }
+
+    #[test]
+    fn shot_view_and_theme_parsers_enforce_typed_contracts() {
+        assert_eq!(ShotView::parse("").unwrap(), None);
+        for name in ShotView::ALL_NAMES {
+            assert!(
+                ShotView::parse(name).unwrap().is_some(),
+                "view listada em ALL_NAMES deve fazer parse: {name}"
+            );
+        }
+        assert!(ShotView::parse("nao-existe").is_err());
+        assert_eq!(ShotTheme::parse("").unwrap(), None);
+        assert_eq!(ShotTheme::parse("light").unwrap(), Some(ShotTheme::Light));
+        assert_eq!(ShotTheme::parse("dark").unwrap(), Some(ShotTheme::Dark));
+        assert!(ShotTheme::parse("sepia").is_err());
+    }
+
+    #[test]
+    fn cli_help_flag_and_usage_text_document_modes() {
+        assert_eq!(parse_args_from(&["--help".into()]).unwrap(), Mode::Help);
+        assert_eq!(parse_args_from(&["-h".into()]).unwrap(), Mode::Help);
+        let help = cli_help();
+        for token in [
+            "--screenshot",
+            "--self-test",
+            "--swarm-mcp",
+            "--swarm-live",
+            "SLIM_DESKTOP_SHOT_VIEW",
+            "SLIM_DESKTOP_SHOT_THEME",
+        ] {
+            assert!(help.contains(token), "faltou {token} em cli_help()");
+        }
+    }
+
+    #[test]
+    fn prop_b71_bundle_verify_checks_id_codesign_uuid_and_mtime() {
+        use std::process::Command;
+        use std::time::{Duration, SystemTime};
+
+        let script_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/bundle-macos.sh");
+        let script_src = std::fs::read_to_string(&script_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", script_path.display()));
+
+        // Contrato estático no script real: verifica codesign, dwarfdump --uuid, CFBundleIdentifier e mtime >=, sem cmp -s.
+        assert!(script_src.contains("CFBundleIdentifier"));
+        assert!(script_src.contains("codesign --verify --deep --strict"));
+        assert!(script_src.contains("dwarfdump --uuid"));
+        assert!(script_src.contains(r#"if [ "$m_inst" -lt "$m_built" ]"#));
+        assert!(!script_src.contains(r#"cmp -s "$built_bin" "$installed_bin""#));
+
+        // Prepara dois binários Mach-O mínimos reais com LC_UUIDs distintos em diretório isolado.
+        let fixtures = crate::util::TestDir::new("prop-b71-fixtures");
+        let compile_macho = |name: &str, ret: i32| -> std::path::PathBuf {
+            let src = fixtures.join(format!("{name}.c"));
+            let out_bin = fixtures.join(name);
+            std::fs::write(&src, format!("int main(void) {{ return {ret}; }}\n")).unwrap();
+            let st = Command::new("cc")
+                .args([src.to_str().unwrap(), "-o", out_bin.to_str().unwrap()])
+                .status()
+                .expect("cc available on macOS");
+            assert!(st.success(), "cc failed compiling {name}");
+            out_bin
+        };
+        let bin_a = compile_macho("bin_a", 0);
+        let bin_b = compile_macho("bin_b", 42);
+
+        let uuid_of = |p: &std::path::Path| -> String {
+            let out = Command::new("dwarfdump")
+                .args(["--uuid", p.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("UUID: ")
+                        .and_then(|r| r.split_whitespace().next())
+                })
+                .unwrap_or("")
+                .to_string()
+        };
+        let uuid_a = uuid_of(&bin_a);
+        let uuid_b = uuid_of(&bin_b);
+        assert!(!uuid_a.is_empty() && !uuid_b.is_empty() && uuid_a != uuid_b);
+
+        #[derive(Clone, Copy, Debug)]
+        enum BundleScenario {
+            ValidWithAdHocSign,
+            WrongBundleId,
+            WrongVersion,
+            BrokenCodesign,
+            UuidMismatch,
+            StaleMtime,
+        }
+
+        let scenarios = [
+            BundleScenario::ValidWithAdHocSign,
+            BundleScenario::WrongBundleId,
+            BundleScenario::WrongVersion,
+            BundleScenario::BrokenCodesign,
+            BundleScenario::UuidMismatch,
+            BundleScenario::StaleMtime,
+        ];
+
+        let seq = std::cell::Cell::new(0usize);
+        crate::prop_harness::check_no_shrink(
+            "prop_b71_bundle_verify",
+            10,
+            |r| {
+                let idx = seq.get();
+                seq.set(idx + 1);
+                // Garante cobertura de todos os cenários e depois aleatoriza livremente.
+                let scenario = if idx < scenarios.len() {
+                    scenarios[idx]
+                } else {
+                    *r.pick(&scenarios)
+                };
+                let ver = format!("{}.{}.{}", r.range(0, 9), r.range(0, 20), r.range(0, 99));
+                let build_ver = format!("{ver}.20261205{:06}", r.range(0, 999_999));
+                let mtime_delta = r.range(0, 300) as u64;
+                let stale_delta = r.range(1, 300) as u64;
+                let bad_id = format!("com.invalid.app{}", r.range(1, 999));
+                let bad_ver = format!("{}.{}.{}", r.range(10, 19), r.range(0, 9), r.range(0, 9));
+                let tamper_plist = r.bool();
+                (
+                    scenario,
+                    ver,
+                    build_ver,
+                    mtime_delta,
+                    stale_delta,
+                    bad_id,
+                    bad_ver,
+                    tamper_plist,
+                )
+            },
+            |(
+                scenario,
+                ver,
+                build_ver,
+                mtime_delta,
+                stale_delta,
+                bad_id,
+                bad_ver,
+                tamper_plist,
+            )| {
+                let sandbox = crate::util::TestDir::new("prop-b71-sandbox");
+                let apps_dir = sandbox.join("apps");
+                let scripts_dir = sandbox.join("scripts");
+                let release_dir = sandbox.join("target/release");
+                let target_app = apps_dir.join("Slim Desktop.app");
+                let macos_dir = target_app.join("Contents/MacOS");
+                std::fs::create_dir_all(&scripts_dir).map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(&release_dir).map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(&macos_dir).map_err(|e| e.to_string())?;
+
+                std::fs::write(
+                    sandbox.join("Cargo.toml"),
+                    format!("[package]\nname = \"slim-desktop\"\nversion = \"{ver}\"\n"),
+                )
+                .map_err(|e| e.to_string())?;
+
+                let sandbox_script = script_src
+                    .replace("local dest=\"/Applications\"", "local dest=\"$root/apps\"")
+                    .replace("BIN=\"slim-desktop\"", "BIN=\"slim-desktop-prop\"");
+                if !sandbox_script.contains("local dest=\"$root/apps\"")
+                    || !sandbox_script.contains("BIN=\"slim-desktop-prop\"")
+                {
+                    return Err("failed to sandbox bundle-macos.sh".into());
+                }
+                let sandbox_script_path = scripts_dir.join("bundle-macos.sh");
+                std::fs::write(&sandbox_script_path, &sandbox_script).map_err(|e| e.to_string())?;
+
+                let built_bin = release_dir.join("slim-desktop-prop");
+                let installed_bin = macos_dir.join("slim-desktop-prop");
+                std::fs::copy(&bin_a, &built_bin).map_err(|e| e.to_string())?;
+                let src_inst = if matches!(scenario, BundleScenario::UuidMismatch) {
+                    &bin_b
+                } else {
+                    &bin_a
+                };
+                std::fs::copy(src_inst, &installed_bin).map_err(|e| e.to_string())?;
+
+                let plist_id = if matches!(scenario, BundleScenario::WrongBundleId) {
+                    bad_id.as_str()
+                } else {
+                    "dev.slim.desktop"
+                };
+                let plist_ver = if matches!(scenario, BundleScenario::WrongVersion) {
+                    bad_ver.as_str()
+                } else {
+                    ver.as_str()
+                };
+                let plist_path = target_app.join("Contents/Info.plist");
+                let plist_xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Slim Desktop</string>
+  <key>CFBundleIdentifier</key><string>{plist_id}</string>
+  <key>CFBundleExecutable</key><string>slim-desktop-prop</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{plist_ver}</string>
+  <key>CFBundleVersion</key><string>{build_ver}</string>
+</dict>
+</plist>
+"#
+                );
+                std::fs::write(&plist_path, &plist_xml).map_err(|e| e.to_string())?;
+
+                let sign_status = Command::new("codesign")
+                    .args(["--force", "--sign", "-", target_app.to_str().unwrap()])
+                    .output()
+                    .map_err(|e| format!("codesign spawn failed: {e}"))?;
+                if !sign_status.status.success() {
+                    return Err(format!(
+                        "codesign failed: {}",
+                        String::from_utf8_lossy(&sign_status.stderr)
+                    ));
+                }
+
+                if matches!(scenario, BundleScenario::BrokenCodesign) {
+                    if *tamper_plist {
+                        let tampered = plist_xml.replace(
+                            "<string>Slim Desktop</string>",
+                            "<string>Slim Tampered</string>",
+                        );
+                        std::fs::write(&plist_path, tampered).map_err(|e| e.to_string())?;
+                    } else {
+                        let _ = std::fs::remove_dir_all(target_app.join("Contents/_CodeSignature"));
+                    }
+                }
+
+                // Ajusta mtimes inteiros determinísticos depois do codesign para evitar arredondamento sub-segundo.
+                let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+                let (built_time, inst_time) = match scenario {
+                    BundleScenario::StaleMtime => {
+                        (base_time + Duration::from_secs(*stale_delta), base_time)
+                    }
+                    _ => (base_time, base_time + Duration::from_secs(*mtime_delta)),
+                };
+                std::fs::File::options()
+                    .write(true)
+                    .open(&built_bin)
+                    .and_then(|f| f.set_modified(built_time))
+                    .map_err(|e| e.to_string())?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(&installed_bin)
+                    .and_then(|f| f.set_modified(inst_time))
+                    .map_err(|e| e.to_string())?;
+
+                let out = Command::new("bash")
+                    .args([sandbox_script_path.to_str().unwrap(), "--verify"])
+                    .output()
+                    .map_err(|e| format!("bash --verify spawn failed: {e}"))?;
+                let stderr = String::from_utf8_lossy(&out.stderr);
+
+                match scenario {
+                    BundleScenario::ValidWithAdHocSign => {
+                        if !out.status.success() {
+                            return Err(format!("valid ad-hoc bundle failed --verify: {stderr}"));
+                        }
+                        // Confirma que a assinatura ad-hoc realmente alterou bytes brutos (onde cmp -s falharia).
+                        let raw_built = std::fs::read(&built_bin).map_err(|e| e.to_string())?;
+                        let raw_inst = std::fs::read(&installed_bin).map_err(|e| e.to_string())?;
+                        if raw_built == raw_inst {
+                            return Err(
+                                "expected ad-hoc codesign to alter installed binary bytes".into()
+                            );
+                        }
+                    }
+                    BundleScenario::WrongBundleId => {
+                        if out.status.success() || !stderr.contains("CFBundleIdentifier") {
+                            return Err(format!(
+                                "WrongBundleId should fail with CFBundleIdentifier diagnostic, got status={}, stderr={stderr}",
+                                out.status
+                            ));
+                        }
+                    }
+                    BundleScenario::WrongVersion => {
+                        if out.status.success() || !stderr.contains("CFBundleShortVersionString") {
+                            return Err(format!(
+                                "WrongVersion should fail with CFBundleShortVersionString diagnostic, got status={}, stderr={stderr}",
+                                out.status
+                            ));
+                        }
+                    }
+                    BundleScenario::BrokenCodesign => {
+                        if out.status.success() || !stderr.contains("assinatura") {
+                            return Err(format!(
+                                "BrokenCodesign should fail with signature diagnostic, got status={}, stderr={stderr}",
+                                out.status
+                            ));
+                        }
+                    }
+                    BundleScenario::UuidMismatch => {
+                        if out.status.success() || !stderr.contains("UUID Mach-O") {
+                            return Err(format!(
+                                "UuidMismatch should fail with UUID Mach-O diagnostic, got status={}, stderr={stderr}",
+                                out.status
+                            ));
+                        }
+                    }
+                    BundleScenario::StaleMtime => {
+                        if out.status.success() || !stderr.contains("desatualizado") {
+                            return Err(format!(
+                                "StaleMtime should fail with stale diagnostic, got status={}, stderr={stderr}",
+                                out.status
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
     }
 }

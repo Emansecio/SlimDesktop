@@ -6,12 +6,9 @@ impl App {
         self.drawn.sidebar = true;
         let (bar, _) = titlebar(ui.ctx());
         let pid = self.selected_project_id();
-        // Sem projeto não há onde abrir sessão nem o que buscar: as duas ações ficam apagadas.
         let has_projects = !self.store.projects.is_empty();
         let on_new = self.store.selected_session.is_none() && pid.is_some();
         const NEEDS_PROJECT: &str = "Crie um projeto primeiro: o agente trabalha na pasta dele";
-        // As ações da sidebar dividem a faixa com os botões da janela, encostadas à direita:
-        // nova sessão, buscar e esconder. A marca fica só na tela de sessão nova.
         ui.horizontal(|ui| {
             ui.set_min_height(bar);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -45,26 +42,31 @@ impl App {
         ui.add_space(theme::SPACE_M);
 
         ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
-        let allowed = if self.sidebar.open && has_projects {
-            let mut allowed = self.search_shown();
-            let before_q = self.sidebar.query.clone();
-            let before_f = self.sidebar.filter;
-            let before_open = self.sidebar.open;
-            self.search_field(ui, allowed.as_ref().map(HashSet::len));
-            if self.sidebar.query != before_q
-                || self.sidebar.filter != before_f
-                || self.sidebar.open != before_open
-            {
-                allowed = self.search_shown();
-            }
-            ui.add_space(theme::SPACE_M);
-            allowed
-        } else {
-            self.search_shown()
-        };
-        // Com projetos, criar outro é o "+" do rótulo "Projetos"; sem nenhum, é a única ação viva.
+        let mut allowed = self.search_shown();
+        eased_collapse(
+            ui,
+            Id::unique("sidebar-search-reveal"),
+            self.sidebar.open && has_projects,
+            |ui| {
+                let before = (
+                    self.sidebar.query.clone(),
+                    self.sidebar.filter,
+                    self.sidebar.open,
+                );
+                self.search_field(ui, allowed.as_ref().map(HashSet::len));
+                if (
+                    self.sidebar.query.as_str(),
+                    self.sidebar.filter,
+                    self.sidebar.open,
+                ) != (before.0.as_str(), before.1, before.2)
+                {
+                    allowed = self.search_shown();
+                }
+                ui.add_space(theme::SPACE_M);
+            },
+        );
         if !has_projects {
-            if sidebar_action(ui, "▣", "Novo projeto", &p, false).clicked() {
+            if sidebar_item(ui, "▣", "Novo projeto", &p, false).clicked() {
                 self.open_new_project();
             }
             ui.add_space(theme::SPACE_M);
@@ -74,47 +76,65 @@ impl App {
         let out = egui::ScrollArea::vertical()
             .max_height(avail.max(80.0))
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.sidebar_lists(ui, allowed);
-            });
+            .show(ui, |ui| self.sidebar_lists(ui, allowed));
         scroll_fades(ui, &out, p.sidebar);
+        self.account_footer(ui, false);
+    }
 
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            let foot = ui.horizontal(|ui| {
-                // A linha da conta abre um menu (Configurações, tema, sobre) e ocupa a largura toda.
-                let (r, resp) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), theme::ROW_H),
-                    Sense::click(),
-                );
-                resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::Button,
-                        true,
-                        format!("Conta: {}", self.user_name),
-                    )
-                });
-                let h = anim(
-                    ui,
-                    resp.id.with("hover"),
-                    resp.hovered()
-                        || egui::Popup::is_id_open(
-                            ui.ctx(),
-                            egui::Popup::default_response_id(&resp),
-                        ),
-                );
-                if h > 0.0 {
-                    ui.painter().rect_filled(
-                        r,
-                        CornerRadius::same(theme::ROW_RADIUS),
-                        p.hover.gamma_multiply(h),
-                    );
-                }
-                // Duas iniciais num disco no tom do nome (sempre o mesmo), um degrau acima da barra. O disco
-                // fica no meio da coluna antes do texto: o nome começa onde começam projetos e sessões.
-                self.paint_account_disc(
+    /// O disco com as iniciais da conta, no tom do nome (sempre o mesmo), um degrau acima da barra.
+    pub(in crate::app) fn paint_account_disc(&self, painter: &egui::Painter, c: egui::Pos2) {
+        let p = &self.theme.palette;
+        let tone = theme::hue(theme::tag_hue(&self.user_name), p);
+        painter.circle(c, ACCOUNT_DISC_R, theme::raised_fill(p), Stroke::NONE);
+        painter.circle(
+            c,
+            ACCOUNT_DISC_R,
+            tone.gamma_multiply(0.2),
+            Stroke::new(1.0, tone.gamma_multiply(0.35)),
+        );
+        paint_text(
+            painter,
+            c,
+            egui::Align2::CENTER_CENTER,
+            &self.user_initials,
+            theme::semibold(ACCOUNT_INITIALS_FS),
+            tone,
+        );
+    }
+
+    fn account_footer(&mut self, ui: &mut Ui, rail: bool) {
+        let p = self.theme.palette;
+        let align = if rail { Align::Center } else { Align::Min };
+        ui.with_layout(Layout::bottom_up(align), |ui| {
+            let line_x = ui.max_rect().x_range();
+            let size = if rail {
+                Vec2::splat(theme::ICON_BUTTON)
+            } else {
+                Vec2::new(ui.available_width(), theme::ROW_H)
+            };
+            let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+            ax_btn(&resp, &format!("Conta: {}", self.user_name));
+            let popup_open =
+                egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+            let h = anim(ui, resp.id.with("hover"), resp.hovered() || popup_open);
+            if h > 0.0 {
+                rect_fill(
                     ui.painter(),
-                    r.left_center() + Vec2::new(SESSION_X / 2.0, 0.0),
+                    pressed(ui, &resp, r),
+                    theme::ROW_RADIUS,
+                    p.hover.gamma_multiply(h),
                 );
+            }
+            let disc_c = if rail {
+                r.center()
+            } else {
+                r.left_center() + Vec2::new(SESSION_X / 2.0, 0.0)
+            };
+            self.paint_account_disc(ui.painter(), disc_c);
+            let mut resp = resp;
+            if rail {
+                resp = resp.on_hover_text(&self.user_name);
+            } else {
                 let short = short_name(&self.user_name);
                 paint_elided(
                     ui.painter(),
@@ -131,51 +151,39 @@ impl App {
                     14.0,
                     p.text3.lerp_to_gamma(p.ink, h),
                 );
-                focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
-                let resp = if short != self.user_name {
-                    resp.on_hover_text(&self.user_name)
-                } else {
-                    resp
-                };
-                egui::Popup::menu(&resp)
-                    .align(egui::RectAlign::TOP_START)
-                    .gap(6.0)
-                    .show(|ui| {
-                        ui.set_width(ACTION_MENU_W);
-                        ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
-                        self.account_menu(ui);
-                    });
-            });
-            ui.painter().hline(
-                foot.response.rect.x_range(),
-                foot.response.rect.top() - theme::SPACE_XS,
-                Stroke::new(1.0, p.border),
+                if short != self.user_name {
+                    resp = resp.on_hover_text(&self.user_name);
+                }
+            }
+            focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
+            egui::Popup::menu(&resp)
+                .align(egui::RectAlign::TOP_START)
+                .gap(6.0)
+                .show(|ui| {
+                    ui.set_width(ACTION_MENU_W);
+                    ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
+                    self.account_menu(ui);
+                });
+            let foot_y = r.top() - theme::SPACE_XS;
+            let foot_x = if rail { line_x } else { r.x_range() };
+            let shadow_rect = egui::Rect::from_min_max(
+                egui::pos2(foot_x.min, foot_y - 10.0),
+                egui::pos2(foot_x.max, foot_y),
             );
+            paint_fade_quad(
+                ui.painter(),
+                shadow_rect,
+                Color32::from_black_alpha(if p.dark { 0x2a } else { 0x0c }),
+                false,
+                true,
+            );
+            ui.painter()
+                .hline(foot_x, foot_y, Stroke::new(1.0, p.border));
         });
     }
 
-    /// O disco com as iniciais da conta, no tom do nome (sempre o mesmo), um degrau acima da barra.
-    pub(in crate::app) fn paint_account_disc(&self, painter: &egui::Painter, c: egui::Pos2) {
-        let p = &self.theme.palette;
-        let tone = theme::hue(theme::tag_hue(&self.user_name), p);
-        painter.circle(c, ACCOUNT_DISC_R, theme::raised_fill(p), Stroke::NONE);
-        painter.circle(
-            c,
-            ACCOUNT_DISC_R,
-            tone.gamma_multiply(0.2),
-            Stroke::new(1.0, tone.gamma_multiply(0.35)),
-        );
-        painter.text(
-            c,
-            egui::Align2::CENTER_CENTER,
-            &self.user_initials,
-            theme::semibold(ACCOUNT_INITIALS_FS),
-            tone,
-        );
-    }
-
     /// O trilho da sidebar recolhida: um ponto por projeto, na ordem da sidebar (leva à sessão mais
-    /// recente dele), e a conta embaixo. Mostrar a sidebar e a sessão nova ficam no cabeçalho.
+    /// recente dele), e a conta embaixo.
     pub(in crate::app) fn sidebar_rail(&mut self, ui: &mut Ui) {
         let p = self.theme.palette;
         let current = self.selected_project_id();
@@ -185,7 +193,6 @@ impl App {
             .iter()
             .map(|pr| (pr.id, project_tone(pr, &p)))
             .collect();
-        // Uma passada pelas sessões: os projetos com alguém pedindo você e os com agente trabalhando.
         let (mut asking, mut working) = (Vec::new(), Vec::new());
         for s in self.store.sessions.iter().filter(|s| !s.archived) {
             if self.asks.contains_key(&s.id) || self.paused.contains_key(&s.id) {
@@ -194,114 +201,135 @@ impl App {
                 working.push(s.project_id);
             }
         }
-        // Os botões da janela ficam sobre o alto do trilho: os pontos começam abaixo deles.
         ui.add_space(titlebar(ui.ctx()).0.max(theme::ICON_BUTTON) + theme::SPACE_M);
         let mut go = None;
         let list_h = (ui.available_height() - SIDEBAR_FOOT_H).max(theme::ICON_BUTTON);
-        egui::ScrollArea::vertical()
+        let out = egui::ScrollArea::vertical()
             .max_height(list_h)
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
+                    let list_top = ui.cursor().top();
+                    let mut active_rel_y = None;
                     for (id, tone) in &dots {
                         let (r, resp) =
                             ui.allocate_exact_size(Vec2::splat(theme::ICON_BUTTON), Sense::click());
                         let name = || self.store.project(*id).map_or("", |pr| pr.name.as_str());
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::Role::Button,
-                                true,
-                                current == Some(*id),
-                                format!("Projeto: {}", name()),
-                            )
-                        });
-                        let h = anim(ui, resp.id.with("hover"), resp.hovered());
-                        if current == Some(*id) {
-                            ui.painter().rect_filled(
-                                r,
-                                CornerRadius::same(theme::ROW_RADIUS),
-                                p.highlight,
-                            );
-                        } else if h > 0.0 {
-                            ui.painter().rect_filled(
-                                r,
-                                CornerRadius::same(theme::ROW_RADIUS),
-                                p.hover.gamma_multiply(h),
+                        let is_cur = current == Some(*id);
+                        if is_cur {
+                            active_rel_y = Some(r.center().y - list_top);
+                        }
+                        ax_sel(&resp, is_cur, &format!("Projeto: {}", name()));
+                        let h = hover_anim(ui, &resp);
+                        let sel = anim(ui, resp.id.with("rail-sel"), is_cur);
+                        let pr = pressed(ui, &resp, r);
+                        if h > 0.0 && sel < 1.0 {
+                            rect_fill(
+                                ui.painter(),
+                                pr,
+                                theme::ROW_RADIUS,
+                                p.hover.gamma_multiply(h * (1.0 - sel)),
                             );
                         }
-                        ui.painter().circle_filled(r.center(), RAIL_DOT_R, *tone);
-                        if asking.contains(id) {
-                            ui.painter().circle(
-                                r.right_top() + Vec2::new(-6.0, 6.0),
-                                3.0,
-                                p.warning,
-                                Stroke::new(1.5, p.sidebar),
+                        if sel > 0.0 {
+                            rect_fill(
+                                ui.painter(),
+                                pr,
+                                theme::ROW_RADIUS,
+                                p.highlight.gamma_multiply(sel),
                             );
-                        } else if working.contains(id) {
+                        }
+                        let tile = egui::Rect::from_center_size(r.center(), Vec2::splat(RAIL_TILE));
+                        rect_box(
+                            ui.painter(),
+                            tile,
+                            theme::RADIUS_S,
+                            tone.gamma_multiply(if is_cur { 0.28 } else { 0.16 }),
+                            Stroke::new(1.0, tone.gamma_multiply(if is_cur { 0.60 } else { 0.34 })),
+                        );
+                        let abbr = initials(name());
+                        let shown = if abbr.is_empty() { "?" } else { abbr.as_str() };
+                        paint_text(
+                            ui.painter(),
+                            tile.center(),
+                            egui::Align2::CENTER_CENTER,
+                            shown,
+                            theme::semibold(ACCOUNT_INITIALS_FS),
+                            p.ink,
+                        );
+                        if asking.contains(id) {
+                            let ask_t = swarm_panel::appear(
+                                ui,
+                                resp.id.with("ask-dot"),
+                                theme::MOTION_FAST,
+                            );
+                            ui.painter().circle(
+                                tile.right_top() + Vec2::new(-1.0, 1.0),
+                                3.0 * ask_t,
+                                p.warning.gamma_multiply(ask_t),
+                                Stroke::new(1.5, p.sidebar.gamma_multiply(ask_t)),
+                            );
+                        }
+                        if working.contains(id) {
                             swarm_panel::paint_live_pulse(
                                 ui,
                                 ui.painter(),
                                 r.center(),
-                                RAIL_DOT_R,
+                                RAIL_TILE * 0.45,
                                 *tone,
                             );
                         }
                         focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
-                        if resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        if hand(resp)
                             .on_hover_ui(|ui| drop(ui.label(name())))
                             .clicked()
                         {
                             go = Some(*id);
                         }
                     }
+                    if let Some(rel_y) = active_rel_y {
+                        let y = list_top
+                            + ease_to(
+                                ui.ctx(),
+                                Id::unique("rail-active-y"),
+                                rel_y,
+                                theme::MOTION_MOVE,
+                            );
+                        let left_x = ui.max_rect().left();
+                        let pill = egui::Rect::from_min_max(
+                            egui::pos2(left_x + 2.0, y - 7.0),
+                            egui::pos2(left_x + 4.5, y + 7.0),
+                        );
+                        rect_fill(ui.painter(), pill, theme::RADIUS_XXS, p.accent);
+                    }
                 });
             });
-        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-            let (r, resp) = ui.allocate_exact_size(Vec2::splat(theme::ICON_BUTTON), Sense::click());
-            resp.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::Role::Button,
-                    true,
-                    format!("Conta: {}", self.user_name),
-                )
-            });
-            let h = anim(
-                ui,
-                resp.id.with("hover"),
-                resp.hovered()
-                    || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)),
-            );
-            if h > 0.0 {
-                ui.painter().rect_filled(
-                    r,
-                    CornerRadius::same(theme::ROW_RADIUS),
-                    p.hover.gamma_multiply(h),
-                );
-            }
-            self.paint_account_disc(ui.painter(), r.center());
-            focus_ring(ui, &resp, r, theme::ROW_RADIUS, &p);
-            egui::Popup::menu(&resp.on_hover_text(&self.user_name))
-                .align(egui::RectAlign::TOP_START)
-                .gap(6.0)
-                .show(|ui| {
-                    ui.set_width(ACTION_MENU_W);
-                    ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
-                    self.account_menu(ui);
-                });
-        });
+        scroll_fades(ui, &out, p.sidebar);
+        self.account_footer(ui, true);
         if let Some(pid) = go {
-            match self
-                .store
-                .project_sessions(pid, "", false)
-                .first()
-                .map(|s| s.id)
-            {
-                Some(sid) => self.select_session(sid),
-                None => self.new_session_in(pid),
-            }
+            self.select_or_new_project_session(pid);
+        }
+    }
+
+    fn select_or_new_project_session(&mut self, pid: u64) {
+        let sid = self
+            .store
+            .project_sessions(pid, "", false)
+            .first()
+            .map(|s| s.id)
+            .or_else(|| {
+                self.store
+                    .sessions
+                    .iter()
+                    .filter(|s| s.project_id == pid && !s.archived && s.pinned)
+                    .max_by_key(|s| s.order_ms())
+                    .map(|s| s.id)
+            });
+        match sid {
+            Some(sid) => self.select_session(sid),
+            None => self.new_session_in(pid),
         }
     }
 
@@ -322,6 +350,7 @@ impl App {
     /// Menu da conta: quem está usando, Configurações, o tema (uma linha) e o Sobre.
     pub(in crate::app) fn account_menu(&mut self, ui: &mut Ui) {
         let p = self.theme.palette;
+        ui.multiply_opacity(self.popup_layer_fade(ui));
         menu_caption(ui, &p, &self.user_name);
         if menu_item(ui, &p, "⚙", "Configurações", "⌘,").clicked() {
             self.dlg.dialog = Some(Dialog::Settings);
@@ -338,40 +367,184 @@ impl App {
         }
     }
 
-    /// Sessões que batem com a busca (`q` já em minúsculas). Cada sessão só é lida de novo
-    /// quando muda (mensagem nova, texto chegando, título) ou quando a busca muda.
-    pub(in crate::app) fn search_hits(&mut self, q: &str) -> HashSet<u64> {
-        if self.sidebar.memo.0 != q {
-            self.sidebar.memo = (q.to_string(), HashMap::new());
+    fn search_title_hash(title: &str) -> u64 {
+        let mut h = crate::util::Fnv64::new();
+        h.u64(title.len() as u64);
+        h.str_fast(title);
+        h.finish_u64()
+    }
+
+    #[inline]
+    fn bloom_set1(mask: &mut [u64; 16], key: u64) {
+        let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let b = ((h >> 54) as usize) & 1023;
+        mask[b >> 6] |= 1u64 << (b & 63);
+    }
+
+    #[inline]
+    fn bloom_set2(mask: &mut [u64; 16], key: u64) {
+        let h1 = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let h2 = key.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let b1 = ((h1 >> 54) as usize) & 1023;
+        let b2 = ((h2 >> 54) as usize) & 1023;
+        mask[b1 >> 6] |= 1u64 << (b1 & 63);
+        mask[b2 >> 6] |= 1u64 << (b2 & 63);
+    }
+
+    fn bloom_add_bytes(bytes: &[u8], mask: &mut [u64; 16]) {
+        if bytes.len() < 2 {
+            return;
         }
-        let memo = &mut self.sidebar.memo.1;
-        let mut hits = HashSet::new();
+        let mut prev0 = bytes[0].to_ascii_lowercase();
+        let mut prev1 = bytes[1].to_ascii_lowercase();
+        Self::bloom_set1(mask, u64::from(prev0) | (u64::from(prev1) << 8));
+        for &raw in &bytes[2..] {
+            let b = raw.to_ascii_lowercase();
+            Self::bloom_set1(mask, u64::from(prev1) | (u64::from(b) << 8));
+            Self::bloom_set2(
+                mask,
+                0x1_0000_0000u64
+                    | u64::from(prev0)
+                    | (u64::from(prev1) << 8)
+                    | (u64::from(b) << 16),
+            );
+            prev0 = prev1;
+            prev1 = b;
+        }
+    }
+
+    fn session_bloom(s: &store::Session) -> [u64; 16] {
+        let has_fold = |t: &str| {
+            !t.is_ascii()
+                && (t.contains('\u{212a}') || t.contains('\u{017f}') || t.contains('\u{0130}'))
+        };
+        if has_fold(&s.title) {
+            return [u64::MAX; 16];
+        }
+        let mut mask = [0u64; 16];
+        Self::bloom_add_bytes(s.title.as_bytes(), &mut mask);
+        for m in &s.messages {
+            match m {
+                store::Msg::User { text, .. } | store::Msg::Assistant { text } => {
+                    if has_fold(text) {
+                        return [u64::MAX; 16];
+                    }
+                    Self::bloom_add_bytes(text.as_bytes(), &mut mask);
+                }
+                _ => {}
+            }
+        }
+        mask
+    }
+
+    fn query_bloom(q: &str) -> Option<[u64; 16]> {
+        if !q.is_ascii() || q.len() < 2 {
+            return None;
+        }
+        let mut mask = [0u64; 16];
+        Self::bloom_add_bytes(q.as_bytes(), &mut mask);
+        Some(mask)
+    }
+
+    fn search_hits_arc(&mut self, q: &str) -> std::sync::Arc<HashSet<u64>> {
+        const K: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut sig = (self.store.sessions.len() as u64).wrapping_mul(K) ^ 0xcbf2_9ce4_8422_2325;
         for s in &self.store.sessions {
-            let hit = match memo.get(&s.id) {
-                Some((was, m))
-                    if was.messages == s.messages.len()
-                        && was.updated_ms == s.updated_ms
-                        && was.title == s.title =>
+            let mix = s.id
+                ^ s.rev.rotate_left(13)
+                ^ (s.messages.len() as u64).rotate_left(29)
+                ^ s.updated_ms.rotate_left(41)
+                ^ (s.title.len() as u64).rotate_left(53);
+            sig = (sig ^ mix).wrapping_mul(K);
+        }
+        let sessions_sig = if sig == 0 { 1 } else { sig };
+
+        let memo_in_sync = self.sidebar.memo.0 == self.sidebar.hits_cache.0
+            && (self.store.sessions.is_empty() || !self.sidebar.memo.1.is_empty());
+        if memo_in_sync
+            && self.sidebar.hits_cache.1 == sessions_sig
+            && self.sidebar.hits_cache.0 == q
+        {
+            return self.sidebar.hits_cache.2.clone();
+        }
+
+        let same_query = self.sidebar.memo.0 == q;
+        let prefix_narrowing = !same_query
+            && !self.sidebar.memo.0.is_empty()
+            && q.starts_with(self.sidebar.memo.0.as_str());
+        if !same_query && !prefix_narrowing {
+            self.sidebar.memo.1.clear();
+        }
+        self.sidebar.memo.0.clear();
+        self.sidebar.memo.0.push_str(q);
+
+        let q_bloom = Self::query_bloom(q);
+        let memo = &mut self.sidebar.memo.1;
+        let blooms = &mut self.sidebar.blooms;
+        let mut hits = HashSet::with_capacity(if prefix_narrowing {
+            memo.len().min(self.store.sessions.len())
+        } else {
+            0
+        });
+        for s in &self.store.sessions {
+            let stamp = SearchStamp {
+                messages: s.messages.len(),
+                updated_ms: s.updated_ms,
+                title_hash: Self::search_title_hash(&s.title),
+            };
+            let hit = match memo.get_mut(&s.id) {
+                Some((was, m, _))
+                    if *was == stamp && (same_query || (prefix_narrowing && m.is_none())) =>
                 {
                     m.is_some()
                 }
+                Some((was, m, hit_idx)) if *was == stamp && prefix_narrowing => {
+                    let start = hit_idx.saturating_sub(1);
+                    let (nm, nidx) = store::session_match_from(s, q, start);
+                    *m = nm;
+                    *hit_idx = nidx;
+                    m.is_some()
+                }
                 _ => {
-                    let stamp = SearchStamp {
-                        messages: s.messages.len(),
-                        updated_ms: s.updated_ms,
-                        title: s.title.clone(),
+                    let pass_bloom = if let Some(ref qb) = q_bloom {
+                        let sb = match blooms.get(&s.id) {
+                            Some((bw, mask)) if *bw == stamp => mask,
+                            _ => {
+                                let mask = Self::session_bloom(s);
+                                &blooms.entry(s.id).insert_entry((stamp, mask)).into_mut().1
+                            }
+                        };
+                        (0..16).all(|k| (sb[k] & qb[k]) == qb[k])
+                    } else {
+                        true
                     };
-                    let m = store::session_match(s, q);
-                    let hit = m.is_some();
-                    memo.insert(s.id, (stamp, m));
-                    hit
+                    if !pass_bloom {
+                        memo.insert(s.id, (stamp, None, 0));
+                        false
+                    } else {
+                        let (m, hit_idx) = store::session_match_from(s, q, 0);
+                        let hit = m.is_some();
+                        memo.insert(s.id, (stamp, m, hit_idx));
+                        hit
+                    }
                 }
             };
             if hit {
                 hits.insert(s.id);
             }
         }
-        hits
+
+        let arc = std::sync::Arc::new(hits);
+        self.sidebar.hits_cache.0.clear();
+        self.sidebar.hits_cache.0.push_str(q);
+        self.sidebar.hits_cache.1 = sessions_sig;
+        self.sidebar.hits_cache.2 = arc.clone();
+        arc
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn search_hits(&mut self, q: &str) -> HashSet<u64> {
+        (*self.search_hits_arc(q)).clone()
     }
 
     /// Sessões que a busca da sidebar mostra (texto e filtro juntos); `None` sem busca nem filtro.
@@ -381,7 +554,7 @@ impl App {
         if q.is_empty() && filter.is_none() {
             return None;
         }
-        let hits = (!q.is_empty()).then(|| self.search_hits(&q));
+        let hits = (!q.is_empty()).then(|| self.search_hits_arc(&q));
         let pid = self.selected_project_id();
         let ids = self
             .store
@@ -408,99 +581,67 @@ impl App {
             .memo
             .1
             .get(&id)
-            .and_then(|(_, m)| m.as_ref())
+            .and_then(|(_, m, _)| m.as_ref())
             .and_then(|m| m.as_deref())
     }
 
     /// Busca na sidebar: a própria linha "Buscar" vira o campo, com a contagem e o "×".
-    /// Esc limpa o texto; com o campo vazio, fecha.
     pub(in crate::app) fn search_field(&mut self, ui: &mut Ui, found: Option<usize>) {
         let p = self.theme.palette;
         let edit_id = Id::unique("sidebar-search");
-        let focused = ui.memory(|m| m.has_focus(edit_id));
-        let mut close = false;
-        egui::Frame::new()
-            .fill(p.raised)
-            .corner_radius(CornerRadius::same(theme::ROW_RADIUS))
-            .stroke(Stroke::new(
-                1.0,
-                if focused { p.border_strong } else { p.border },
-            ))
-            .inner_margin(Margin {
-                left: ROW_PAD as i8,
-                right: 4,
-                top: 0,
-                bottom: 0,
-            })
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::SPACE_S;
-                    let (ir, _) = ui.allocate_exact_size(Vec2::new(14.0, 28.0), Sense::hover());
-                    paint_icon(
-                        ui.painter(),
-                        ir.center(),
-                        "⌕",
-                        14.0,
-                        if focused { p.ink } else { p.text2 },
-                    );
-                    let right_w = 26.0 + found.map_or(0.0, |_| 74.0);
-                    let r = ui.add(
-                        TextEdit::singleline(&mut self.sidebar.query)
-                            .id(edit_id)
-                            .hint_text(RichText::new("Buscar nas sessões").color(p.text3))
-                            .frame(egui::Frame::NONE)
-                            .desired_width((ui.available_width() - right_w).max(60.0))
-                            .min_size(Vec2::new(0.0, 28.0))
-                            .font(FontId::proportional(theme::FS_UI))
-                            .align(egui::Align2::LEFT_CENTER),
-                    );
-                    if std::mem::take(&mut self.sidebar.focus) {
-                        r.request_focus();
-                    }
-                    if r.has_focus()
-                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-                    {
-                        if self.sidebar.query.is_empty() {
-                            close = true;
-                        } else {
-                            self.sidebar.query.clear();
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, "✕", "Fechar a busca (Esc)", &p).clicked() {
-                            close = true;
-                        }
-                        if let Some(n) = found {
-                            let text = match n {
-                                0 => "nada".to_string(),
-                                1 => "1 sessão".to_string(),
-                                n => format!("{n} sessões"),
-                            };
-                            ui.label(RichText::new(text).size(theme::FS_CAPTION).color(p.text3));
-                        }
-                    });
-                });
-            });
-        // Filtros: um de cada vez; clicar no que está ligado desliga. Só entram com algo digitado
-        // (ou um filtro ligado): abrir a busca não empurra a lista.
-        if !self.sidebar.query.trim().is_empty() || self.sidebar.filter.is_some() {
-            ui.add_space(theme::SPACE_S);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::splat(theme::SPACE_S);
-                ui.add_space(theme::SPACE_XXS);
-                for (f, label) in [
-                    (SearchFilter::Running, "Rodando"),
-                    (SearchFilter::Unread, "Não lidas"),
-                    (SearchFilter::Project, "Deste projeto"),
-                ] {
-                    let on = self.sidebar.filter == Some(f);
-                    if filter_chip(ui, label, on, &p).clicked() {
-                        self.sidebar.filter = if on { None } else { Some(f) };
-                    }
-                }
-            });
-            ui.add_space(theme::SPACE_XS);
+        let status = found.map_or(String::new(), |n| match n {
+            0 => "nada".to_string(),
+            1 => "1 sessão".to_string(),
+            n => format!("{n} sessões"),
+        });
+        let right_w = ease_to(
+            ui.ctx(),
+            edit_id.with("rw"),
+            26.0 + found.map_or(0.0, |_| 74.0),
+            theme::MOTION_FAST,
+        );
+        let (r, (), mut close) = search_pill(
+            ui,
+            &p,
+            edit_id,
+            &mut self.sidebar.query,
+            ("Buscar nas sessões", &status),
+            (None, right_w, false, true),
+            |_, _| {},
+        );
+        if std::mem::take(&mut self.sidebar.focus) {
+            r.request_focus();
         }
+        if r.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            if self.sidebar.query.is_empty() {
+                close = true;
+            } else {
+                self.sidebar.query.clear();
+            }
+        }
+        eased_collapse(
+            ui,
+            Id::unique("sidebar-search-chips"),
+            !self.sidebar.query.trim().is_empty() || self.sidebar.filter.is_some(),
+            |ui| {
+                ui.add_space(theme::SPACE_S);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(theme::SPACE_S);
+                    ui.add_space(theme::SPACE_XXS);
+                    for (f, label) in [
+                        (SearchFilter::Running, "Rodando"),
+                        (SearchFilter::Unread, "Não lidas"),
+                        (SearchFilter::Project, "Deste projeto"),
+                    ] {
+                        let on = self.sidebar.filter == Some(f);
+                        if filter_chip(ui, label, on, &p).clicked() {
+                            self.sidebar.filter = if on { None } else { Some(f) };
+                        }
+                    }
+                });
+                ui.add_space(theme::SPACE_XS);
+            },
+        );
         if close {
             self.close_search();
         }
@@ -531,20 +672,30 @@ impl App {
             any_unread: bool,
             session_indices: Vec<usize>,
         }
-        let proj_idx: HashMap<u64, usize> = self
+        let n_projects = self.store.projects.len();
+        let proj_idx_map: Option<HashMap<u64, usize>> = (n_projects > 32).then(|| {
+            self.store
+                .projects
+                .iter()
+                .enumerate()
+                .map(|(i, pr)| (pr.id, i))
+                .collect()
+        });
+        let find_proj_idx = |pid: u64| -> Option<usize> {
+            match &proj_idx_map {
+                Some(map) => map.get(&pid).copied(),
+                None => self.store.projects.iter().position(|pr| pr.id == pid),
+            }
+        };
+        let mut buckets: Vec<ProjBucket> = (0..n_projects).map(|_| ProjBucket::default()).collect();
+        let active_project_id = self
             .store
-            .projects
-            .iter()
-            .enumerate()
-            .map(|(i, pr)| (pr.id, i))
-            .collect();
-        let mut buckets: Vec<ProjBucket> = (0..self.store.projects.len())
-            .map(|_| ProjBucket::default())
-            .collect();
-        let mut pinned: Vec<(u64, u64)> = Vec::new();
-        let mut archived: Vec<u64> = Vec::new();
+            .selected_session
+            .and_then(|sid| self.store.session(sid))
+            .map(|s| s.project_id);
+        let (mut pinned, mut archived) = (Vec::new(), Vec::new());
         for (idx, s) in self.store.sessions.iter().enumerate() {
-            let pi = proj_idx.get(&s.project_id).copied();
+            let pi = find_proj_idx(s.project_id);
             if let Some(pi) = pi {
                 let b = &mut buckets[pi];
                 b.last_ms = if b.has_any {
@@ -571,7 +722,11 @@ impl App {
                 b.any_running |= self.busy(s.id);
                 b.any_attention |= self.asks.contains_key(&s.id) || self.paused.contains_key(&s.id);
                 b.any_unread |= s.unread;
-                if !self.store.projects[pi].collapsed || searching {
+                let pr_id = self.store.projects[pi].id;
+                if !self.store.projects[pi].collapsed
+                    || searching
+                    || is_collapse_active(ui.ctx(), Id::unique(("proj-sessions", pr_id)))
+                {
                     b.session_indices.push(idx);
                 }
             }
@@ -587,24 +742,143 @@ impl App {
         }
 
         if self.store.projects.is_empty() {
-            // Sem projetos, a escolha da pasta fica no centro da janela (e soltar uma pasta em
-            // qualquer lugar também cria o projeto): aqui só o que vai aparecer.
             ui.horizontal(|ui| {
                 ui.add_space(ROW_PAD);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("Seus projetos e as sessões de cada um aparecem aqui.")
-                            .size(theme::FS_SMALL)
-                            .color(p.text2),
-                    )
-                    .wrap(),
+                wrap_label(
+                    ui,
+                    "Seus projetos e as sessões de cada um aparecem aqui.",
+                    FontId::proportional(theme::FS_SMALL),
+                    p.text2,
+                    false,
                 );
             });
             return;
         }
+        self.projects_section_header(ui);
+
+        let sort_order = self.store.settings.sort;
+        let mut order: Vec<usize> = (0..n_projects).collect();
+        match sort_order {
+            SortOrder::Recent => order.sort_by_cached_key(|&i| {
+                std::cmp::Reverse(if buckets[i].has_any {
+                    buckets[i].last_ms
+                } else {
+                    self.store.projects[i].created_ms
+                })
+            }),
+            SortOrder::Alphabetical => {
+                order.sort_by(|&a, &b| {
+                    cmp_case_insensitive(&self.store.projects[a].name, &self.store.projects[b].name)
+                });
+            }
+            SortOrder::Manual => {}
+        }
+        let pointer_y = ui.input(|i| i.pointer.interact_pos()).map(|pos| pos.y);
+        let mut row_rects: Vec<(u64, egui::Rect)> = Vec::with_capacity(order.len());
+        for &pi in &order {
+            let b = &mut buckets[pi];
+            let (proj_id, proj_collapsed, proj_tone_c, proj_matches_q) = {
+                let pr = &self.store.projects[pi];
+                let matches = if searching && b.count == 0 && !filtered {
+                    contains_case_insensitive(&pr.name, &q)
+                } else {
+                    true
+                };
+                (pr.id, pr.collapsed, project_tone(pr, &p), matches)
+            };
+            if searching && b.count == 0 && (filtered || !proj_matches_q) {
+                continue;
+            }
+            let collapse_id = Id::unique(("proj-sessions", proj_id));
+            let is_open = !proj_collapsed || searching;
+            let has_active = active_project_id == Some(proj_id);
+            let sessions = self.ordered_project_sessions(
+                ui.ctx(),
+                &mut b.session_indices,
+                sort_order,
+                is_open,
+                collapse_id,
+            );
+            let (r, open_t) = self.project_row(
+                ui,
+                pi,
+                is_open,
+                has_active,
+                (b.any_running, b.any_attention, b.any_unread, b.count),
+            );
+            row_rects.push((proj_id, r));
+            let guide_idx = ui.painter().add(egui::Shape::Noop);
+            let body_top = ui.cursor().min.y;
+            eased_collapse(ui, collapse_id, is_open, |ui| {
+                ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
+                for id in &sessions {
+                    self.session_row(ui, *id, now);
+                }
+                if b.count == 0 && !searching {
+                    ui.add_space(theme::SPACE_XXS);
+                    ui.horizontal(|ui| {
+                        ui.add_space(SESSION_X);
+                        if text_link(ui, "Nenhuma sessão. Começar uma", 12.5, &p).clicked() {
+                            self.new_session_in(proj_id);
+                        }
+                    });
+                }
+            });
+            let body_bottom = ui.cursor().min.y;
+            if open_t > 0.02 && body_bottom > body_top + 6.0 {
+                let guide_x = r.left() + ROW_PAD + 3.5;
+                let guide_top = body_top + 2.0;
+                let guide_bottom = (body_bottom - 4.0).max(guide_top);
+                let guide_color = if has_active {
+                    proj_tone_c.gamma_multiply(0.36 * open_t)
+                } else {
+                    p.border.gamma_multiply(0.85 * open_t)
+                };
+                ui.painter().set(
+                    guide_idx,
+                    egui::Shape::line_segment(
+                        [
+                            egui::pos2(guide_x, guide_top),
+                            egui::pos2(guide_x, guide_bottom),
+                        ],
+                        Stroke::new(1.0, guide_color),
+                    ),
+                );
+            }
+            ui.add_space(theme::SPACE_XXS + (theme::SPACE_S - theme::SPACE_XXS) * open_t);
+        }
+        self.handle_project_drag(ui, &order, &row_rects, pointer_y);
+
+        if !archived.is_empty() {
+            ui.add_space(theme::SPACE_M);
+            if section_toggle(
+                ui,
+                "Arquivadas",
+                archived.len(),
+                self.sidebar.show_archived,
+                &p,
+            )
+            .clicked()
+            {
+                self.sidebar.show_archived = !self.sidebar.show_archived;
+            }
+            eased_collapse(
+                ui,
+                Id::unique("arquivadas"),
+                self.sidebar.show_archived,
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
+                    for id in &archived {
+                        self.session_row(ui, *id, now);
+                    }
+                },
+            );
+        }
+    }
+
+    fn projects_section_header(&mut self, ui: &mut Ui) {
+        let p = self.theme.palette;
         let (rect, resp) = section_label(ui, "Projetos", &p);
-        // A ordem (um menu) e o "+" (novo projeto) ficam discretos à vista, nas colunas das ações
-        // das linhas; o destaque total surge ao passar o mouse.
         let [sort, plus] = edge_actions(rect.right_center());
         let r_plus = ui
             .interact(plus, Id::unique("projects-plus"), Sense::click())
@@ -625,26 +899,30 @@ impl App {
             .find(|c| c.0 == sort_order)
             .map_or("☰", |c| c.1);
         let quiet = 0.45 + 0.55 * ht;
-        for (r, glyph, hot) in [
+        for (k, (r, glyph, hot)) in [
             (&r_sort, sort_glyph, r_sort.hovered() || sort_open),
             (&r_plus, "＋", r_plus.hovered()),
-        ] {
-            if hot {
-                ui.painter()
-                    .rect_filled(r.rect, CornerRadius::same(theme::RADIUS_S), p.border);
-            }
-            paint_glyph(
-                ui.painter(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            paint_edge_glyph(
+                ui,
+                resp.id.with(("hdr-act", k)),
                 r.rect,
                 glyph,
-                (if hot { p.ink } else { p.text3 }).gamma_multiply(quiet),
+                hot,
+                p.text3,
+                quiet,
+                1.0,
+                &p,
             );
         }
         if r_plus.clicked() {
             self.open_new_project();
         }
-        egui::Popup::menu(&r_sort).show(|ui| {
-            ui.set_width(ACTION_MENU_W);
+        action_popup(&r_sort, |ui| {
+            ui.multiply_opacity(self.popup_layer_fade(ui));
             ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
             menu_caption(ui, &p, "Ordem dos projetos");
             for (order, glyph, label) in SORT_CHOICES {
@@ -669,217 +947,157 @@ impl App {
             if menu_item(ui, &p, "＋", "Novo projeto", "").clicked() {
                 self.open_new_project();
             }
-            if menu_item(
-                ui,
-                &p,
-                if any_open { "⌃" } else { "⌄" },
-                if any_open {
-                    "Recolher todos os projetos"
-                } else {
-                    "Expandir todos os projetos"
-                },
-                "",
-            )
-            .clicked()
-            {
+            let (g, lbl) = if any_open {
+                ("⌃", "Recolher todos os projetos")
+            } else {
+                ("⌄", "Expandir todos os projetos")
+            };
+            if menu_item(ui, &p, g, lbl, "").clicked() {
                 for pr in &mut self.store.projects {
                     pr.collapsed = any_open;
                 }
                 self.mark_dirty();
             }
         });
+    }
 
-        // Lida de novo: o menu acima pode ter acabado de trocar a ordem.
-        let sort_order = self.store.settings.sort;
-        let mut order: Vec<usize> = (0..self.store.projects.len()).collect();
-        match sort_order {
-            SortOrder::Recent => order.sort_by_cached_key(|&i| {
-                let last = if buckets[i].has_any {
-                    buckets[i].last_ms
+    fn ordered_project_sessions(
+        &self,
+        ctx: &egui::Context,
+        indices: &mut [usize],
+        sort_order: SortOrder,
+        is_open: bool,
+        collapse_id: Id,
+    ) -> Vec<u64> {
+        if !is_open && !is_collapse_active(ctx, collapse_id) {
+            return Vec::new();
+        }
+        if indices.len() > 1 {
+            match sort_order {
+                SortOrder::Recent | SortOrder::Manual => {
+                    indices.sort_by_key(|&i| std::cmp::Reverse(self.store.sessions[i].order_ms()))
+                }
+                SortOrder::Alphabetical => {
+                    indices.sort_by_cached_key(|&i| self.store.sessions[i].title.to_lowercase())
+                }
+            }
+        }
+        let raw: Vec<u64> = indices
+            .iter()
+            .map(|&idx| self.store.sessions[idx].id)
+            .collect();
+        let mut coord_swarms: HashMap<u64, Vec<String>> = HashMap::new();
+        let mut worker_swarm: HashMap<u64, String> = HashMap::new();
+        for &idx in indices.iter() {
+            let s = &self.store.sessions[idx];
+            let mut owned = s.past_swarms.clone();
+            if let Some(l) = s.swarm.as_ref() {
+                if l.member == crate::swarm::mentions::COORDINATOR {
+                    if !owned.iter().any(|id| id == &l.id) {
+                        owned.push(l.id.clone());
+                    }
                 } else {
-                    self.store.projects[i].created_ms
-                };
-                std::cmp::Reverse(last)
-            }),
-            SortOrder::Alphabetical => {
-                order.sort_by_cached_key(|&i| self.store.projects[i].name.to_lowercase())
+                    worker_swarm.insert(s.id, l.id.clone());
+                }
             }
-            SortOrder::Manual => {}
-        }
-        let mut drop_slot: Option<usize> = None;
-        let pointer_y = ui.input(|i| i.pointer.interact_pos()).map(|pos| pos.y);
-        let mut row_rects: Vec<(u64, egui::Rect)> = Vec::with_capacity(order.len());
-        for pi in order {
-            let b = &mut buckets[pi];
-            if searching
-                && b.count == 0
-                && (filtered || !self.store.projects[pi].name.to_lowercase().contains(&q))
-            {
-                continue;
-            }
-            let proj = self.store.projects[pi].clone();
-            let sessions: Vec<u64> = if !proj.collapsed || searching {
-                if b.session_indices.len() > 1 {
-                    match sort_order {
-                        SortOrder::Recent | SortOrder::Manual => b
-                            .session_indices
-                            .sort_by_key(|&i| std::cmp::Reverse(self.store.sessions[i].order_ms())),
-                        SortOrder::Alphabetical => b
-                            .session_indices
-                            .sort_by_cached_key(|&i| self.store.sessions[i].title.to_lowercase()),
-                    }
-                }
-                let raw: Vec<u64> = b
-                    .session_indices
-                    .iter()
-                    .map(|&idx| self.store.sessions[idx].id)
-                    .collect();
-                // Os agentes de um swarm ficam logo abaixo do coordenador deles.
-                let mut swarm_map: HashMap<u64, (String, bool)> = HashMap::new();
-                for &idx in &b.session_indices {
-                    let s = &self.store.sessions[idx];
-                    if let Some(l) = s.swarm.as_ref() {
-                        swarm_map.insert(
-                            s.id,
-                            (
-                                l.id.clone(),
-                                l.member == crate::swarm::mentions::COORDINATOR,
-                            ),
-                        );
-                    }
-                }
-                if swarm_map.is_empty() {
-                    raw
-                } else {
-                    swarm_panel::agents_under_coordinator(&raw, |id| swarm_map.get(&id).cloned())
-                }
-            } else {
-                Vec::new()
-            };
-            let r = self.project_row(
-                ui,
-                &proj,
-                (b.any_running, b.any_attention, b.any_unread, b.count),
-            );
-            row_rects.push((proj.id, r));
-            providers::reveal(
-                ui,
-                Id::unique(("proj-sessions", proj.id)),
-                !proj.collapsed || searching,
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
-                    for id in &sessions {
-                        self.session_row(ui, *id, now);
-                    }
-                    if b.count == 0 && !searching {
-                        ui.add_space(theme::SPACE_XXS);
-                        ui.horizontal(|ui| {
-                            ui.add_space(SESSION_X);
-                            if text_link(ui, "Nenhuma sessão. Começar uma", 12.5, &p).clicked() {
-                                self.new_session_in(proj.id);
-                            }
-                        });
-                    }
-                },
-            );
-            ui.add_space(if proj.collapsed && !searching {
-                theme::SPACE_XXS
-            } else {
-                theme::SPACE_S
-            });
-        }
-        // Reordenação manual por arraste: linha guia e aplicação ao soltar.
-        if let Some(drag_id) = self.sidebar.drag_project {
-            if let Some(py) = pointer_y
-                && !row_rects.is_empty()
-            {
-                let mut target_store_idx = self.store.projects.len().saturating_sub(1);
-                let mut line_y = row_rects.last().map_or(0.0, |(_, r)| r.bottom() + 2.0);
-                let mut line_x = row_rects[0].1.x_range();
-                for (k, (pid, r)) in row_rects.iter().enumerate() {
-                    if py < r.center().y {
-                        line_y = r.top() - 2.0;
-                        line_x = r.x_range();
-                        target_store_idx = self
-                            .store
-                            .projects
-                            .iter()
-                            .position(|p| p.id == *pid)
-                            .unwrap_or(k);
-                        break;
-                    }
-                    if k + 1 == row_rects.len() {
-                        target_store_idx = self
-                            .store
-                            .projects
-                            .iter()
-                            .position(|p| p.id == *pid)
-                            .unwrap_or(k);
-                    }
-                }
-                drop_slot = Some(target_store_idx);
-                ui.painter()
-                    .hline(line_x, line_y, Stroke::new(2.0, p.accent));
-            }
-            if !ui.input(|i| i.pointer.any_down()) {
-                self.sidebar.drag_project = None;
-                if let Some(to) = drop_slot {
-                    self.store.move_project_to(drag_id, to);
-                    self.store.settings.sort = SortOrder::Manual;
-                    self.mark_dirty();
-                }
+            if !owned.is_empty() {
+                coord_swarms.insert(s.id, owned);
             }
         }
-
-        if !archived.is_empty() {
-            ui.add_space(theme::SPACE_M);
-            if section_toggle(
-                ui,
-                "Arquivadas",
-                archived.len(),
-                self.sidebar.show_archived,
-                &p,
+        if coord_swarms.is_empty() && worker_swarm.is_empty() {
+            raw
+        } else {
+            swarm_panel::agents_under_coordinators(
+                &raw,
+                |id| coord_swarms.get(&id).map(Vec::as_slice).unwrap_or(&[]),
+                |id| worker_swarm.get(&id).map(String::as_str),
             )
-            .clicked()
-            {
-                self.sidebar.show_archived = !self.sidebar.show_archived;
+        }
+    }
+
+    fn handle_project_drag(
+        &mut self,
+        ui: &mut Ui,
+        order: &[usize],
+        row_rects: &[(u64, egui::Rect)],
+        pointer_y: Option<f32>,
+    ) {
+        let Some(drag_id) = self.sidebar.drag_project else {
+            return;
+        };
+        let p = self.theme.palette;
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        let mut drop_target: Option<(u64, bool)> = None;
+        if let Some(py) = pointer_y
+            && !row_rects.is_empty()
+        {
+            let mut line_y = row_rects.last().map_or(0.0, |(_, r)| r.bottom() + 2.0);
+            let mut line_x = row_rects[0].1.x_range();
+            for (k, (pid, r)) in row_rects.iter().enumerate() {
+                if py < r.center().y {
+                    line_y = r.top() - 2.0;
+                    line_x = r.x_range();
+                    drop_target = Some((*pid, false));
+                    break;
+                }
+                if k + 1 == row_rects.len() {
+                    line_x = r.x_range();
+                    drop_target = Some((*pid, true));
+                }
             }
-            providers::reveal(
-                ui,
-                Id::unique("arquivadas"),
-                self.sidebar.show_archived,
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = theme::LIST_GAP;
-                    for id in &archived {
-                        self.session_row(ui, *id, now);
-                    }
-                },
+            let smooth_y = ease_to(
+                ui.ctx(),
+                Id::unique("proj-drop-y"),
+                line_y,
+                theme::MOTION_FAST,
             );
+            ui.painter()
+                .hline(line_x, smooth_y, Stroke::new(2.0, p.accent));
+            ui.painter()
+                .circle_filled(egui::pos2(line_x.min + 3.0, smooth_y), 3.0, p.accent);
+        }
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.sidebar.drag_project = None;
+            ui.ctx()
+                .data_mut(|d| d.remove_temp::<(f32, f32, f64)>(Id::unique("proj-drop-y")));
+            if let Some((anchor_id, after)) = drop_target
+                && let Some((from, to)) =
+                    resolve_project_drop(&self.store.projects, order, drag_id, anchor_id, after)
+                && from != to
+            {
+                if self.store.settings.sort != SortOrder::Manual {
+                    self.store.reorder_projects(order);
+                    self.store.settings.sort = SortOrder::Manual;
+                }
+                self.store.move_project_to(drag_id, to);
+                self.mark_dirty();
+            }
         }
     }
 
     pub(in crate::app) fn project_row(
         &mut self,
         ui: &mut Ui,
-        proj: &Project,
+        proj_index: usize,
+        is_open: bool,
+        has_active: bool,
         status: (bool, bool, bool, usize),
-    ) -> egui::Rect {
+    ) -> (egui::Rect, f32) {
         let p = self.theme.palette;
         self.drawn.project_rows += 1;
+        let proj_id = self.store.projects[proj_index].id;
+        let tone = project_tone(&self.store.projects[proj_index], &p);
         let (rect, resp) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), 24.0),
+            Vec2::new(ui.available_width(), 26.0),
             Sense::click_and_drag(),
         );
-        resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::Button, true, !proj.collapsed, &proj.name)
-        });
+        ax_sel(&resp, is_open, &self.store.projects[proj_index].name);
         if resp.drag_started() {
-            self.sidebar.drag_project = Some(proj.id);
+            self.sidebar.drag_project = Some(proj_id);
         }
-        let dragging_this = self.sidebar.drag_project == Some(proj.id);
+        let dragging_this = self.sidebar.drag_project == Some(proj_id);
         let hovered = ui.rect_contains_pointer(rect) && self.sidebar.drag_project.is_none();
-        let menu_id = Id::unique(("proj-menu", proj.id));
-        // Com o menu aberto a linha continua marcada: fica claro de qual projeto ele é.
+        let menu_id = Id::unique(("proj-menu", proj_id));
         let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id) || resp.context_menu_opened();
         let ht = anim(
             ui,
@@ -887,89 +1105,88 @@ impl App {
             hovered || menu_open || dragging_this,
         );
         if ht > 0.0 {
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius::same(theme::ROW_RADIUS),
+            rect_fill(
+                ui.painter(),
+                pressed(ui, &resp, rect),
+                theme::ROW_RADIUS,
                 p.hover.gamma_multiply(ht),
             );
         }
-        let painter = ui.painter();
-        // O projeto é um título de seção: o nome, pequeno e cinza, depois de um ponto no tom do
-        // projeto (o mesmo no caminho do topo), que ajuda a achá-lo de relance.
-        let name_color = p.text3.lerp_to_gamma(p.text2, ht);
-        painter.circle_filled(
-            rect.left_center() + Vec2::new(ROW_PAD + 3.5, 0.0),
-            3.5,
-            project_tone(proj, &p),
+        let open_t = ease_to(
+            ui.ctx(),
+            Id::unique(("proj-chev", proj_id)),
+            if is_open { 1.0 } else { 0.0 },
+            theme::MOTION_MOVE,
         );
+        let dim = if dragging_this { 0.55 } else { 1.0 };
+        let emphasis = open_t.max(ht).max(if has_active { 1.0 } else { 0.0 });
+        let name_color = p
+            .text2
+            .lerp_to_gamma(p.ink, emphasis * 0.85)
+            .gamma_multiply(dim);
+        let dot_c = rect.left_center() + Vec2::new(ROW_PAD + 3.5, 0.0);
+        if has_active || open_t > 0.05 {
+            let halo_t = if has_active { 1.0 } else { open_t * 0.6 };
+            ui.painter()
+                .circle_filled(dot_c, 5.5, tone.gamma_multiply(0.18 * halo_t * dim));
+        }
+        ui.painter()
+            .circle_filled(dot_c, 3.5, tone.gamma_multiply(dim));
         let name_x = ROW_PAD + PROJECT_DOT_W;
         let name_r = paint_elided(
-            painter,
+            ui.painter(),
             rect.left_center() + Vec2::new(name_x, 0.0),
-            &proj.name,
-            FontId::proportional(theme::FS_SMALL),
+            &self.store.projects[proj_index].name,
+            theme::semibold(theme::FS_SMALL),
             name_color,
             rect.width() - name_x - 72.0,
         );
-        // A seta fica sempre ao lado do nome e gira ao recolher/abrir.
-        let open = anim(ui, resp.id.with("open"), !proj.collapsed);
         paint_chevron(
-            painter,
+            ui.painter(),
             name_r.right_center() + Vec2::new(9.0, 0.5),
-            open,
-            name_color,
+            open_t,
+            p.text3.lerp_to_gamma(p.text2, emphasis).gamma_multiply(dim),
         );
-        // Recolhido: mostra estado vivo (rodando / esperando / não lida / contagem) quando o mouse não está em cima.
         let (any_running, any_attention, any_unread, count) = status;
-        if proj.collapsed && ht < 1.0 {
-            let fade = 1.0 - ht;
+        let status_fade = (1.0 - open_t) * (1.0 - ht);
+        if status_fade > 0.01 {
             let mut rx = rect.right() - 12.0;
             if any_running {
                 spinner(
                     ui,
                     egui::pos2(rx, rect.center().y),
                     3.6,
-                    p.text2.gamma_multiply(fade),
+                    p.text2.gamma_multiply(status_fade),
                 );
                 rx -= 14.0;
-            } else if any_attention {
+            } else if any_attention || any_unread {
+                let c = if any_attention { p.warning } else { p.info };
                 ui.painter().circle_filled(
                     egui::pos2(rx, rect.center().y),
                     3.0,
-                    p.warning.gamma_multiply(fade),
-                );
-                rx -= 12.0;
-            } else if any_unread {
-                ui.painter().circle_filled(
-                    egui::pos2(rx, rect.center().y),
-                    3.0,
-                    p.info.gamma_multiply(fade),
+                    c.gamma_multiply(status_fade),
                 );
                 rx -= 12.0;
             }
             if count > 0 {
-                ui.painter().text(
+                paint_text(
+                    ui.painter(),
                     egui::pos2(rx, rect.center().y),
                     egui::Align2::RIGHT_CENTER,
-                    count.to_string(),
+                    &count.to_string(),
                     FontId::proportional(theme::FS_CAPTION),
-                    p.text3.gamma_multiply(fade * 0.8),
+                    p.text3.gamma_multiply(status_fade * 0.8),
                 );
             }
         }
-
-        // Ações que surgem ao passar o mouse, nas mesmas colunas do rótulo "Projetos" e das sessões:
-        // o menu na borda, a nova sessão ao lado.
         let [dots, plus] = edge_actions(rect.right_center());
-        let mut new_clicked = false;
-        let mut open_menu = false;
-        let mut hot = [false; 2];
+        let (mut new_clicked, mut open_menu, mut hot) = (false, false, [false; 2]);
         if hovered {
             let r_plus = ui
-                .interact(plus, Id::unique(("proj-plus", proj.id)), Sense::click())
+                .interact(plus, Id::unique(("proj-plus", proj_id)), Sense::click())
                 .on_hover_text("Nova sessão neste projeto");
             let r_dots = ui
-                .interact(dots, Id::unique(("proj-dots", proj.id)), Sense::click())
+                .interact(dots, Id::unique(("proj-dots", proj_id)), Sense::click())
                 .on_hover_text("Opções do projeto");
             hot = [r_plus.hovered(), r_dots.hovered()];
             new_clicked = r_plus.clicked();
@@ -977,23 +1194,24 @@ impl App {
         }
         if ht > 0.0 && !dragging_this {
             for (k, (r, g)) in [(plus, "＋"), (dots, "⋯")].into_iter().enumerate() {
-                if hot[k] {
-                    ui.painter()
-                        .rect_filled(r, CornerRadius::same(theme::RADIUS_S), p.border);
-                }
-                paint_glyph(
-                    ui.painter(),
+                paint_edge_glyph(
+                    ui,
+                    resp.id.with(("act", k)),
                     r,
                     g,
-                    (if hot[k] { p.ink } else { p.text2 }).gamma_multiply(ht),
+                    hot[k],
+                    p.text2,
+                    ht,
+                    ht,
+                    &p,
                 );
             }
         }
         focus_ring(ui, &resp, rect, theme::ROW_RADIUS, &p);
         if new_clicked {
-            self.new_session_in(proj.id);
+            self.new_session_in(proj_id);
         } else if resp.clicked() && !open_menu {
-            if let Some(pr) = self.store.project_mut(proj.id) {
+            if let Some(pr) = self.store.project_mut(proj_id) {
                 pr.collapsed = !pr.collapsed;
             }
             self.mark_dirty();
@@ -1004,24 +1222,35 @@ impl App {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
             .show(|ui| {
                 ui.set_width(ACTION_MENU_W);
-                self.project_menu(ui, proj);
+                if let Some(proj) = self.store.project(proj_id).cloned() {
+                    self.project_menu(ui, &proj);
+                }
             });
-        resp.on_hover_text(agent::short_path(&proj.path))
-            .context_menu(|ui| {
-                ui.set_width(ACTION_MENU_W);
-                self.project_menu(ui, proj);
-            });
-        rect
+        let hover_path = hovered.then(|| agent::short_path(&self.store.projects[proj_index].path));
+        let resp = if let Some(path_tip) = hover_path {
+            resp.on_hover_text(path_tip)
+        } else {
+            resp
+        };
+        resp.context_menu(|ui| {
+            ui.set_width(ACTION_MENU_W);
+            if let Some(proj) = self.store.project(proj_id).cloned() {
+                self.project_menu(ui, &proj);
+            }
+        });
+        (rect, open_t)
     }
 
     /// Abre o diálogo de edição com os dados do projeto.
     pub(in crate::app) fn edit_project(&mut self, proj: &Project) {
+        self.accounts.ensure_status();
         self.dlg.dialog = Some(Dialog::EditProject {
             id: proj.id,
             name: proj.name.clone(),
             path: proj.path.display().to_string(),
             agent: proj.agent,
             model: proj.model.clone(),
+            provider: proj.provider.clone(),
             autonomy: proj.autonomy,
             error: String::new(),
         });
@@ -1029,6 +1258,7 @@ impl App {
 
     pub(in crate::app) fn project_menu(&mut self, ui: &mut Ui, proj: &Project) {
         let p = self.theme.palette;
+        ui.multiply_opacity(self.popup_layer_fade(ui));
         ui.spacing_mut().item_spacing.y = 2.0;
         if menu_item(ui, &p, "＋", "Nova sessão", "⌘N").clicked() {
             self.new_session_in(proj.id);
@@ -1044,25 +1274,26 @@ impl App {
         }
         if menu_item(ui, &p, "◫", "Abrir painel do projeto", "").clicked() {
             self.store.settings.show_workspace = true;
-            if let Some(s) = self
-                .store
-                .project_sessions(proj.id, "", false)
-                .first()
-                .map(|s| s.id)
-            {
-                self.select_session(s);
-            }
+            self.swarm.ui.open = false;
+            self.select_or_new_project_session(proj.id);
+            self.switch_ws_project(proj.id);
             self.mark_dirty();
         }
         providers::hairline(ui, &p);
+        let mut move_delta = None;
         if menu_item(ui, &p, "⌃", "Mover para cima", "").clicked() {
-            self.store.move_project(proj.id, -1);
-            self.store.settings.sort = SortOrder::Manual;
-            self.mark_dirty();
+            move_delta = Some(-1);
         }
         if menu_item(ui, &p, "⌄", "Mover para baixo", "").clicked() {
-            self.store.move_project(proj.id, 1);
-            self.store.settings.sort = SortOrder::Manual;
+            move_delta = Some(1);
+        }
+        if let Some(delta) = move_delta {
+            if self.store.settings.sort != SortOrder::Manual {
+                let order = self.store.sorted_project_order();
+                self.store.reorder_projects(&order);
+                self.store.settings.sort = SortOrder::Manual;
+            }
+            self.store.move_project(proj.id, delta);
             self.mark_dirty();
         }
         providers::hairline(ui, &p);
@@ -1073,7 +1304,8 @@ impl App {
 
     /// Linha da sessão. Uma sessão recém-criada entra crescendo; uma arquivada sai encolhendo.
     pub(in crate::app) fn session_row(&mut self, ui: &mut Ui, id: u64, now: u64) {
-        // A sessão compartilhada, achada uma vez para a linha inteira.
+        let t_now = ui.input(|i| i.time);
+        self.ui_time = t_now;
         let Some(sess) = self.store.session_arc(id) else {
             return;
         };
@@ -1085,10 +1317,21 @@ impl App {
         } else {
             (now.saturating_sub(created) as f64 / 1000.0 / ROW_ANIM_S).min(1.0) as f32
         };
+        let unarch_grow = if reduce {
+            1.0
+        } else if let Some(&since) = self.unarchived_at.get(&id) {
+            let p_t = ((t_now - since) / ROW_ANIM_S).clamp(0.0, 1.0) as f32;
+            if p_t >= 1.0 {
+                self.unarchived_at.remove(&id);
+            }
+            p_t
+        } else {
+            1.0
+        };
         let shrink = self.archiving.get(&id).map_or(1.0, |at| {
             (1.0 - (self.now_s() - at) / ROW_ANIM_S).clamp(0.0, 1.0) as f32
         });
-        let f = egui::emath::easing::cubic_out(grow) * egui::emath::easing::cubic_in_out(shrink);
+        let f = egui::emath::easing::cubic_out(grow.min(unarch_grow)) * ease_in_out(shrink);
         if f >= 1.0 {
             self.session_row_body(ui, sess, now, 1.0);
             return;
@@ -1109,8 +1352,7 @@ impl App {
         });
     }
 
-    /// A linha lê da sessão compartilhada (título, swarm, modo) sem copiar o texto nem procurar
-    /// a sessão de novo a cada pergunta.
+    /// A linha lê da sessão compartilhada (título, swarm, modo) sem copiar o texto.
     pub(in crate::app) fn session_row_body(
         &mut self,
         ui: &mut Ui,
@@ -1129,15 +1371,12 @@ impl App {
         );
         self.drawn.session_rows += 1;
         let selected = self.store.selected_session == Some(id);
-        // Achada pela busca dentro de uma mensagem: a segunda linha mostra o trecho.
         let snippet = self.search_snippet(id).map(str::to_owned);
         let two = self.store.settings.two_line_rows || snippet.is_some();
         let h = session_row_h(two, self.store.settings.compact_chat);
         let (alloc, resp) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), h * scale), Sense::click());
-        // Durante a animação a linha ocupa menos altura; o desenho segue no tamanho cheio, cortado.
         let row = egui::Rect::from_min_size(alloc.min, Vec2::new(alloc.width(), h));
-        // Agente de swarm: recuado, com fio guia e bolinha de estado pulsante; coordenador leva ícone ◇.
         let swarm = sess
             .swarm
             .as_ref()
@@ -1145,43 +1384,47 @@ impl App {
         let agent = swarm
             .filter(|l| l.member != crate::swarm::mentions::COORDINATOR)
             .and_then(|l| Some(self.swarm.engines.get(&l.id)?.state(&l.member, self)));
-        // O leitor de tela diz o estado do agente junto do nome ("@backend, precisa de você").
         let spoken = || match agent {
             Some(st) => format!("{title}, {}", swarm_panel::state_label(st).to_lowercase()),
             None => title.to_owned(),
         };
-        // Fora da área visível da lista: a linha ocupa o lugar e segue alcançável pelo teclado e
-        // pelo leitor de tela, mas nada dela é medido nem pintado.
         if scale >= 1.0 && !ui.is_rect_visible(row) && !resp.has_focus() {
-            resp.widget_info(|| {
-                egui::WidgetInfo::selected(egui::Role::Button, true, selected, spoken())
-            });
+            ax_sel(&resp, selected, &spoken());
             return;
         }
         let running = self.busy(id);
-        let archiving_now = self.archiving.contains_key(&id);
         let hovered = ui.rect_contains_pointer(row)
             && self.sidebar.drag_project.is_none()
-            && !archiving_now;
+            && !self.archiving.contains_key(&id);
         let menu_id = Id::unique(("sess-menu", id));
-        // Com o menu aberto a linha continua marcada: fica claro de qual sessão ele é.
         let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id) || resp.context_menu_opened();
         let ht = anim(ui, resp.id.with("hover"), hovered || menu_open);
         let sel_t = anim(ui, resp.id.with("sel"), selected);
-        // A escolhida sobe um degrau suavemente (sombra e fio de luz); o mouse só clareia o fundo.
+        let paint_row = pressed(ui, &resp, row);
         if ht > 0.0 && sel_t < 1.0 {
-            ui.painter().rect_filled(
-                row,
-                CornerRadius::same(theme::ROW_RADIUS),
+            rect_fill(
+                ui.painter(),
+                paint_row,
+                theme::ROW_RADIUS,
                 p.hover.gamma_multiply(ht * (1.0 - sel_t)),
             );
         }
         if sel_t > 0.0 {
-            for mut sh in theme::raised(row, theme::ROW_RADIUS, &p) {
+            for mut sh in theme::raised(paint_row, theme::ROW_RADIUS, &p) {
                 if sel_t < 1.0 {
                     fade_shape(&mut sh, sel_t);
                 }
                 ui.painter().add(sh);
+            }
+            if let Some(proj) = self.store.project(sess.project_id) {
+                let accent = project_tone(proj, &p).gamma_multiply(0.92 * sel_t);
+                let inset_y = (paint_row.height() * 0.22).clamp(6.0, 10.0);
+                let cx = paint_row.left() + ROW_PAD + 3.5;
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(cx - 1.25, paint_row.top() + inset_y),
+                    egui::pos2(cx + 1.25, paint_row.bottom() - inset_y),
+                );
+                rect_fill(ui.painter(), bar, theme::RADIUS_XXS, accent);
             }
         }
         let title_y = if two {
@@ -1189,7 +1432,8 @@ impl App {
         } else {
             row.center().y
         };
-        let is_swarm_coord = agent.is_none() && swarm.is_some();
+        let is_swarm_coord =
+            agent.is_none() && swarm.is_some() && !self.coordinator_swarm_finished(id);
         let x0 = match agent {
             Some(st) => {
                 ui.painter().vline(
@@ -1215,45 +1459,49 @@ impl App {
                 paint_icon(
                     ui.painter(),
                     egui::pos2(row.left() + ROW_PAD + 3.5, title_y),
-                    "◇",
+                    "swarm",
                     12.0,
-                    if selected { p.ink } else { p.text2 },
+                    p.text2.lerp_to_gamma(p.ink, sel_t),
                 );
                 row.left() + SESSION_X
             }
             None => row.left() + SESSION_X,
         };
-        resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::Button, true, selected, spoken())
-        });
-        let color = if selected || unread || running {
+        ax_sel(&resp, selected, &spoken());
+        let color = if unread || running {
             p.ink
         } else {
-            p.text2.lerp_to_gamma(p.ink, ht)
+            p.text2.lerp_to_gamma(p.ink, sel_t.max(ht))
         };
         let q = self.sidebar.query.trim();
-        // O tempo compacto é medido uma vez: o mesmo texto já montado dá a largura e é pintado.
-        // Agente de swarm fica sem hora: o ponto de estado já diz o que ele faz, e "agora" se repetia.
-        let compact_time = (!two && !running && !unread && agent.is_none()).then(|| {
-            ui.painter().layout_no_wrap(
-                store::compact_relative_time(at, now),
+        let compact_time = (!two && !running && agent.is_none()).then(|| {
+            measure_text(
+                ui.painter(),
+                &store::compact_relative_time(at, now),
                 FontId::proportional(theme::FS_CAPTION),
-                Color32::PLACEHOLDER,
             )
         });
-        let time_w = compact_time.as_ref().map_or(0.0, |g| g.size().x + 12.0);
-        let hover_trail: f32 = if is_archived { 54.0 } else { 78.0 };
-        let title_trail = if ht > 0.0 {
-            if !two && ht < 1.0 {
-                hover_trail.max(time_w)
-            } else {
-                hover_trail
-            }
-        } else if !two && time_w > 0.0 {
+        let dot_extra = if !two && !running && unread {
+            14.0
+        } else {
+            0.0
+        };
+        let time_w = compact_time
+            .as_ref()
+            .map_or(0.0, |g| g.size().x + 18.0 + dot_extra);
+        let hover_trail: f32 = if is_archived { 59.0 } else { 86.0 };
+        let base_trail = if !two && time_w > 0.0 {
             time_w.max(26.0)
         } else {
             26.0
         };
+        let target_trail = if !two && ht < 1.0 {
+            hover_trail.max(time_w)
+        } else {
+            hover_trail
+        };
+        let title_trail =
+            base_trail + (target_trail - base_trail) * egui::emath::easing::cubic_out(ht);
         let title_cut = paint_match(
             ui.painter(),
             egui::pos2(x0, title_y),
@@ -1264,110 +1512,102 @@ impl App {
             search_mark(&p),
             row.right() - title_trail - x0,
         );
-        // À direita: trabalhando / não lida / tempo compacto (1 linha). Ao passar o mouse dá lugar às ações rápidas.
         let ind = egui::pos2(row.right() - 14.0, title_y);
         if ht < 1.0 {
             if running {
                 spinner(ui, ind, 4.0, p.text2.gamma_multiply(1.0 - ht));
+            } else if let Some(g) = compact_time {
+                let time_right = row.right() - 10.0;
+                let gw = g.size().x;
+                let at = egui::Align2::RIGHT_CENTER
+                    .anchor_size(egui::pos2(time_right, title_y), g.size())
+                    .min;
+                ui.painter().galley(at, g, p.text3.gamma_multiply(1.0 - ht));
+                if unread {
+                    ui.painter().circle_filled(
+                        egui::pos2(time_right - gw - 8.0, title_y),
+                        3.5,
+                        p.info.gamma_multiply(1.0 - ht),
+                    );
+                }
             } else if unread {
                 ui.painter()
                     .circle_filled(ind, 3.5, p.info.gamma_multiply(1.0 - ht));
-            } else if let Some(g) = compact_time {
-                let at = egui::Align2::RIGHT_CENTER
-                    .anchor_size(egui::pos2(row.right() - 10.0, title_y), g.size())
-                    .min;
-                ui.painter().galley(at, g, p.text3.gamma_multiply(1.0 - ht));
             }
         }
         let [dots, arch, pin] = edge_actions_n::<3>(egui::pos2(row.right(), title_y));
-        let mut open_menu = false;
-        let mut arch_clicked = false;
-        let mut pin_clicked = false;
-        let mut dots_hot = false;
-        let mut arch_hot = false;
-        let mut pin_hot = false;
+        let (arch_lbl, arch_tip) = if is_archived {
+            ("Desarquivar", "Desarquivar (⌘⇧A)")
+        } else {
+            ("Arquivar", "Arquivar (⌘⇧A)")
+        };
+        let (pin_lbl, pin_tip) = if is_pinned {
+            ("Desafixar", "Desafixar (⌘⇧P)")
+        } else {
+            ("Fixar", "Fixar (⌘⇧P)")
+        };
+        let acts = [
+            (
+                true,
+                dots,
+                "sess-dots",
+                "Opções da sessão",
+                "Opções da sessão",
+                "act-dots",
+                "⋯",
+                false,
+            ),
+            (
+                true,
+                arch,
+                "sess-arch",
+                arch_lbl,
+                arch_tip,
+                "act-arch",
+                "🗄",
+                false,
+            ),
+            (
+                !is_archived,
+                pin,
+                "sess-pin",
+                pin_lbl,
+                pin_tip,
+                "act-pin",
+                "📌",
+                is_pinned,
+            ),
+        ];
+        let (mut hot, mut clicked) = ([false; 3], [false; 3]);
         if hovered {
-            let r_dots = ui
-                .interact(dots, Id::unique(("sess-dots", id)), Sense::click())
-                .on_hover_text("Opções da sessão");
-            r_dots.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, "Opções da sessão")
-            });
-            dots_hot = r_dots.hovered();
-            open_menu = r_dots.clicked();
-
-            let arch_label = if is_archived {
-                "Desarquivar"
-            } else {
-                "Arquivar"
-            };
-            let arch_tip = if is_archived {
-                "Desarquivar (⌘⇧A)"
-            } else {
-                "Arquivar (⌘⇧A)"
-            };
-            let r_arch = ui
-                .interact(arch, Id::unique(("sess-arch", id)), Sense::click())
-                .on_hover_text(arch_tip);
-            r_arch.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, arch_label));
-            arch_hot = r_arch.hovered();
-            arch_clicked = r_arch.clicked();
-
-            if !is_archived {
-                let pin_label = if is_pinned { "Desafixar" } else { "Fixar" };
-                let pin_tip = if is_pinned {
-                    "Desafixar (⌘⇧P)"
-                } else {
-                    "Fixar (⌘⇧P)"
-                };
-                let r_pin = ui
-                    .interact(pin, Id::unique(("sess-pin", id)), Sense::click())
-                    .on_hover_text(pin_tip);
-                r_pin.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, true, pin_label)
-                });
-                pin_hot = r_pin.hovered();
-                pin_clicked = r_pin.clicked();
+            for (k, &(on, r, key, lbl, tip, ..)) in acts.iter().enumerate() {
+                if on {
+                    let hr = edge_hit(ui, r, Id::unique((key, id)), lbl, tip);
+                    (hot[k], clicked[k]) = (hr.hovered(), hr.clicked());
+                }
             }
         }
         if ht > 0.0 {
-            if dots_hot {
-                ui.painter()
-                    .rect_filled(dots, CornerRadius::same(theme::RADIUS_S), p.border);
-            }
-            paint_glyph(
-                ui.painter(),
-                dots,
-                "⋯",
-                (if dots_hot { p.ink } else { p.text2 }).gamma_multiply(ht),
-            );
-            if arch_hot {
-                ui.painter()
-                    .rect_filled(arch, CornerRadius::same(theme::RADIUS_S), p.border);
-            }
-            paint_glyph(
-                ui.painter(),
-                arch,
-                "🗄",
-                (if arch_hot { p.ink } else { p.text2 }).gamma_multiply(ht),
-            );
-            if !is_archived {
-                if pin_hot {
-                    ui.painter()
-                        .rect_filled(pin, CornerRadius::same(theme::RADIUS_S), p.border);
+            for (k, &(on, r, _, _, _, akey, glyph, force_hot)) in acts.iter().enumerate() {
+                if on {
+                    paint_edge_glyph(
+                        ui,
+                        resp.id.with(akey),
+                        r,
+                        glyph,
+                        force_hot || hot[k],
+                        p.text2,
+                        ht,
+                        ht,
+                        &p,
+                    );
                 }
-                paint_glyph(
-                    ui.painter(),
-                    pin,
-                    "📌",
-                    (if pin_hot || is_pinned { p.ink } else { p.text2 }).gamma_multiply(ht),
-                );
             }
         }
+        let [open_menu, arch_clicked, pin_clicked] = clicked;
         focus_ring(ui, &resp, row, theme::ROW_RADIUS, &p);
         if two {
             let y = row.top() + 27.0;
-            // Trabalhando: o que o agente faz agora ("Editando app.rs"), quando dá para dizer.
             if let Some(snip) = &snippet {
                 paint_match(
                     ui.painter(),
@@ -1389,13 +1629,15 @@ impl App {
             } else if agent == Some(crate::swarm::engine::State::Failed) {
                 ("Falhou".to_string(), p.danger)
             } else if running {
-                let live = self.swarm_live_info(id);
-                let label = live.headline.unwrap_or_else(|| "Trabalhando".to_string());
-                (label, p.text2)
+                (
+                    self.swarm_live_info(id)
+                        .headline
+                        .unwrap_or_else(|| "Trabalhando".to_string()),
+                    p.text2,
+                )
             } else {
                 (store::relative_time(at, now), p.text3)
             };
-            // Ícone discreto apenas para Code Mode.
             let mut x = x0;
             let is_code_sess = sess.autonomy_override == Some(Autonomy::Code)
                 || (sess.autonomy_override.is_none()
@@ -1416,13 +1658,13 @@ impl App {
                 row.right() - x - 30.0,
             );
         }
-        // O título inteiro só vira dica quando não coube na linha e o ponteiro não está numa ação.
-        let action_hot = dots_hot || arch_hot || pin_hot;
+        let action_hot = hot.into_iter().any(|x| x);
         let resp = if title_cut && !action_hot {
             resp.on_hover_text(title)
         } else {
             resp
         };
+        drop(sess);
         if pin_clicked {
             self.toggle_pin(id);
         } else if arch_clicked {
@@ -1430,7 +1672,6 @@ impl App {
         } else if resp.clicked() && !open_menu {
             self.select_session(id);
         }
-        // O menu só é montado quando abre (são muitas linhas na lista).
         if open_menu || egui::Popup::is_id_open(ui.ctx(), menu_id) {
             egui::Popup::new(menu_id, ui.ctx().clone(), dots, ui.layer_id())
                 .open_memory(open_menu.then_some(egui::SetOpenCommand::Toggle))
@@ -1452,6 +1693,7 @@ impl App {
         let Some(s) = self.store.session(id) else {
             return;
         };
+        ui.multiply_opacity(self.popup_layer_fade(ui));
         let (pinned, archived, unread, aid) =
             (s.pinned, s.archived, s.unread, s.agent_session.clone());
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -1480,19 +1722,12 @@ impl App {
         {
             self.toggle_archive(id);
         }
-        if menu_item(
-            ui,
-            &p,
-            if unread { "ok" } else { "dot-ring" },
-            if unread {
-                "Marcar como lida"
-            } else {
-                "Marcar como não lida"
-            },
-            "",
-        )
-        .clicked()
-        {
+        let (ug, ul) = if unread {
+            ("ok", "Marcar como lida")
+        } else {
+            ("dot-ring", "Marcar como não lida")
+        };
+        if menu_item(ui, &p, ug, ul, "").clicked() {
             if let Some(s) = self.store.session_mut(id) {
                 s.unread = !unread;
             }
@@ -1519,7 +1754,6 @@ impl App {
         };
         let path = self.store.project(s.project_id).map(|pr| pr.path.clone());
         ui.spacing_mut().item_spacing.y = 2.0;
-        // O que a sessão já gastou e quanto da janela de contexto ela ocupa (o que se souber).
         let (tokens, cost) = self.session_spend(id);
         let context = (s.context.1 > 0)
             .then(|| format!("contexto {}%", context_pct(s.context.0, s.context.1)));
@@ -1536,8 +1770,7 @@ impl App {
             providers::hairline(ui, &p);
         }
         if menu_item(ui, &p, "📄", "Copiar conversa em Markdown", "").clicked() {
-            let md = conversation_markdown(s);
-            ui.ctx().copy_text(md);
+            ui.ctx().copy_text(conversation_markdown(s));
             self.toast_with("Conversa copiada.", ToastIcon::Ok, None);
         }
         if let Some(path) = path {
@@ -1577,14 +1810,15 @@ impl App {
         };
         if s.archived {
             s.archived = false;
+            if !reduce {
+                self.unarchived_at.insert(id, self.ui_time);
+            }
             self.mark_dirty();
             return;
         }
         if self.archiving.contains_key(&id) {
             return;
         }
-        // A linha encolhe primeiro (finish_archiving marca como arquivada no fim); com animações
-        // reduzidas, arquiva na hora.
         if reduce {
             s.archived = true;
             self.mark_dirty();
@@ -1598,10 +1832,8 @@ impl App {
         );
     }
 
-    /// Desfaz o arquivamento, mesmo se a linha ainda estiver encolhendo.
-    /// "Desfazer" do aviso de troca de provedor: o Slim volta ao provedor de antes e o projeto
-    /// ao modelo de antes. Se o provedor não voltar, o projeto fica como está (senão o modelo
-    /// iria para o provedor errado).
+    /// Volta o modelo do projeto e o provedor do Slim ao estado anterior.
+    #[cfg(test)]
     pub(in crate::app) fn restore_model(
         &mut self,
         pid: u64,
@@ -1633,8 +1865,12 @@ impl App {
     }
 
     pub(in crate::app) fn undo_archive(&mut self, id: u64) {
+        let reduce = self.store.settings.reduce_motion;
         self.archiving.remove(&id);
         if let Some(s) = self.store.session_mut(id) {
+            if s.archived && !reduce {
+                self.unarchived_at.insert(id, self.ui_time);
+            }
             s.archived = false;
         }
         self.mark_dirty();
@@ -1660,8 +1896,24 @@ impl App {
         }
     }
 
+    /// Opacidade suave de entrada para um `LayerId` específico registrado em `popup_seen`.
+    pub(in crate::app) fn popup_layer_fade_id(&self, ctx: &egui::Context, lid: Id) -> f32 {
+        if self.store.settings.reduce_motion {
+            return 1.0;
+        }
+        let Some(&(since, _, _)) = self.popup_seen.get(&lid) else {
+            return 0.0;
+        };
+        anim_progress(ctx, since, POPUP_ANIM_S)
+    }
+
+    /// Opacidade suave de entrada para qualquer popup registrado em `popup_seen` (120 ms, cubic-out).
+    pub(in crate::app) fn popup_layer_fade(&self, ui: &Ui) -> f32 {
+        self.popup_layer_fade_id(ui.ctx(), ui.layer_id().id)
+    }
+
     /// Entrada dos menus flutuantes: crescem suavemente (97,2% → 100%) com leve deslizamento
-    /// direcional de 5 px saindo do chip/ponto de abertura em 160 ms (cubic-out).
+    /// direcional de 5 px saindo do chip/ponto de abertura em 120 ms (cubic-out).
     pub(in crate::app) fn animate_popups(&mut self, ctx: &egui::Context) {
         if self.store.settings.reduce_motion {
             return;
@@ -1687,12 +1939,8 @@ impl App {
             let Some(rect) = ctx.memory(|m| m.area_rect(layer.id)) else {
                 continue;
             };
-            // Fundos de tela cheia (o escurecido dos diálogos) não animam.
-            if rect.width() > screen.width() * 0.8 || rect.height() > screen.height() * 0.8 {
-                continue;
-            }
-            // O menu cresce a partir da borda mais perto do clique e desliza suavemente na direção em que abriu.
-            // Para o menu de "/" e "@" (aberto pelo teclado no campo), ancora sempre na borda colada ao campo.
+            let oversized =
+                rect.width() > screen.width() * 0.8 || rect.height() > screen.height() * 0.8;
             let (since, pivot, slide_y) =
                 self.popup_seen.get(&layer.id).copied().unwrap_or_else(|| {
                     if layer.id == ids::composer_menu() {
@@ -1706,29 +1954,126 @@ impl App {
                             (now, rect.left_top(), -4.0)
                         };
                     }
-                    let trigger = ctx.input(|i| i.pointer.interact_pos());
-                    let pivot = trigger.map_or(rect.center_bottom(), |at| rect.clamp(at));
-                    // Se o clique está abaixo do centro do popup (ex.: chips do composer no rodapé), o menu sobe (+5 → 0).
+                    let trigger = ctx
+                        .input(|i| i.pointer.interact_pos())
+                        .filter(|&at| rect.distance_to_pos(at) <= 96.0);
+                    let pivot = trigger.map_or(rect.center_top(), |at| rect.clamp(at));
                     let dir = match trigger {
                         Some(at) if at.y >= rect.center().y => 5.0,
-                        _ => -5.0,
+                        Some(_) => -5.0,
+                        None => -4.0,
                     };
                     (now, pivot, dir)
                 });
             seen.insert(layer.id, (since, pivot, slide_y));
             let t = ((now - since) / POPUP_ANIM_S).min(1.0) as f32;
             if t < 1.0 {
-                let eased = egui::emath::easing::cubic_out(t);
-                let scale = 0.972 + 0.028 * eased;
-                let dy = slide_y * (1.0 - eased);
-                let tr = egui::emath::TSTransform::new(
-                    pivot.to_vec2() * (1.0 - scale) + Vec2::new(0.0, dy),
-                    scale,
-                );
-                ctx.transform_layer_shapes_after_rounding(layer, tr);
+                if !oversized {
+                    let eased = egui::emath::easing::cubic_out(t);
+                    let scale = 0.972 + 0.028 * eased;
+                    let dy = slide_y * (1.0 - eased);
+                    let tr = egui::emath::TSTransform::new(
+                        pivot.to_vec2() * (1.0 - scale) + Vec2::new(0.0, dy),
+                        scale,
+                    );
+                    ctx.transform_layer_shapes_after_rounding(layer, tr);
+                }
                 ctx.request_repaint();
             }
         }
         self.popup_seen = seen;
     }
+}
+
+fn edge_hit(ui: &mut Ui, rect: egui::Rect, id: Id, label: &str, tip: &str) -> egui::Response {
+    let r = ui.interact(rect, id, Sense::click()).on_hover_text(tip);
+    ax_btn(&r, label);
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_edge_glyph(
+    ui: &mut Ui,
+    anim_id: Id,
+    rect: egui::Rect,
+    glyph: &str,
+    hot: bool,
+    base_col: Color32,
+    alpha: f32,
+    bg_alpha: f32,
+    p: &Palette,
+) {
+    let a = anim(ui, anim_id, hot);
+    if a > 0.0 {
+        rect_fill(
+            ui.painter(),
+            rect,
+            theme::RADIUS_S,
+            p.border.gamma_multiply(a * bg_alpha),
+        );
+    }
+    paint_glyph(
+        ui.painter(),
+        rect,
+        glyph,
+        base_col.lerp_to_gamma(p.ink, a).gamma_multiply(alpha),
+    );
+}
+
+/// Resolve `(from, to)` na ordem visual `order` ao soltar `drag_id` antes (`after == false`)
+/// ou depois (`after == true`) de `anchor_id`, compensando a remoção de `from` quando
+/// `from < anchor` para que `Store::move_project_to(drag_id, to)` aterrisse no vão da linha guia.
+pub(super) fn resolve_project_drop(
+    projects: &[Project],
+    order: &[usize],
+    drag_id: u64,
+    anchor_id: u64,
+    after: bool,
+) -> Option<(usize, usize)> {
+    let from = order
+        .iter()
+        .position(|&pi| projects.get(pi).is_some_and(|p| p.id == drag_id))?;
+    let anchor = order
+        .iter()
+        .position(|&pi| projects.get(pi).is_some_and(|p| p.id == anchor_id))?;
+    let to = if after {
+        if from <= anchor { anchor } else { anchor + 1 }
+    } else if from < anchor {
+        anchor - 1
+    } else {
+        anchor
+    };
+    Some((from, to))
+}
+
+/// Comparação alfabética sem diferenciar maiúsculas/minúsculas e sem alocar `String`.
+pub(super) fn cmp_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.chars().flat_map(char::to_lowercase);
+    let mut ib = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => match ca.cmp(&cb) {
+                std::cmp::Ordering::Equal => continue,
+                ord => return ord,
+            },
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+/// Verifica se `haystack` contém `needle_lower` (já em minúsculas) sem alocar para ASCII.
+pub(super) fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(&h, &n)| h.to_ascii_lowercase() == n));
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }

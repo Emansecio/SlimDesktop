@@ -91,9 +91,69 @@ impl CompiledProgram {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShaderRenderKey {
+    id: &'static str,
+    tex_w: i32,
+    tex_h: i32,
+    time_bits: u32,
+    dark_bits: u32,
+    intensity_bits: u32,
+    page_bits: [u32; 3],
+    in_session_bits: u32,
+    agent_state_bits: u32,
+    beat_bits: [u32; 4],
+}
+
+impl ShaderRenderKey {
+    fn new(id: &'static str, tex_w: i32, tex_h: i32, u: ShaderUniforms) -> Self {
+        Self {
+            id,
+            tex_w,
+            tex_h,
+            time_bits: u.time.to_bits(),
+            dark_bits: u.dark.to_bits(),
+            intensity_bits: u.intensity.to_bits(),
+            page_bits: [
+                u.page_color[0].to_bits(),
+                u.page_color[1].to_bits(),
+                u.page_color[2].to_bits(),
+            ],
+            in_session_bits: u.in_session.to_bits(),
+            agent_state_bits: u.agent_state.to_bits(),
+            beat_bits: [
+                u.beat[0].to_bits(),
+                u.beat[1].to_bits(),
+                u.beat[2].to_bits(),
+                u.beat[3].to_bits(),
+            ],
+        }
+    }
+}
+
+struct CachedBackdropFbo {
+    fbo: glow::Framebuffer,
+    tex: glow::Texture,
+    tex_w: i32,
+    tex_h: i32,
+    key: Option<ShaderRenderKey>,
+}
+
+/// Smooth ambient shaders render into a 0.55x linear-upscaled FBO (~70% fewer
+/// GPU fragments with identical visual smoothness); crisp glyph/dot shaders
+/// keep 1.0x native resolution while still benefiting from FBO uniform caching.
+fn backdrop_render_scale(id: &str) -> f32 {
+    if id.contains("ascii") || id.contains("halftone") {
+        1.0
+    } else {
+        0.55
+    }
+}
+
 pub struct ShaderEngine {
     vao: Option<glow::VertexArray>,
     programs: HashMap<&'static str, Result<CompiledProgram, String>>,
+    cached_fbo: Option<CachedBackdropFbo>,
 }
 
 const THUMB_W: usize = 288;
@@ -125,6 +185,7 @@ impl ShaderEngine {
         Self {
             vao: None,
             programs: HashMap::new(),
+            cached_fbo: None,
         }
     }
 
@@ -156,29 +217,178 @@ impl ShaderEngine {
         self.programs.get(id).and_then(|r| r.as_ref().ok())
     }
 
-    /// Desenha o shader no viewport atual (o `egui_glow` já configurou viewport e scissor).
+    fn ensure_cached_fbo(
+        &mut self,
+        gl: &glow::Context,
+        tex_w: i32,
+        tex_h: i32,
+    ) -> Option<&mut CachedBackdropFbo> {
+        let needs_alloc = self
+            .cached_fbo
+            .as_ref()
+            .is_none_or(|c| c.tex_w != tex_w || c.tex_h != tex_h);
+        if needs_alloc {
+            if let Some(old) = self.cached_fbo.take() {
+                unsafe {
+                    gl.delete_texture(old.tex);
+                    gl.delete_framebuffer(old.fbo);
+                }
+            }
+            unsafe {
+                let prev_fbo = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+                let fbo = gl.create_framebuffer().ok()?;
+                let Ok(tex) = gl.create_texture() else {
+                    gl.delete_framebuffer(fbo);
+                    return None;
+                };
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::LINEAR as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::LINEAR as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_S,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_WRAP_T,
+                    glow::CLAMP_TO_EDGE as i32,
+                );
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    tex_w,
+                    tex_h,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(tex),
+                    0,
+                );
+                let ok =
+                    gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+                let restore = NonZeroU32::new(prev_fbo.max(0) as u32).map(glow::NativeFramebuffer);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, restore);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                if !ok {
+                    gl.delete_texture(tex);
+                    gl.delete_framebuffer(fbo);
+                    return None;
+                }
+                self.cached_fbo = Some(CachedBackdropFbo {
+                    fbo,
+                    tex,
+                    tex_w,
+                    tex_h,
+                    key: None,
+                });
+            }
+        }
+        self.cached_fbo.as_mut()
+    }
+
+    /// Desenha o shader no viewport atual usando cache FBO indexado por uniformes
+    /// (evitando re-sombrear pixels idênticos em repouso/digitação e reduzindo a
+    /// contagem de fragmentos em shaders ambientais suaves).
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         gl: &glow::Context,
         id: &'static str,
         frag_body: &'static str,
+        vp_left: i32,
+        vp_bottom: i32,
         width_px: f32,
         height_px: f32,
         u: ShaderUniforms,
     ) -> bool {
         let vao = self.ensure_vao(gl);
-        let Some(prog) = self.get_or_compile(gl, id, frag_body) else {
+        if self.get_or_compile(gl, id, frag_body).is_none() {
             return false;
+        }
+        let dst_w = (width_px.round() as i32).max(1);
+        let dst_h = (height_px.round() as i32).max(1);
+        let scale = backdrop_render_scale(id);
+        let tex_w = ((width_px * scale).round() as i32).clamp(1, dst_w);
+        let tex_h = ((height_px * scale).round() as i32).clamp(1, dst_h);
+        let key = ShaderRenderKey::new(id, tex_w, tex_h, u);
+
+        let cached_info = self
+            .ensure_cached_fbo(gl, tex_w, tex_h)
+            .map(|c| (c.fbo, c.key == Some(key)));
+        let Some((fbo, is_hit)) = cached_info else {
+            let Some(prog) = self.programs.get(id).and_then(|r| r.as_ref().ok()) else {
+                return false;
+            };
+            unsafe {
+                draw_fullscreen(gl, prog, vao, width_px, height_px, u);
+            }
+            return true;
         };
+
         unsafe {
-            draw_fullscreen(gl, prog, vao, width_px, height_px, u);
+            let prev_draw_fbo = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+            let prev_read_fbo = gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING);
+            let restore_draw =
+                NonZeroU32::new(prev_draw_fbo.max(0) as u32).map(glow::NativeFramebuffer);
+            let restore_read =
+                NonZeroU32::new(prev_read_fbo.max(0) as u32).map(glow::NativeFramebuffer);
+            if !is_hit {
+                let prev_scissor = gl.is_enabled(glow::SCISSOR_TEST);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                gl.disable(glow::SCISSOR_TEST);
+                gl.viewport(0, 0, tex_w, tex_h);
+                if let Some(prog) = self.programs.get(id).and_then(|r| r.as_ref().ok()) {
+                    draw_fullscreen(gl, prog, vao, tex_w as f32, tex_h as f32, u);
+                }
+                gl.bind_framebuffer(glow::FRAMEBUFFER, restore_draw);
+                gl.viewport(vp_left, vp_bottom, dst_w, dst_h);
+                if prev_scissor {
+                    gl.enable(glow::SCISSOR_TEST);
+                }
+                if let Some(cache) = self.cached_fbo.as_mut() {
+                    cache.key = Some(key);
+                }
+            }
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, restore_draw);
+            gl.blit_framebuffer(
+                0,
+                0,
+                tex_w,
+                tex_h,
+                vp_left,
+                vp_bottom,
+                vp_left + dst_w,
+                vp_bottom + dst_h,
+                glow::COLOR_BUFFER_BIT,
+                glow::LINEAR,
+            );
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, restore_read);
         }
         true
     }
 
     /// Renderiza o shader fora da tela em um FBO `w×h` e devolve a imagem pronta para virar
     /// `TextureHandle` (miniatura com cantos arredondados reais no seletor de Configurações).
-    pub fn render_offscreen(
+    fn render_offscreen(
         &mut self,
         gl: &glow::Context,
         id: &'static str,
@@ -288,6 +498,10 @@ impl ShaderEngine {
 
     pub fn destroy(&mut self, gl: &glow::Context) {
         unsafe {
+            if let Some(cache) = self.cached_fbo.take() {
+                gl.delete_texture(cache.tex);
+                gl.delete_framebuffer(cache.fbo);
+            }
             for (_, prog) in self.programs.drain() {
                 if let Ok(p) = prog {
                     gl.delete_program(p.program);
@@ -392,6 +606,8 @@ pub fn paint_shader_callback(
                     painter.gl(),
                     id,
                     frag,
+                    vp.left_px,
+                    vp.from_bottom_px,
                     vp.width_px as f32,
                     vp.height_px as f32,
                     uniforms,
@@ -449,5 +665,39 @@ pub fn render_thumbs_callback(
             inflight.store(false, Ordering::Release);
             ctx.request_repaint();
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_shaders_downscale_while_ascii_and_halftone_keep_native_res() {
+        assert!(backdrop_render_scale("nebula") < 0.7);
+        assert!(backdrop_render_scale("antigravity") < 0.7);
+        assert_eq!(backdrop_render_scale("ascii-aurora"), 1.0);
+        assert_eq!(backdrop_render_scale("ascii-espectro"), 1.0);
+        assert_eq!(backdrop_render_scale("ascii-solar"), 1.0);
+        assert_eq!(backdrop_render_scale("halftone"), 1.0);
+
+        let u = ShaderUniforms {
+            time: 1.5,
+            dark: 1.0,
+            intensity: 0.8,
+            page_color: [0.1, 0.2, 0.3],
+            in_session: 1.0,
+            agent_state: 0.0,
+            beat: [0.0; 4],
+        };
+        assert_eq!(
+            ShaderRenderKey::new("nebula", 800, 600, u),
+            ShaderRenderKey::new("nebula", 800, 600, u)
+        );
+        let u2 = ShaderUniforms { time: 1.6, ..u };
+        assert_ne!(
+            ShaderRenderKey::new("nebula", 800, 600, u),
+            ShaderRenderKey::new("nebula", 800, 600, u2)
+        );
     }
 }

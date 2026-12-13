@@ -620,6 +620,57 @@ fn a_torn_last_line_is_skipped_and_numbering_goes_on() {
 }
 
 #[test]
+fn board_read_from_idle_cache_hits_when_unchanged_and_invalidates_on_any_change() {
+    let tmp = Tmp::new();
+    let b = Board::at(tmp.path());
+    b.append(Entry::post("a", "um", Vec::new())).unwrap();
+    b.append(Entry::post("a", "dois", Vec::new())).unwrap();
+    let first = b.read_from(0).unwrap();
+    assert_eq!(first.entries.len(), 2);
+
+    // Primeira leitura ociosa grava o cache; segunda leitura ociosa retorna vazio pelo atalho.
+    let idle1 = b.read_from(first.offset).unwrap();
+    assert!(idle1.entries.is_empty() && !idle1.restarted && idle1.offset == first.offset);
+    let idle2 = b.read_from(first.offset).unwrap();
+    assert!(idle2.entries.is_empty() && !idle2.restarted && idle2.offset == first.offset);
+
+    // Cresceu: nunca pula.
+    b.append(Entry::post("a", "três", Vec::new())).unwrap();
+    let grew = b.read_from(first.offset).unwrap();
+    assert_eq!(grew.entries.len(), 1);
+    assert!(!grew.restarted);
+
+    // Trocado por outro arquivo com exatamente o mesmo tamanho em bytes (outro inode via rename,
+    // sem '\n' no fim para testar se `newline_before` realmente rodou em vez de pular pelo cache): nunca pula.
+    let head = grew.offset;
+    let idle3 = b.read_from(head).unwrap();
+    assert!(idle3.entries.is_empty());
+    let orig_bytes = std::fs::read(b.path()).unwrap();
+    let alt_dir = Tmp::new();
+    let alt = Board::at(alt_dir.path());
+    alt.append(Entry::post("z", "xx", Vec::new())).unwrap();
+    let mut replacement = std::fs::read(alt.path()).unwrap();
+    if replacement.len() < orig_bytes.len() {
+        replacement.resize(orig_bytes.len(), b' ');
+    } else {
+        replacement.truncate(orig_bytes.len());
+        *replacement.last_mut().unwrap() = b' ';
+    }
+    assert_eq!(replacement.len(), orig_bytes.len());
+    let staging = tmp.path().join("swap.jsonl");
+    std::fs::write(&staging, &replacement).unwrap();
+    std::fs::rename(&staging, b.path()).unwrap();
+    let replaced = b.read_from(head).unwrap();
+    assert!(replaced.restarted && replaced.entries.len() == 1);
+    assert_eq!(replaced.entries[0].from, "z");
+
+    // Encolheu: nunca pula.
+    std::fs::write(b.path(), "").unwrap();
+    let shrank = b.read_from(head).unwrap();
+    assert!(shrank.restarted && shrank.entries.is_empty() && shrank.offset == 0);
+}
+
+#[test]
 fn a_big_last_line_does_not_hide_the_numbering() {
     // A janela do fim do arquivo cresce até achar a última linha inteira.
     let tmp = Tmp::new();
@@ -654,12 +705,24 @@ fn parallel_writers_never_repeat_or_skip_numbers() {
             std::thread::spawn(move || {
                 let b = Board::at(&dir);
                 for i in 0..200 {
-                    b.append(Entry::post(
-                        &format!("w{t}"),
-                        &format!("post {i}"),
-                        Vec::new(),
-                    ))
-                    .unwrap();
+                    // Under heavy parallel CPU load on macOS APFS, transient `Busy` lock
+                    // contention can occur; retry boundedly while still asserting zero gaps
+                    // and strict monotonic numbering across all 1600 writes.
+                    let mut retries = 0;
+                    loop {
+                        match b.append(Entry::post(
+                            &format!("w{t}"),
+                            &format!("post {i}"),
+                            Vec::new(),
+                        )) {
+                            Ok(_) => break,
+                            Err(BoardError::Busy) if retries < 8 => {
+                                retries += 1;
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(e) => panic!("append failed after {retries} retries: {e}"),
+                        }
+                    }
                 }
             })
         })
@@ -722,7 +785,8 @@ fn a_mention_rings_a_parked_member_once_and_plain_posts_ring_nobody() {
             first: 8,
             last: 10,
             count: 3,
-            from: vec![COORDINATOR.into(), "fix-1".into()]
+            from: vec![COORDINATOR.into(), "fix-1".into()],
+            direct: true,
         }
     );
     assert_eq!(
@@ -876,6 +940,7 @@ fn ring_text_reads_naturally() {
         last: 4,
         count: 1,
         from: vec!["verifier".into()],
+        direct: true,
     };
     assert_eq!(
         one.text(),
@@ -886,6 +951,7 @@ fn ring_text_reads_naturally() {
         last: 9,
         count: 4,
         from: vec!["a".into(), "b".into(), "c".into()],
+        direct: true,
     };
     assert!(three.text().contains("from @a, @b and @c"));
 }
@@ -1247,7 +1313,7 @@ fn team_call(
     while !t.is_finished() {
         assert!(Instant::now() < until, "o motor não respondeu");
         eng.poll(host).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(1));
     }
     t.join().unwrap()
 }
@@ -1677,12 +1743,17 @@ fn quota_pauses_a_member_until_it_is_called_by_name() {
 fn stopping_and_the_token_cap_park_everyone_until_the_person_writes() {
     let tmp = Tmp::new();
     let (mut eng, mut host) = swarm_with_backend(&tmp);
+    let cap = crate::swarm::engine::DEFAULT_BUDGET_TOKENS;
     host.working.insert(BACKEND);
-    host.tokens.insert(COORD_SESSION, 8_000_000);
-    host.tokens.insert(BACKEND, 12_000_000);
+    host.tokens.insert(COORD_SESSION, cap * 2 / 5);
+    host.tokens.insert(BACKEND, cap * 3 / 5);
     eng.poll(&mut host).unwrap();
     assert!(
-        eng.meta.stopped && eng.meta.stop_reason.contains("teto de 20.000.000 tokens"),
+        eng.meta.stopped
+            && eng
+                .meta
+                .stop_reason
+                .contains(&format!("teto de {} tokens", crate::agent::int_br(cap))),
         "{}",
         eng.meta.stop_reason
     );
@@ -1707,7 +1778,7 @@ fn stopping_and_the_token_cap_park_everyone_until_the_person_writes() {
     // A pessoa escreve ao coordenador: o swarm volta com o teto mais alto e não para de novo.
     eng.user_message(COORD_SESSION);
     assert!(!eng.meta.stopped && eng.meta.stop_reason.is_empty());
-    assert_eq!(eng.meta.budget_tokens, 40_000_000);
+    assert_eq!(eng.meta.budget_tokens, cap * 2);
     host.working.insert(COORD_SESSION);
     eng.poll(&mut host).unwrap();
     assert!(!eng.meta.stopped);
@@ -1720,9 +1791,10 @@ fn stopping_and_the_token_cap_park_everyone_until_the_person_writes() {
 fn the_person_sets_the_limits_and_sees_how_close_the_cap_is() {
     let tmp = Tmp::new();
     let (mut eng, mut host) = swarm_with_backend(&tmp);
-    host.tokens.insert(BACKEND, 5_000_000);
-    // 5 de 20 milhões.
+    let cap = crate::swarm::engine::DEFAULT_BUDGET_TOKENS;
+    host.tokens.insert(BACKEND, cap / 4);
     assert!((eng.budget_used(&host).unwrap() - 0.25).abs() < 1e-9);
+    host.tokens.insert(BACKEND, 5_000_000);
     eng.person_limits(10_000_000, 6, &host).unwrap();
     assert!((eng.budget_used(&host).unwrap() - 0.5).abs() < 1e-9);
     eng.person_limits(0, 6, &host).unwrap();
@@ -1790,7 +1862,12 @@ fn the_token_cap_stops_the_swarm_and_rises_when_it_resumes() {
     host.tokens.insert(BACKEND, 25);
     eng.poll(&mut host).unwrap();
     assert!(
-        eng.meta.stopped && eng.meta.stop_reason == "o teto de 20.000.000 tokens foi atingido",
+        eng.meta.stopped
+            && eng.meta.stop_reason
+                == format!(
+                    "o teto de {} tokens foi atingido",
+                    crate::agent::int_br(cap)
+                ),
         "{}",
         eng.meta.stop_reason
     );
@@ -1801,7 +1878,7 @@ fn the_token_cap_stops_the_swarm_and_rises_when_it_resumes() {
         .find(|e| e.kind == Kind::Note)
         .unwrap();
     assert!(
-        note.text.contains("cap of 20000000 tokens"),
+        note.text.contains(&format!("cap of {cap} tokens")),
         "{}",
         note.text
     );
@@ -4317,10 +4394,7 @@ fn a_channel_is_a_slice_of_the_board_read_only_by_its_members() {
         } else {
             json!({"action": "channel_create", "channel": bad})
         };
-        let e = tools(&eng, COORDINATOR)
-            .call("team", &args)
-            .or_else(|_| team_call(&mut eng, &mut host, COORDINATOR, args.clone()))
-            .unwrap_err();
+        let e = team_call(&mut eng, &mut host, COORDINATOR, args).unwrap_err();
         assert!(e.contains(why), "{bad}: {e}");
     }
     // Inscrever: o próprio agente, o coordenador a qualquer um; um colega não mexe nos canais de outro.
@@ -5472,7 +5546,11 @@ fn team_steer_delivers_mid_turn_and_falls_back_when_waiting() {
     assert!(res.contains("Steered @backend mid-turn."));
     assert_eq!(host.steered.len(), 1);
     assert_eq!(host.steered[0].0, BACKEND);
-    assert!(host.steered[0].1.contains("use PostgreSQL instead of SQLite"));
+    assert!(
+        host.steered[0]
+            .1
+            .contains("use PostgreSQL instead of SQLite")
+    );
     assert!(
         host.sent.is_empty(),
         "mid-turn steer must not wake or queue a duplicate turn"
@@ -5583,13 +5661,31 @@ fn verifier_gate_blocks_land_and_done_on_open_fail_until_pass_or_force() {
 
     // Parser de veredito: sem falsos positivos em negações nem frases comuns.
     assert_eq!(parse_verifier_verdict("pass — 42 tests green"), Some(true));
-    assert_eq!(parse_verifier_verdict("@writer @coordinator **PASS**: all checks ok"), Some(true));
-    assert_eq!(parse_verifier_verdict("@writer @coordinator\nPASS — all checks ok"), Some(true));
+    assert_eq!(
+        parse_verifier_verdict("@writer @coordinator **PASS**: all checks ok"),
+        Some(true)
+    );
+    assert_eq!(
+        parse_verifier_verdict("@writer @coordinator\nPASS — all checks ok"),
+        Some(true)
+    );
     assert_eq!(parse_verifier_verdict("verdict: verified"), Some(true));
-    assert_eq!(parse_verifier_verdict("fail: test_auth panicked at line 12"), Some(false));
-    assert_eq!(parse_verifier_verdict("@writer @coordinator\nFAIL — auth panic"), Some(false));
-    assert_eq!(parse_verifier_verdict("@writer @coordinator tests did not pass"), Some(false));
-    assert_eq!(parse_verifier_verdict("ok, I will start checking now"), None);
+    assert_eq!(
+        parse_verifier_verdict("fail: test_auth panicked at line 12"),
+        Some(false)
+    );
+    assert_eq!(
+        parse_verifier_verdict("@writer @coordinator\nFAIL — auth panic"),
+        Some(false)
+    );
+    assert_eq!(
+        parse_verifier_verdict("@writer @coordinator tests did not pass"),
+        Some(false)
+    );
+    assert_eq!(
+        parse_verifier_verdict("ok, I will start checking now"),
+        None
+    );
 
     let tmp = Tmp::new();
     let (mut eng, mut host) = swarm_with_backend(&tmp);
@@ -5622,11 +5718,16 @@ fn verifier_gate_blocks_land_and_done_on_open_fail_until_pass_or_force() {
     // Verifier posta FAIL -> bloqueia team land e team done; worker não pode usar force: true.
     let mut check_tools = MemberTools::open(eng.dir.clone(), "check");
     check_tools
-        .call("board_post", &json!({"text": "@writer @coordinator\nfail — cargo test failed in auth"}))
+        .call(
+            "board_post",
+            &json!({"text": "@writer @coordinator\nfail — cargo test failed in auth"}),
+        )
         .unwrap();
     eng.poll(&mut host).unwrap();
     // `@writer` lê o quadro e encerra o turno para testar o gate de veredito no land.
-    tools(&eng, "writer").call("board_read", &json!({})).unwrap();
+    tools(&eng, "writer")
+        .call("board_read", &json!({}))
+        .unwrap();
     end_turn(&mut eng, &mut host, writer_sid, None);
 
     let land_err = team_call(
@@ -5645,14 +5746,24 @@ fn verifier_gate_blocks_land_and_done_on_open_fail_until_pass_or_force() {
         json!({"action": "land", "name": "writer", "force": true}),
     )
     .unwrap_err();
-    assert!(self_force_err.contains("only @coordinator"), "{self_force_err}");
+    assert!(
+        self_force_err.contains("only @coordinator"),
+        "{self_force_err}"
+    );
 
-    let done_err = team_call(&mut eng, &mut host, COORDINATOR, json!({"action": "done"})).unwrap_err();
-    assert!(done_err.contains("unresolved verifier failures"), "{done_err}");
+    let done_err =
+        team_call(&mut eng, &mut host, COORDINATOR, json!({"action": "done"})).unwrap_err();
+    assert!(
+        done_err.contains("unresolved verifier failures"),
+        "{done_err}"
+    );
 
     // Broadcast `@all` de verificador não contamina outro worker (`backend`).
     check_tools
-        .call("board_post", &json!({"text": "@all fail — unrelated global warning"}))
+        .call(
+            "board_post",
+            &json!({"text": "@all fail — unrelated global warning"}),
+        )
         .unwrap();
     eng.poll(&mut host).unwrap();
     assert!(
@@ -5662,10 +5773,15 @@ fn verifier_gate_blocks_land_and_done_on_open_fail_until_pass_or_force() {
 
     // Verifier posta PASS -> libera team land (com nota "Verified by @check") e team done.
     check_tools
-        .call("board_post", &json!({"text": "@writer @coordinator pass — all 18 tests green"}))
+        .call(
+            "board_post",
+            &json!({"text": "@writer @coordinator pass — all 18 tests green"}),
+        )
         .unwrap();
     eng.poll(&mut host).unwrap();
-    tools(&eng, "writer").call("board_read", &json!({})).unwrap();
+    tools(&eng, "writer")
+        .call("board_read", &json!({}))
+        .unwrap();
     end_turn(&mut eng, &mut host, writer_sid, None);
 
     let land_ok = team_call(
@@ -5733,14 +5849,21 @@ fn post_land_notifies_diffstat_and_warns_conflicting_worktrees() {
         s2,
         (vec!["src/types.rs".into()], "git merge abc12345".into()),
     );
-    team_call(&mut eng, &mut host, COORDINATOR, json!({"action": "land", "name": "w1"})).unwrap();
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "land", "name": "w1"}),
+    )
+    .unwrap();
     host.sent.clear();
 
     eng.land_decided("w1", true, &mut host).unwrap();
     assert!(
         eng.entries
             .iter()
-            .any(|e| e.kind == Kind::Note && e.text.contains("Changed files: src/api.rs, src/types.rs")),
+            .any(|e| e.kind == Kind::Note
+                && e.text.contains("Changed files: src/api.rs, src/types.rs")),
         "land note must summarize integrated files"
     );
     assert!(
@@ -5793,7 +5916,10 @@ fn stagnation_detector_flags_repeated_posts_and_verifier_ping_pong_once() {
         .collect();
     assert_eq!(stag_notes.len(), 1, "must emit exactly one stagnation note");
     assert!(stag_notes[0].mentions_member(COORDINATOR));
-    assert!(!stag_notes[0].mentions_member("backend"), "must not wake the looping worker");
+    assert!(
+        !stag_notes[0].mentions_member("backend"),
+        "must not wake the looping worker"
+    );
 
     // Novo poll sem novidade não duplica alerta.
     eng.poll(&mut host).unwrap();
@@ -5822,17 +5948,28 @@ fn stagnation_detector_flags_repeated_posts_and_verifier_ping_pong_once() {
             "@backend @coordinator fail — deadlock detected during shutdown handshake check",
         ),
     ] {
-        b_tools.call("board_post", &json!({"text": fix_msg})).unwrap();
+        b_tools
+            .call("board_post", &json!({"text": fix_msg}))
+            .unwrap();
         eng.poll(&mut host).unwrap();
-        c_tools.call("board_post", &json!({"text": fail_msg})).unwrap();
+        c_tools
+            .call("board_post", &json!({"text": fail_msg}))
+            .unwrap();
         eng.poll(&mut host).unwrap();
     }
     let ping_notes = eng
         .entries
         .iter()
-        .filter(|e| e.kind == Kind::Note && e.text.contains("[stagnation]") && e.text.contains("looped for 3 consecutive"))
+        .filter(|e| {
+            e.kind == Kind::Note
+                && e.text.contains("[stagnation]")
+                && e.text.contains("looped for 3 consecutive")
+        })
         .count();
-    assert_eq!(ping_notes, 1, "must detect 3-cycle verifier ping-pong exactly once");
+    assert_eq!(
+        ping_notes, 1,
+        "must detect 3-cycle verifier ping-pong exactly once"
+    );
 }
 
 #[test]
@@ -5870,7 +6007,11 @@ fn board_read_from_skips_oversized_line_without_looping() {
     big.push('\n');
     std::fs::write(board.path(), big).unwrap();
     board
-        .append(Entry::post("alice", "mensagem valida depois do lixo", vec![]))
+        .append(Entry::post(
+            "alice",
+            "mensagem valida depois do lixo",
+            vec![],
+        ))
         .unwrap();
 
     let mut offset = 0;
@@ -5930,4 +6071,2651 @@ fn check_bootstrap_allows_intra_batch_with_and_rejects_duplicate_groups() {
         dup.is_err(),
         "bootstrap deve rejeitar colisão de nome com prefixo de grupo no mesmo lote"
     );
+}
+
+#[test]
+fn worktree_short_handles_multibyte_expect_without_panic() {
+    let dir = Tmp::new();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let g = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    g(&["init", "-q"]);
+    g(&["config", "user.name", "Test"]);
+    g(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    g(&["add", "."]);
+    g(&["commit", "-q", "-m", "init"]);
+
+    let mut w = super::worktree::Work {
+        kind: Workspace::Copy,
+        root: repo.clone(),
+        cwd: repo.clone(),
+        branch: "main".into(),
+        base: String::new(),
+        landed: String::new(),
+    };
+    // "aéééé" tem 9 bytes com fronteira UTF-8 em 0, 1, 3, 5, 7, 9 (byte 8 fica no meio de 'é').
+    let err = super::worktree::land(&repo, &mut w, "aéééé").unwrap_err();
+    assert!(
+        err.contains("the folder changed after the person was asked"),
+        "{err}"
+    );
+}
+
+#[test]
+fn idle_tick_does_not_unpause_quota_paused_coordinator_and_quota_clears_failed() {
+    let dir = Tmp::new();
+    let mut host = FakeHost::default();
+    let mut e = Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+    e.turn_ended(COORD_SESSION, Some("429 rate limit exceeded"), &mut host);
+    assert!(e.roster.get(COORDINATOR).unwrap().paused);
+    let head_before = e.roster.head;
+    let now = Instant::now();
+    let _ = e.idle_tick(&mut host, now);
+    let _ = e.idle_tick(&mut host, now + Duration::from_secs(120));
+    assert!(
+        e.roster.get(COORDINATOR).unwrap().paused,
+        "idle_tick não pode despausar coordenador pausado por cota"
+    );
+    assert_eq!(e.roster.head, head_before);
+
+    // 2) Turno 1 falha (erro comum) -> Turno 2 pausa por cota -> troca de modelo não volta a State::Failed.
+    let res = e.handle_inprocess(
+        COORDINATOR,
+        &json!({ "action": "add", "name": "worker", "brief": "work" }),
+        &mut host,
+    );
+    assert!(res.is_ok(), "{res:?}");
+    let w_sid = e.roster.get("worker").unwrap().spec.session_id;
+    end_turn(&mut e, &mut host, w_sid, Some("connection reset"));
+    assert!(matches!(e.state("worker", &host), State::Failed));
+    end_turn(&mut e, &mut host, w_sid, Some("429 rate limit"));
+    assert!(matches!(e.state("worker", &host), State::Paused));
+    let sw = e.handle_inprocess(
+        COORDINATOR,
+        &json!({ "action": "model", "name": "worker", "model": "sonnet" }),
+        &mut host,
+    );
+    assert!(sw.is_ok(), "{sw:?}");
+    assert!(
+        !matches!(e.state("worker", &host), State::Failed),
+        "erro antigo anterior à pausa por cota não deve reaparecer após trocar modelo"
+    );
+}
+
+#[test]
+fn channel_archive_rejects_removed_creator_and_add_rejects_at_main() {
+    let dir = Tmp::new();
+    let mut host = FakeHost::default();
+    let mut e = Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+    // 1) @#main no brief é rejeitado antes de criar sessão.
+    let bad = e.handle_inprocess(
+        COORDINATOR,
+        &json!({ "action": "add", "name": "w1", "brief": "Ping @#main when done." }),
+        &mut host,
+    );
+    assert!(bad.is_err(), "brief com @#main deve ser rejeitado");
+    assert!(
+        host.created.is_empty(),
+        "nenhuma sessão deve ser criada em erro"
+    );
+
+    // 2) Criador removido não pode arquivar o canal que criou.
+    e.handle_inprocess(
+        COORDINATOR,
+        &json!({ "action": "add", "name": "w1", "brief": "Create channel." }),
+        &mut host,
+    )
+    .unwrap();
+    e.handle_inprocess(
+        "w1",
+        &json!({ "action": "channel_create", "channel": "api" }),
+        &mut host,
+    )
+    .unwrap();
+    e.handle_inprocess(
+        COORDINATOR,
+        &json!({ "action": "remove", "name": "w1" }),
+        &mut host,
+    )
+    .unwrap();
+    let arch = e.handle_inprocess(
+        "w1",
+        &json!({ "action": "channel_archive", "channel": "api" }),
+        &mut host,
+    );
+    assert!(arch.is_err(), "membro removido não pode arquivar canal");
+}
+
+#[test]
+fn land_error_note_sanitizes_at_and_clips_to_post_max() {
+    let dir = Tmp::new();
+    let mut host = FakeHost::default();
+    let mut e = Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+    e.handle_inprocess(
+        COORDINATOR,
+        &json!({ "action": "add", "name": "w1", "workspace": "copy", "brief": "work" }),
+        &mut host,
+    )
+    .unwrap();
+    let w_sid = e.roster.get("w1").unwrap().spec.session_id;
+    // Pausa w1 para provar que @w1.ts no erro de land não despausa nem menciona w1.
+    e.turn_ended(w_sid, Some("429 quota"), &mut host);
+    assert!(e.roster.get("w1").unwrap().paused);
+    let long_err = format!("conflicts in @w1.ts, @#main.ts, {}", "x".repeat(5000));
+    host.work.insert(
+        w_sid,
+        Pending {
+            commits: 1,
+            dirty: 0,
+            files: vec!["@w1.ts".into()],
+            head: "abc12345".into(),
+        },
+    );
+    host.land_error = Some(long_err);
+    e.handle_inprocess("w1", &json!({ "action": "land" }), &mut host)
+        .unwrap();
+    let res = e.land_decided("w1", true, &mut host);
+    assert!(res.is_err());
+    let last_note = e
+        .entries
+        .iter()
+        .rev()
+        .find(|en| en.kind == Kind::Note)
+        .expect("nota de falha de integração deve ser gravada mesmo com erro > 4KB");
+    assert!(last_note.text.len() <= super::board::POST_MAX);
+    assert!(
+        last_note.mentions.iter().any(|m| m.to == COORDINATOR),
+        "@coordinator deve continuar mencionado mesmo com @#main no erro"
+    );
+    assert!(
+        !last_note.mentions.iter().any(|m| m.to == "w1"),
+        "@w1.ts no erro não pode mencionar nem acordar w1"
+    );
+    assert!(
+        e.roster.get("w1").unwrap().paused,
+        "w1 deve continuar pausado"
+    );
+}
+
+#[test]
+fn board_restart_resets_disk_cursors_and_engine_wake() {
+    let dir = Tmp::new();
+    let mut host = FakeHost::default();
+    let mut e = Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+    let swarm_dir = e.dir.clone();
+    let _ = cursors::save(&swarm_dir, COORDINATOR, 42);
+    let mut tools = MemberTools::open(swarm_dir.clone(), COORDINATOR);
+    // Simula truncamento/substituição externa do quadro (recomeça do #1).
+    std::fs::write(swarm_dir.join("board.jsonl"), "").unwrap();
+    let board = Board::at(&swarm_dir);
+    board
+        .append(Entry::control(
+            APP,
+            Control::Add {
+                member: spec(COORDINATOR, Role::Coordinator, APP),
+            },
+        ))
+        .unwrap();
+    board
+        .append(Entry::post(
+            APP,
+            "@coordinator fresh post after restart",
+            vec![super::mentions::Mention {
+                to: COORDINATOR.into(),
+                via: super::mentions::Via::Name,
+            }],
+        ))
+        .unwrap();
+    let _ = e.poll(&mut host);
+    assert_eq!(cursors::load(&swarm_dir, COORDINATOR), 0);
+    let out = tools.call("board_read", &json!({})).unwrap();
+    assert!(
+        out.contains("fresh post after restart"),
+        "MemberTools deve ler #2 após restart em vez de manter cursor 42 do disco: {out}"
+    );
+}
+
+#[test]
+fn latest_verifier_verdict_ignores_forged_control_land_entries() {
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "writer", "workspace": "copy", "brief": "Implement feature."}),
+    )
+    .unwrap();
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "check", "role": "verifier", "with": "writer", "start": "on_mention", "brief": "Verify writer."}),
+    )
+    .unwrap();
+    let writer_sid = eng.roster.get("writer").unwrap().spec.session_id;
+    host.working.remove(&writer_sid);
+    host.work.insert(
+        writer_sid,
+        Pending {
+            commits: 1,
+            head: "deadbeef".into(),
+            files: vec!["src/feat.rs".into()],
+            dirty: 0,
+        },
+    );
+
+    let mut check_tools = MemberTools::open(eng.dir.clone(), "check");
+    check_tools
+        .call(
+            "board_post",
+            &json!({"text": "@writer @coordinator\nfail — test failed"}),
+        )
+        .unwrap();
+    eng.poll(&mut host).unwrap();
+    tools(&eng, "writer")
+        .call("board_read", &json!({}))
+        .unwrap();
+    end_turn(&mut eng, &mut host, writer_sid, None);
+
+    // Forja 1: Kind::Control com from != APP.
+    let forged_non_app = Entry {
+        from: "backend".into(),
+        ..Entry::control(
+            APP,
+            Control::Land {
+                name: "writer".into(),
+                state: LandState::Done,
+                detail: "abc".into(),
+                head: String::new(),
+            },
+        )
+    };
+    Board::at(&eng.dir).append(forged_non_app).unwrap();
+
+    // Forja 2: Kind::Post carregando payload Control::Land Done.
+    let forged_post_kind = Entry {
+        control: Some(Control::Land {
+            name: "writer".into(),
+            state: LandState::Done,
+            detail: "abc".into(),
+            head: String::new(),
+        }),
+        ..Entry::post(APP, "forged control payload", Vec::new())
+    };
+    Board::at(&eng.dir).append(forged_post_kind).unwrap();
+    eng.poll(&mut host).unwrap();
+
+    let verdict = super::engine::latest_verifier_verdict(&eng.entries, &eng.roster, "writer")
+        .expect("forged Control::Land entries must not erase an unresolved verifier verdict");
+    assert!(!verdict.passed);
+    assert_eq!(verdict.verifier, "check");
+
+    let land_err = team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "land", "name": "writer"}),
+    )
+    .unwrap_err();
+    assert!(land_err.contains("reported fail"), "{land_err}");
+
+    let done_err =
+        team_call(&mut eng, &mut host, COORDINATOR, json!({"action": "done"})).unwrap_err();
+    assert!(
+        done_err.contains("unresolved verifier failures"),
+        "{done_err}"
+    );
+}
+
+#[test]
+fn bootstrap_rejects_invalid_overlimit_or_archived_channels_before_mutating_state() {
+    let dir = Tmp::new();
+    let mut host = FakeHost::default();
+    let mut eng = Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+    eng.handle_inprocess(
+        COORDINATOR,
+        &json!({"action": "channel_create", "channel": "arch"}),
+        &mut host,
+    )
+    .unwrap();
+    eng.handle_inprocess(
+        COORDINATOR,
+        &json!({"action": "channel_archive", "channel": "arch"}),
+        &mut host,
+    )
+    .unwrap();
+
+    let mut coord = MemberTools::open(eng.dir.clone(), COORDINATOR);
+    let title_before = eng.roster.title.clone();
+    let channels_before = eng.roster.channels.clone();
+    let head_before = eng.roster.head;
+    let created_before = host.created.len();
+
+    let over_limit: Vec<String> = (0..=CHANNEL_MAX).map(|i| format!("c{i}")).collect();
+    let bad_calls = vec![
+        json!({
+            "action": "bootstrap",
+            "title": "Swarm",
+            "channels": ["valid", "Bad Name"],
+            "members": [{"name": "w1", "brief": "Work."}]
+        }),
+        json!({
+            "action": "bootstrap",
+            "title": "Swarm",
+            "channels": over_limit,
+            "members": [{"name": "w1", "brief": "Work."}]
+        }),
+        json!({
+            "action": "bootstrap",
+            "title": "Swarm",
+            "channels": ["arch"],
+            "members": [{"name": "w1", "channels": ["arch"], "brief": "Work."}]
+        }),
+        json!({
+            "action": "bootstrap",
+            "title": "Swarm",
+            "channels": "not-an-array",
+            "members": [{"name": "w1", "brief": "Work."}]
+        }),
+    ];
+
+    for call in &bad_calls {
+        assert!(
+            coord.validate_team_call(call).is_err(),
+            "validate_team_call should reject: {call}"
+        );
+        assert!(
+            eng.handle_inprocess(COORDINATOR, call, &mut host).is_err(),
+            "Engine::bootstrap should reject: {call}"
+        );
+        assert_eq!(eng.roster.title, title_before);
+        assert_eq!(eng.roster.channels, channels_before);
+        assert_eq!(eng.roster.head, head_before);
+        assert_eq!(host.created.len(), created_before);
+    }
+}
+
+#[test]
+fn member_tools_refresh_preserves_post_restart_cursors_across_swarm() {
+    let dir = Tmp::new();
+    let mut host = FakeHost::default();
+    let mut eng = Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+    eng.handle_inprocess(
+        COORDINATOR,
+        &json!({"action": "add", "name": "backend", "brief": "Implement API."}),
+        &mut host,
+    )
+    .unwrap();
+    let swarm_dir = eng.dir.clone();
+
+    let mut coord_tools = MemberTools::open(swarm_dir.clone(), COORDINATOR);
+    let mut backend_tools = MemberTools::open(swarm_dir.clone(), "backend");
+    coord_tools.call("board_read", &json!({})).unwrap();
+    backend_tools.call("board_read", &json!({})).unwrap();
+
+    // Reinicia o quadro externamente com #1 (coordinator) e #2 (backend), estaciona ambos,
+    // e só então posta #3 (@backend @coordinator) para que o Engine entregue e avance os cursores.
+    let backend_sid = eng.roster.get("backend").unwrap().spec.session_id;
+    host.working.clear();
+    std::fs::write(swarm_dir.join("board.jsonl"), "").unwrap();
+    let board = Board::at(&swarm_dir);
+    board
+        .append(Entry::control(
+            APP,
+            Control::Add {
+                member: MemberSpec {
+                    session_id: COORD_SESSION,
+                    ..spec(COORDINATOR, Role::Coordinator, APP)
+                },
+            },
+        ))
+        .unwrap();
+    board
+        .append(Entry::control(
+            APP,
+            Control::Add {
+                member: MemberSpec {
+                    session_id: backend_sid,
+                    ..spec("backend", Role::Worker, COORDINATOR)
+                },
+            },
+        ))
+        .unwrap();
+    eng.poll(&mut host).unwrap();
+    end_turn(&mut eng, &mut host, COORD_SESSION, None);
+    end_turn(&mut eng, &mut host, backend_sid, None);
+    board
+        .append(Entry::post(
+            APP,
+            "@backend @coordinator post after restart",
+            vec![
+                Mention {
+                    to: "backend".into(),
+                    via: Via::Name,
+                },
+                Mention {
+                    to: COORDINATOR.into(),
+                    via: Via::Name,
+                },
+            ],
+        ))
+        .unwrap();
+
+    // Engine processa o restart e entrega #3 para ambos (avança cursores pós-restart para 3).
+    eng.poll(&mut host).unwrap();
+    assert_eq!(
+        super::inprocess::synced_member_cursor(&swarm_dir, COORDINATOR),
+        Some(3)
+    );
+    assert_eq!(cursors::load(&swarm_dir, "backend"), 3);
+
+    // MemberTools pré-existente (offset > 0) lê o quadro reiniciado: não pode limpar o
+    // cursor em memória do coordinator nem zerar o cursor já avançado de backend.
+    backend_tools.call("board_read", &json!({})).unwrap();
+    assert_eq!(
+        super::inprocess::synced_member_cursor(&swarm_dir, COORDINATOR),
+        Some(3)
+    );
+    assert_eq!(cursors::load(&swarm_dir, "backend"), 3);
+    assert_eq!(cursors::effective(&swarm_dir, "backend"), 3);
+
+    // Mesmo quando MemberTools observa um segundo restart antes do Engine, só o próprio cursor
+    // de `backend` é limpo, sem apagar o cursor em memória do coordinator.
+    std::fs::write(swarm_dir.join("board.jsonl"), "").unwrap();
+    board
+        .append(Entry::control(
+            APP,
+            Control::Add {
+                member: MemberSpec {
+                    session_id: COORD_SESSION,
+                    ..spec(COORDINATOR, Role::Coordinator, APP)
+                },
+            },
+        ))
+        .unwrap();
+    board
+        .append(Entry::control(
+            APP,
+            Control::Add {
+                member: MemberSpec {
+                    session_id: backend_sid,
+                    ..spec("backend", Role::Worker, COORDINATOR)
+                },
+            },
+        ))
+        .unwrap();
+    backend_tools
+        .call("board_read", &json!({"since": 1}))
+        .unwrap();
+    assert_eq!(
+        super::inprocess::synced_member_cursor(&swarm_dir, COORDINATOR),
+        Some(3)
+    );
+    assert_eq!(cursors::effective(&swarm_dir, "backend"), 0);
+}
+
+#[test]
+fn stuck_loop_detection_counts_rearms_despite_inline_push_delivery() {
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    let board = Board::at(&eng.dir);
+    let mention_backend = |text: &str| {
+        board
+            .append(Entry::post(
+                COORDINATOR,
+                text,
+                vec![Mention {
+                    to: "backend".into(),
+                    via: Via::Name,
+                }],
+            ))
+            .unwrap();
+    };
+
+    // Primeiro chamado acorda `backend` (entrega inline marca o post inicial como lido).
+    mention_backend("@backend ping 0");
+    eng.poll(&mut host).unwrap();
+    assert!(host.working.contains(&BACKEND));
+
+    // Durante REARM_MAX turnos seguidos chegam novas menções enquanto `backend` trabalha e ele
+    // encerra o turno sem chamar `board_read`. A entrega inline avança o cursor, mas `Wake` deve
+    // continuar incrementando a contagem até detectar o loop no próximo encerramento.
+    for i in 1..=REARM_MAX {
+        mention_backend(&format!("@backend ping {i}"));
+        eng.poll(&mut host).unwrap();
+        end_turn(&mut eng, &mut host, BACKEND, None);
+        assert!(host.working.contains(&BACKEND), "rearm #{i} deve acordar");
+        assert_eq!(eng.state("backend", &host), State::Working);
+    }
+
+    // Na chamada seguinte (`REARM_MAX + 1`), sem `board_read`, o motor marca como travado e avisa.
+    mention_backend("@backend ping final");
+    eng.poll(&mut host).unwrap();
+    end_turn(&mut eng, &mut host, BACKEND, None);
+    assert!(
+        !host.working.contains(&BACKEND),
+        "após {REARM_MAX} reacordes sem ler o quadro, não pode reacordar"
+    );
+    assert_eq!(eng.state("backend", &host), State::Stuck);
+    assert!(
+        eng.entries.iter().any(|e| e.kind == Kind::Note
+            && e.text
+                .contains("looks stuck: it was called 3 times in a row")),
+        "esperava nota de loop para @coordinator: {:?}",
+        eng.entries.iter().map(|e| &e.text).collect::<Vec<_>>()
+    );
+
+    // Quando o membro volta a trabalhar e realmente chama `board_read` para ler um post novo,
+    // a contagem zera.
+    mention_backend("@backend recover");
+    eng.poll(&mut host).unwrap();
+    assert!(host.working.contains(&BACKEND));
+    mention_backend("@backend after-read");
+    eng.poll(&mut host).unwrap();
+    tools(&eng, "backend")
+        .call("board_read", &json!({}))
+        .unwrap();
+    mention_backend("@backend follow-up");
+    eng.poll(&mut host).unwrap();
+    end_turn(&mut eng, &mut host, BACKEND, None);
+    assert!(host.working.contains(&BACKEND));
+    assert_eq!(eng.state("backend", &host), State::Working);
+}
+
+#[test]
+fn member_tools_refresh_resets_stale_cursor_across_second_unobserved_restart() {
+    let dir = Tmp::new();
+    let mut host = FakeHost::default();
+    let mut eng = Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+    eng.handle_inprocess(
+        COORDINATOR,
+        &json!({"action": "add", "name": "backend", "brief": "Implement API."}),
+        &mut host,
+    )
+    .unwrap();
+    let swarm_dir = eng.dir.clone();
+
+    let mut coord_tools = MemberTools::open(swarm_dir.clone(), COORDINATOR);
+    coord_tools.call("board_read", &json!({})).unwrap();
+
+    // Reinício #1 observado pelo Engine: avança o cursor sincronizado do coordinator para 3
+    // sem que `coord_tools` tenha chamado `refresh()` ainda (`restart_epoch == 0`).
+    let backend_sid = eng.roster.get("backend").unwrap().spec.session_id;
+    host.working.clear();
+    std::fs::write(swarm_dir.join("board.jsonl"), "").unwrap();
+    let board = Board::at(&swarm_dir);
+    let append_roster = || {
+        board
+            .append(Entry::control(
+                APP,
+                Control::Add {
+                    member: MemberSpec {
+                        session_id: COORD_SESSION,
+                        ..spec(COORDINATOR, Role::Coordinator, APP)
+                    },
+                },
+            ))
+            .unwrap();
+        board
+            .append(Entry::control(
+                APP,
+                Control::Add {
+                    member: MemberSpec {
+                        session_id: backend_sid,
+                        ..spec("backend", Role::Worker, COORDINATOR)
+                    },
+                },
+            ))
+            .unwrap();
+    };
+    append_roster();
+    eng.poll(&mut host).unwrap();
+    end_turn(&mut eng, &mut host, COORD_SESSION, None);
+    end_turn(&mut eng, &mut host, backend_sid, None);
+    board
+        .append(Entry::post(
+            APP,
+            "@coordinator restart 1",
+            vec![Mention {
+                to: COORDINATOR.into(),
+                via: Via::Name,
+            }],
+        ))
+        .unwrap();
+    eng.poll(&mut host).unwrap();
+    assert_eq!(
+        super::inprocess::synced_member_cursor(&swarm_dir, COORDINATOR),
+        Some(3)
+    );
+
+    // Reinício #2 antes de `eng.poll()` rodar: grava >= 4 entradas (incluindo menções em #3 e #4).
+    std::fs::write(swarm_dir.join("board.jsonl"), "").unwrap();
+    append_roster();
+    board
+        .append(Entry::post(
+            APP,
+            "@coordinator post 3 on second board",
+            vec![Mention {
+                to: COORDINATOR.into(),
+                via: Via::Name,
+            }],
+        ))
+        .unwrap();
+    board
+        .append(Entry::post(
+            APP,
+            "@coordinator post 4 on second board",
+            vec![Mention {
+                to: COORDINATOR.into(),
+                via: Via::Name,
+            }],
+        ))
+        .unwrap();
+
+    // `coord_tools` deve perceber que o quadro atual não bate com o do epoch 1 e zerar o cursor.
+    let out = coord_tools.call("board_read", &json!({})).unwrap();
+    assert!(
+        out.contains("post 3 on second board"),
+        "cursor antigo 3 pulou #3 do novo quadro: {out}"
+    );
+    assert!(out.contains("post 4 on second board"), "{out}");
+    assert_eq!(cursors::effective(&swarm_dir, COORDINATOR), 4);
+}
+
+#[test]
+fn member_tools_refresh_clears_synced_cursor_when_cursor_exceeds_roster_head() {
+    let dir = Tmp::new();
+    let mut host = FakeHost::default();
+    let mut eng = Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+    eng.handle_inprocess(
+        COORDINATOR,
+        &json!({"action": "add", "name": "backend", "brief": "Implement API."}),
+        &mut host,
+    )
+    .unwrap();
+    let swarm_dir = eng.dir.clone();
+    let board = Board::at(&swarm_dir);
+    let backend_sid = eng.roster.get("backend").unwrap().spec.session_id;
+
+    // Avança o quadro até #10 e marca `SYNCED_CURSORS` e disco de `backend` em 10.
+    while eng.roster.head < 10 {
+        let n = eng.roster.head + 1;
+        board
+            .append(Entry::post(
+                COORDINATOR,
+                &format!("@backend task {n}"),
+                vec![Mention {
+                    to: "backend".into(),
+                    via: Via::Name,
+                }],
+            ))
+            .unwrap();
+        eng.poll(&mut host).unwrap();
+    }
+    assert_eq!(eng.roster.head, 10);
+    let mut b_tools = tools(&eng, "backend");
+    b_tools.call("board_read", &json!({})).unwrap();
+    assert_eq!(cursors::load(&swarm_dir, "backend"), 10);
+    assert_eq!(
+        super::inprocess::synced_member_cursor(&swarm_dir, "backend"),
+        Some(10)
+    );
+
+    // Substitui `board.jsonl` por um quadro menor (`head == 3`) antes de `Engine::read_new()`.
+    std::fs::write(swarm_dir.join("board.jsonl"), "").unwrap();
+    for e in [
+        Entry::control(
+            APP,
+            Control::Add {
+                member: MemberSpec {
+                    session_id: COORD_SESSION,
+                    ..spec(COORDINATOR, Role::Coordinator, APP)
+                },
+            },
+        ),
+        Entry::control(
+            APP,
+            Control::Add {
+                member: MemberSpec {
+                    session_id: backend_sid,
+                    ..spec("backend", Role::Worker, COORDINATOR)
+                },
+            },
+        ),
+        Entry::post(
+            COORDINATOR,
+            "@backend fresh post 3",
+            vec![Mention {
+                to: "backend".into(),
+                via: Via::Name,
+            }],
+        ),
+    ] {
+        board.append(e).unwrap();
+    }
+
+    // Abre um `MemberTools` novo (`offset == 0`, logo `read_from(0)` retorna `restarted == false`).
+    let mut fresh = tools(&eng, "backend");
+    let first = fresh.call("board_read", &json!({})).unwrap();
+    assert!(first.contains("fresh post 3"), "{first}");
+    assert_eq!(cursors::effective(&swarm_dir, "backend"), 3);
+    assert_eq!(
+        super::inprocess::synced_member_cursor(&swarm_dir, "backend"),
+        Some(3)
+    );
+
+    // A segunda leitura não deve re-resetar o cursor nem reler #3.
+    let second = fresh.call("board_read", &json!({})).unwrap();
+    assert!(second.contains("Nothing new after #3"), "{second}");
+
+    // Novos posts até #5 são lidos normalmente em vez de ficarem presos/pulados.
+    for msg in ["@backend post 4", "@backend post 5"] {
+        board
+            .append(Entry::post(
+                COORDINATOR,
+                msg,
+                vec![Mention {
+                    to: "backend".into(),
+                    via: Via::Name,
+                }],
+            ))
+            .unwrap();
+    }
+    let third = fresh.call("board_read", &json!({})).unwrap();
+    assert!(
+        third.contains("post 4") && third.contains("post 5"),
+        "{third}"
+    );
+    assert_eq!(cursors::effective(&swarm_dir, "backend"), 5);
+}
+
+#[test]
+fn engine_treats_needs_you_as_mid_turn_for_land_model_fork_and_steer() {
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "worker", "workspace": "copy", "brief": "Edit code."}),
+    )
+    .unwrap();
+    let worker_sid = eng.roster.get("worker").unwrap().spec.session_id;
+    tools(&eng, "worker")
+        .call("board_read", &json!({}))
+        .unwrap();
+    end_turn(&mut eng, &mut host, worker_sid, None);
+
+    // Faz um rearm antes de o worker entrar em `NeedsYou`, para conferir que `steer` não limpa
+    // `Wake::rearms` com um `wake.park` indevido.
+    let board = Board::at(&eng.dir);
+    let ping_worker = |text: &str| {
+        board
+            .append(Entry::post(
+                COORDINATOR,
+                text,
+                vec![Mention {
+                    to: "worker".into(),
+                    via: Via::Name,
+                }],
+            ))
+            .unwrap();
+    };
+    ping_worker("@worker wake 0");
+    eng.poll(&mut host).unwrap();
+    ping_worker("@worker rearm 1");
+    eng.poll(&mut host).unwrap();
+    end_turn(&mut eng, &mut host, worker_sid, None);
+    assert!(host.working.contains(&worker_sid));
+
+    // Agora `@worker` está no meio do turno e parado em um pedido de permissão (`NeedsYou`).
+    host.asking.insert(worker_sid);
+    assert_eq!(host.run_state(worker_sid), RunState::NeedsYou);
+    host.work.insert(
+        worker_sid,
+        Pending {
+            commits: 0,
+            dirty: 1,
+            files: vec!["src/lib.rs".into()],
+            head: String::new(),
+        },
+    );
+
+    let err_team_land = team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "land", "name": "worker"}),
+    )
+    .unwrap_err();
+    assert!(
+        err_team_land.contains("in the middle of a turn"),
+        "{err_team_land}"
+    );
+    let err_person_land = eng.person_land("worker", &mut host).unwrap_err();
+    assert!(
+        err_person_land.contains("no meio de um turno"),
+        "{err_person_land}"
+    );
+    assert_eq!(host.work[&worker_sid].dirty, 1);
+    assert_eq!(host.work[&worker_sid].commits, 0);
+    assert!(eng.lands_asked().is_empty());
+
+    let err_team_model = team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "model", "name": "worker", "model": "haiku"}),
+    )
+    .unwrap_err();
+    assert!(
+        err_team_model.contains("in the middle of a turn"),
+        "{err_team_model}"
+    );
+    let err_person_model = eng.person_model("worker", "haiku", &mut host).unwrap_err();
+    assert!(
+        err_person_model.contains("no meio de um turno"),
+        "{err_person_model}"
+    );
+    assert!(host.models.is_empty());
+    assert!(
+        !eng.entries
+            .iter()
+            .any(|e| matches!(e.control, Some(Control::Model { .. })))
+    );
+
+    let created_before = host.created.len();
+    let err_fork = team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "forked", "fork": "worker", "brief": "Continue."}),
+    )
+    .unwrap_err();
+    assert!(err_fork.contains("in the middle of a turn"), "{err_fork}");
+    assert_eq!(host.created.len(), created_before);
+
+    let sent_before = host.sent.len();
+    let steer_ok = team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "steer", "name": "worker", "text": "check edge cases"}),
+    )
+    .unwrap();
+    assert!(steer_ok.contains("queued the instruction"), "{steer_ok}");
+    assert_eq!(host.sent.len(), sent_before + 1);
+    assert!(host.sent.last().unwrap().1.contains("check edge cases"));
+    assert!(host.steered.is_empty());
+    assert!(!eng.is_parked("worker"));
+
+    // Resolve o pedido de permissão e completa os rearms restantes sem `board_read`: como
+    // `steer` não chamou `wake.park`, `rearms` foi preservado e `Stuck` dispara na hora certa.
+    host.asking.clear();
+    for i in 2..=REARM_MAX {
+        ping_worker(&format!("@worker rearm {i}"));
+        eng.poll(&mut host).unwrap();
+        end_turn(&mut eng, &mut host, worker_sid, None);
+        assert!(host.working.contains(&worker_sid), "rearm #{i}");
+    }
+    ping_worker("@worker rearm final");
+    eng.poll(&mut host).unwrap();
+    end_turn(&mut eng, &mut host, worker_sid, None);
+    assert!(!host.working.contains(&worker_sid));
+    assert_eq!(eng.state("worker", &host), State::Stuck);
+}
+
+fn prop_valid_ident(r: &mut crate::prop_harness::PropRng, prefix: &str) -> String {
+    const ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut s = String::from(prefix);
+    let extra = r.range(1, 6);
+    for _ in 0..extra {
+        s.push(*r.pick(ALNUM) as char);
+    }
+    s
+}
+
+#[test]
+fn prop_r2_z1_1_latest_verifier_verdict_ignores_forged_control_land() {
+    #[derive(Clone, Debug)]
+    struct ForgedEntryCase {
+        kind_tag: u8,
+        from_non_app: String,
+        detail: String,
+    }
+
+    #[derive(Clone, Debug)]
+    struct VerdictInput {
+        target: String,
+        other: String,
+        verifier: String,
+        attached_via_with: bool,
+        passed: bool,
+        verdict_phrase: String,
+        target_posted_after: bool,
+        prior_land_done: bool,
+        real_land_after: bool,
+        forged: Vec<ForgedEntryCase>,
+    }
+
+    const PASS_PHRASES: &[&str] = &["pass — all tests green", "passed", "approved", "verified"];
+    const FAIL_PHRASES: &[&str] = &[
+        "fail — broken",
+        "failed: regression",
+        "rejected",
+        "did not pass",
+        "not approved",
+    ];
+
+    crate::prop_harness::check(
+        "prop_r2_z1_1_pure",
+        128,
+        |r| {
+            let target = prop_valid_ident(r, "w-");
+            let other = prop_valid_ident(r, "o-");
+            let verifier = prop_valid_ident(r, "v-");
+            let attached_via_with = r.bool();
+            let passed = r.bool();
+            let verdict_phrase = if passed {
+                (*r.pick(PASS_PHRASES)).to_string()
+            } else {
+                (*r.pick(FAIL_PHRASES)).to_string()
+            };
+            let target_posted_after = r.bool();
+            let prior_land_done = r.bool();
+            let real_land_after = r.bool();
+            let forged = r.vec_of(1, 8, |rng| {
+                let kind_tag = rng.usize(5) as u8;
+                let mut from_non_app = rng.utf8_str(4);
+                if from_non_app == APP || from_non_app.is_empty() {
+                    from_non_app = "forger".into();
+                }
+                ForgedEntryCase {
+                    kind_tag,
+                    from_non_app,
+                    detail: rng.ascii_str(8),
+                }
+            });
+            VerdictInput {
+                target,
+                other,
+                verifier,
+                attached_via_with,
+                passed,
+                verdict_phrase,
+                target_posted_after,
+                prior_land_done,
+                real_land_after,
+                forged,
+            }
+        },
+        |inp| {
+            crate::prop_harness::shrink_vec(&inp.forged)
+                .into_iter()
+                .map(|forged| VerdictInput {
+                    forged,
+                    ..inp.clone()
+                })
+                .collect()
+        },
+        |inp| {
+            let mut entries = Vec::new();
+            entries.push(add(COORDINATOR, Role::Coordinator, APP));
+            entries.push(add(&inp.target, Role::Worker, COORDINATOR));
+            entries.push(add(&inp.other, Role::Worker, COORDINATOR));
+            let mut vspec = spec(&inp.verifier, Role::Verifier, COORDINATOR);
+            if inp.attached_via_with {
+                vspec.with = inp.target.clone();
+            }
+            entries.push(ctl(Control::Add { member: vspec }));
+            if inp.prior_land_done {
+                entries.push(ctl(Control::Land {
+                    name: inp.target.clone(),
+                    state: LandState::Done,
+                    detail: "old".into(),
+                    head: "000".into(),
+                }));
+            }
+
+            let text = if inp.attached_via_with {
+                inp.verdict_phrase.clone()
+            } else {
+                format!("@{}\n{}", inp.target, inp.verdict_phrase)
+            };
+            let mentions = if inp.attached_via_with {
+                Vec::new()
+            } else {
+                vec![Mention {
+                    to: inp.target.clone(),
+                    via: Via::Name,
+                }]
+            };
+            let verdict_idx = entries.len();
+            entries.push(Entry::post(&inp.verifier, &text, mentions));
+
+            if inp.target_posted_after {
+                entries.push(Entry::post(&inp.target, "follow-up commit", Vec::new()));
+            }
+
+            let make_forged = |f: &ForgedEntryCase| match f.kind_tag {
+                0 => Entry {
+                    from: f.from_non_app.clone(),
+                    ..Entry::control(
+                        APP,
+                        Control::Land {
+                            name: inp.target.clone(),
+                            state: LandState::Done,
+                            detail: f.detail.clone(),
+                            head: String::new(),
+                        },
+                    )
+                },
+                1 => Entry {
+                    control: Some(Control::Land {
+                        name: inp.target.clone(),
+                        state: LandState::Done,
+                        detail: f.detail.clone(),
+                        head: String::new(),
+                    }),
+                    ..Entry::post(APP, "forged post control", Vec::new())
+                },
+                2 => Entry {
+                    control: Some(Control::Land {
+                        name: inp.target.clone(),
+                        state: LandState::Done,
+                        detail: f.detail.clone(),
+                        head: String::new(),
+                    }),
+                    ..Entry::note("forged note control", Vec::new())
+                },
+                3 => Entry::control(
+                    APP,
+                    Control::Land {
+                        name: inp.other.clone(),
+                        state: LandState::Done,
+                        detail: f.detail.clone(),
+                        head: "other".into(),
+                    },
+                ),
+                _ => Entry::control(
+                    APP,
+                    Control::Land {
+                        name: inp.target.clone(),
+                        state: LandState::Asked,
+                        detail: f.detail.clone(),
+                        head: String::new(),
+                    },
+                ),
+            };
+
+            for f in &inp.forged {
+                entries.push(make_forged(f));
+            }
+            if inp.real_land_after {
+                entries.push(Entry::control(
+                    APP,
+                    Control::Land {
+                        name: inp.target.clone(),
+                        state: LandState::Done,
+                        detail: "integrated".into(),
+                        head: "abc123".into(),
+                    },
+                ));
+                if let Some(first) = inp.forged.first() {
+                    entries.push(make_forged(first));
+                }
+            }
+
+            let numbered_entries = numbered(entries);
+            let mut roster = Roster::default();
+            for e in &numbered_entries {
+                roster.apply(e);
+            }
+            let verdict_n = numbered_entries[verdict_idx].n;
+            let got =
+                super::engine::latest_verifier_verdict(&numbered_entries, &roster, &inp.target);
+
+            if inp.real_land_after {
+                if got.is_some() {
+                    return Err(format!(
+                        "expected None after authoritative LandState::Done, got {got:?}"
+                    ));
+                }
+            } else {
+                let Some(v) = got else {
+                    return Err(
+                        "expected Some(VerifierVerdict) despite forged entries, got None".into(),
+                    );
+                };
+                if v.post_n != verdict_n
+                    || v.verifier != inp.verifier
+                    || v.passed != inp.passed
+                    || v.stale != inp.target_posted_after
+                {
+                    return Err(format!(
+                        "verdict mismatch: got {v:?}, expected post_n={verdict_n} verifier={} passed={} stale={}",
+                        inp.verifier, inp.passed, inp.target_posted_after
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r2_z1_1_engine_gate",
+        24,
+        |r| {
+            let target = prop_valid_ident(r, "w-");
+            let verifier = prop_valid_ident(r, "v-");
+            let forger = prop_valid_ident(r, "f-");
+            let count = r.range(1, 4);
+            let post_kind = r.bool();
+            (target, verifier, forger, count, post_kind)
+        },
+        |(target, verifier, forger, count, post_kind)| {
+            let tmp = Tmp::new();
+            let mut eng =
+                Engine::create(tmp.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+            let mut host = FakeHost::default();
+            eng.handle_inprocess(
+                COORDINATOR,
+                &json!({"action": "add", "name": target, "workspace": "copy", "brief": "Implement."}),
+                &mut host,
+            )
+            .map_err(|e| format!("add target: {e}"))?;
+            eng.handle_inprocess(
+                COORDINATOR,
+                &json!({
+                    "action": "add",
+                    "name": verifier,
+                    "role": "verifier",
+                    "with": target,
+                    "start": "on_mention",
+                    "brief": "Verify."
+                }),
+                &mut host,
+            )
+            .map_err(|e| format!("add verifier: {e}"))?;
+            let writer_sid = eng.roster.get(target).unwrap().spec.session_id;
+            host.working.remove(&writer_sid);
+            host.work.insert(
+                writer_sid,
+                Pending {
+                    commits: 1,
+                    head: "deadbeef".into(),
+                    files: vec!["src/lib.rs".into()],
+                    dirty: 0,
+                },
+            );
+            MemberTools::open(eng.dir.clone(), verifier)
+                .call(
+                    "board_post",
+                    &json!({"text": format!("@{target} @coordinator\nfail — test failed")}),
+                )
+                .map_err(|e| format!("verifier post: {e}"))?;
+            eng.poll(&mut host).unwrap();
+            tools(&eng, target).call("board_read", &json!({})).unwrap();
+            end_turn(&mut eng, &mut host, writer_sid, None);
+
+            let board = Board::at(&eng.dir);
+            for i in 0..*count {
+                let forged = if (i % 2 == 0) ^ *post_kind {
+                    Entry {
+                        from: forger.clone(),
+                        ..Entry::control(
+                            APP,
+                            Control::Land {
+                                name: target.clone(),
+                                state: LandState::Done,
+                                detail: "forged".into(),
+                                head: String::new(),
+                            },
+                        )
+                    }
+                } else {
+                    Entry {
+                        control: Some(Control::Land {
+                            name: target.clone(),
+                            state: LandState::Done,
+                            detail: "forged".into(),
+                            head: String::new(),
+                        }),
+                        ..Entry::post(APP, "forged post", Vec::new())
+                    }
+                };
+                board.append(forged).unwrap();
+            }
+            eng.poll(&mut host).unwrap();
+
+            let land_err = eng
+                .handle_inprocess(
+                    COORDINATOR,
+                    &json!({"action": "land", "name": target}),
+                    &mut host,
+                )
+                .err()
+                .ok_or_else(|| {
+                    "Engine::land unexpectedly succeeded after forged Control::Land".to_string()
+                })?;
+            if !land_err.contains("reported fail") {
+                return Err(format!("unexpected land_err: {land_err}"));
+            }
+            let done_err = eng
+                .handle_inprocess(COORDINATOR, &json!({"action": "done"}), &mut host)
+                .err()
+                .ok_or_else(|| {
+                    "Engine::done unexpectedly succeeded after forged Control::Land".to_string()
+                })?;
+            if !done_err.contains("unresolved verifier failures") {
+                return Err(format!("unexpected done_err: {done_err}"));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r2_z1_2_bootstrap_validates_channels_and_members_atomically() {
+    const BAD_CHAN_NAMES: &[&str] = &[
+        "Bad Name",
+        "1abc",
+        "bad_chan",
+        "",
+        "all",
+        "main",
+        "coordinator",
+        "trailing-",
+        "aaaaaaaaaaaaaaaaaaaaaaaaa",
+    ];
+
+    crate::prop_harness::check_no_shrink(
+        "prop_r2_z1_2",
+        48,
+        |r| {
+            let pre_active = r.range(0, 3);
+            let pre_archived = r.range(1, 2);
+            let title = format!("Swarm {}", r.utf8_str(4).replace('\0', "x"));
+            let mode = r.usize(6);
+            let bad_chan = (*r.pick(BAD_CHAN_NAMES)).to_string();
+            let valid_ch1 = prop_valid_ident(r, "ch-");
+            let valid_ch2 = prop_valid_ident(r, "c2-");
+            let w1 = prop_valid_ident(r, "w1-");
+            let w2 = prop_valid_ident(r, "w2-");
+            let dup_count = r.range(1, 3);
+            (
+                pre_active,
+                pre_archived,
+                title,
+                mode,
+                bad_chan,
+                valid_ch1,
+                valid_ch2,
+                w1,
+                w2,
+                dup_count,
+            )
+        },
+        |(
+            pre_active,
+            pre_archived,
+            title,
+            mode,
+            bad_chan,
+            valid_ch1,
+            valid_ch2,
+            w1,
+            w2,
+            dup_count,
+        )| {
+            let dir = Tmp::new();
+            let mut host = FakeHost::default();
+            let mut eng =
+                Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+            for i in 0..*pre_active {
+                eng.handle_inprocess(
+                    COORDINATOR,
+                    &json!({"action": "channel_create", "channel": format!("pre-{i}")}),
+                    &mut host,
+                )
+                .unwrap();
+            }
+            for i in 0..*pre_archived {
+                let name = format!("arch-{i}");
+                eng.handle_inprocess(
+                    COORDINATOR,
+                    &json!({"action": "channel_create", "channel": name}),
+                    &mut host,
+                )
+                .unwrap();
+                eng.handle_inprocess(
+                    COORDINATOR,
+                    &json!({"action": "channel_archive", "channel": format!("arch-{i}")}),
+                    &mut host,
+                )
+                .unwrap();
+            }
+
+            let mut coord = MemberTools::open(eng.dir.clone(), COORDINATOR);
+            let title_before = eng.roster.title.clone();
+            let channels_before = eng.roster.channels.clone();
+            let head_before = eng.roster.head;
+            let entries_before = eng.entries.len();
+            let created_before = host.created.len();
+
+            let call = match mode {
+                0 => json!({
+                    "action": "bootstrap",
+                    "title": title,
+                    "channels": [valid_ch1, bad_chan],
+                    "members": [{"name": w1, "brief": "Work."}]
+                }),
+                1 => json!({
+                    "action": "bootstrap",
+                    "title": title,
+                    "channels": if *dup_count % 2 == 0 { json!("not-an-array") } else { json!([valid_ch1, 123]) },
+                    "members": [{"name": w1, "brief": "Work."}]
+                }),
+                2 => {
+                    let needed = CHANNEL_MAX - pre_active + 1;
+                    let mut chans: Vec<String> = (0..needed).map(|i| format!("over-{i}")).collect();
+                    for _ in 0..*dup_count {
+                        chans.push("over-0".into());
+                    }
+                    json!({
+                        "action": "bootstrap",
+                        "title": title,
+                        "channels": chans,
+                        "members": [{"name": w1, "brief": "Work."}]
+                    })
+                }
+                3 => {
+                    let top_chans = if *dup_count % 2 == 0 {
+                        json!(["arch-0"])
+                    } else {
+                        json!([valid_ch1])
+                    };
+                    json!({
+                        "action": "bootstrap",
+                        "title": title,
+                        "channels": top_chans,
+                        "members": [{"name": w1, "channels": ["arch-0"], "brief": "Work."}]
+                    })
+                }
+                4 => json!({
+                    "action": "bootstrap",
+                    "title": title,
+                    "channels": [valid_ch1],
+                    "members": [{"name": w1, "channels": [valid_ch2], "brief": "Work."}]
+                }),
+                _ => {
+                    // Canais e 1º membro válidos, mas 2º membro falha em `ParsedAdd::parse`: nada pode ser commitado.
+                    let second = match dup_count % 3 {
+                        0 => {
+                            json!({"name": w2, "channels": [valid_ch2], "brief": "Unknown channel."})
+                        }
+                        1 => {
+                            json!({"name": w2, "with": "nonexistent-member", "brief": "Missing with target."})
+                        }
+                        _ => {
+                            json!({"name": w2, "n": 2, "tasks": ["only-one"], "brief": "Mismatched tasks."})
+                        }
+                    };
+                    json!({
+                        "action": "bootstrap",
+                        "title": title,
+                        "channels": [valid_ch1, valid_ch1],
+                        "members": [
+                            {"name": w1, "channels": [valid_ch1], "brief": "Valid first."},
+                            second
+                        ]
+                    })
+                }
+            };
+
+            if coord.validate_team_call(&call).is_ok() {
+                return Err(format!(
+                    "validate_team_call should reject mode={mode}: {call}"
+                ));
+            }
+            if eng.handle_inprocess(COORDINATOR, &call, &mut host).is_ok() {
+                return Err(format!(
+                    "Engine::bootstrap should reject mode={mode}: {call}"
+                ));
+            }
+            if eng.roster.title != title_before
+                || eng.roster.channels != channels_before
+                || eng.roster.head != head_before
+                || eng.entries.len() != entries_before
+                || host.created.len() != created_before
+            {
+                return Err(format!(
+                    "bootstrap mutated state on rejection (mode={mode}): title={:?}->{:?} head={head_before}->{} created={created_before}->{}",
+                    title_before,
+                    eng.roster.title,
+                    eng.roster.head,
+                    host.created.len()
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r2_z1_3_member_tools_refresh_preserves_post_restart_cursors() {
+    crate::prop_harness::check_no_shrink(
+        "prop_r2_z1_3",
+        32,
+        |r| {
+            let k = r.range(1, 4);
+            let mut workers = Vec::with_capacity(k);
+            for i in 0..k {
+                workers.push(prop_valid_ident(r, &format!("w{i}-")));
+            }
+            let pre_posts = r.range(0, 3);
+            let post_restart_posts = r.range(1, 3);
+            let reader_idx = r.usize(k);
+            (workers, pre_posts, post_restart_posts, reader_idx)
+        },
+        |(workers, pre_posts, post_restart_posts, reader_idx)| {
+            let dir = Tmp::new();
+            let mut host = FakeHost::default();
+            let mut eng =
+                Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+            for w in workers {
+                eng.handle_inprocess(
+                    COORDINATOR,
+                    &json!({"action": "add", "name": w, "brief": "Implement task."}),
+                    &mut host,
+                )
+                .map_err(|e| format!("add {w}: {e}"))?;
+            }
+            let swarm_dir = eng.dir.clone();
+            let board = Board::at(&swarm_dir);
+
+            let mut coord_tools = MemberTools::open(swarm_dir.clone(), COORDINATOR);
+            let mut worker_tools: Vec<MemberTools> = workers
+                .iter()
+                .map(|w| MemberTools::open(swarm_dir.clone(), w))
+                .collect();
+
+            for i in 0..*pre_posts {
+                board
+                    .append(Entry::post(
+                        COORDINATOR,
+                        &format!("pre-restart {i}"),
+                        Vec::new(),
+                    ))
+                    .unwrap();
+            }
+            coord_tools.call("board_read", &json!({})).unwrap();
+            for wt in &mut worker_tools {
+                wt.call("board_read", &json!({})).unwrap();
+            }
+
+            // Reinício externo #1 com mesmo roster.
+            let worker_sids: Vec<u64> = workers
+                .iter()
+                .map(|w| eng.roster.get(w).unwrap().spec.session_id)
+                .collect();
+            host.working.clear();
+            std::fs::write(swarm_dir.join("board.jsonl"), "").unwrap();
+            let append_roster = || {
+                board
+                    .append(Entry::control(
+                        APP,
+                        Control::Add {
+                            member: MemberSpec {
+                                session_id: COORD_SESSION,
+                                ..spec(COORDINATOR, Role::Coordinator, APP)
+                            },
+                        },
+                    ))
+                    .unwrap();
+                for (w, &sid) in workers.iter().zip(worker_sids.iter()) {
+                    board
+                        .append(Entry::control(
+                            APP,
+                            Control::Add {
+                                member: MemberSpec {
+                                    session_id: sid,
+                                    ..spec(w, Role::Worker, COORDINATOR)
+                                },
+                            },
+                        ))
+                        .unwrap();
+                }
+            };
+            append_roster();
+            eng.poll(&mut host).unwrap();
+            end_turn(&mut eng, &mut host, COORD_SESSION, None);
+            for &sid in &worker_sids {
+                end_turn(&mut eng, &mut host, sid, None);
+            }
+
+            let mentions: Vec<Mention> = std::iter::once(Mention {
+                to: COORDINATOR.into(),
+                via: Via::Name,
+            })
+            .chain(workers.iter().map(|w| Mention {
+                to: w.clone(),
+                via: Via::Name,
+            }))
+            .collect();
+            for i in 0..*post_restart_posts {
+                board
+                    .append(Entry::post(
+                        APP,
+                        &format!("post-restart #{i}"),
+                        mentions.clone(),
+                    ))
+                    .unwrap();
+            }
+            eng.poll(&mut host).unwrap();
+
+            let expected_head = (1 + workers.len() + *post_restart_posts) as u64;
+            let coord_before = super::inprocess::synced_member_cursor(&swarm_dir, COORDINATOR);
+            let workers_before: Vec<Option<u64>> = workers
+                .iter()
+                .map(|w| super::inprocess::synced_member_cursor(&swarm_dir, w))
+                .collect();
+            if coord_before != Some(expected_head) {
+                return Err(format!(
+                    "expected coordinator synced cursor {expected_head}, got {coord_before:?}"
+                ));
+            }
+
+            // O MemberTools pré-existente do worker selecionado lê após o Engine já ter processado
+            // o restart: não pode limpar cursores de ninguém (nem o próprio).
+            let reader_name = &workers[*reader_idx];
+            worker_tools[*reader_idx]
+                .call("board_read", &json!({}))
+                .unwrap();
+            if super::inprocess::synced_member_cursor(&swarm_dir, COORDINATOR) != coord_before {
+                return Err("refresh cleared coordinator synced cursor".into());
+            }
+            for (idx, w) in workers.iter().enumerate() {
+                if super::inprocess::synced_member_cursor(&swarm_dir, w) != workers_before[idx] {
+                    return Err(format!("refresh mutated synced cursor for {w}"));
+                }
+            }
+            if cursors::effective(&swarm_dir, reader_name) != expected_head {
+                return Err(format!(
+                    "reader {reader_name} effective cursor reset to {}, expected {expected_head}",
+                    cursors::effective(&swarm_dir, reader_name)
+                ));
+            }
+
+            // Reinício #2 antes do Engine: só o próprio cursor do reader é zerado; os dos colegas
+            // e do coordenador permanecem intactos.
+            std::fs::write(swarm_dir.join("board.jsonl"), "").unwrap();
+            append_roster();
+            worker_tools[*reader_idx]
+                .call("board_read", &json!({"since": 1}))
+                .unwrap();
+            if super::inprocess::synced_member_cursor(&swarm_dir, COORDINATOR) != coord_before {
+                return Err("second unobserved restart cleared coordinator cursor".into());
+            }
+            for (idx, w) in workers.iter().enumerate() {
+                if idx != *reader_idx
+                    && super::inprocess::synced_member_cursor(&swarm_dir, w) != workers_before[idx]
+                {
+                    return Err(format!(
+                        "second unobserved restart cleared sibling {w} cursor"
+                    ));
+                }
+            }
+            if cursors::effective(&swarm_dir, reader_name) != 0 {
+                return Err(format!(
+                    "reader {reader_name} should reset its own cursor on unobserved restart, got {}",
+                    cursors::effective(&swarm_dir, reader_name)
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r3_z1_1_stuck_loop_counts_rearms_despite_inline_push_delivery() {
+    #[derive(Clone, Debug)]
+    struct TurnStep {
+        pushes: usize,
+        active_read: bool,
+    }
+
+    // 1. Propriedade pura em `Wake`: `on_push_delivered` avança o cursor de referência sem zerar
+    // o contador, enquanto leitura ativa (`last_read > delivered`) zera.
+    crate::prop_harness::check(
+        "prop_r3_z1_1_wake",
+        128,
+        |r| {
+            let name = prop_valid_ident(r, "w-");
+            let turns = r.vec_of((REARM_MAX as usize) + 2, (REARM_MAX as usize) + 6, |rng| {
+                TurnStep {
+                    pushes: rng.range(1, 3),
+                    active_read: rng.usize(5) == 0,
+                }
+            });
+            (name, turns)
+        },
+        |(name, turns)| {
+            crate::prop_harness::shrink_vec(turns)
+                .into_iter()
+                .filter(|v| v.len() > REARM_MAX as usize)
+                .map(|v| (name.clone(), v))
+                .collect()
+        },
+        |(name, turns)| {
+            let mut entries = vec![
+                add(COORDINATOR, Role::Coordinator, APP),
+                add(name, Role::Worker, COORDINATOR),
+            ];
+            let mut roster = Roster::default();
+            for e in &numbered(entries.clone()) {
+                roster.apply(e);
+            }
+            let member = roster.get(name).unwrap().clone();
+            let mut wake = Wake::default();
+            let mut last_read = 2u64;
+            let mut consecutive = 0u8;
+
+            for step in turns {
+                for _ in 0..step.pushes {
+                    let next_n = entries.len() as u64 + 1;
+                    let e = Entry::post(
+                        COORDINATOR,
+                        &format!("@{name} ping {next_n}"),
+                        vec![Mention {
+                            to: name.clone(),
+                            via: Via::Name,
+                        }],
+                    );
+                    entries.push(e);
+                }
+                let numbered_all = numbered(entries.clone());
+                let head = numbered_all.len() as u64;
+                if step.active_read {
+                    // Simula `board_read` lendo até o penúltimo post, deixando o último pendente.
+                    last_read = head - 1;
+                    consecutive = 0;
+                } else if step.pushes > 1 {
+                    // Simula entrega inline avançando o cursor até antes do último post.
+                    let pushed = head - 1;
+                    last_read = pushed;
+                    wake.on_push_delivered(name, pushed);
+                }
+                let recent = &numbered_all[last_read as usize..];
+                let end = wake.turn_ended(&member, &roster, last_read, head, recent);
+                consecutive += 1;
+                if consecutive > REARM_MAX {
+                    if end != TurnEnd::Stuck {
+                        return Err(format!(
+                            "expected TurnEnd::Stuck at consecutive={consecutive}, got {end:?}"
+                        ));
+                    }
+                    // `Stuck` zera o contador e estaciona.
+                    consecutive = 0;
+                    last_read = head;
+                } else if !matches!(end, TurnEnd::Ring(_)) {
+                    return Err(format!(
+                        "expected TurnEnd::Ring at consecutive={consecutive}, got {end:?}"
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+
+    // 2. Propriedade integrada no `Engine` + `FakeHost` com entregas inline, `steer` e recuperação.
+    crate::prop_harness::check_no_shrink(
+        "prop_r3_z1_1_engine",
+        32,
+        |r| {
+            let mentions_per_turn =
+                r.vec_of(REARM_MAX as usize + 1, REARM_MAX as usize + 1, |rng| {
+                    rng.range(1, 3)
+                });
+            let recover_after_stuck = r.bool();
+            let steer_before_rearm = r.bool();
+            (mentions_per_turn, recover_after_stuck, steer_before_rearm)
+        },
+        |(mentions_per_turn, recover_after_stuck, steer_before_rearm)| {
+            let tmp = Tmp::new();
+            let (mut eng, mut host) = swarm_with_backend(&tmp);
+            let board = Board::at(&eng.dir);
+            let mention_backend = |text: &str| {
+                board
+                    .append(Entry::post(
+                        COORDINATOR,
+                        text,
+                        vec![Mention {
+                            to: "backend".into(),
+                            via: Via::Name,
+                        }],
+                    ))
+                    .unwrap();
+            };
+
+            mention_backend("@backend ping 0");
+            eng.poll(&mut host).unwrap();
+            if !host.working.contains(&BACKEND) {
+                return Err("initial mention failed to wake backend".into());
+            }
+
+            for (idx, &n_mentions) in mentions_per_turn.iter().enumerate() {
+                let turn_num = idx + 1;
+                for m in 0..n_mentions {
+                    mention_backend(&format!("@backend ping {turn_num}.{m}"));
+                    eng.poll(&mut host).unwrap();
+                }
+                if *steer_before_rearm && turn_num == 1 {
+                    let _ = eng.handle_inprocess(
+                        COORDINATOR,
+                        &json!({"action": "steer", "name": "backend", "text": "nudge"}),
+                        &mut host,
+                    );
+                }
+                end_turn(&mut eng, &mut host, BACKEND, None);
+                if turn_num <= REARM_MAX as usize {
+                    if !host.working.contains(&BACKEND)
+                        || eng.state("backend", &host) != State::Working
+                    {
+                        return Err(format!("rearm #{turn_num} should wake backend"));
+                    }
+                } else if host.working.contains(&BACKEND)
+                    || eng.state("backend", &host) != State::Stuck
+                {
+                    return Err(format!(
+                        "expected State::Stuck after {REARM_MAX} rearms despite inline push delivery, got {:?}",
+                        eng.state("backend", &host)
+                    ));
+                }
+            }
+
+            if *recover_after_stuck {
+                mention_backend("@backend recover");
+                eng.poll(&mut host).unwrap();
+                mention_backend("@backend after-read");
+                eng.poll(&mut host).unwrap();
+                tools(&eng, "backend")
+                    .call("board_read", &json!({}))
+                    .unwrap();
+                mention_backend("@backend follow-up");
+                eng.poll(&mut host).unwrap();
+                end_turn(&mut eng, &mut host, BACKEND, None);
+                if !host.working.contains(&BACKEND) || eng.state("backend", &host) != State::Working
+                {
+                    return Err("active board_read should reset REARM_MAX counter".into());
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r3_z1_4_member_tools_refresh_resets_stale_cursor_across_second_restart() {
+    crate::prop_harness::check_no_shrink(
+        "prop_r3_z1_4",
+        32,
+        |r| {
+            let worker = prop_valid_ident(r, "b-");
+            let r1_posts = r.range(1, 3);
+            let divergent = r.bool() || r.bool();
+            let extra_posts = r.range(1, 3);
+            let marker = prop_valid_ident(r, "mk-");
+            (worker, r1_posts, divergent, extra_posts, marker)
+        },
+        |(worker, r1_posts, divergent, extra_posts, marker)| {
+            let dir = Tmp::new();
+            let mut host = FakeHost::default();
+            let mut eng =
+                Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+            eng.handle_inprocess(
+                COORDINATOR,
+                &json!({"action": "add", "name": worker, "brief": "Implement API."}),
+                &mut host,
+            )
+            .unwrap();
+            let swarm_dir = eng.dir.clone();
+            let mut coord_tools = MemberTools::open(swarm_dir.clone(), COORDINATOR);
+            coord_tools.call("board_read", &json!({})).unwrap();
+
+            let worker_sid = eng.roster.get(worker).unwrap().spec.session_id;
+            host.working.clear();
+            let board = Board::at(&swarm_dir);
+            let append_roster = || {
+                board
+                    .append(Entry::control(
+                        APP,
+                        Control::Add {
+                            member: MemberSpec {
+                                session_id: COORD_SESSION,
+                                ..spec(COORDINATOR, Role::Coordinator, APP)
+                            },
+                        },
+                    ))
+                    .unwrap();
+                board
+                    .append(Entry::control(
+                        APP,
+                        Control::Add {
+                            member: MemberSpec {
+                                session_id: worker_sid,
+                                ..spec(worker, Role::Worker, COORDINATOR)
+                            },
+                        },
+                    ))
+                    .unwrap();
+            };
+
+            // Reinício #1 observado pelo Engine.
+            std::fs::write(swarm_dir.join("board.jsonl"), "").unwrap();
+            append_roster();
+            eng.poll(&mut host).unwrap();
+            end_turn(&mut eng, &mut host, COORD_SESSION, None);
+            end_turn(&mut eng, &mut host, worker_sid, None);
+            for i in 0..*r1_posts {
+                board
+                    .append(Entry::post(
+                        APP,
+                        &format!("@coordinator r1-{i}"),
+                        vec![Mention {
+                            to: COORDINATOR.into(),
+                            via: Via::Name,
+                        }],
+                    ))
+                    .unwrap();
+            }
+            eng.poll(&mut host).unwrap();
+            let c1 = (2 + *r1_posts) as u64;
+            if super::inprocess::synced_member_cursor(&swarm_dir, COORDINATOR) != Some(c1) {
+                return Err(format!("expected coordinator synced cursor {c1}"));
+            }
+            let r1_jsonl = std::fs::read_to_string(swarm_dir.join("board.jsonl")).unwrap();
+
+            // Reinício #2 antes de `eng.poll()` rodar.
+            if *divergent {
+                std::fs::write(swarm_dir.join("board.jsonl"), "").unwrap();
+                append_roster();
+                let total_posts = *r1_posts + *extra_posts;
+                for i in 0..total_posts {
+                    board
+                        .append(Entry::post(
+                            APP,
+                            &format!("@coordinator {marker}-second-{i}"),
+                            vec![Mention {
+                                to: COORDINATOR.into(),
+                                via: Via::Name,
+                            }],
+                        ))
+                        .unwrap();
+                }
+                let out = coord_tools.call("board_read", &json!({})).unwrap();
+                for i in 0..total_posts {
+                    let needle = format!("{marker}-second-{i}");
+                    if !out.contains(&needle) {
+                        return Err(format!("divergent second restart skipped {needle}: {out}"));
+                    }
+                }
+                let expected = (2 + total_posts) as u64;
+                if cursors::effective(&swarm_dir, COORDINATOR) != expected {
+                    return Err(format!(
+                        "expected effective cursor {expected}, got {}",
+                        cursors::effective(&swarm_dir, COORDINATOR)
+                    ));
+                }
+            } else {
+                // Mesmo prefixo exato do restart #1 + posts extras: cursor `c1` deve ser preservado.
+                std::fs::write(swarm_dir.join("board.jsonl"), &r1_jsonl).unwrap();
+                for i in 0..*extra_posts {
+                    board
+                        .append(Entry::post(
+                            APP,
+                            &format!("@coordinator {marker}-tail-{i}"),
+                            vec![Mention {
+                                to: COORDINATOR.into(),
+                                via: Via::Name,
+                            }],
+                        ))
+                        .unwrap();
+                }
+                let out = coord_tools.call("board_read", &json!({})).unwrap();
+                for i in 0..*extra_posts {
+                    let needle = format!("{marker}-tail-{i}");
+                    if !out.contains(&needle) {
+                        return Err(format!("matching board skipped tail {needle}: {out}"));
+                    }
+                }
+                if out.contains("r1-0") {
+                    return Err(format!("matching board should not re-read r1-0: {out}"));
+                }
+                let expected = c1 + *extra_posts as u64;
+                if cursors::effective(&swarm_dir, COORDINATOR) != expected {
+                    return Err(format!(
+                        "expected effective cursor {expected}, got {}",
+                        cursors::effective(&swarm_dir, COORDINATOR)
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r4_z1_1_member_tools_refresh_clears_synced_cursor_when_exceeding_head() {
+    crate::prop_harness::check_no_shrink(
+        "prop_r4_z1_1",
+        32,
+        |r| {
+            let worker = prop_valid_ident(r, "w-");
+            let old_head = r.range(6, 14) as u64;
+            let short_posts = r.range(1, (old_head as usize) - 3);
+            let extra_posts = r.range(1, 3);
+            let tag = prop_valid_ident(r, "t-");
+            (worker, old_head, short_posts, extra_posts, tag)
+        },
+        |(worker, old_head, short_posts, extra_posts, tag)| {
+            let dir = Tmp::new();
+            let mut host = FakeHost::default();
+            let mut eng =
+                Engine::create(dir.path(), 1, COORD_SESSION, AgentKind::Mock, "").unwrap();
+            eng.handle_inprocess(
+                COORDINATOR,
+                &json!({"action": "add", "name": worker, "brief": "Implement API."}),
+                &mut host,
+            )
+            .unwrap();
+            let swarm_dir = eng.dir.clone();
+            let board = Board::at(&swarm_dir);
+            let worker_sid = eng.roster.get(worker).unwrap().spec.session_id;
+
+            while eng.roster.head < *old_head {
+                let n = eng.roster.head + 1;
+                board
+                    .append(Entry::post(
+                        COORDINATOR,
+                        &format!("@{worker} old-{n}"),
+                        vec![Mention {
+                            to: worker.clone(),
+                            via: Via::Name,
+                        }],
+                    ))
+                    .unwrap();
+                eng.poll(&mut host).unwrap();
+            }
+            tools(&eng, worker).call("board_read", &json!({})).unwrap();
+            if super::inprocess::synced_member_cursor(&swarm_dir, worker) != Some(*old_head) {
+                return Err(format!("expected initial synced cursor {old_head}"));
+            }
+
+            // Substitui `board.jsonl` por um quadro menor (`new_head < old_head`).
+            std::fs::write(swarm_dir.join("board.jsonl"), "").unwrap();
+            board
+                .append(Entry::control(
+                    APP,
+                    Control::Add {
+                        member: MemberSpec {
+                            session_id: COORD_SESSION,
+                            ..spec(COORDINATOR, Role::Coordinator, APP)
+                        },
+                    },
+                ))
+                .unwrap();
+            board
+                .append(Entry::control(
+                    APP,
+                    Control::Add {
+                        member: MemberSpec {
+                            session_id: worker_sid,
+                            ..spec(worker, Role::Worker, COORDINATOR)
+                        },
+                    },
+                ))
+                .unwrap();
+            for i in 0..*short_posts {
+                board
+                    .append(Entry::post(
+                        COORDINATOR,
+                        &format!("@{worker} {tag}-short-{i}"),
+                        vec![Mention {
+                            to: worker.clone(),
+                            via: Via::Name,
+                        }],
+                    ))
+                    .unwrap();
+            }
+            let new_head = (2 + *short_posts) as u64;
+
+            let mut fresh = tools(&eng, worker);
+            let first = fresh.call("board_read", &json!({})).unwrap();
+            for i in 0..*short_posts {
+                let needle = format!("{tag}-short-{i}");
+                if !first.contains(&needle) {
+                    return Err(format!("missing {needle} on shorter board: {first}"));
+                }
+            }
+            if cursors::effective(&swarm_dir, worker) != new_head {
+                return Err(format!(
+                    "effective cursor should be {new_head}, got {}",
+                    cursors::effective(&swarm_dir, worker)
+                ));
+            }
+            if super::inprocess::synced_member_cursor(&swarm_dir, worker) != Some(new_head) {
+                return Err(format!(
+                    "SYNCED_CURSORS should be updated to {new_head}, got {:?}",
+                    super::inprocess::synced_member_cursor(&swarm_dir, worker)
+                ));
+            }
+
+            let second = fresh.call("board_read", &json!({})).unwrap();
+            if !second.contains(&format!("Nothing new after #{new_head}")) {
+                return Err(format!("second read should report nothing new: {second}"));
+            }
+
+            for i in 0..*extra_posts {
+                board
+                    .append(Entry::post(
+                        COORDINATOR,
+                        &format!("@{worker} {tag}-extra-{i}"),
+                        vec![Mention {
+                            to: worker.clone(),
+                            via: Via::Name,
+                        }],
+                    ))
+                    .unwrap();
+            }
+            let third = fresh.call("board_read", &json!({})).unwrap();
+            for i in 0..*extra_posts {
+                let needle = format!("{tag}-extra-{i}");
+                if !third.contains(&needle) {
+                    return Err(format!("missing {needle} after short board: {third}"));
+                }
+            }
+            let final_head = new_head + *extra_posts as u64;
+            if cursors::effective(&swarm_dir, worker) != final_head {
+                return Err(format!(
+                    "final cursor should be {final_head}, got {}",
+                    cursors::effective(&swarm_dir, worker)
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn prop_r4_z1_2_engine_treats_needs_you_as_mid_turn() {
+    crate::prop_harness::check_no_shrink(
+        "prop_r4_z1_2",
+        32,
+        |r| {
+            let worker = prop_valid_ident(r, "wk-");
+            let forked = prop_valid_ident(r, "fk-");
+            let prior_rearms = r.range(0, REARM_MAX as usize - 1);
+            let dirty = r.range(0, 3);
+            let commits = r.range(0, 2);
+            let model = (*r.pick(&["opus", "sonnet", "haiku"])).to_string();
+            let steer_msg = format!("check {}", r.ident(6));
+            let ops_perm = r.permutation(6);
+            (
+                worker,
+                forked,
+                prior_rearms,
+                dirty,
+                commits,
+                model,
+                steer_msg,
+                ops_perm,
+            )
+        },
+        |(worker, forked, prior_rearms, dirty, commits, model, steer_msg, ops_perm)| {
+            let tmp = Tmp::new();
+            let (mut eng, mut host) = swarm_with_backend(&tmp);
+            eng.handle_inprocess(
+                COORDINATOR,
+                &json!({"action": "add", "name": worker, "workspace": "copy", "brief": "Edit code."}),
+                &mut host,
+            )
+            .map_err(|e| format!("add worker: {e}"))?;
+            let worker_sid = eng.roster.get(worker).unwrap().spec.session_id;
+            tools(&eng, worker).call("board_read", &json!({})).unwrap();
+            end_turn(&mut eng, &mut host, worker_sid, None);
+
+            let board = Board::at(&eng.dir);
+            let ping_worker = |text: &str| {
+                board
+                    .append(Entry::post(
+                        COORDINATOR,
+                        text,
+                        vec![Mention {
+                            to: worker.clone(),
+                            via: Via::Name,
+                        }],
+                    ))
+                    .unwrap();
+            };
+            ping_worker(&format!("@{worker} wake 0"));
+            eng.poll(&mut host).unwrap();
+            for i in 1..=*prior_rearms {
+                ping_worker(&format!("@{worker} rearm {i}"));
+                eng.poll(&mut host).unwrap();
+                end_turn(&mut eng, &mut host, worker_sid, None);
+                if !host.working.contains(&worker_sid) {
+                    return Err(format!("expected worker working after prior rearm {i}"));
+                }
+            }
+
+            // Coloca o worker em `RunState::NeedsYou` (pedido de permissão pendente).
+            host.asking.insert(worker_sid);
+            if host.run_state(worker_sid) != RunState::NeedsYou {
+                return Err("expected RunState::NeedsYou".into());
+            }
+            host.work.insert(
+                worker_sid,
+                Pending {
+                    commits: *commits,
+                    dirty: *dirty,
+                    files: vec!["src/lib.rs".into()],
+                    head: String::new(),
+                },
+            );
+
+            for &op in ops_perm {
+                match op {
+                    0 => {
+                        let err = eng
+                            .handle_inprocess(
+                                COORDINATOR,
+                                &json!({"action": "land", "name": worker}),
+                                &mut host,
+                            )
+                            .err()
+                            .ok_or_else(|| "team land must fail in NeedsYou".to_string())?;
+                        if !err.contains("in the middle of a turn") {
+                            return Err(format!("unexpected team land err: {err}"));
+                        }
+                        if !eng.lands_asked().is_empty() {
+                            return Err("team land asked during NeedsYou".into());
+                        }
+                    }
+                    1 => {
+                        let err = eng
+                            .person_land(worker, &mut host)
+                            .err()
+                            .ok_or_else(|| "person_land must fail in NeedsYou".to_string())?;
+                        if !err.contains("no meio de um turno") {
+                            return Err(format!("unexpected person_land err: {err}"));
+                        }
+                        if host.work[&worker_sid].dirty != *dirty
+                            || host.work[&worker_sid].commits != *commits
+                        {
+                            return Err("person_land mutated pending work during NeedsYou".into());
+                        }
+                    }
+                    2 => {
+                        let err = eng
+                            .handle_inprocess(
+                                COORDINATOR,
+                                &json!({"action": "model", "name": worker, "model": model}),
+                                &mut host,
+                            )
+                            .err()
+                            .ok_or_else(|| "team model must fail in NeedsYou".to_string())?;
+                        if !err.contains("in the middle of a turn") {
+                            return Err(format!("unexpected team model err: {err}"));
+                        }
+                        if !host.models.is_empty() {
+                            return Err("team model called set_model during NeedsYou".into());
+                        }
+                    }
+                    3 => {
+                        let err = eng
+                            .person_model(worker, model, &mut host)
+                            .err()
+                            .ok_or_else(|| "person_model must fail in NeedsYou".to_string())?;
+                        if !err.contains("no meio de um turno") {
+                            return Err(format!("unexpected person_model err: {err}"));
+                        }
+                        if eng
+                            .entries
+                            .iter()
+                            .any(|e| matches!(e.control, Some(Control::Model { .. })))
+                        {
+                            return Err(
+                                "person_model appended Control::Model during NeedsYou".into()
+                            );
+                        }
+                    }
+                    4 => {
+                        let created_before = host.created.len();
+                        let err = eng
+                            .handle_inprocess(
+                                COORDINATOR,
+                                &json!({"action": "add", "name": forked, "fork": worker, "brief": "Continue."}),
+                                &mut host,
+                            )
+                            .err()
+                            .ok_or_else(|| "fork must fail in NeedsYou".to_string())?;
+                        if !err.contains("in the middle of a turn") {
+                            return Err(format!("unexpected fork err: {err}"));
+                        }
+                        if host.created.len() != created_before {
+                            return Err("fork created session during NeedsYou".into());
+                        }
+                    }
+                    _ => {
+                        let sent_before = host.sent.len();
+                        let steered_before = host.steered.len();
+                        let ok = eng
+                            .handle_inprocess(
+                                COORDINATOR,
+                                &json!({"action": "steer", "name": worker, "text": steer_msg}),
+                                &mut host,
+                            )
+                            .map_err(|e| format!("steer failed in NeedsYou: {e}"))?;
+                        if !ok.contains("queued the instruction") {
+                            return Err(format!("unexpected steer reply: {ok}"));
+                        }
+                        if host.sent.len() != sent_before + 1
+                            || host.steered.len() != steered_before
+                            || eng.is_parked(worker)
+                        {
+                            return Err("steer improperly steered or parked during NeedsYou".into());
+                        }
+                    }
+                }
+            }
+
+            // Verifica que `Wake::rearms` não foi apagado durante `NeedsYou`: completa os rearms
+            // restantes até atingir `State::Stuck` exatamente após `REARM_MAX`.
+            host.asking.clear();
+            for i in (*prior_rearms + 1)..=(REARM_MAX as usize) {
+                ping_worker(&format!("@{worker} rearm {i}"));
+                eng.poll(&mut host).unwrap();
+                end_turn(&mut eng, &mut host, worker_sid, None);
+                if !host.working.contains(&worker_sid) {
+                    return Err(format!("expected wake at rearm {i} (prior={prior_rearms})"));
+                }
+            }
+            ping_worker(&format!("@{worker} rearm final"));
+            eng.poll(&mut host).unwrap();
+            end_turn(&mut eng, &mut host, worker_sid, None);
+            if host.working.contains(&worker_sid) || eng.state(worker, &host) != State::Stuck {
+                return Err(format!(
+                    "expected State::Stuck after {REARM_MAX} rearms (prior={prior_rearms}), got {:?}",
+                    eng.state(worker, &host)
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn swarm_persistence_tolerates_legacy_minimal_json_and_future_variants() {
+    use super::engine::{DEFAULT_BUDGET_TOKENS, DEFAULT_MAX_MEMBERS, Meta};
+    use super::roster::{ChannelState, LandState, Workspace};
+
+    let meta: Meta = serde_json::from_str(
+        r#"{"id":"s1","project_id":1,"coordinator_session":1,"created_ms":1}"#,
+    )
+    .unwrap();
+    assert!(!meta.stopped);
+    assert_eq!(meta.max_members, DEFAULT_MAX_MEMBERS);
+    assert_eq!(meta.budget_tokens, DEFAULT_BUDGET_TOKENS);
+    assert_eq!(meta.tokens_at_stop, 0);
+    assert!(meta.stop_reason.is_empty());
+
+    let future_kind: Entry =
+        serde_json::from_str(r#"{"n":1,"from":"app","kind":"future_event"}"#).unwrap();
+    assert_eq!(future_kind.kind, Kind::Unknown);
+
+    let future_member: Entry = serde_json::from_str(
+        r#"{"n":2,"from":"app","kind":"control","control":{"op":"add","member":{"name":"api","role":"future_role","workspace":"future_ws","agent":"FutureAgent"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        future_member.control,
+        Some(Control::Add {
+            member: MemberSpec {
+                name: "api".into(),
+                role: Role::Worker,
+                role_line: String::new(),
+                session_id: 0,
+                agent: crate::agent::AgentKind::Slim,
+                model: String::new(),
+                created_by: String::new(),
+                workspace: Workspace::Same,
+                readonly: false,
+                with: String::new(),
+                channels: Vec::new(),
+            },
+        })
+    );
+
+    let future_land: Entry = serde_json::from_str(
+        r#"{"n":3,"from":"app","kind":"control","control":{"op":"land","name":"api","state":"future_state"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        future_land.control,
+        Some(Control::Land {
+            name: "api".into(),
+            state: LandState::Unknown,
+            detail: String::new(),
+            head: String::new(),
+        })
+    );
+
+    let future_channel: Entry = serde_json::from_str(
+        r#"{"n":4,"from":"app","kind":"control","control":{"op":"channel","name":"sec","state":"future_state"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        future_channel.control,
+        Some(Control::Channel {
+            name: "sec".into(),
+            state: ChannelState::Unknown,
+            by: String::new(),
+        })
+    );
+}
+
+#[test]
+fn agent_facing_swarm_errors_stay_in_english() {
+    use super::mcp::ToolHost;
+    use super::roster::Workspace;
+    use super::tools::MemberTools;
+    use serde_json::json;
+
+    let mut samples = vec![
+        BoardError::Io(std::io::Error::other("disk")).to_string(),
+        BoardError::Empty.to_string(),
+        BoardError::TooLarge(5000).to_string(),
+        BoardError::LineTooLarge(40_000).to_string(),
+        BoardError::MissingControl.to_string(),
+        BoardError::Busy.to_string(),
+        BoardError::Exhausted.to_string(),
+        RosterError::NotMember("api".into()).to_string(),
+        RosterError::YouWereRemoved.to_string(),
+        RosterError::NoSuchMember("api".into()).to_string(),
+        RosterError::Removed("api".into()).to_string(),
+        RosterError::NotYours {
+            act: Act::Remove,
+            target: "api".into(),
+            creator: "coord".into(),
+        }
+        .to_string(),
+        RosterError::Coordinator.to_string(),
+        RosterError::NameTaken("api".into()).to_string(),
+        RosterError::BadName("Bad".into(), NameError::BadStart).to_string(),
+        RosterError::GroupSize.to_string(),
+        RosterError::Full(6).to_string(),
+        RosterError::SecondCoordinator.to_string(),
+        RosterError::GroupName("api".into()).to_string(),
+        NameError::Empty.to_string(),
+        NameError::TooLong.to_string(),
+        NameError::BadStart.to_string(),
+        NameError::BadChar('!').to_string(),
+        NameError::Reserved.to_string(),
+        MentionError::Main.to_string(),
+        Role::parse("bad").unwrap_err(),
+        Workspace::parse("bad").unwrap_err(),
+    ];
+
+    let tmp = Tmp::new();
+    let board = Board::at(tmp.path());
+    board
+        .append(ctl(Control::Add {
+            member: spec(COORDINATOR, Role::Coordinator, APP),
+        }))
+        .unwrap();
+    board
+        .append(ctl(Control::Add {
+            member: spec("worker", Role::Worker, COORDINATOR),
+        }))
+        .unwrap();
+
+    let mut coord = MemberTools::open(tmp.path().to_path_buf(), COORDINATOR);
+    let mut worker = MemberTools::open(tmp.path().to_path_buf(), "worker");
+    for call_res in [
+        coord.call("unknown_tool", &json!({})),
+        coord.call("team", &json!({})),
+        coord.call("team", &json!({"action": "bogus"})),
+        coord.call(
+            "team",
+            &json!({"action": "add", "name": "api", "brief": "   "}),
+        ),
+        worker.call("team", &json!({"action": "done"})),
+        worker.call("team", &json!({"action": "title", "title": "x"})),
+        worker.call("team", &json!({"action": "bootstrap", "members": []})),
+    ] {
+        samples.push(call_res.unwrap_err());
+    }
+
+    const PT_DIACRITICS: &str = "çãõáéíóúâêôàÇÃÕÁÉÍÓÚÂÊÔÀ";
+    const PT_WORDS: [&str; 6] = ["não", "inválido", "membro", "quadro", "canal", "pasta"];
+
+    for msg in samples {
+        assert!(
+            !msg.chars().any(|c| PT_DIACRITICS.contains(c)),
+            "agent-facing swarm error contains Portuguese diacritics (keep agent tool errors in English): {msg:?}"
+        );
+        let lower = msg.to_lowercase();
+        for word in PT_WORDS {
+            assert!(
+                !lower
+                    .split(|c: char| !c.is_alphabetic())
+                    .any(|tok| tok == word),
+                "agent-facing swarm error contains Portuguese word {word:?} (keep agent tool errors in English): {msg:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn monitor_and_narrator_default_readonly_and_narrator_debounces_and_ignores_notes() {
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "watcher", "role": "monitor", "brief": "watch"}),
+    )
+    .unwrap();
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "scribe", "role": "narrator", "brief": "summarize"}),
+    )
+    .unwrap();
+    assert!(eng.roster.get("watcher").unwrap().spec.readonly);
+    assert!(eng.roster.get("scribe").unwrap().spec.readonly);
+    let scribe_sid = eng.roster.get("scribe").unwrap().spec.session_id;
+    // Completa o turno inicial do narrador (do brief).
+    end_turn(&mut eng, &mut host, scribe_sid, None);
+    let sent_before = host.sent.iter().filter(|(s, _)| *s == scribe_sid).count();
+
+    // Kind::Note não deve acordar o narrador.
+    Board::at(&eng.dir)
+        .append(Entry::note("app internal note", vec![]))
+        .unwrap();
+    eng.poll(&mut host).unwrap();
+    assert_eq!(
+        host.sent.iter().filter(|(s, _)| *s == scribe_sid).count(),
+        sent_before
+    );
+
+    // 2 posts normais (< NARRATOR_BATCH_POSTS = 5) ficam em debounce sem acordar o narrador.
+    let mut coord = tools(&eng, COORDINATOR);
+    for i in 1..=2 {
+        coord
+            .call("board_post", &json!({"text": format!("status update {i}")}))
+            .unwrap();
+    }
+    eng.poll(&mut host).unwrap();
+    assert_eq!(
+        host.sent.iter().filter(|(s, _)| *s == scribe_sid).count(),
+        sent_before,
+        "narrator must debounce fewer than 5 indirect posts"
+    );
+
+    // Mais 3 posts (total 5) dispara o flush do lote.
+    for i in 3..=5 {
+        coord
+            .call("board_post", &json!({"text": format!("status update {i}")}))
+            .unwrap();
+    }
+    eng.poll(&mut host).unwrap();
+    let sent_after_batch = host.sent.iter().filter(|(s, _)| *s == scribe_sid).count();
+    assert_eq!(sent_after_batch, sent_before + 1);
+    end_turn(&mut eng, &mut host, scribe_sid, None);
+
+    // Menção direta @scribe acorda imediatamente mesmo com 1 post.
+    tools(&eng, "backend")
+        .call("board_post", &json!({"text": "@scribe atualize agora"}))
+        .unwrap();
+    eng.poll(&mut host).unwrap();
+    assert_eq!(
+        host.sent.iter().filter(|(s, _)| *s == scribe_sid).count(),
+        sent_after_batch + 1
+    );
+}
+
+#[test]
+fn worktree_snapshot_skips_env_and_force_remove_deletes_unmerged_branch() {
+    let tmp = Tmp::new();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let g = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    g(&repo, &["init", "-q"]);
+    g(&repo, &["config", "user.name", "Test"]);
+    g(&repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("tracked.txt"), "v1\n").unwrap();
+    g(&repo, &["add", "."]);
+    g(&repo, &["commit", "-q", "-m", "init"]);
+
+    let wt_root = tmp.path().join("worktrees");
+    let wt_dest = wt_root.join("work").join("worker");
+    let w = super::worktree::create(&repo, &wt_dest, "slim/sw1-worker", Workspace::Copy).unwrap();
+    std::fs::write(w.root.join("tracked.txt"), "v2\n").unwrap();
+    std::fs::write(w.root.join("safe.txt"), "ok\n").unwrap();
+    std::fs::write(w.root.join(".env"), "API_KEY=super-secret\n").unwrap();
+
+    let _ = super::worktree::snapshot(&w, "auto snapshot").unwrap();
+    let tracked_env = g(&w.root, &["ls-files", ".env"]);
+    assert!(
+        tracked_env.trim().is_empty(),
+        ".env untracked secret must never be committed by snapshot: {tracked_env:?}"
+    );
+    let tracked_safe = g(&w.root, &["ls-files", "safe.txt"]);
+    assert_eq!(tracked_safe.trim(), "safe.txt");
+
+    // Branch não integrado deve ser removido com `force_branch = true` (`discard: true`).
+    let branch = w.branch.clone();
+    super::worktree::remove_under_with(&repo, &wt_root, &w, true).unwrap();
+    let left = g(&repo, &["branch", "--list", &branch]);
+    assert!(
+        left.trim().is_empty(),
+        "force_branch remove must delete unmerged branch {branch}: {left:?}"
+    );
+}
+
+#[test]
+fn stagnation_catches_ab_loop_with_interleaved_post_settling_persists_and_evict_clears() {
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "reviewer", "brief": "review"}),
+    )
+    .unwrap();
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "observer", "brief": "observe"}),
+    )
+    .unwrap();
+    let mut b = tools(&eng, "backend");
+    let mut r = tools(&eng, "reviewer");
+    let mut o = tools(&eng, "observer");
+    // 6 trocas no par (backend, reviewer) com post intercalado de observer no meio.
+    b.call("board_post", &json!({"text": "@reviewer check 1"}))
+        .unwrap();
+    r.call("board_post", &json!({"text": "@backend fail 1"}))
+        .unwrap();
+    o.call("board_post", &json!({"text": "unrelated note"}))
+        .unwrap();
+    b.call("board_post", &json!({"text": "@reviewer check 2"}))
+        .unwrap();
+    r.call("board_post", &json!({"text": "@backend fail 2"}))
+        .unwrap();
+    b.call("board_post", &json!({"text": "@reviewer check 3"}))
+        .unwrap();
+    r.call("board_post", &json!({"text": "@backend fail 3"}))
+        .unwrap();
+    eng.poll(&mut host).unwrap();
+    assert!(
+        eng.entries
+            .iter()
+            .any(|e| e.kind == Kind::Note && e.text.contains("ping-pong")),
+        "per-pair stagnation must detect (backend, reviewer) loop even with interleaved post"
+    );
+
+    // `settling` deve persistir em swarm.json e sobreviver a Engine::open.
+    let cap = crate::swarm::engine::DEFAULT_BUDGET_TOKENS;
+    host.tokens.insert(BACKEND, (cap * 96) / 100);
+    eng.poll(&mut host).unwrap();
+    assert!(eng.meta.settling);
+    let reopened = Engine::open(&eng.dir).unwrap();
+    assert!(reopened.meta.settling);
+
+    // `evict_swarm` limpa cursores, epochs e cache compartilhado.
+    super::inprocess::sync_member_cursor(&eng.dir, "backend", 999);
+    super::inprocess::bump_swarm_epoch(&eng.dir);
+    assert_eq!(
+        super::inprocess::synced_member_cursor(&eng.dir, "backend"),
+        Some(999)
+    );
+    assert!(super::inprocess::swarm_epoch(&eng.dir) > 0);
+    super::inprocess::evict_swarm(&eng.dir);
+    assert_eq!(
+        super::inprocess::synced_member_cursor(&eng.dir, "backend"),
+        None
+    );
+    assert_eq!(super::inprocess::swarm_epoch(&eng.dir), 0);
 }

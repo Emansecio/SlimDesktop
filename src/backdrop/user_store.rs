@@ -163,4 +163,23 @@ mod tests {
         assert!(store.list().is_empty());
         assert!(!wp_dir.join(&added.file).exists());
     }
+
+    #[test]
+    fn load_tolerates_empty_and_future_index_fields() {
+        let dir = crate::util::TestDir::new("wp-compat");
+        let wp_dir = dir.join("wallpapers");
+        std::fs::create_dir_all(&wp_dir).unwrap();
+
+        std::fs::write(wp_dir.join("index.json"), b"{}").unwrap();
+        let empty = UserWallpapers::load(wp_dir.clone());
+        assert!(empty.list().is_empty());
+
+        std::fs::write(
+            wp_dir.join("index.json"),
+            br#"{"items":[],"future_field":true}"#,
+        )
+        .unwrap();
+        let future = UserWallpapers::load(wp_dir);
+        assert!(future.list().is_empty());
+    }
 }

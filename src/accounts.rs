@@ -197,10 +197,99 @@ pub fn by_key(key: &str) -> Option<LoginProvider> {
         .map(|m| m.login)
 }
 
+fn antigravity_models_from_snap(
+    snap: slim_cli::antigravity_catalog::AntigravityCatalogSnapshot,
+) -> (Vec<Model>, Source) {
+    let models = snap
+        .models
+        .into_iter()
+        .map(|m| Model {
+            id: m.id,
+            name: m.display_name,
+            context_tokens: m.context_window,
+            efforts: m
+                .reasoning_levels
+                .iter()
+                .filter_map(|l| static_effort(l))
+                .collect(),
+        })
+        .collect();
+    let source = match snap.source {
+        slim_cli::antigravity_catalog::CatalogSource::Live => Source::Live,
+        slim_cli::antigravity_catalog::CatalogSource::Cache => Source::Cache,
+        slim_cli::antigravity_catalog::CatalogSource::Fallback => Source::Bundled,
+    };
+    (models, source)
+}
+
+/// Modelos compostos do modo Fusion no Devin (`fusion-*`): removidos do catálogo e migrados.
+pub fn is_fusion_model_id(id: &str) -> bool {
+    id.trim()
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"fusion-"))
+}
+
+pub fn is_fusion_model(id: &str, name: &str) -> bool {
+    if is_fusion_model_id(id) {
+        return true;
+    }
+    let trimmed = name.trim();
+    trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"fusion"))
+        && trimmed
+            .as_bytes()
+            .get(6)
+            .is_none_or(|b| !b.is_ascii_alphanumeric())
+}
+
+fn devin_models_from_snap(
+    snap: slim_cli::devin_catalog::DevinCatalogSnapshot,
+) -> (Vec<Model>, Source) {
+    let source = match snap.source {
+        slim_cli::devin_catalog::CatalogSource::Live => Source::Live,
+        slim_cli::devin_catalog::CatalogSource::Cache => Source::Cache,
+        slim_cli::devin_catalog::CatalogSource::Fallback => Source::Bundled,
+    };
+    let models = snap
+        .models
+        .into_iter()
+        .filter(|m| !is_fusion_model(&m.id, &m.name))
+        .map(|m| Model {
+            id: m.id,
+            name: m.name,
+            context_tokens: m.context_window,
+            efforts: m
+                .effort_routes
+                .iter()
+                .filter_map(|(route, _)| {
+                    slim_tui::api::ReasoningEffort::parse(route).map(|e| e.id())
+                })
+                .collect(),
+        })
+        .collect();
+    (models, source)
+}
+
 /// Lista que vem com o app, para o provedor ter modelos à mostra mesmo sem consulta ao vivo:
 /// a da Anthropic (o Slim não tem catálogo dela) e as embutidas no Slim para Codex e xAI.
 fn bundled(p: LoginProvider) -> Option<Catalog> {
     use slim_core::provider as sp;
+    macro_rules! map_builtin {
+        ($list:expr) => {
+            $list
+                .iter()
+                .map(|m| Model {
+                    id: m.id.into(),
+                    name: m.name.into(),
+                    context_tokens: m.context_window,
+                    efforts: m.reasoning_levels.to_vec(),
+                })
+                .collect()
+        };
+    }
     let models: Vec<Model> = match p {
         LoginProvider::Anthropic => ANTHROPIC_BUNDLED
             .iter()
@@ -211,48 +300,12 @@ fn bundled(p: LoginProvider) -> Option<Catalog> {
                 efforts: sp::claude_reasoning_levels(id).to_vec(),
             })
             .collect(),
-        LoginProvider::OpenAiCodex => sp::codex_models()
-            .iter()
-            .map(|m| Model {
-                id: m.id.into(),
-                name: m.name.into(),
-                context_tokens: m.context_window,
-                efforts: m.reasoning_levels.to_vec(),
-            })
-            .collect(),
-        LoginProvider::Xai => sp::xai_models()
-            .iter()
-            .map(|m| Model {
-                id: m.id.into(),
-                name: m.name.into(),
-                context_tokens: m.context_window,
-                efforts: m.reasoning_levels.to_vec(),
-            })
-            .collect(),
+        LoginProvider::OpenAiCodex => map_builtin!(sp::codex_models()),
+        LoginProvider::Xai => map_builtin!(sp::xai_models()),
         LoginProvider::AntigravityCli => {
             if let Ok(cat) = slim_cli::antigravity_catalog::AntigravityCatalog::production() {
-                let snap = cat.load_or_fallback();
-                return Some(Catalog {
-                    models: snap
-                        .models
-                        .into_iter()
-                        .map(|m| Model {
-                            id: m.id,
-                            name: m.display_name,
-                            context_tokens: m.context_window,
-                            efforts: m
-                                .reasoning_levels
-                                .iter()
-                                .filter_map(|l| static_effort(l))
-                                .collect(),
-                        })
-                        .collect(),
-                    source: match snap.source {
-                        slim_cli::antigravity_catalog::CatalogSource::Live => Source::Live,
-                        slim_cli::antigravity_catalog::CatalogSource::Cache => Source::Cache,
-                        slim_cli::antigravity_catalog::CatalogSource::Fallback => Source::Bundled,
-                    },
-                });
+                let (models, source) = antigravity_models_from_snap(cat.load_or_fallback());
+                return Some(Catalog { models, source });
             }
             sp::antigravity_models()
                 .iter()
@@ -310,7 +363,8 @@ fn parse_anthropic_models(bytes: &[u8]) -> Result<Vec<Model>, String> {
 const ANTHROPIC_CATALOG_SCOPE: &str = "anthropic-default";
 
 fn anthropic_http_client() -> Result<reqwest::Client, String> {
-    slim_core::provider::shared_http_client(CATALOG_TIMEOUT).map_err(|e| format!("{e:?}"))
+    slim_core::provider::shared_http_client(slim_core::provider::PRODUCTION_CONNECT_TIMEOUT)
+        .map_err(|e| format!("{e:?}"))
 }
 
 fn response_etag(res: &reqwest::Response) -> Option<String> {
@@ -375,6 +429,31 @@ fn clear_anthropic_disk_cache() {
     }
 }
 
+async fn fresh_oauth_credential(
+    provider: OAuthProvider,
+    missing: &str,
+    renew_prefix: &str,
+) -> Result<(String, String, u64, Option<String>), String> {
+    let service = OAuthService::production().map_err(|e| e.to_string())?;
+    let stored = service
+        .credential(provider)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| missing.to_string())?;
+    let fresh = service
+        .fresh_credential(provider, stored)
+        .await
+        .map_err(|e| {
+            if renew_prefix.is_empty() {
+                e.to_string()
+            } else {
+                format!("{renew_prefix}: {e}")
+            }
+        });
+    service.shutdown().await;
+    let c = fresh?.credential;
+    Ok((c.access, c.refresh, c.expires, c.account_id))
+}
+
 /// Consulta ao vivo os modelos da conta Anthropic com o login guardado pelo Slim. Roda fora
 /// da tela no runtime Tokio compartilhado, reutiliza o pool HTTP/2 global e revalida via
 /// `If-None-Match` (`304 Not Modified`) quando há `ETag` no SQLite WAL.
@@ -390,17 +469,13 @@ fn fetch_anthropic_models() -> Result<Vec<Model>, String> {
         // O token da assinatura vence em horas: renova como o Slim faz antes de cada uso (e
         // guarda o novo no mesmo arquivo de login).
         let access = if credential.oauth {
-            let service = OAuthService::production().map_err(|e| e.to_string())?;
-            let stored = service
-                .credential(OAuthProvider::Anthropic)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "não há login da Anthropic guardado".to_string())?;
-            let fresh = service
-                .fresh_credential(OAuthProvider::Anthropic, stored)
-                .await
-                .map_err(|e| format!("não consegui renovar o login: {e}"));
-            service.shutdown().await;
-            fresh?.credential.access
+            fresh_oauth_credential(
+                OAuthProvider::Anthropic,
+                "não há login da Anthropic guardado",
+                "não consegui renovar o login",
+            )
+            .await?
+            .0
         } else {
             credential.access
         };
@@ -539,43 +614,31 @@ fn static_effort(s: &str) -> Option<&'static str> {
 }
 
 fn fetch_antigravity_models() -> Result<Vec<Model>, String> {
-    let service = OAuthService::production().map_err(|e| e.to_string())?;
-    let stored = service
-        .credential(OAuthProvider::AntigravityCli)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "login do Antigravity CLI não encontrado".to_string())?;
     let rt = slim_cli::shared_runtime().map_err(|e| format!("{e:?}"))?;
     let snap = rt.block_on(async move {
-        let fresh = service
-            .fresh_credential(OAuthProvider::AntigravityCli, stored)
-            .await
-            .map_err(|e| e.to_string())?;
-        service.shutdown().await;
+        let (access, refresh, expires_ms, account_id) = fresh_oauth_credential(
+            OAuthProvider::AntigravityCli,
+            "login do Antigravity CLI não encontrado",
+            "",
+        )
+        .await?;
         let cred = slim_core::provider::AgyCredential {
-            access: fresh.credential.access,
-            refresh: fresh.credential.refresh,
-            expires_ms: fresh.credential.expires,
-            email: fresh.credential.account_id.clone(),
-            account_id: fresh.credential.account_id,
+            access,
+            refresh,
+            expires_ms,
+            email: account_id.clone(),
+            account_id,
         };
         let cat = slim_cli::antigravity_catalog::AntigravityCatalog::production()
             .map_err(|e| format!("{e:?}"))?;
         cat.refresh(&cred).await.map_err(|e| format!("{e:?}"))
     })?;
-    Ok(snap
-        .models
-        .into_iter()
-        .map(|m| Model {
-            id: m.id,
-            name: m.display_name,
-            context_tokens: m.context_window,
-            efforts: m
-                .reasoning_levels
-                .iter()
-                .filter_map(|l| static_effort(l))
-                .collect(),
-        })
-        .collect())
+    Ok(antigravity_models_from_snap(snap).0)
+}
+
+struct RuntimeSlot {
+    _handle: Option<TuiRuntimeHandle>,
+    channels: UiChannels,
 }
 
 const PROVIDER_COUNT: usize = PROVIDERS.len();
@@ -605,9 +668,13 @@ pub struct Accounts {
     status_loaded: bool,
     /// Catálogos já pedidos nesta abertura (para não repetir o pedido a cada quadro).
     catalog_tried: [bool; PROVIDER_COUNT],
+    /// Provedor em uso autenticado só por variável de ambiente (sem entrada ativa em `auth.json`).
+    env_active: Option<LoginProvider>,
     /// Sem tocar no login de verdade nem iniciar o motor (testes e fotos de conferência).
     pub offline: bool,
-    runtime: Option<(TuiRuntimeHandle, UiChannels)>,
+    #[cfg(test)]
+    skip_runtime_for_test: bool,
+    runtime: Option<RuntimeSlot>,
     service: Option<OAuthService>,
     /// Respostas das consultas feitas pelo próprio app (Anthropic e Antigravity CLI).
     fetched: FetchedPair,
@@ -626,6 +693,18 @@ impl Accounts {
             });
             catalog_tried[i] = fresh;
         }
+        if !offline && let Ok(cat) = slim_cli::devin_catalog::DevinCatalog::production() {
+            let snap = cat.load_or_fallback();
+            if snap.source != slim_cli::devin_catalog::CatalogSource::Fallback {
+                let fresh = cat.cache_is_fresh(Duration::from_secs(6 * 60 * 60));
+                let (models, source) = devin_models_from_snap(snap);
+                if !models.is_empty() {
+                    let i = index(LoginProvider::Devin);
+                    catalogs[i] = Some(Catalog { models, source });
+                    catalog_tried[i] = fresh;
+                }
+            }
+        }
         Accounts {
             connected: [false; PROVIDER_COUNT],
             active: None,
@@ -641,7 +720,10 @@ impl Accounts {
             call_back: false,
             status_loaded: false,
             catalog_tried,
+            env_active: None,
             offline,
+            #[cfg(test)]
+            skip_runtime_for_test: false,
             runtime: None,
             service: None,
             fetched: channel(),
@@ -738,17 +820,28 @@ impl Accounts {
                 }
             }
         }
+        if let Some(p) = self.env_active
+            && !self.connected[index(p)]
+        {
+            self.env_active = None;
+        }
         match self
             .service()
             .and_then(|s| s.active_provider_key().map_err(|e| e.to_string()))
         {
             Ok(key) => {
-                self.active = key
-                    .and_then(|k| PROVIDERS.iter().find(|m| m.store_key == k))
-                    .map(|m| m.login)
-                    .filter(|p| self.connected[index(*p)])
+                self.active = self.env_active.or_else(|| {
+                    key.and_then(|k| PROVIDERS.iter().find(|m| m.store_key == k))
+                        .map(|m| m.login)
+                        .filter(|p| self.connected[index(*p)])
+                });
             }
-            Err(e) => self.trouble = Some(format!("Não consegui ler o login do Slim: {e}")),
+            Err(e) => {
+                if let Some(p) = self.env_active {
+                    self.active = Some(p);
+                }
+                self.trouble = Some(format!("Não consegui ler o login do Slim: {e}"));
+            }
         }
     }
 
@@ -759,8 +852,49 @@ impl Accounts {
         }
     }
 
+    #[cfg(test)]
+    pub fn is_status_loaded(&self) -> bool {
+        self.status_loaded
+    }
+
+    #[cfg(test)]
+    pub fn reset_status_loaded_for_test(&mut self) {
+        self.status_loaded = false;
+    }
+
+    #[cfg(test)]
+    fn install_mock_runtime_for_test(&mut self) -> (Sender<UiEvent>, Receiver<UiCommand>) {
+        let (commands, cmds_rx) = channel();
+        let (ctrl_tx, events) = channel();
+        let (_data_tx, events_data) = channel();
+        let wake = slim_tui::api::WakeSignal::new().unwrap();
+        let lane_space = slim_tui::api::WakeSignal::new().unwrap();
+        self.runtime = Some(RuntimeSlot {
+            _handle: None,
+            channels: UiChannels {
+                commands,
+                wake,
+                lane_space,
+                events,
+                events_data,
+            },
+        });
+        (ctrl_tx, cmds_rx)
+    }
+
+    fn runtime_args(&self) -> Vec<String> {
+        match self.env_active {
+            Some(p) => vec!["--provider".into(), meta(p).store_key.into()],
+            None => Vec::new(),
+        }
+    }
+
     fn ensure_runtime(&mut self) -> bool {
         if self.offline {
+            return false;
+        }
+        #[cfg(test)]
+        if self.skip_runtime_for_test {
             return false;
         }
         if self.runtime.is_some() {
@@ -768,14 +902,18 @@ impl Accounts {
         }
         // O motor precisa de uma pasta de trabalho; nada é escrito nela sem uma conversa.
         let workspace: PathBuf = std::env::temp_dir().join("slim-desktop-contas");
+        let args = self.runtime_args();
         let started = std::fs::create_dir_all(&workspace)
             .map_err(|e| e.to_string())
             .and_then(|()| {
-                slim_cli::spawn_embedded_runtime(Vec::new(), workspace).map_err(|e| e.to_string())
+                slim_cli::spawn_embedded_runtime(args, workspace).map_err(|e| e.to_string())
             });
         match started {
             Ok(rt) => {
-                self.runtime = Some(rt);
+                self.runtime = Some(RuntimeSlot {
+                    _handle: Some(rt.0),
+                    channels: rt.1,
+                });
                 true
             }
             Err(e) => {
@@ -790,12 +928,32 @@ impl Accounts {
             && self
                 .runtime
                 .as_ref()
-                .is_some_and(|(_, ch)| ch.commands.send(command).is_ok())
+                .is_some_and(|rt| rt.channels.commands.send(command).is_ok())
     }
 
     /// Depois de mexer no arquivo de login por fora do motor: ele relê tudo ao reabrir.
     fn restart_runtime(&mut self) {
         if let Some(old) = self.runtime.take() {
+            if self
+                .flow
+                .as_ref()
+                .is_some_and(|f| f.provider != LoginProvider::AntigravityCli)
+            {
+                if let Some(flow) = self.flow.take()
+                    && matches!(flow.stage, Stage::Starting | Stage::Browser { .. })
+                {
+                    let _ = old.channels.commands.send(UiCommand::CancelLogin);
+                }
+                self.key_form = None;
+            }
+            if let Some((p, _)) = self.loading
+                && !matches!(p, LoginProvider::Anthropic | LoginProvider::AntigravityCli)
+            {
+                self.loading = None;
+                if self.lacks_account_list(p) {
+                    self.catalog_tried[index(p)] = false;
+                }
+            }
             let _ = std::thread::Builder::new()
                 .name("slim-accounts-drop".into())
                 .spawn(move || drop(old));
@@ -947,9 +1105,9 @@ impl Accounts {
         }
         if let Some(flow) = self.flow.take()
             && matches!(flow.stage, Stage::Starting | Stage::Browser { .. })
-            && let Some((_, ch)) = &self.runtime
+            && let Some(rt) = &self.runtime
         {
-            let _ = ch.commands.send(UiCommand::CancelLogin);
+            let _ = rt.channels.commands.send(UiCommand::CancelLogin);
         }
         self.key_form = None;
     }
@@ -988,13 +1146,16 @@ impl Accounts {
                 self.error = Some((p, format!("Não consegui desconectar: {e}")));
                 return;
             }
+            if self.env_active == Some(p) {
+                self.env_active = None;
+            }
             self.restart_runtime();
             // Os motores parados das conversas deste provedor leram o login antigo: fecham e
             // reabrem com o novo.
             crate::slim::retire_idle_engines(m.store_key);
-        }
-        if p == LoginProvider::Anthropic {
-            clear_anthropic_disk_cache();
+            if p == LoginProvider::Anthropic {
+                clear_anthropic_disk_cache();
+            }
         }
         self.catalogs[index(p)] = bundled(p);
         if self.loading.is_some_and(|(l, _)| l == p) {
@@ -1015,31 +1176,103 @@ impl Accounts {
 
     /// Passa a usar um provedor já conectado nas conversas do Slim.
     pub fn use_provider(&mut self, p: LoginProvider) {
+        self.use_provider_inner(p, true);
+    }
+
+    /// Passa a usar um provedor já conectado sem disparar refresh síncrono de catálogo
+    /// nem abrir runtime extra na thread de UI durante o envio de uma mensagem.
+    pub fn use_provider_for_run(&mut self, p: LoginProvider) {
+        self.use_provider_inner(p, false);
+    }
+
+    fn use_provider_inner(&mut self, p: LoginProvider, refresh: bool) {
         let m = meta(p);
         self.error = None;
         if !self.offline {
+            enum Activated {
+                Store,
+                Env,
+            }
             let activated = self.service().and_then(|s| {
                 if let Some(o) = m.oauth
                     && let Some(credential) = s.credential(o).map_err(|e| e.to_string())?
                 {
-                    return s.activate(o, &credential).map_err(|e| e.to_string());
+                    return s
+                        .activate(o, &credential)
+                        .map(|()| Activated::Store)
+                        .map_err(|e| e.to_string());
                 }
-                match s.activate_api_key(m.store_key).map_err(|e| e.to_string())? {
-                    Some(_) => Ok(()),
-                    None => Err("não há login guardado; conecte de novo".to_string()),
+                if (m.oauth.is_none() || m.oauth == Some(OAuthProvider::Xai))
+                    && s.activate_api_key(m.store_key)
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                {
+                    return Ok(Activated::Store);
                 }
+                if slim_cli::resolve_provider_credential(m.kind)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+                {
+                    return Ok(Activated::Env);
+                }
+                Err("não há login guardado; conecte de novo".to_string())
             });
-            if let Err(e) = activated {
-                self.error = Some((p, format!("Não consegui trocar de provedor: {e}")));
-                return;
+            match activated {
+                Ok(Activated::Store) => {
+                    self.cancel();
+                    self.env_active = None;
+                    self.restart_runtime();
+                }
+                Ok(Activated::Env) => {
+                    self.cancel();
+                    self.env_active = Some(p);
+                    self.restart_runtime();
+                }
+                Err(e) => {
+                    self.error = Some((p, format!("Não consegui trocar de provedor: {e}")));
+                    return;
+                }
             }
-            self.restart_runtime();
+        } else {
+            self.cancel();
+            self.env_active = None;
         }
         self.active = Some(p);
         self.catalog_tried[index(p)] = false;
         self.default_model = None;
         self.notices.push((true, format!("Em uso: {}", m.name)));
-        self.refresh_models(p);
+        if refresh {
+            self.refresh_models(p);
+        }
+    }
+
+    fn live_io_enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.skip_runtime_for_test {
+            return false;
+        }
+        !self.offline
+    }
+
+    fn spawn_catalog_fetch(
+        &mut self,
+        p: LoginProvider,
+        thread_name: &str,
+        fetch: fn() -> Result<Vec<Model>, String>,
+    ) {
+        self.loading = Some((p, Instant::now()));
+        if self.live_io_enabled() {
+            let tx = self.fetched.0.clone();
+            let started = std::thread::Builder::new()
+                .name(thread_name.into())
+                .spawn(move || {
+                    let _ = tx.send((p, fetch()));
+                    crate::agent::wake();
+                });
+            if started.is_err() {
+                self.loading = None;
+            }
+        }
     }
 
     /// Recarrega a lista de modelos do provedor em uso.
@@ -1050,40 +1283,16 @@ impl Accounts {
         if self.error.as_ref().is_some_and(|(e, _)| *e == p) {
             self.error = None;
         }
-        if p == LoginProvider::Anthropic {
-            // O Slim não tem catálogo da Anthropic: o app consulta direto, numa thread.
-            self.loading = Some((p, Instant::now()));
-            if !self.offline {
-                let tx = self.fetched.0.clone();
-                let started = std::thread::Builder::new()
-                    .name("modelos-anthropic".into())
-                    .spawn(move || {
-                        let _ = tx.send((p, fetch_anthropic_models()));
-                        crate::agent::wake();
-                    });
-                if started.is_err() {
-                    self.loading = None;
-                }
-            }
-            return;
-        }
-        if p == LoginProvider::AntigravityCli {
-            self.loading = Some((p, Instant::now()));
-            if !self.offline {
-                let tx = self.fetched.0.clone();
-                let started = std::thread::Builder::new()
-                    .name("modelos-antigravity".into())
-                    .spawn(move || {
-                        let _ = tx.send((p, fetch_antigravity_models()));
-                        crate::agent::wake();
-                    });
-                if started.is_err() {
-                    self.loading = None;
-                }
-            }
-            return;
-        }
         let command = match p {
+            // O Slim não tem catálogo da Anthropic nem do Antigravity: o app consulta direto, numa thread.
+            LoginProvider::Anthropic => {
+                self.spawn_catalog_fetch(p, "modelos-anthropic", fetch_anthropic_models);
+                return;
+            }
+            LoginProvider::AntigravityCli => {
+                self.spawn_catalog_fetch(p, "modelos-antigravity", fetch_antigravity_models);
+                return;
+            }
             LoginProvider::OpenAiCodex => UiCommand::RefreshCodexModels,
             LoginProvider::OpenCodeGo => UiCommand::RefreshOpenCodeModels,
             LoginProvider::OpenCodeZen => UiCommand::RefreshZenModels,
@@ -1091,7 +1300,7 @@ impl Accounts {
             LoginProvider::CommandCode => UiCommand::RefreshCommandCodeModels,
             LoginProvider::OpenDesign => UiCommand::RefreshOpenDesignModels,
             LoginProvider::Devin => UiCommand::RefreshDevinModels,
-            LoginProvider::Anthropic | LoginProvider::Xai | LoginProvider::AntigravityCli => return,
+            LoginProvider::Xai => return,
         };
         self.loading = Some((p, Instant::now()));
         if !self.offline && !self.send(command) {
@@ -1108,7 +1317,7 @@ impl Accounts {
     }
 
     /// Próximo provedor conectado sem a lista da conta, marcando-o como já pedido. O Codex só
-    /// responde quando está em uso; fora disso fica com a lista embutida.
+    /// responde quando está em uso; fora disso fica pendente até virar o provedor ativo.
     fn next_missing_catalog(&mut self) -> Option<LoginProvider> {
         for (i, m) in PROVIDERS.iter().enumerate() {
             if !m.catalog
@@ -1118,10 +1327,11 @@ impl Accounts {
             {
                 continue;
             }
-            self.catalog_tried[i] = true;
-            if m.login != LoginProvider::OpenAiCodex || self.active == Some(m.login) {
-                return Some(m.login);
+            if m.login == LoginProvider::OpenAiCodex && self.active != Some(m.login) {
+                continue;
             }
+            self.catalog_tried[i] = true;
+            return Some(m.login);
         }
         None
     }
@@ -1157,7 +1367,8 @@ impl Accounts {
     pub fn pump(&mut self) {
         let mut events = Vec::new();
         let mut gone = false;
-        if let Some((_, ch)) = &self.runtime {
+        if let Some(rt) = &self.runtime {
+            let ch = &rt.channels;
             loop {
                 match ch.events.try_recv() {
                     Ok(ev) => events.push(ev),
@@ -1203,21 +1414,7 @@ impl Accounts {
             self.agy_login = None;
             let p = LoginProvider::AntigravityCli;
             match res {
-                Ok(()) => {
-                    self.connected[index(p)] = true;
-                    self.active = Some(p);
-                    self.call_back = true;
-                    self.flow = None;
-                    self.error = None;
-                    self.pulse = Some((p, Instant::now()));
-                    self.notices
-                        .push((true, format!("Conectado: {}", meta(p).name)));
-                    if !self.offline {
-                        self.restart_runtime();
-                        crate::slim::retire_idle_engines(meta(p).store_key);
-                    }
-                    self.refresh_models(p);
-                }
+                Ok(()) => self.complete_login(p, true, true),
                 Err(msg) => {
                     if self.flow.as_ref().is_some_and(|f| f.provider == p) {
                         self.fail(p, msg);
@@ -1270,9 +1467,30 @@ impl Accounts {
         }
     }
 
+    fn complete_login(&mut self, p: LoginProvider, call_back: bool, restart_runtime: bool) {
+        self.connected[index(p)] = true;
+        self.env_active = None;
+        self.active = Some(p);
+        self.call_back = call_back;
+        self.flow = None;
+        self.key_form = None;
+        self.error = None;
+        self.pulse = Some((p, Instant::now()));
+        self.notices
+            .push((true, format!("Conectado: {}", meta(p).name)));
+        if !self.offline {
+            if restart_runtime {
+                self.restart_runtime();
+            }
+            crate::slim::retire_idle_engines(meta(p).store_key);
+        }
+        self.refresh_models(p);
+    }
+
     fn set_catalog(&mut self, p: LoginProvider, models: Vec<OpenCodeModelView>, source: Source) {
         let models = models
             .into_iter()
+            .filter(|m| !is_fusion_model(&m.id, &m.name))
             .map(|m| Model {
                 id: m.id,
                 name: m.name,
@@ -1282,7 +1500,10 @@ impl Accounts {
             .collect();
         self.catalogs[index(p)] = Some(Catalog { models, source });
         // A consulta ao vivo fecha o carregamento; cache e lista embutida chegam antes dela.
-        if source == Source::Live && self.loading.is_some_and(|(l, _)| l == p) {
+        // Exceção: `ClinePass` só emite um evento ao concluir (`Live` ou `Cache`).
+        if (source == Source::Live || p == LoginProvider::ClinePass)
+            && self.loading.is_some_and(|(l, _)| l == p)
+        {
             self.loading = None;
         }
     }
@@ -1340,30 +1561,26 @@ impl Accounts {
                 provider: Some(p),
                 authenticated: true,
             } => {
-                self.active = Some(p);
-                self.connected[index(p)] = true;
-                if self.flow.as_ref().is_some_and(|f| f.provider == p) {
-                    self.call_back = meta(p).method == Method::Browser;
-                    self.flow = None;
-                    self.key_form = None;
-                    self.error = None;
-                    self.pulse = Some((p, Instant::now()));
-                    self.notices
-                        .push((true, format!("Conectado: {}", meta(p).name)));
-                    // Os motores parados das conversas deste provedor leram o login antigo: fecham
-                    // e reabrem com o novo.
-                    if !self.offline {
-                        crate::slim::retire_idle_engines(meta(p).store_key);
+                let from_flow = self.flow.as_ref().is_some_and(|f| f.provider == p);
+                if from_flow {
+                    self.complete_login(p, meta(p).method == Method::Browser, false);
+                } else {
+                    if self.env_active.is_none() {
+                        self.active = Some(p);
                     }
-                    self.refresh_models(p);
+                    self.connected[index(p)] = true;
                 }
             }
             UiEvent::AuthStateChanged { .. } => {
-                if self.flow.is_none() {
+                if self.flow.is_none() && self.env_active.is_none() {
                     self.active = None;
                 }
             }
-            UiEvent::ModelChanged { model } => self.default_model = Some(model),
+            UiEvent::ModelChanged { model } => {
+                if !is_fusion_model_id(&model) {
+                    self.default_model = Some(model);
+                }
+            }
             UiEvent::Notification { message } => {
                 // O Slim avisa assim quando a consulta ao vivo falha; a lista anterior continua valendo.
                 if message.contains("live catalog unavailable")
@@ -1792,5 +2009,1041 @@ mod tests {
         )
         .unwrap();
         assert_eq!(live[0].efforts, ["low", "medium", "high", "xhigh", "max"]);
+    }
+
+    #[test]
+    fn use_provider_accepts_env_var_authenticated_providers() {
+        let dir = crate::util::TestDir::new("accounts-env-auth");
+        let auth_file = dir.path().join("auth.json");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "accounts::tests::env_provider_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("HOME", dir.path())
+            .env("SLIM_AUTH_FILE", &auth_file)
+            .env("ANTHROPIC_API_KEY", "sk-ant-env-test")
+            .env("OPENCODE_API_KEY", "sk-opencode-env-test")
+            .env_remove("SLIM_API_KEY")
+            .env_remove("CODEX_ACCESS_TOKEN")
+            .env_remove("XAI_API_KEY")
+            .env_remove("ANTIGRAVITY_CLI_TOKEN")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn env_provider_child() {
+        let mut a = Accounts::new(false);
+        a.skip_runtime_for_test = true;
+        a.refresh_status();
+        assert!(a.trouble.is_none(), "trouble: {:?}", a.trouble);
+        assert!(a.is_connected(LoginProvider::Anthropic));
+        assert!(a.is_connected(LoginProvider::OpenCodeGo));
+        assert_eq!(a.active, None);
+
+        // Anthropic (provedor OAuth-only no auth.json) autenticado via ANTHROPIC_API_KEY.
+        a.use_provider(LoginProvider::Anthropic);
+        assert_eq!(a.error, None);
+        assert_eq!(a.active, Some(LoginProvider::Anthropic));
+        assert_eq!(a.runtime_args(), ["--provider", "anthropic"]);
+        a.refresh_status();
+        assert_eq!(a.active, Some(LoginProvider::Anthropic));
+        // O motor auxiliar de contas inicia sem `oauth_session` para Anthropic com chave de env.
+        a.apply(UiEvent::AuthStateChanged {
+            provider: None,
+            authenticated: true,
+        });
+        assert_eq!(a.active, Some(LoginProvider::Anthropic));
+
+        // OpenCode Go (provedor API-key sem entrada no auth.json) autenticado via OPENCODE_API_KEY.
+        a.use_provider(LoginProvider::OpenCodeGo);
+        assert_eq!(a.error, None);
+        assert_eq!(a.active, Some(LoginProvider::OpenCodeGo));
+        assert_eq!(a.runtime_args(), ["--provider", "opencode-go"]);
+        a.refresh_status();
+        assert_eq!(a.active, Some(LoginProvider::OpenCodeGo));
+
+        // Desconectar provedor não conectado nem por arquivo nem por env segue falhando.
+        a.use_provider(LoginProvider::Xai);
+        assert!(matches!(
+            &a.error,
+            Some((LoginProvider::Xai, msg)) if msg.contains("não há login guardado")
+        ));
+        assert_eq!(a.active, Some(LoginProvider::OpenCodeGo));
+
+        // Desconectar o provedor ativo por env limpa o override, mantendo `is_connected` via env.
+        a.disconnect(LoginProvider::OpenCodeGo);
+        assert_eq!(a.active, None);
+        assert!(a.is_connected(LoginProvider::OpenCodeGo));
+    }
+
+    #[test]
+    fn use_provider_cancels_in_flight_login_flow_and_key_form() {
+        let mut a = Accounts::demo("");
+        a.connect(LoginProvider::ClinePass);
+        assert!(a.key_form.is_some());
+        a.use_provider(LoginProvider::Xai);
+        assert!(a.flow.is_none());
+        assert!(a.key_form.is_none());
+        assert!(!a.busy());
+        assert_eq!(a.active, Some(LoginProvider::Xai));
+
+        a.connect(LoginProvider::OpenAiCodex);
+        a.flow = Some(Flow {
+            provider: LoginProvider::OpenAiCodex,
+            stage: Stage::Browser {
+                url: "https://example.test/auth".into(),
+                code: Some("ABCD".into()),
+            },
+            note: String::new(),
+        });
+        assert!(a.busy());
+        a.use_provider(LoginProvider::Xai);
+        assert!(a.flow.is_none());
+        assert!(a.key_form.is_none());
+        assert!(!a.busy());
+        assert_eq!(a.active, Some(LoginProvider::Xai));
+
+        a.connect(LoginProvider::ClinePass);
+        if let Some((_, key)) = &mut a.key_form {
+            *key = "clinepass-test-key".into();
+        }
+        a.save_key();
+        assert!(matches!(
+            a.flow,
+            Some(Flow {
+                provider: LoginProvider::ClinePass,
+                stage: Stage::Saving,
+                ..
+            })
+        ));
+        a.use_provider(LoginProvider::Xai);
+        assert!(a.flow.is_none());
+        assert!(a.key_form.is_none());
+        assert!(!a.busy());
+        assert_eq!(a.active, Some(LoginProvider::Xai));
+    }
+
+    #[test]
+    fn use_provider_cancels_active_agy_login_and_ignores_late_done() {
+        let mut a = Accounts::demo("");
+        let (ev_tx, ev_rx) = channel::<AgyLoginEvent>();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        a.agy_login = Some(AgyLoginTask {
+            cancel_tx,
+            code_tx: None,
+            events_rx: ev_rx,
+        });
+        a.flow = Some(Flow {
+            provider: LoginProvider::AntigravityCli,
+            stage: Stage::Browser {
+                url: "https://example.test/agy".into(),
+                code: Some("__MANUAL_CODE__".into()),
+            },
+            note: String::new(),
+        });
+
+        a.use_provider(LoginProvider::Xai);
+        assert!(*cancel_rx.borrow());
+        assert!(a.agy_login.is_none());
+        assert!(a.flow.is_none());
+        assert!(!a.busy());
+        assert_eq!(a.active, Some(LoginProvider::Xai));
+
+        assert!(ev_tx.send(AgyLoginEvent::Done(Ok(()))).is_err());
+        a.pump();
+        assert_eq!(a.active, Some(LoginProvider::Xai));
+    }
+
+    #[test]
+    fn restart_runtime_clears_runtime_backed_catalog_loading_and_preserves_thread_backed() {
+        let mut a = Accounts::new(true);
+        let (_ctrl_tx, _cmds_rx) = a.install_mock_runtime_for_test();
+        a.loading = Some((
+            LoginProvider::OpenCodeGo,
+            Instant::now() - Duration::from_secs(21),
+        ));
+        a.catalog_tried[index(LoginProvider::OpenCodeGo)] = true;
+
+        a.restart_runtime();
+
+        assert!(a.loading.is_none());
+        assert!(!a.busy());
+        assert!(!a.catalog_tried[index(LoginProvider::OpenCodeGo)]);
+        a.pump();
+        assert!(a.error.is_none());
+
+        // Buscas em threads próprias (Anthropic / Antigravity CLI) não dependem de `self.runtime`.
+        let (_ctrl_tx2, _cmds_rx2) = a.install_mock_runtime_for_test();
+        a.loading = Some((LoginProvider::Anthropic, Instant::now()));
+        a.restart_runtime();
+        assert!(matches!(a.loading, Some((LoginProvider::Anthropic, _))));
+    }
+
+    #[test]
+    fn use_provider_xai_and_disconnect_other_clear_unrelated_runtime_loading() {
+        let dir = crate::util::TestDir::new("accounts-restart-loading");
+        let auth_file = dir.path().join("auth.json");
+        slim_cli::save_api_key_file(&auth_file, ProviderKind::Xai, "sk-xai-test").unwrap();
+        slim_cli::save_api_key_file(&auth_file, ProviderKind::OpenCodeZen, "sk-zen-test").unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "accounts::tests::restart_loading_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("HOME", dir.path())
+            .env("SLIM_AUTH_FILE", &auth_file)
+            .env_remove("SLIM_API_KEY")
+            .env_remove("XAI_API_KEY")
+            .env_remove("OPENCODE_API_KEY")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn restart_loading_child() {
+        let mut a = Accounts::new(false);
+        a.skip_runtime_for_test = true;
+        a.refresh_status();
+
+        // 1) `use_provider(Xai)` (catalog == false) reinicia o runtime enquanto OpenCodeGo carregava.
+        let (_ctrl_tx1, _cmds_rx1) = a.install_mock_runtime_for_test();
+        a.loading = Some((
+            LoginProvider::OpenCodeGo,
+            Instant::now() - Duration::from_secs(21),
+        ));
+        a.catalog_tried[index(LoginProvider::OpenCodeGo)] = true;
+        a.use_provider(LoginProvider::Xai);
+        assert_eq!(a.active, Some(LoginProvider::Xai));
+        assert!(a.loading.is_none());
+        assert!(!a.busy());
+        assert!(!a.catalog_tried[index(LoginProvider::OpenCodeGo)]);
+        a.pump();
+        assert!(a.error.is_none());
+
+        // 2) `disconnect(OpenCodeZen)` reinicia o runtime enquanto OpenCodeGo carregava.
+        let (_ctrl_tx2, _cmds_rx2) = a.install_mock_runtime_for_test();
+        a.loading = Some((
+            LoginProvider::OpenCodeGo,
+            Instant::now() - Duration::from_secs(21),
+        ));
+        a.catalog_tried[index(LoginProvider::OpenCodeGo)] = true;
+        a.disconnect(LoginProvider::OpenCodeZen);
+        assert!(a.loading.is_none());
+        assert!(!a.busy());
+        assert!(!a.catalog_tried[index(LoginProvider::OpenCodeGo)]);
+        a.pump();
+        assert!(a.error.is_none());
+    }
+
+    #[test]
+    fn clinepass_cache_catalog_clears_loading_when_inactive_and_advances_missing_catalogs() {
+        let mut a = Accounts::new(false);
+        let (ctrl_tx, cmds_rx) = a.install_mock_runtime_for_test();
+        a.active = Some(LoginProvider::Anthropic);
+        a.connected[index(LoginProvider::ClinePass)] = true;
+        a.connected[index(LoginProvider::CommandCode)] = true;
+
+        a.load_missing_catalogs();
+        assert!(matches!(
+            cmds_rx.try_recv(),
+            Ok(UiCommand::RefreshClinePassModels)
+        ));
+        assert!(
+            a.loading
+                .is_some_and(|(p, _)| p == LoginProvider::ClinePass),
+            "ClinePass deve entrar em carregamento ao pedir catálogo faltante"
+        );
+
+        ctrl_tx
+            .send(UiEvent::ClinePassCatalogLoaded {
+                models: vec![view("cline-pass/a", 200_000)],
+                source: slim_tui::api::ClinePassCatalogSource::Cache,
+            })
+            .unwrap();
+        a.pump();
+
+        assert!(a.loading.is_none(), "ClinePass Cache deve fechar loading");
+        assert!(
+            a.error.is_none(),
+            "não deve gerar erro falso: {:?}",
+            a.error
+        );
+        assert_eq!(
+            a.catalog(LoginProvider::ClinePass).map(|c| c.source),
+            Some(Source::Cache)
+        );
+
+        a.load_missing_catalogs();
+        assert!(matches!(
+            cmds_rx.try_recv(),
+            Ok(UiCommand::RefreshCommandCodeModels)
+        ));
+        assert!(
+            a.loading
+                .is_some_and(|(p, _)| p == LoginProvider::CommandCode),
+            "próximo provedor conectado deve carregar sem esperar CATALOG_TIMEOUT"
+        );
+    }
+
+    // =========================================================================
+    // Property-Based Tests — Batch Z2 (Accounts)
+    // =========================================================================
+
+    #[test]
+    fn prop_r5_z2_2_use_provider_accepts_env_var_providers_and_preserves_state() {
+        let dir = crate::util::TestDir::new("prop-r5-z2-2");
+        let auth_file = dir.path().join("auth.json");
+        std::fs::write(&auth_file, r#"{"version":1,"providers":{}}"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let run_profile = |profile: &str, extra_env: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "accounts::tests::prop_r5_z2_2_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("HOME", dir.path())
+            .env("SLIM_AUTH_FILE", &auth_file)
+            .env("SLIM_PROP_PROFILE", profile);
+            if let Ok(seed) = std::env::var("SLIM_PROP_SEED") {
+                cmd.env("SLIM_PROP_SEED", seed);
+            }
+            for key in [
+                "SLIM_API_KEY",
+                "CODEX_ACCESS_TOKEN",
+                "ANTHROPIC_API_KEY",
+                "OPENCODE_API_KEY",
+                "CLINEPASS_API_KEY",
+                "COMMANDCODE_API_KEY",
+                "CMD_API_KEY",
+                "XAI_API_KEY",
+                "OPEN_DESIGN_API_KEY",
+                "DEVIN_API_KEY",
+                "ANTIGRAVITY_CLI_TOKEN",
+            ] {
+                cmd.env_remove(key);
+            }
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "profile {profile} failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_profile(
+            "subset_env",
+            &[
+                ("ANTHROPIC_API_KEY", "sk-ant-env"),
+                ("OPENCODE_API_KEY", "sk-opencode-env"),
+                ("CLINEPASS_API_KEY", "sk-cline-env"),
+                ("ANTIGRAVITY_CLI_TOKEN", "tok-agy-env"),
+            ],
+        );
+        run_profile("global_env", &[("SLIM_API_KEY", "sk-global-env")]);
+    }
+
+    #[test]
+    #[ignore]
+    fn prop_r5_z2_2_child() {
+        #[derive(Clone, Debug)]
+        enum Op {
+            Use(usize),
+            Refresh,
+            AuthEvent(Option<usize>, bool),
+            Disconnect(usize),
+        }
+
+        #[derive(Clone, Debug)]
+        struct Case {
+            file_xai_key: bool,
+            file_devin_key: bool,
+            ops: Vec<Op>,
+        }
+
+        let profile = std::env::var("SLIM_PROP_PROFILE").unwrap_or_default();
+        let auth_path = std::env::var_os("SLIM_AUTH_FILE")
+            .map(PathBuf::from)
+            .expect("SLIM_AUTH_FILE");
+
+        let env_connected = |p: LoginProvider| -> bool {
+            if profile == "global_env" {
+                return true;
+            }
+            matches!(
+                p,
+                LoginProvider::Anthropic
+                    | LoginProvider::OpenCodeGo
+                    | LoginProvider::OpenCodeZen
+                    | LoginProvider::ClinePass
+                    | LoginProvider::AntigravityCli
+            )
+        };
+
+        crate::prop_harness::check_no_shrink(
+            "prop_r5_z2_2_child",
+            32,
+            |r| Case {
+                file_xai_key: r.bool(),
+                file_devin_key: r.bool(),
+                ops: r.vec_of(3, 8, |rng| match rng.usize(4) {
+                    0 => Op::Use(rng.usize(PROVIDERS.len())),
+                    1 => Op::Refresh,
+                    2 => Op::AuthEvent(rng.bool().then(|| rng.usize(PROVIDERS.len())), rng.bool()),
+                    _ => Op::Disconnect(rng.usize(PROVIDERS.len())),
+                }),
+            },
+            |c| {
+                let mut entries = Vec::new();
+                if c.file_xai_key {
+                    entries.push(r#""xai":{"api_key":"sk-xai-file"}"#);
+                }
+                if c.file_devin_key {
+                    entries.push(r#""devin":{"api_key":"sk-devin-file"}"#);
+                }
+                let json = format!(r#"{{"version":1,"providers":{{{}}}}}"#, entries.join(","));
+                std::fs::write(&auth_path, json).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                }
+
+                let mut a = Accounts::new(false);
+                a.skip_runtime_for_test = true;
+                a.refresh_status();
+                if a.trouble.is_some() {
+                    return Err(format!("unexpected trouble: {:?}", a.trouble));
+                }
+
+                let mut file_xai = c.file_xai_key;
+                let mut file_devin = c.file_devin_key;
+                let expected_conn = |p: LoginProvider, fx: bool, fd: bool| -> bool {
+                    env_connected(p)
+                        || (p == LoginProvider::Xai && fx)
+                        || (p == LoginProvider::Devin && fd)
+                };
+
+                for op in &c.ops {
+                    match op {
+                        Op::Use(idx) => {
+                            let p = PROVIDERS[*idx].login;
+                            let prev_active = a.active;
+                            let prev_env_active = a.env_active;
+                            let should_ok = expected_conn(p, file_xai, file_devin);
+                            a.use_provider(p);
+                            if should_ok {
+                                if a.error.is_some() {
+                                    return Err(format!(
+                                        "use_provider({p:?}) failed: {:?}",
+                                        a.error
+                                    ));
+                                }
+                                if a.active != Some(p) {
+                                    return Err(format!(
+                                        "use_provider({p:?}) did not set active: {:?}",
+                                        a.active
+                                    ));
+                                }
+                                let is_file_backed = (p == LoginProvider::Xai && file_xai)
+                                    || (p == LoginProvider::Devin && file_devin);
+                                let want_args: Vec<String> = if !is_file_backed && env_connected(p)
+                                {
+                                    vec!["--provider".into(), meta(p).store_key.into()]
+                                } else {
+                                    Vec::new()
+                                };
+                                if a.runtime_args() != want_args {
+                                    return Err(format!(
+                                        "runtime_args mismatch for {p:?}: got {:?}, want {want_args:?}",
+                                        a.runtime_args()
+                                    ));
+                                }
+                            } else {
+                                if !matches!(&a.error, Some((ep, _)) if *ep == p) {
+                                    return Err(format!(
+                                        "expected error for unconnected {p:?}, got {:?}",
+                                        a.error
+                                    ));
+                                }
+                                if a.active != prev_active || a.env_active != prev_env_active {
+                                    return Err(
+                                        "failed use_provider clobbered active/env_active".into()
+                                    );
+                                }
+                            }
+                        }
+                        Op::Refresh => {
+                            let prev_env = a.env_active;
+                            a.refresh_status();
+                            if let Some(p) = prev_env
+                                && a.active != Some(p)
+                            {
+                                return Err(format!(
+                                    "refresh_status dropped env_active {p:?}: {:?}",
+                                    a.active
+                                ));
+                            }
+                        }
+                        Op::AuthEvent(opt_idx, auth) => {
+                            let prev_env = a.env_active;
+                            let prov = opt_idx.map(|i| PROVIDERS[i].login);
+                            a.apply(UiEvent::AuthStateChanged {
+                                provider: prov,
+                                authenticated: *auth,
+                            });
+                            if prov.is_none()
+                                && let Some(p) = prev_env
+                                && a.active != Some(p)
+                            {
+                                return Err(format!(
+                                    "AuthStateChanged(None) clobbered env_active {p:?}: {:?}",
+                                    a.active
+                                ));
+                            }
+                        }
+                        Op::Disconnect(idx) => {
+                            let p = PROVIDERS[*idx].login;
+                            if p == LoginProvider::Xai {
+                                file_xai = false;
+                            }
+                            if p == LoginProvider::Devin {
+                                file_devin = false;
+                            }
+                            let was_env_active = a.env_active == Some(p);
+                            a.disconnect(p);
+                            if was_env_active && (a.active.is_some() || a.env_active.is_some()) {
+                                return Err("disconnect did not clear env_active".into());
+                            }
+                            if a.is_connected(p) != expected_conn(p, file_xai, file_devin) {
+                                return Err(format!(
+                                    "is_connected({p:?}) mismatch after disconnect"
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn prop_r8_z2_2_use_provider_and_restart_runtime_cancel_in_flight_logins() {
+        #[derive(Clone, Debug)]
+        enum FlowSetup {
+            KeyForm(usize, String),
+            Browser(usize, String, Option<String>),
+            Saving(usize, String),
+            AgyLogin(String),
+        }
+
+        #[derive(Clone, Debug)]
+        struct Case {
+            setup: FlowSetup,
+            target_idx: usize,
+        }
+
+        crate::prop_harness::check_no_shrink(
+            "prop_r8_z2_2_offline",
+            48,
+            |r| {
+                let p_idx = r.usize(PROVIDERS.len());
+                let setup = match r.usize(4) {
+                    0 => FlowSetup::KeyForm(p_idx, r.ascii_str(12)),
+                    1 => FlowSetup::Browser(
+                        p_idx,
+                        format!("https://auth.example/{}", r.ident(6)),
+                        r.bool().then(|| r.ident(6)),
+                    ),
+                    2 => FlowSetup::Saving(p_idx, r.ident(10)),
+                    _ => FlowSetup::AgyLogin(format!("https://agy.example/{}", r.ident(6))),
+                };
+                Case {
+                    setup,
+                    target_idx: r.usize(PROVIDERS.len()),
+                }
+            },
+            |c| {
+                let mut a = Accounts::demo("");
+                let target = PROVIDERS[c.target_idx].login;
+                let mut agy_handles = None;
+
+                match &c.setup {
+                    FlowSetup::KeyForm(idx, key) => {
+                        let p = PROVIDERS[*idx].login;
+                        a.key_form = Some((p, key.clone()));
+                    }
+                    FlowSetup::Browser(idx, url, code) => {
+                        let p = PROVIDERS[*idx].login;
+                        a.flow = Some(Flow {
+                            provider: p,
+                            stage: Stage::Browser {
+                                url: url.clone(),
+                                code: code.clone(),
+                            },
+                            note: String::new(),
+                        });
+                    }
+                    FlowSetup::Saving(idx, key) => {
+                        let p = PROVIDERS[*idx].login;
+                        a.flow = Some(Flow {
+                            provider: p,
+                            stage: Stage::Saving,
+                            note: String::new(),
+                        });
+                        a.key_form = Some((p, key.clone()));
+                    }
+                    FlowSetup::AgyLogin(url) => {
+                        let (ev_tx, ev_rx) = channel::<AgyLoginEvent>();
+                        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                        a.agy_login = Some(AgyLoginTask {
+                            cancel_tx,
+                            code_tx: None,
+                            events_rx: ev_rx,
+                        });
+                        a.flow = Some(Flow {
+                            provider: LoginProvider::AntigravityCli,
+                            stage: Stage::Browser {
+                                url: url.clone(),
+                                code: Some("__MANUAL_CODE__".into()),
+                            },
+                            note: String::new(),
+                        });
+                        agy_handles = Some((ev_tx, cancel_rx));
+                    }
+                }
+
+                a.use_provider(target);
+                if a.flow.is_some() || a.key_form.is_some() || a.agy_login.is_some() {
+                    return Err("use_provider left login flow/key_form/agy_login active".into());
+                }
+                if a.active != Some(target) {
+                    return Err(format!("expected active={target:?}, got {:?}", a.active));
+                }
+                if let Some((ev_tx, cancel_rx)) = agy_handles {
+                    if !*cancel_rx.borrow() {
+                        return Err("agy_login cancel_tx was not signalled".into());
+                    }
+                    if ev_tx.send(AgyLoginEvent::Done(Ok(()))).is_ok() {
+                        return Err("agy_login events_rx remained open".into());
+                    }
+                    a.pump();
+                    if a.active != Some(target) {
+                        return Err("late agy pump mutated active".into());
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        // Testa também restart_runtime direto e erro de use_provider sem cancelar fluxo alheio.
+        let dir = crate::util::TestDir::new("prop-r8-z2-2");
+        let auth_file = dir.path().join("auth.json");
+        slim_cli::save_api_key_file(&auth_file, ProviderKind::Xai, "sk-xai-prop").unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "accounts::tests::prop_r8_z2_2_online_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HOME", dir.path())
+        .env("SLIM_AUTH_FILE", &auth_file);
+        if let Ok(seed) = std::env::var("SLIM_PROP_SEED") {
+            cmd.env("SLIM_PROP_SEED", seed);
+        }
+        for key in [
+            "SLIM_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENCODE_API_KEY",
+            "CLINEPASS_API_KEY",
+            "COMMANDCODE_API_KEY",
+            "CMD_API_KEY",
+            "XAI_API_KEY",
+            "OPEN_DESIGN_API_KEY",
+            "DEVIN_API_KEY",
+            "ANTIGRAVITY_CLI_TOKEN",
+        ] {
+            cmd.env_remove(key);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "online child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn prop_r8_z2_2_online_child() {
+        crate::prop_harness::check_no_shrink(
+            "prop_r8_z2_2_online",
+            32,
+            |r| (r.usize(PROVIDERS.len()), r.bool(), r.bool()),
+            |(idx, browser_stage, agy_flow)| {
+                let p = PROVIDERS[*idx].login;
+                let mut a = Accounts::new(false);
+                a.skip_runtime_for_test = true;
+                let (_ctrl_tx, cmds_rx) = a.install_mock_runtime_for_test();
+                a.refresh_status();
+
+                if *agy_flow {
+                    let (_ev_tx, ev_rx) = channel::<AgyLoginEvent>();
+                    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                    a.agy_login = Some(AgyLoginTask {
+                        cancel_tx,
+                        code_tx: None,
+                        events_rx: ev_rx,
+                    });
+                    a.flow = Some(Flow {
+                        provider: LoginProvider::AntigravityCli,
+                        stage: Stage::Starting,
+                        note: String::new(),
+                    });
+                    // restart_runtime preserva fluxo do AntigravityCli (independente do runtime).
+                    a.restart_runtime();
+                    if a.flow.is_none() || *cancel_rx.borrow() {
+                        return Err("restart_runtime unexpectedly cancelled Agy flow".into());
+                    }
+                    // use_provider para provedor sem login (não Xai) deve falhar sem cancelar fluxo.
+                    if p != LoginProvider::Xai {
+                        a.use_provider(p);
+                        if a.flow.is_none() || a.error.is_none() || *cancel_rx.borrow() {
+                            return Err("failed use_provider cancelled unrelated Agy flow".into());
+                        }
+                    }
+                    // use_provider(Xai) tem sucesso e cancela o fluxo Agy.
+                    a.use_provider(LoginProvider::Xai);
+                    if a.flow.is_some() || a.agy_login.is_some() || !*cancel_rx.borrow() {
+                        return Err("successful use_provider(Xai) did not cancel Agy flow".into());
+                    }
+                } else {
+                    let flow_prov = if p == LoginProvider::AntigravityCli {
+                        LoginProvider::OpenAiCodex
+                    } else {
+                        p
+                    };
+                    a.flow = Some(Flow {
+                        provider: flow_prov,
+                        stage: if *browser_stage {
+                            Stage::Browser {
+                                url: "https://example.test/auth".into(),
+                                code: Some("1234".into()),
+                            }
+                        } else {
+                            Stage::Starting
+                        },
+                        note: String::new(),
+                    });
+                    a.key_form = Some((flow_prov, "sk-pending".into()));
+                    a.restart_runtime();
+                    if !matches!(cmds_rx.try_recv(), Ok(UiCommand::CancelLogin)) {
+                        return Err("restart_runtime did not send CancelLogin before drop".into());
+                    }
+                    if a.flow.is_some() || a.key_form.is_some() {
+                        return Err(
+                            "restart_runtime did not clear runtime-backed flow/key_form".into()
+                        );
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn prop_r9_z2_2_restart_runtime_clears_runtime_backed_loading_and_preserves_thread_backed() {
+        #[derive(Clone, Debug)]
+        struct Case {
+            provider_idx: usize,
+            elapsed_secs: u64,
+            initial_tried: bool,
+            cat_kind: u8,
+        }
+
+        let catalog_providers: Vec<usize> = PROVIDERS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.catalog.then_some(i))
+            .collect();
+
+        crate::prop_harness::check_no_shrink(
+            "prop_r9_z2_2_direct",
+            48,
+            |r| Case {
+                provider_idx: *r.pick(&catalog_providers),
+                elapsed_secs: r.range(0, 30) as u64,
+                initial_tried: r.bool(),
+                cat_kind: r.usize(4) as u8,
+            },
+            |c| {
+                let p = PROVIDERS[c.provider_idx].login;
+                let mut a = Accounts::new(true);
+                let (_ctrl_tx, _cmds_rx) = a.install_mock_runtime_for_test();
+                a.catalogs[index(p)] = match c.cat_kind {
+                    0 => None,
+                    1 => Some(Catalog {
+                        models: vec![],
+                        source: Source::Bundled,
+                    }),
+                    2 => Some(Catalog {
+                        models: vec![],
+                        source: Source::Cache,
+                    }),
+                    _ => Some(Catalog {
+                        models: vec![],
+                        source: Source::Live,
+                    }),
+                };
+                a.catalog_tried[index(p)] = c.initial_tried;
+                let expected_lacks = a.lacks_account_list(p);
+                a.loading = Some((p, Instant::now() - Duration::from_secs(c.elapsed_secs)));
+
+                a.restart_runtime();
+
+                let is_thread_backed =
+                    matches!(p, LoginProvider::Anthropic | LoginProvider::AntigravityCli);
+                if is_thread_backed {
+                    if !matches!(a.loading, Some((lp, _)) if lp == p) {
+                        return Err(format!(
+                            "thread-backed loading for {p:?} was wrongly cleared: {:?}",
+                            a.loading
+                        ));
+                    }
+                } else {
+                    if a.loading.is_some() {
+                        return Err(format!("runtime-backed loading for {p:?} was not cleared"));
+                    }
+                    let want_tried = if expected_lacks {
+                        false
+                    } else {
+                        c.initial_tried
+                    };
+                    if a.catalog_tried[index(p)] != want_tried {
+                        return Err(format!(
+                            "catalog_tried mismatch for {p:?}: got {}, want {want_tried}",
+                            a.catalog_tried[index(p)]
+                        ));
+                    }
+                    a.pump();
+                    if a.error.is_some() {
+                        return Err(format!(
+                            "false timeout error after restart_runtime for {p:?}: {:?}",
+                            a.error
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn prop_r10_z2_1_clinepass_cache_and_catalog_loading_do_not_hang_or_block_queue() {
+        #[derive(Clone, Debug)]
+        struct Case {
+            active_idx: Option<usize>,
+            use_live: bool,
+            model_names: Vec<String>,
+            connect_command_code: bool,
+            connect_opencode_go: bool,
+        }
+
+        crate::prop_harness::check(
+            "prop_r10_z2_1",
+            48,
+            |r| {
+                let active_idx = if r.bool() {
+                    Some(r.usize(PROVIDERS.len()))
+                } else {
+                    None
+                };
+                let model_names = r.vec_of(0, 4, |rng| {
+                    format!(
+                        "cline-pass/{}-{}",
+                        rng.ident(5),
+                        rng.utf8_str(2).replace('\0', "")
+                    )
+                });
+                Case {
+                    active_idx,
+                    use_live: r.bool(),
+                    model_names,
+                    connect_command_code: r.bool(),
+                    connect_opencode_go: r.bool(),
+                }
+            },
+            |c| {
+                if !c.model_names.is_empty() {
+                    let mut smaller = c.model_names.clone();
+                    smaller.pop();
+                    vec![Case {
+                        model_names: smaller,
+                        ..c.clone()
+                    }]
+                } else {
+                    Vec::new()
+                }
+            },
+            |c| {
+                let mut a = Accounts::new(false);
+                let (ctrl_tx, cmds_rx) = a.install_mock_runtime_for_test();
+                a.active = c.active_idx.map(|i| PROVIDERS[i].login);
+                a.connected[index(LoginProvider::ClinePass)] = true;
+                a.connected[index(LoginProvider::CommandCode)] = c.connect_command_code;
+                a.connected[index(LoginProvider::OpenCodeGo)] = c.connect_opencode_go;
+                if c.active_idx
+                    .is_some_and(|i| PROVIDERS[i].login == LoginProvider::Anthropic)
+                {
+                    // Marca Anthropic conectado apenas se ativo? Não é necessário; só ClinePass/Go/CommandCode estão conectados.
+                }
+
+                a.load_missing_catalogs();
+                let mut first_cmd = cmds_rx.try_recv().ok();
+                if matches!(first_cmd, Some(UiCommand::RefreshOpenCodeModels)) {
+                    // OpenCodeGo vem antes de ClinePass em PROVIDERS: fecha OpenCodeGo com Live primeiro.
+                    if !matches!(a.loading, Some((LoginProvider::OpenCodeGo, _))) {
+                        return Err("expected OpenCodeGo loading".into());
+                    }
+                    ctrl_tx
+                        .send(UiEvent::OpenCodeCatalogLoaded {
+                            models: vec![view("go/m1", 128_000)],
+                            source: slim_tui::api::OpenCodeCatalogSource::Cache,
+                        })
+                        .unwrap();
+                    a.pump();
+                    if a.loading.is_none() {
+                        return Err("OpenCodeGo Cache must keep loading until Live".into());
+                    }
+                    ctrl_tx
+                        .send(UiEvent::OpenCodeCatalogLoaded {
+                            models: vec![view("go/m1", 128_000)],
+                            source: slim_tui::api::OpenCodeCatalogSource::Live,
+                        })
+                        .unwrap();
+                    a.pump();
+                    if a.loading.is_some() {
+                        return Err("OpenCodeGo Live must clear loading".into());
+                    }
+                    a.load_missing_catalogs();
+                    first_cmd = cmds_rx.try_recv().ok();
+                }
+
+                if !matches!(first_cmd, Some(UiCommand::RefreshClinePassModels)) {
+                    return Err(format!(
+                        "expected RefreshClinePassModels, got {first_cmd:?}"
+                    ));
+                }
+                if !matches!(a.loading, Some((LoginProvider::ClinePass, _))) {
+                    return Err("ClinePass did not enter loading".into());
+                }
+
+                let views: Vec<OpenCodeModelView> = c
+                    .model_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| view(n, 100_000 + (i as u64) * 1000))
+                    .collect();
+                let src = if c.use_live {
+                    slim_tui::api::ClinePassCatalogSource::Live
+                } else {
+                    slim_tui::api::ClinePassCatalogSource::Cache
+                };
+                ctrl_tx
+                    .send(UiEvent::ClinePassCatalogLoaded {
+                        models: views,
+                        source: src,
+                    })
+                    .unwrap();
+                a.pump();
+
+                if a.loading.is_some() {
+                    return Err(format!(
+                        "ClinePass {src:?} left loading stuck: {:?}",
+                        a.loading
+                    ));
+                }
+                if a.error.is_some() {
+                    return Err(format!("unexpected error on ClinePass: {:?}", a.error));
+                }
+                let want_src = if c.use_live {
+                    Source::Live
+                } else {
+                    Source::Cache
+                };
+                let got_cat = a.catalog(LoginProvider::ClinePass);
+                if got_cat.map(|cat| (cat.source, cat.models.len()))
+                    != Some((want_src, c.model_names.len()))
+                {
+                    return Err(format!("ClinePass catalog mismatch: {got_cat:?}"));
+                }
+
+                a.load_missing_catalogs();
+                let next_cmd = cmds_rx.try_recv().ok();
+                if c.connect_command_code {
+                    if !matches!(next_cmd, Some(UiCommand::RefreshCommandCodeModels)) {
+                        return Err(format!(
+                            "queue blocked after ClinePass; expected RefreshCommandCodeModels, got {next_cmd:?}"
+                        ));
+                    }
+                } else if next_cmd.is_some() {
+                    return Err(format!("unexpected next command: {next_cmd:?}"));
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn codex_not_poisoned_by_next_missing_catalog_when_inactive() {
+        let mut a = Accounts::new(true);
+        a.connected[index(LoginProvider::OpenAiCodex)] = true;
+        a.connected[index(LoginProvider::Anthropic)] = true;
+        a.active = Some(LoginProvider::Anthropic);
+        a.catalog_tried[index(LoginProvider::Anthropic)] = true;
+
+        // While Anthropic is active, Codex must be skipped without marking catalog_tried.
+        assert_eq!(a.next_missing_catalog(), None);
+        assert!(!a.catalog_tried[index(LoginProvider::OpenAiCodex)]);
+
+        // Once Codex becomes active, it is immediately eligible for live catalog refresh.
+        a.active = Some(LoginProvider::OpenAiCodex);
+        assert_eq!(a.next_missing_catalog(), Some(LoginProvider::OpenAiCodex));
+        assert!(a.catalog_tried[index(LoginProvider::OpenAiCodex)]);
     }
 }

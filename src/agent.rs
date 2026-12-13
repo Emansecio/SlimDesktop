@@ -137,7 +137,7 @@ impl Autonomy {
             Autonomy::Edit => "Editar",
             Autonomy::Full => "Acesso total",
             Autonomy::Plan => "Planejar",
-            Autonomy::Code => "Code Mode",
+            Autonomy::Code => "Modo Código",
         }
     }
 
@@ -228,6 +228,8 @@ pub enum AgentEvent {
     },
     /// O que o agente faz agora ("Conectando ao provedor"): passa, não fica na conversa.
     Activity(String),
+    /// Espera explícita agendada para nova tentativa (em ms): adia o vigia de silêncio.
+    RetryWait(u64),
     /// O Slim não retoma a sessão da conversa sem recuperá-la antes (o `--recover` do terminal).
     NeedsRecovery(crate::slim::Recovery),
 }
@@ -271,6 +273,8 @@ pub struct RunRequest {
     pub show_thinking: bool,
     /// Anthropic Fast Mode (`"speed": "fast"`, opt-in, 2× custo por token).
     pub anthropic_fast: bool,
+    /// Chave provisória por sessão local antes do primeiro `SessionId` (evita colisão em `(cwd, "")`).
+    pub local_session_key: Option<String>,
 }
 
 /// O que um agente de swarm recebe a mais em cada execução (ver `swarm/`).
@@ -281,8 +285,10 @@ pub struct SwarmRun {
     /// O servidor do quadro: programa e argumentos (o próprio app em modo `--swarm-mcp`).
     pub command: String,
     pub args: Vec<String>,
-    /// Instruções do papel: abrem a primeira mensagem da conversa.
+    /// Instruções do papel: abrem a primeira mensagem do swarm.
     pub system_prompt: String,
+    /// Injeta `system_prompt` nesta mensagem mesmo quando `RunRequest::resume` é `Some`.
+    pub include_system_prompt: bool,
 }
 
 pub struct RunHandle {
@@ -350,33 +356,33 @@ const HOMEBREW_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/u
 pub fn extra_path_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(home) = crate::util::home_dir() {
-        for d in [
-            ".local/bin",
-            ".npm-global/bin",
-            ".bun/bin",
-            ".cargo/bin",
-            ".opencode/bin",
-            ".volta/bin",
-            ".deno/bin",
-            "go/bin",
-            ".pyenv/shims",
-            ".rbenv/shims",
-            ".asdf/shims",
-            ".local/share/mise/shims",
-        ] {
-            v.push(home.join(d));
-        }
+        v.extend(
+            [
+                ".local/bin",
+                ".npm-global/bin",
+                ".bun/bin",
+                ".cargo/bin",
+                ".opencode/bin",
+                ".volta/bin",
+                ".deno/bin",
+                "go/bin",
+                ".pyenv/shims",
+                ".rbenv/shims",
+                ".asdf/shims",
+                ".local/share/mise/shims",
+            ]
+            .into_iter()
+            .map(|d| home.join(d)),
+        );
         // O node do nvm: o de versão mais alta (o nvm não deixa nenhum no PATH sem o shell dele).
-        if let Some(node) = newest_nvm_node(&home.join(".nvm/versions/node")) {
-            v.push(node);
-        }
+        v.extend(newest_nvm_node(&home.join(".nvm/versions/node")));
     }
-    for d in HOMEBREW_DIRS
-        .into_iter()
-        .chain(["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
-    {
-        v.push(PathBuf::from(d));
-    }
+    v.extend(
+        HOMEBREW_DIRS
+            .into_iter()
+            .chain(["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+            .map(PathBuf::from),
+    );
     v
 }
 
@@ -695,7 +701,7 @@ mod tests {
         assert_eq!(Autonomy::Code.shown_for(AgentKind::Slim), Autonomy::Code);
         assert_eq!(Autonomy::Code.shown_for(AgentKind::Legacy), Autonomy::Full);
         assert_eq!(Autonomy::Code.shown_for(AgentKind::Mock), Autonomy::Full);
-        assert_eq!(Autonomy::Code.short(), "Code Mode");
+        assert_eq!(Autonomy::Code.short(), "Modo Código");
         assert_eq!(serde_json::to_string(&Autonomy::Code).unwrap(), "\"Code\"");
         assert_eq!(
             serde_json::from_str::<Autonomy>("\"Code\"").unwrap(),
@@ -929,6 +935,7 @@ mod tests {
             provider: String::new(),
             show_thinking: true,
             anthropic_fast: false,
+            local_session_key: None,
         }
     }
 

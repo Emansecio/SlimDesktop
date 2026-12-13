@@ -34,15 +34,17 @@ const REFUSAL_WAIT: Duration = Duration::from_millis(500);
 /// Teto da espera de um motor parado (acorda já pelo `WakeSignal`, e na hora certa dos prazos de
 /// ociosidade: ver `idle_wait`). Só uma rede de segurança: um motor parado não precisa acordar
 /// dez vezes por segundo para conferir prazos de segundos e de minutos.
-const IDLE_WAIT_MAX: Duration = Duration::from_secs(2);
+const IDLE_WAIT_MAX: Duration = Duration::from_secs(60);
 /// Motor parado e sem job rodando fecha depois disto (a próxima mensagem retoma a sessão).
 const IDLE_LIFE: Duration = Duration::from_secs(15 * 60);
+/// Vida reduzida para motores ociosos leves (standby ou prefixo pequeno < 10k tokens).
+const IDLE_LIFE_LIGHT: Duration = Duration::from_secs(5 * 60);
 /// Depois que um job termina, o motor parado espera isto antes de poder fechar: o Slim avisa os
 /// jobs a cada 1 s e acorda o agente a cada 0,5 s, e o fim do job só chega ao modelo por esse
 /// despertar (fechar antes perde o resultado).
 const WAKE_GRACE: Duration = Duration::from_secs(3);
 /// Motores parados ao mesmo tempo, no máximo: passou disto, fecha o mais antigo sem job.
-const MAX_IDLE: usize = 6;
+const MAX_IDLE: usize = 3;
 /// Quanto se espera o motor antigo de uma conversa fechar antes de abrir outro no mesmo arquivo.
 const HANDOFF_WAIT: Duration = Duration::from_secs(10);
 /// Quanto o fim da resposta espera a saída completa das ferramentas chegar.
@@ -131,19 +133,22 @@ pub use host::{
     Recovery, has_undo_rewind, preview_turn_restore, recover_session, rewind_turn, session_turns,
     spawn, spawn_silent, undo_last_rewind,
 };
-pub use models::prewarm;
+pub use models::{prewarm, prewarm_connected_http_providers};
 pub use oneshot::{OneshotRequest, run_oneshot};
 pub use pool::{
-    CacheDriftInfo, ContextTelemetry, JobView, Notice, SubagentPulse, background_shell,
-    close_engine, compact_live, context_telemetry_snapshot, demo_jobs, demo_live_subagents,
-    finished_jobs, has_live_engine, job_control, job_output, jobs, jobs_snapshot, live_mcp_action,
+    ContextTelemetry, JobView, Notice, SubagentPulse, background_shell, close_engine, compact_live,
+    context_telemetry_snapshot, demo_jobs, demo_live_subagents, finished_jobs, has_live_engine,
+    job_control, job_output, jobs, jobs_snapshot, live_elapsed_ms, live_mcp_action,
     live_mcp_revision, live_mcp_servers, maybe_keep_alive, notify_project_trust_changed,
-    reload_live_mcp_async, retire_idle_engines,
-    running_jobs, set_mode, shutdown_engines, subagent_cancel, subagent_message, subagent_pause,
-    subagent_resume, subagent_snapshot_by_id, subagents_pulse, subagents_snapshot, take_adopted,
-    take_notices, with_live_subagents,
+    reload_live_mcp_async, retire_idle_engines, running_jobs, running_subagents, set_mode,
+    shutdown_engines, subagent_cancel, subagent_message, subagent_pause, subagent_resume,
+    subagent_snapshot_by_id, subagents_arc, subagents_pulse, subagents_snapshot, take_adopted,
+    take_notices, update_live_context_window, with_live_subagents,
 };
+#[cfg(test)]
+pub(crate) use pool::{clear_test_live_context, demo_jobs_with_ids, record_test_weighted_usage};
 pub(crate) use project::clip_ends;
+pub(crate) use project::is_routine_context_prune_notice;
 
 use attachments::*;
 use control::*;

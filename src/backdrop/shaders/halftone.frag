@@ -24,10 +24,10 @@ void main() {
     // Cascata do topo para baixo, deixando a metade inferior mais limpa como na referência.
     float cascade = smoothstep(0.84, 0.08, cell_uv.y + (wave - 0.5) * 0.56);
     // Bolsões de densidade na lateral esquerda/direita superior (assinatura da referência).
-    float side_lobe = exp(-pow((cell_uv.x - 0.08) / 0.24, 2.0)) * exp(-pow((cell_uv.y - 0.38) / 0.28, 2.0)) * 0.42;
-    float right_lobe = exp(-pow((cell_uv.x - 0.90) / 0.24, 2.0)) * exp(-pow((cell_uv.y - 0.22) / 0.26, 2.0)) * 0.36;
+    float side_lobe = exp(-bd_sq((cell_uv.x - 0.08) / 0.24)) * exp(-bd_sq((cell_uv.y - 0.38) / 0.28)) * 0.42;
+    float right_lobe = exp(-bd_sq((cell_uv.x - 0.90) / 0.24)) * exp(-bd_sq((cell_uv.y - 0.22) / 0.26)) * 0.36;
     // Clareira sutil atrás do bloco central de texto/composer para leitura sem esforço.
-    float center_calm = exp(-pow((cell_uv.x - 0.50) / 0.34, 2.0)) * exp(-pow((cell_uv.y - 0.48) / 0.22, 2.0)) * 0.24;
+    float center_calm = exp(-bd_sq((cell_uv.x - 0.50) / 0.34)) * exp(-bd_sq((cell_uv.y - 0.48) / 0.22)) * 0.24;
 
     float density = clamp(cascade * (0.55 + 0.72 * wave) + side_lobe + right_lobe - center_calm - 0.16, 0.0, 1.0);
     // Pequeno desbaste orgânico na zona de transição para pontos isolados cintilarem.

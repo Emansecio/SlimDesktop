@@ -19,6 +19,11 @@ impl<T: Send + 'static> BgSlot<T> {
         self.rx.is_some()
     }
 
+    #[cfg(test)]
+    pub fn set_rx(&mut self, rx: Receiver<T>) {
+        self.rx = Some(rx);
+    }
+
     pub fn clear(&mut self) {
         self.rx = None;
     }
@@ -33,24 +38,41 @@ impl<T: Send + 'static> BgSlot<T> {
         self.rx = Some(rx);
     }
 
+    pub fn spawn_wake(
+        &mut self,
+        name: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> std::io::Result<()> {
+        let (tx, rx) = mpsc::channel();
+        spawn_wake_tx(tx, name, f)?;
+        self.rx = Some(rx);
+        Ok(())
+    }
+
     /// Devolve `None` enquanto roda, `Some(Some(v))` ao concluir e `Some(None)` se desconectou.
     pub fn poll_raw(&mut self) -> Option<Option<T>> {
-        let rx = self.rx.as_ref()?;
-        match rx.try_recv() {
-            Ok(v) => {
-                self.rx = None;
-                Some(Some(v))
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.rx = None;
-                Some(None)
-            }
-            Err(TryRecvError::Empty) => None,
-        }
+        poll_rx(&mut self.rx)
     }
 
     pub fn poll(&mut self) -> Option<T> {
         self.poll_raw().flatten()
+    }
+}
+
+/// Drena um `Option<Receiver<T>>`: `None` enquanto roda, `Some(Some(v))` ao concluir,
+/// `Some(None)` se desconectou.
+fn poll_rx<T>(slot: &mut Option<Receiver<T>>) -> Option<Option<T>> {
+    let rx = slot.as_ref()?;
+    match rx.try_recv() {
+        Ok(v) => {
+            *slot = None;
+            Some(Some(v))
+        }
+        Err(TryRecvError::Disconnected) => {
+            *slot = None;
+            Some(None)
+        }
+        Err(TryRecvError::Empty) => None,
     }
 }
 
@@ -66,8 +88,32 @@ impl<T> Default for BgQueue<T> {
     }
 }
 
+impl<T: Send + 'static> BgQueue<T> {
+    pub fn spawn_wake(
+        &mut self,
+        name: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> std::io::Result<()> {
+        spawn_wake_tx(self.sender(), name, f)
+    }
+}
+
+fn spawn_wake_tx<T: Send + 'static>(
+    tx: Sender<T>,
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _ = tx.send(f());
+            crate::agent::wake();
+        })?;
+    Ok(())
+}
+
 impl<T> BgQueue<T> {
-    pub fn sender(&mut self) -> Sender<T> {
+    fn sender(&mut self) -> Sender<T> {
         if self.tx.is_none() {
             let (tx, rx) = mpsc::channel();
             self.tx = Some(tx);

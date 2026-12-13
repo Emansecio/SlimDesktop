@@ -1,5 +1,4 @@
 //! Modo swarm: vários agentes coordenados por um quadro de mensagens compartilhado.
-//! Plano e estado de cada fase em `SWARM.md`.
 //!
 //! Fase 1: o quadro em arquivo, menções, registro dos agentes, cursores de leitura, campainhas e
 //! reconhecimento de erro de cota. Fase 2: o servidor MCP (`mcp`, `tools`) e o motor do app

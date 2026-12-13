@@ -190,13 +190,10 @@ pub fn replay_delay_ms(
         600.0
     } else {
         let at = |n: u64| {
-            entries
-                .binary_search_by_key(&n, |e| e.n)
-                .ok()
-                .map_or_else(
-                    || entries.iter().find(|e| e.n == n).map_or(0, |e| e.at_ms),
-                    |idx| entries[idx].at_ms,
-                )
+            entries.binary_search_by_key(&n, |e| e.n).ok().map_or_else(
+                || entries.iter().find(|e| e.n == n).map_or(0, |e| e.at_ms),
+                |idx| entries[idx].at_ms,
+            )
         };
         match (points.get(i), points.get(i + 1)) {
             (Some(a), Some(b)) => {

@@ -31,24 +31,87 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
         msg,
         HostMsg::Command { .. } | HostMsg::Mode(_) | HostMsg::Prewarm
     );
+    let live_switch_flags: (bool, bool) = if prompt {
+        let has_cmd = live_model_command(&key.provider, &key.model, &key.effort).is_some();
+        let allow_cross = has_cmd && cross_provider_live_switch_supported(&key.provider);
+        (has_cmd, allow_cross)
+    } else {
+        (false, false)
+    };
     let Some(id) = base.resume.clone() else {
         if prewarm {
+            // Mantém no máximo 1 motor reserva quente por projeto para chats novos,
+            // eliminando o cold start do runtime embarcado quando o usuário envia o 1º prompt.
+            let canonical_cwd = canonical_path(&base.cwd);
+            {
+                let mut pool = lock(&POOL);
+                if pool.values().any(|e| {
+                    e.tx.is_some()
+                        && e.session.is_none()
+                        && !e.standby_claimed
+                        && e.cwd == base.cwd
+                        && serves_prompt(e, &key, config)
+                }) {
+                    return;
+                }
+                let mut closed = false;
+                for e in pool.values_mut() {
+                    if e.tx.is_some()
+                        && e.session.is_none()
+                        && !e.standby_claimed
+                        && e.cwd == base.cwd
+                    {
+                        close_entry(e);
+                        closed = true;
+                    }
+                }
+                if closed {
+                    recount_jobs(&pool);
+                }
+            }
+            reserve_and_spawn(base, HostMsg::Prewarm, key, config, None, canonical_cwd);
             return;
         }
         if prompt {
+            {
+                let mut pool = lock(&POOL);
+                if let Some(e) = pool.values_mut().find(|e| {
+                    e.tx.is_some()
+                        && e.session.is_none()
+                        && !e.standby_claimed
+                        && e.cwd == base.cwd
+                        && (serves_prompt(e, &key, config)
+                            || can_live_switch_model_with_cmd(
+                                e,
+                                &key,
+                                config,
+                                live_switch_flags.0,
+                                live_switch_flags.1,
+                            ))
+                }) {
+                    match send_host(e, msg) {
+                        Ok(()) => {
+                            e.standby_claimed = true;
+                            e.pending_key = base.local_session_key.clone();
+                            e.idle_since = None;
+                            return;
+                        }
+                        Err(m) => msg = *m,
+                    }
+                }
+            }
             return host(base, msg, key, config, None);
         }
         return msg
             .refuse("Esta conversa ainda não tem uma sessão do Slim: mande uma mensagem antes.");
     };
-    let has_live_model_cmd =
-        prompt && live_model_command(&key.provider, &key.model, &key.effort).is_some();
     let canonical_cwd = canonical_path(&base.cwd);
     let until = Instant::now() + HANDOFF_WAIT;
     loop {
         let waits: Vec<Arc<DoneSignal>> = {
             let mut pool = lock(&POOL);
-            let mine = |e: &HostEntry| e.cwd == base.cwd && e.session.as_deref() == Some(id.as_str());
+            let mine =
+                |e: &HostEntry| e.cwd == base.cwd && e.session.as_deref() == Some(id.as_str());
             // O motor vivo da conversa vem antes de um que ainda está fechando.
             if let Some(e) = pool.values_mut().find(|e| e.tx.is_some() && mine(e)) {
                 if prewarm {
@@ -60,10 +123,19 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
                     && e.jobs == 0
                     && e.subagents == 0
                     && !e.shell_notes;
-                let live_model = prompt
-                    && !serves_prompt(e, &key, config)
-                    && can_live_switch_model_with_cmd(e, &key, config, has_live_model_cmd);
-                if (!prompt && !stale_cmd) || serves_prompt(e, &key, config) || live_model {
+                let serves = serves_prompt(e, &key, config);
+                let live_model = if prompt && !serves {
+                    can_live_switch_model_with_cmd(
+                        e,
+                        &key,
+                        config,
+                        live_switch_flags.0,
+                        live_switch_flags.1,
+                    )
+                } else {
+                    false
+                };
+                if (!prompt && !stale_cmd) || serves || live_model {
                     if prompt && changed && e.refreshed != Some(config) {
                         // O motor fica: o MCP relê a configuração já; o resto, quando ele reabrir.
                         e.refreshed = Some(config);
@@ -71,8 +143,8 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
                             let _ = c.send(UiCommand::McpRefresh);
                         }
                         if let Some(sub) = msg.sub() {
-                            sub.say(AgentEvent::Raw(if e.jobs > 0 {
-                                "O slim.toml mudou: o MCP desta conversa foi recarregado; o resto da configuração vale quando os comandos em segundo plano terminarem.".into()
+                            sub.say(AgentEvent::Raw(if e.jobs > 0 || e.subagents > 0 {
+                                "O slim.toml mudou: o MCP desta conversa foi recarregado; o resto da configuração vale quando os comandos e subagentes ativos terminarem.".into()
                             } else {
                                 "O slim.toml mudou: o MCP desta conversa foi recarregado; o resto da configuração vale a partir da próxima mensagem.".into()
                             }));
@@ -91,7 +163,18 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
                 } else if let Some(sub) = msg.sub() {
                     // Os jobs e a saída do `!` são do motor: somem com ele (no terminal o /model troca
                     // no motor vivo).
-                    let why = if e.key != key {
+                    let why = if e.key.board != key.board {
+                        match (&e.key.board, &key.board) {
+                            (None, Some(_)) => "O modo Swarm reabriu o Slim desta conversa",
+                            (Some(_), None) => {
+                                "A saída do modo Swarm reabriu o Slim desta conversa"
+                            }
+                            (Some(_), Some(_)) => "O novo Swarm reabriu o Slim desta conversa",
+                            (None, None) => {
+                                "A troca de modelo, esforço ou provedor reabriu o Slim desta conversa"
+                            }
+                        }
+                    } else if e.key != key {
                         "A troca de modelo, esforço ou provedor reabriu o Slim desta conversa"
                     } else if e.no_login {
                         "O Slim desta conversa reabriu para usar o login do provedor"
@@ -108,6 +191,14 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
                             format!(
                                 "{why}: os {n} comandos em segundo plano que rodavam foram encerrados."
                             )
+                        }));
+                    }
+                    let ns = e.subagents;
+                    if ns > 0 {
+                        sub.say(AgentEvent::Raw(if ns == 1 {
+                            format!("{why}: o subagente ativo foi encerrado.")
+                        } else {
+                            format!("{why}: os {ns} subagentes ativos foram encerrados.")
                         }));
                     }
                     if e.shell_notes {
@@ -132,27 +223,8 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
                 // Reserva o slot atomicamente sob `POOL` para impedir que duas threads abram
                 // motores simultâneos sobre o mesmo arquivo de sessão.
                 let cold = if prompt { None } else { base.resume.take() };
-                let session = cold.clone().or_else(|| base.resume.clone());
-                let host_id = NEXT_HOST.fetch_add(1, Ordering::Relaxed);
-                let done = DoneSignal::new();
-                let (tx, msgs) = channel();
-                pool.insert(
-                    host_id,
-                    HostEntry {
-                        tx: Some(tx),
-                        key: key.clone(),
-                        cwd: base.cwd.clone(),
-                        canonical_cwd,
-                        session: session.clone(),
-                        config,
-                        done: done.clone(),
-                        ..HostEntry::default()
-                    },
-                );
                 drop(pool);
-                route(move || {
-                    run_reserved_host(host_id, done, msgs, base, msg, key, cold, session);
-                });
+                reserve_and_spawn(base, msg, key, config, cold, canonical_cwd);
                 return;
             }
             waits
@@ -168,6 +240,41 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
     }
 }
 
+fn reserve_and_spawn(
+    req: RunRequest,
+    first: HostMsg,
+    key: EngineKey,
+    config: ConfigStamp,
+    cold: Option<String>,
+    canonical_cwd: PathBuf,
+) {
+    let id = NEXT_HOST.fetch_add(1, Ordering::Relaxed);
+    let done = DoneSignal::new();
+    let (tx, msgs) = channel();
+    let session = cold.clone().or_else(|| req.resume.clone());
+    lock(&POOL).insert(
+        id,
+        HostEntry {
+            tx: Some(tx),
+            key: key.clone(),
+            cwd: req.cwd.clone(),
+            canonical_cwd,
+            session: session.clone(),
+            pending_key: req.local_session_key.clone(),
+            config,
+            done: done.clone(),
+            ..HostEntry::default()
+        },
+    );
+    let done_on_fail = done.clone();
+    if !route(move || {
+        run_reserved_host(id, done, msgs, req, first, key, config, cold, session);
+    }) {
+        lock(&POOL).remove(&id);
+        done_on_fail.mark_done();
+    }
+}
+
 /// Abre um motor para o que chegou primeiro e passa a ser o dono dele até ele fechar. `cold`: a
 /// sessão a retomar antes (o motor abriu sem mensagem).
 pub(super) fn host(
@@ -177,27 +284,21 @@ pub(super) fn host(
     config: ConfigStamp,
     cold: Option<String>,
 ) {
-    let id = NEXT_HOST.fetch_add(1, Ordering::Relaxed);
-    let done = DoneSignal::new();
-    let (tx, msgs) = channel();
-    let session = cold.clone().or_else(|| req.resume.clone());
     let canonical_cwd = canonical_path(&req.cwd);
-    lock(&POOL).insert(
-        id,
-        HostEntry {
-            tx: Some(tx),
-            key: key.clone(),
-            cwd: req.cwd.clone(),
-            canonical_cwd,
-            session: session.clone(),
-            config,
-            done: done.clone(),
-            ..HostEntry::default()
-        },
-    );
-    route(move || {
-        run_reserved_host(id, done, msgs, req, first, key, cold, session);
-    });
+    reserve_and_spawn(req, first, key, config, cold, canonical_cwd);
+}
+
+fn emit_recovery(msg: &HostMsg, why: &str) {
+    if let Some(kind) = recovery_needed(why)
+        && let Some(sub) = msg.sub()
+    {
+        sub.say(AgentEvent::NeedsRecovery(kind));
+    }
+}
+
+fn bump_trust_epoch(cwd: &Path) {
+    HUB_TRUST_EPOCH.fetch_add(1, Ordering::AcqRel);
+    super::pool::mark_workspace_engines_stale(Some(cwd));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -208,10 +309,11 @@ fn run_reserved_host(
     req: RunRequest,
     first: HostMsg,
     key: EngineKey,
+    config: ConfigStamp,
     cold: Option<String>,
     session: Option<String>,
 ) {
-    match start_engine(&req) {
+    match start_engine(&req, config) {
         Ok(engine) => {
             let commands = engine.channels.commands.clone();
             let wake = engine.channels.wake.clone();
@@ -238,6 +340,7 @@ fn run_reserved_host(
                 done,
                 cwd: req.cwd.clone(),
                 session,
+                pending_key: req.local_session_key.clone(),
                 key,
                 modes: Modes::new(mode_of(&req)),
                 attached: Vec::new(),
@@ -247,9 +350,12 @@ fn run_reserved_host(
                 peek_msg: Peek::Empty,
                 peek_ctrl: Peek::Empty,
                 peek_data: Peek::Empty,
+                cancelled_runs: HashSet::new(),
                 jobs: 0,
+                subagents: 0,
                 memory: Memory::default(),
                 mcp_asked: false,
+                in_flight_model: None,
             };
             h.serve(first, cold);
             h.close();
@@ -257,11 +363,7 @@ fn run_reserved_host(
         Err(e) => {
             // O Slim recusa retomar uma sessão com o fim cortado ou com trabalho por decidir: a
             // conversa oferece a recuperação (o `--recover` do terminal).
-            if let Some(kind) = recovery_needed(&e)
-                && let Some(sub) = first.sub()
-            {
-                sub.say(AgentEvent::NeedsRecovery(kind));
-            }
+            emit_recovery(&first, &e);
             first.refuse(&e);
             retire(id, &msgs, done, None, VecDeque::new());
         }
@@ -468,10 +570,7 @@ pub fn rewind_turn(
         })
         .unwrap_or_else(|| turn.prompt.clone());
 
-    let stamp = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let stamp = crate::store::now_ms();
     let mut forked_id: Option<String> = None;
     let mut forked_path: Option<PathBuf> = None;
     for attempt in 0..16u32 {
@@ -573,11 +672,13 @@ pub fn undo_last_rewind(cwd: &Path) -> Result<slim_core::checkpoint::RestoreSumm
     }
 }
 
-pub(super) fn start_engine(req: &RunRequest) -> Result<Engine, String> {
-    let stamp = config_stamp_u64(config_stamp(&req.cwd));
+pub(super) fn start_engine(req: &RunRequest, config: ConfigStamp) -> Result<Engine, String> {
+    let stamp = config_stamp_u64(config);
     let trust_epoch = HUB_TRUST_EPOCH.load(Ordering::Relaxed);
     let mut extras = slim_cli::EmbeddedRuntimeExtras {
-        stable_tool_envelope: Some(true),
+        // Pure ReadOnly sessions rarely mutate; avoid carrying write/patch/shell
+        // tool schemas on every turn while keeping Plan/Auto/Code cache-stable.
+        stable_tool_envelope: Some(req.autonomy != Autonomy::ReadOnly),
         cache_keep_alive: Some(true),
         // A conversa é desenhada pelo app a partir do próprio histórico.
         skip_restored_transcript: true,
@@ -588,6 +689,7 @@ pub(super) fn start_engine(req: &RunRequest) -> Result<Engine, String> {
             trust_epoch,
         ),
         external_code_intelligence_managed: true,
+        disable_subagents: req.swarm.is_some(),
         ..Default::default()
     };
     if let Some(sw) = req.swarm.as_ref()
@@ -604,6 +706,7 @@ pub(super) fn start_engine(req: &RunRequest) -> Result<Engine, String> {
             .map_err(|e| e.to_string())
     });
     let (runtime, channels, _) = started.map_err(|e| format!("O Slim não iniciou: {e}"))?;
+    #[cfg(test)]
     ENGINES_STARTED.fetch_add(1, Ordering::Relaxed);
     Ok(Engine {
         channels,
@@ -654,6 +757,14 @@ pub(super) fn retire(
 }
 
 /// O que o motor guarda de uma mensagem para a outra (a conversa é a mesma).
+pub(super) fn should_omit_idle_notification(message: &str) -> bool {
+    message.starts_with(JOB_WAKE)
+        || message == RESUMED
+        || message.starts_with(MODEL_APPLIED_PREFIX)
+        || super::project::is_job_completed_toast(message)
+        || super::project::is_routine_context_prune_notice(message)
+}
+
 #[derive(Default)]
 pub(super) struct Memory {
     pub(super) last_todos: Option<String>,
@@ -669,6 +780,7 @@ pub(super) struct Host {
     done: Arc<DoneSignal>,
     cwd: PathBuf,
     session: Option<String>,
+    pending_key: Option<String>,
     key: EngineKey,
     /// O modo do motor (o confirmado, o pedido e o que a conversa quer).
     modes: Modes,
@@ -683,10 +795,24 @@ pub(super) struct Host {
     peek_msg: Peek<HostMsg>,
     peek_ctrl: Peek<UiEvent>,
     peek_data: Peek<UiEvent>,
+    /// Execuções cujo `RunCancelled` na fila de controle ultrapassou o `RunStarted` na fila de dados.
+    cancelled_runs: HashSet<u64>,
     jobs: usize,
+    subagents: usize,
     memory: Memory,
     /// A pessoa pediu a lista dos servidores MCP (`/mcp`): a próxima vai para a conversa.
     mcp_asked: bool,
+    /// Troca ao vivo de modelo/esforço/provedor já enviada ao Slim e ainda sem resposta final
+    /// (sobrevive a cancelamento no portão ou timeout até `ModelChanged`/`EffortChanged`/recusa).
+    in_flight_model: Option<PendingModel>,
+}
+
+enum InFlightOutcome {
+    None,
+    Progressed,
+    Confirmed,
+    Busy,
+    Refused(PendingModel),
 }
 
 /// O modo do motor: o que o Slim confirmou (`ModeChanged`), o último `SetMode` mandado e ainda
@@ -840,11 +966,7 @@ impl Host {
         if let Some(id) = cold
             && let Err(why) = self.resume_cold(&id)
         {
-            if let Some(kind) = recovery_needed(&why)
-                && let Some(sub) = first.sub()
-            {
-                sub.say(AgentEvent::NeedsRecovery(kind));
-            }
+            emit_recovery(&first, &why);
             first.refuse(&why);
             return;
         }
@@ -875,6 +997,7 @@ impl Host {
             id,
             cwd,
             session,
+            pending_key,
             engine,
             msgs,
             done,
@@ -885,9 +1008,9 @@ impl Host {
         if let Peek::Item(m) = peek_msg {
             pending.push_front(m);
         }
-        clear_live_subagents(&cwd, session.as_deref());
+        clear_live_subagents(&cwd, session.as_deref(), pending_key.as_deref());
         if session.is_none() {
-            clear_live_context(&cwd, None);
+            clear_live_context(&cwd, pending_key.as_deref());
         }
         retire(id, &msgs, done, Some(engine), pending);
     }
@@ -955,6 +1078,12 @@ impl Host {
             let settled = restored.is_some_and(|at| closed || at.elapsed() > RESUMED_WAIT);
             if settled {
                 for text in held {
+                    if should_omit_idle_notification(&text) {
+                        continue;
+                    }
+                    if is_trust_changed(&text) {
+                        bump_trust_epoch(&self.cwd);
+                    }
                     self.notice(Notice::Text {
                         text,
                         is_error: false,
@@ -984,13 +1113,18 @@ impl Host {
                 },
             );
             if !wait_for.is_zero() {
-                let _ = self.engine.channels.wake.wait_armed_timeout(wait_for, || {
-                    self.peek_msg.probe(&self.msgs)
-                        || self.peek_ctrl.probe(&self.engine.channels.events)
-                        || self.peek_data.probe(&self.engine.channels.events_data)
-                });
+                self.wait_channels(wait_for, true);
             }
         }
+    }
+
+    fn wait_channels(&mut self, wait_for: Duration, probe_data: bool) {
+        let ch = &self.engine.channels;
+        let _ = ch.wake.wait_armed_timeout(wait_for, || {
+            self.peek_msg.probe(&self.msgs)
+                || self.peek_ctrl.probe(&ch.events)
+                || (probe_data && self.peek_data.probe(&ch.events_data))
+        });
     }
 
     fn entry<R>(&self, f: impl FnOnce(&mut HostEntry) -> R) -> Option<R> {
@@ -998,21 +1132,48 @@ impl Host {
     }
 
     /// Guarda os subagentes da conversa e quantos ainda trabalham: com algum vivo o motor não fecha.
-    fn set_subagents(&self, list: Vec<SubagentInfo>) {
+    fn set_subagents(&mut self, list: Vec<SubagentInfo>) {
         let live = list.iter().filter(|s| s.status.is_active()).count();
-        self.entry(|e| e.subagents = live);
-        record_live_subagents(&self.cwd, self.session.as_deref(), list);
+        self.subagents = live;
+        let synced_key = self.entry(|e| {
+            e.subagents = live;
+            e.pending_key.clone()
+        });
+        if self.pending_key.is_none()
+            && let Some(Some(key)) = synced_key
+        {
+            self.pending_key = Some(key);
+        }
+        record_live_subagents(
+            &self.cwd,
+            self.session.as_deref(),
+            self.pending_key.as_deref(),
+            list,
+        );
     }
 
     fn register(&mut self, session: String) {
         if self.session.as_deref() != Some(session.as_str()) {
-            self.entry(|e| e.session = Some(session.clone()));
+            let local_pending = self.pending_key.take();
+            let old_key = self
+                .entry(|e| {
+                    let old = e.pending_key.take().or(local_pending).unwrap_or_default();
+                    e.session = Some(session.clone());
+                    e.standby_claimed = false;
+                    old
+                })
+                .unwrap_or_default();
             if SUBAGENTS_PRESENT.load(Ordering::Relaxed) > 0
-                && promote_session_entry(&mut lock(&LIVE_SUBAGENTS), &self.cwd, &session)
+                && promote_session_entry_from(
+                    &mut lock(&LIVE_SUBAGENTS),
+                    &self.cwd,
+                    &old_key,
+                    &session,
+                )
             {
                 crate::agent::wake();
             }
-            if promote_session_entry(&mut lock(&LIVE_CONTEXT), &self.cwd, &session) {
+            if promote_session_entry_from(&mut lock(&LIVE_CONTEXT), &self.cwd, &old_key, &session) {
                 crate::agent::wake();
             }
             self.session = Some(session);
@@ -1020,6 +1181,11 @@ impl Host {
     }
 
     fn handle_session_ui_event(&mut self, ev: UiEvent, notify_mcp: bool) -> Option<UiEvent> {
+        if let Some(upd) = ContextUpdate::from_ui_event(&ev) {
+            let key = self.session.as_deref().or(self.pending_key.as_deref());
+            update_live_context(&self.cwd, key, vec![upd]);
+            return None;
+        }
         match ev {
             UiEvent::JobsChanged { jobs } => self.set_jobs(&jobs),
             UiEvent::ModeChanged { mode } => self.modes.confirmed(mode),
@@ -1031,63 +1197,6 @@ impl Host {
                 }
             }
             UiEvent::SubagentsChanged { subagents } => self.set_subagents(subagents),
-            UiEvent::ContextTelemetry {
-                provider,
-                model,
-                system_bytes,
-                tool_schema_bytes,
-                history_bytes,
-                tool_result_bytes,
-                estimated_tokens,
-                context_window_tokens,
-            } => update_live_context(
-                &self.cwd,
-                self.session.as_deref(),
-                vec![ContextUpdate::Snapshot {
-                    provider,
-                    model,
-                    sizes: ContextSizes {
-                        system_bytes,
-                        tool_schema_bytes,
-                        history_bytes,
-                        tool_result_bytes,
-                        estimated_tokens,
-                        context_window_tokens,
-                    },
-                }],
-            ),
-            UiEvent::CacheDriftDetected {
-                hit_ratio_pct,
-                input_tokens,
-                cache_read_tokens,
-                cause,
-                ..
-            } => update_live_context(
-                &self.cwd,
-                self.session.as_deref(),
-                vec![ContextUpdate::Drift(CacheDriftInfo {
-                    hit_ratio_pct,
-                    input_tokens,
-                    cache_read_tokens,
-                    cause,
-                })],
-            ),
-            UiEvent::UsageBreakdown {
-                uncached_input_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                output_tokens,
-                ..
-            } => update_live_context(
-                &self.cwd,
-                self.session.as_deref(),
-                vec![ContextUpdate::Usage {
-                    uncached_input_tokens,
-                    cache_read_tokens,
-                    cache_write_tokens,
-                    output_tokens,
-                }],
-            ),
             UiEvent::McpAuthorization {
                 name,
                 url,
@@ -1206,62 +1315,63 @@ impl Host {
         };
         reset_for_prompt(st);
         st.admission = Some(admission);
-        st.echo = true;
         let prompt = UiCommand::PreparePrompt {
             prompt: parts.text,
             admission,
         };
         let mut gate = Gate {
+            wait_prior: None,
+            model: false,
+            effort: false,
             mode: None,
             images: 0,
+            pending_images: Vec::new(),
             refused: false,
+            options: Vec::new(),
             prompt: None,
             since: Instant::now(),
         };
         let commands = &self.engine.channels.commands;
         let want_model = req.model.trim();
         let want_effort = AgentKind::Slim.effort_for(&req.effort);
-        let mut key_changed = false;
-        if (self.key.provider != req.provider
+        if self.in_flight_model.is_some() {
+            gate.wait_prior = Some(ModelTarget {
+                provider: req.provider.clone(),
+                model: want_model.to_string(),
+                effort: want_effort.to_string(),
+            });
+        } else if (self.key.provider != req.provider
             || self.key.model != want_model
             || self.key.effort != want_effort)
             && let Some(cmd) = live_model_command(&req.provider, want_model, want_effort)
         {
+            let expect_effort = model_cmd_expects_effort(&cmd);
             if commands.send(cmd).is_err() {
                 return false;
             }
-            self.key.provider = req.provider.clone();
-            self.key.model = want_model.to_string();
-            self.key.effort = want_effort.to_string();
-            key_changed = true;
+            Self::record_model_switch(
+                &mut self.in_flight_model,
+                st,
+                &mut gate,
+                ModelTarget {
+                    provider: req.provider.clone(),
+                    model: want_model.to_string(),
+                    effort: want_effort.to_string(),
+                },
+                expect_effort,
+            );
         }
         if self.key.thinking != req.show_thinking {
-            if commands
-                .send(UiCommand::SetThinkingDisplay {
-                    show: req.show_thinking,
-                })
-                .is_err()
-            {
-                return false;
-            }
-            self.key.thinking = req.show_thinking;
-            key_changed = true;
+            gate.options.push(UiCommand::SetThinkingDisplay {
+                show: req.show_thinking,
+            });
+            st.pending_thinking = Some(req.show_thinking);
         }
         if self.key.anthropic_fast != req.anthropic_fast {
-            if commands
-                .send(UiCommand::SetAnthropicFast {
-                    fast: req.anthropic_fast,
-                })
-                .is_err()
-            {
-                return false;
-            }
-            self.key.anthropic_fast = req.anthropic_fast;
-            key_changed = true;
-        }
-        if key_changed {
-            let updated = self.key.clone();
-            self.entry(|e| e.key = updated);
+            gate.options.push(UiCommand::SetAnthropicFast {
+                fast: req.anthropic_fast,
+            });
+            st.pending_fast = Some(req.anthropic_fast);
         }
         let want = mode_of(req);
         if let Some(set) = self.modes.switch_for(want) {
@@ -1271,7 +1381,11 @@ impl Host {
             gate.mode = Some(want);
         }
         // Imagens que o Slim ainda tem de uma mensagem que não foi (as mesmas): não anexa de novo.
-        let labels: Vec<String> = parts.images.iter().map(|p| image_label(p)).collect();
+        let labels: Vec<String> = parts
+            .images
+            .iter()
+            .map(|p| crate::store::folder_name(p))
+            .collect();
         let skip = if labels.starts_with(&self.attached) {
             self.attached.len()
         } else {
@@ -1281,15 +1395,29 @@ impl Host {
             out.push(AgentEvent::Raw(format!("O Slim ainda tinha anexadas imagens de uma mensagem que não foi ({}): elas vão junto desta.", self.attached.join(", "))));
         }
         for p in &parts.images[skip..] {
-            if commands
-                .send(UiCommand::AttachImage(p.to_string_lossy().into_owned()))
-                .is_err()
-            {
-                return false;
+            let path = p.to_string_lossy().into_owned();
+            if gate.wait_prior.is_some() || gate.model || gate.effort {
+                gate.pending_images.push(path);
+            } else {
+                if commands.send(UiCommand::AttachImage(path)).is_err() {
+                    return false;
+                }
+                gate.images += 1;
             }
-            gate.images += 1;
         }
-        if gate.mode.is_none() && gate.images == 0 {
+        if gate.wait_prior.is_none()
+            && !gate.model
+            && !gate.effort
+            && gate.mode.is_none()
+            && gate.images == 0
+            && gate.pending_images.is_empty()
+        {
+            for cmd in gate.options {
+                if commands.send(cmd).is_err() {
+                    return false;
+                }
+                st.live_busy_expected += 1;
+            }
             return commands.send(prompt).is_ok();
         }
         gate.prompt = Some(prompt);
@@ -1483,21 +1611,24 @@ impl Host {
             if self.peek_msg.probe(&self.msgs) {
                 continue;
             }
-            let _ = self.engine.channels.wake.wait_armed_timeout(wait, || {
-                self.peek_msg.probe(&self.msgs)
-                    || self.peek_ctrl.probe(&self.engine.channels.events)
-                    || self.peek_data.probe(&self.engine.channels.events_data)
-            });
+            self.wait_channels(wait, true);
         }
     }
 
     /// Os eventos do motor parado. Devolve a execução que ele começou sozinho, se começou, e se
     /// ele caiu.
-    fn idle_events(&mut self) -> (Option<(State, Vec<AgentEvent>)>, bool) {
+    pub(super) fn idle_events(&mut self) -> (Option<(State, Vec<AgentEvent>)>, bool) {
         let ch = &self.engine.channels;
         let mut events: Vec<UiEvent> = Vec::new();
+        let mut drained = false;
         let mut dead = loop {
             match self.peek_ctrl.next(&ch.events) {
+                Ok(
+                    UiEvent::RunCancelled { run_id } | UiEvent::PromptRunCancelled { run_id, .. },
+                ) => {
+                    self.cancelled_runs.insert(run_id);
+                    drained = true;
+                }
                 Ok(ev) => events.push(ev),
                 Err(TryRecvError::Empty) => break false,
                 Err(TryRecvError::Disconnected) => break true,
@@ -1506,28 +1637,37 @@ impl Host {
         dead |= loop {
             match self.peek_data.next(&ch.events_data) {
                 Ok(ev) => {
-                    let started = matches!(
-                        ev,
-                        UiEvent::RunStarted { .. } | UiEvent::PromptRunStarted { .. }
-                    );
-                    events.push(ev);
-                    // O resto já é da execução que começou.
-                    if started {
+                    let started_id = match &ev {
+                        UiEvent::RunStarted { run_id, .. }
+                        | UiEvent::PromptRunStarted { run_id, .. } => Some(*run_id),
+                        _ => None,
+                    };
+                    if let Some(run_id) = started_id {
+                        if self.cancelled_runs.remove(&run_id) {
+                            // `RunCancelled` na fila de controle ultrapassou este start na fila de dados.
+                            drained = true;
+                            continue;
+                        }
+                        events.push(ev);
+                        // O resto já é da execução que começou.
                         break false;
                     }
+                    events.push(ev);
                 }
                 Err(TryRecvError::Empty) => break false,
                 Err(TryRecvError::Disconnected) => break true,
             }
         };
-        if !events.is_empty() {
+        if !events.is_empty() || drained {
             ch.lane_space.notify_waiter();
         }
         let mut start = None;
         let mut forked = false;
         for ev in events {
+            if self.handle_idle_in_flight_model(&ev) {
+                continue;
+            }
             match ev {
-                UiEvent::JobsChanged { jobs } => self.set_jobs(&jobs),
                 // Outra sessão no lugar da desta conversa: o motor fecha (ver `SESSION_FORKED`).
                 UiEvent::SessionSnapshot { session_id, .. } if self.forks(&session_id.0) => {
                     self.notice(Notice::Text {
@@ -1540,13 +1680,8 @@ impl Host {
                 | UiEvent::SessionRestored { session_id, .. } => {
                     self.register(session_id.0.to_string())
                 }
-                UiEvent::ModeChanged { mode } => self.modes.confirmed(mode),
-                UiEvent::AttachmentsChanged { labels } => self.attached = labels,
                 // O app já diz isso ao mostrar a execução que o job acordou; a retomada, a conversa já mostra.
-                UiEvent::Notification { message }
-                    if message.starts_with(JOB_WAKE)
-                        || message == RESUMED
-                        || message.starts_with(MODEL_APPLIED_PREFIX) => {}
+                UiEvent::Notification { message } if should_omit_idle_notification(&message) => {}
                 // A troca de modo pedida com o motor parado chegou junto de uma execução que ele
                 // começou sozinho: fica para quando ela acabar.
                 UiEvent::Notification { message }
@@ -1558,9 +1693,8 @@ impl Host {
                     // A confiança no projeto mudou: o LSP só relê ao abrir, então o motor parado
                     // fecha (a próxima mensagem abre outro) e a epoch de trust sobe para que o
                     // hub reconstrua o manager com a nova decisão de confiança.
-                    if TRUST_CHANGED.iter().any(|t| message.starts_with(t)) {
-                        HUB_TRUST_EPOCH.fetch_add(1, Ordering::AcqRel);
-                        super::pool::mark_workspace_engines_stale(Some(&self.cwd));
+                    if is_trust_changed(&message) {
+                        bump_trust_epoch(&self.cwd);
                     }
                     self.notice(Notice::Text {
                         text: message,
@@ -1661,6 +1795,268 @@ impl Host {
         }
     }
 
+    fn sync_entry_key(&self) {
+        let updated = self.key.clone();
+        self.entry(|e| e.key = updated);
+    }
+
+    fn record_model_switch(
+        in_flight_model: &mut Option<PendingModel>,
+        st: &mut State,
+        gate: &mut Gate,
+        target: ModelTarget,
+        expect_effort: bool,
+    ) {
+        let pm = PendingModel {
+            provider: target.provider,
+            model: target.model,
+            effort: target.effort,
+            need_model: true,
+            need_effort: expect_effort,
+            confirmed: false,
+        };
+        *in_flight_model = Some(pm.clone());
+        st.pending_model = Some(pm);
+        st.live_busy_expected += 1;
+        gate.model = true;
+        gate.effort = expect_effort;
+        gate.since = Instant::now();
+    }
+
+    fn commit_in_flight_model(&mut self) {
+        if let Some(pm) = self.in_flight_model.take() {
+            self.key.provider = pm.provider;
+            self.key.model = pm.model;
+            self.key.effort = pm.effort;
+            self.sync_entry_key();
+        }
+    }
+
+    fn track_in_flight_model(&mut self, ev: &UiEvent) -> InFlightOutcome {
+        let confirm_flag = |this: &mut Self, is_model: bool| {
+            let Some(pm) = this.in_flight_model.as_mut() else {
+                return InFlightOutcome::None;
+            };
+            let need = if is_model {
+                &mut pm.need_model
+            } else {
+                &mut pm.need_effort
+            };
+            if *need {
+                *need = false;
+                if !pm.need_model && !pm.need_effort {
+                    pm.confirmed = true;
+                }
+            }
+            if pm.confirmed {
+                this.commit_in_flight_model();
+                InFlightOutcome::Confirmed
+            } else {
+                InFlightOutcome::Progressed
+            }
+        };
+        match ev {
+            UiEvent::AuthStateChanged { .. } => InFlightOutcome::Progressed,
+            UiEvent::ModelChanged { .. } => confirm_flag(self, true),
+            UiEvent::EffortChanged { .. } => confirm_flag(self, false),
+            UiEvent::Notification { message } if message == BUSY => {
+                if self
+                    .in_flight_model
+                    .as_ref()
+                    .is_some_and(|pm| pm.need_model)
+                {
+                    self.in_flight_model = None;
+                    InFlightOutcome::Busy
+                } else {
+                    InFlightOutcome::None
+                }
+            }
+            UiEvent::Notification { message } if model_switch_refused(message) => self
+                .in_flight_model
+                .take()
+                .map_or(InFlightOutcome::None, InFlightOutcome::Refused),
+            _ => InFlightOutcome::None,
+        }
+    }
+
+    fn handle_idle_in_flight_model(&mut self, ev: &UiEvent) -> bool {
+        !matches!(self.track_in_flight_model(ev), InFlightOutcome::None)
+    }
+
+    pub(super) fn advance_wait_prior(
+        &mut self,
+        st: &mut State,
+        out: &mut Vec<AgentEvent>,
+        can_chain: bool,
+    ) {
+        if !can_chain || st.gate.as_ref().is_some_and(|g| g.refused) || st.end.is_some() {
+            return;
+        }
+        let Some(target) = st.gate.as_mut().and_then(|g| g.wait_prior.take()) else {
+            return;
+        };
+        if self.key.provider == target.provider
+            && self.key.model == target.model
+            && self.key.effort == target.effort
+        {
+            open_gate(st);
+            return;
+        }
+        let can_live = self.key.provider == target.provider
+            || cross_provider_live_switch_supported(&target.provider);
+        let Some(cmd) = can_live
+            .then(|| live_model_command(&target.provider, &target.model, &target.effort))
+            .flatten()
+        else {
+            abort_gate(
+                st,
+                out,
+                false,
+                "O modelo anterior ainda estava trocando; mande de novo para reabrir o Slim no modelo pedido."
+                    .into(),
+            );
+            return;
+        };
+        let expect_effort = model_cmd_expects_effort(&cmd);
+        st.cmds.push(cmd);
+        if let Some(mut g) = st.gate.take() {
+            Self::record_model_switch(&mut self.in_flight_model, st, &mut g, target, expect_effort);
+            st.gate = Some(g);
+        }
+    }
+
+    fn handle_run_ui_event(
+        &mut self,
+        ev: UiEvent,
+        st: &mut State,
+        out: &mut Vec<AgentEvent>,
+        can_chain: bool,
+    ) {
+        let outcome = self.track_in_flight_model(&ev);
+        let waiting_prior = st.gate.as_ref().is_some_and(|g| g.wait_prior.is_some());
+        let gate_waiting_model = st.gate.as_ref().is_some_and(|g| g.model || g.effort);
+        let gate_refused = st.gate.as_ref().is_some_and(|g| g.refused);
+        match outcome {
+            InFlightOutcome::None => project(ev, st, out),
+            InFlightOutcome::Progressed => {
+                if !waiting_prior && gate_waiting_model {
+                    project(ev, st, out);
+                }
+            }
+            InFlightOutcome::Confirmed => {
+                if waiting_prior {
+                    self.advance_wait_prior(st, out, can_chain);
+                } else if gate_waiting_model {
+                    project(ev, st, out);
+                }
+            }
+            InFlightOutcome::Busy => {
+                if waiting_prior {
+                    if let Some(g) = st.gate.as_mut() {
+                        g.wait_prior = None;
+                        g.refused = true;
+                    }
+                    if st.end != Some(End::Failed) || (!st.ours && st.admission.is_some()) {
+                        st.busy = true;
+                    }
+                    open_gate(st);
+                } else if gate_waiting_model {
+                    project(ev, st, out);
+                }
+            }
+            InFlightOutcome::Refused(refused_pm) => {
+                if waiting_prior {
+                    let same_target = st
+                        .gate
+                        .as_ref()
+                        .and_then(|g| g.wait_prior.as_ref())
+                        .is_some_and(|t| refused_pm.matches_target(t));
+                    let autonomous_ended = !st.dead
+                        && !st.ours
+                        && st.ended_run_id.is_some()
+                        && st.ended_admission.is_none()
+                        && st.admission.is_some()
+                        && matches!(st.end, Some(End::Completed | End::Failed));
+                    if gate_refused
+                        || (st.end.is_some() && !autonomous_ended)
+                        || (!can_chain && !autonomous_ended)
+                    {
+                        if let Some(g) = st.gate.as_mut() {
+                            g.wait_prior = None;
+                        }
+                    } else if same_target {
+                        let msg = match ev {
+                            UiEvent::Notification { message } => message,
+                            _ => String::new(),
+                        };
+                        if missing_login_notice(&msg) {
+                            st.no_provider = true;
+                        }
+                        abort_gate(st, out, false, msg);
+                    } else if can_chain {
+                        self.advance_wait_prior(st, out, can_chain);
+                    }
+                } else if gate_waiting_model && !gate_refused {
+                    project(ev, st, out);
+                }
+            }
+        }
+    }
+
+    fn poll_data(&mut self, drained: &mut bool, dead: &mut bool) -> Option<UiEvent> {
+        match self.peek_data.next(&self.engine.channels.events_data) {
+            Ok(ev) => {
+                *drained = true;
+                Some(ev)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                *dead = true;
+                None
+            }
+        }
+    }
+
+    fn drain_ctrl_lane(
+        &mut self,
+        st: &mut State,
+        out: &mut Vec<AgentEvent>,
+        held_cancels: &mut Vec<UiEvent>,
+        drained: &mut bool,
+        can_chain: bool,
+    ) -> bool {
+        loop {
+            match self.peek_ctrl.next(&self.engine.channels.events) {
+                Ok(ev) => {
+                    *drained = true;
+                    if let Some((run_id, admission)) = cancel_info(&ev) {
+                        if st.end.is_some() {
+                            if !cancel_matches_ended(st, run_id, admission) {
+                                self.cancelled_runs.insert(run_id);
+                            }
+                        } else if let Some(cur) = active_run_id(st) {
+                            if cur == run_id {
+                                project(ev, st, out);
+                            } else {
+                                self.cancelled_runs.insert(run_id);
+                            }
+                        } else if admission
+                            .is_some_and(|adm| st.admission.is_some_and(|a| a != adm))
+                        {
+                            self.cancelled_runs.insert(run_id);
+                        } else {
+                            held_cancels.push(ev);
+                        }
+                    } else {
+                        self.handle_run_ui_event(ev, st, out, can_chain);
+                    }
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => return true,
+            }
+        }
+    }
+
     fn drive(&mut self, run: &mut Run) -> Next {
         let mut out = Vec::new();
         loop {
@@ -1730,33 +2126,89 @@ impl Host {
                 Some(false) => run.sub = None,
                 None => {}
             }
-            let ch = &self.engine.channels;
-            let mut dead = false;
             let mut drained = false;
-            loop {
-                match self.peek_ctrl.next(&ch.events) {
-                    Ok(ev) => {
-                        drained = true;
-                        project(ev, &mut run.st, &mut out);
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        dead = true;
+            let mut held_cancels = Vec::new();
+            let can_chain = run.cancel_at.is_none() && run.st.end.is_none();
+            let mut dead = self.drain_ctrl_lane(
+                &mut run.st,
+                &mut out,
+                &mut held_cancels,
+                &mut drained,
+                can_chain,
+            );
+            if run.st.end.is_none() && run.st.tools.deferred.is_none() && !held_cancels.is_empty() {
+                let mut pre_start = Vec::new();
+                let mut first_start = None;
+                while let Some(ev) = self.poll_data(&mut drained, &mut dead) {
+                    if let Some((run_id, _)) = start_info(&ev) {
+                        if self.cancelled_runs.remove(&run_id) {
+                            run.st.skip_cancelled_run = true;
+                            continue;
+                        }
+                        first_start = Some(ev);
                         break;
+                    }
+                    pre_start.push(ev);
+                }
+                let mut start_matched = false;
+                if let Some(start_ev) = first_start.as_ref() {
+                    let (first_id, first_adm) = start_info(start_ev).expect("start event");
+                    for cancel_ev in held_cancels.drain(..) {
+                        let (cid, cadm) = cancel_info(&cancel_ev).expect("cancel event");
+                        let same_adm = cadm.zip(first_adm).is_none_or(|(ca, fa)| ca == fa);
+                        if cid == first_id && same_adm && !start_matched {
+                            start_matched = true;
+                            project(cancel_ev, &mut run.st, &mut out);
+                        } else {
+                            self.cancelled_runs.insert(cid);
+                        }
+                    }
+                } else {
+                    let mut applied = false;
+                    for cancel_ev in held_cancels.drain(..) {
+                        let (cid, _) = cancel_info(&cancel_ev).expect("cancel event");
+                        if !applied {
+                            applied = true;
+                            project(cancel_ev, &mut run.st, &mut out);
+                        } else {
+                            self.cancelled_runs.insert(cid);
+                        }
                     }
                 }
+                for ev in pre_start {
+                    if !run.st.skip_cancelled_run || !is_run_scoped_event(&ev) {
+                        let chain = can_chain && run.st.end.is_none();
+                        self.handle_run_ui_event(ev, &mut run.st, &mut out, chain);
+                    }
+                }
+                run.st.skip_cancelled_run = false;
+                if let Some(start_ev) = first_start
+                    && !start_matched
+                {
+                    project(start_ev, &mut run.st, &mut out);
+                }
             }
-            while run.st.end.is_none() && run.st.tools.deferred.is_none() {
-                match self.peek_data.next(&ch.events_data) {
-                    Ok(ev) => {
-                        drained = true;
-                        project(ev, &mut run.st, &mut out);
+            for cancel_ev in held_cancels {
+                if let Some((run_id, admission)) = cancel_info(&cancel_ev)
+                    && (run.st.end.is_none() || !cancel_matches_ended(&run.st, run_id, admission))
+                {
+                    self.cancelled_runs.insert(run_id);
+                }
+            }
+            while run.st.end.is_none()
+                && run.st.tools.deferred.is_none()
+                && let Some(ev) = self.poll_data(&mut drained, &mut dead)
+            {
+                if let Some((run_id, _)) = start_info(&ev) {
+                    if self.cancelled_runs.remove(&run_id) {
+                        run.st.skip_cancelled_run = true;
+                        continue;
                     }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        dead = true;
-                        break;
-                    }
+                    run.st.skip_cancelled_run = false;
+                    project(ev, &mut run.st, &mut out);
+                } else if !run.st.skip_cancelled_run || !is_run_scoped_event(&ev) {
+                    let chain = can_chain && run.st.end.is_none();
+                    self.handle_run_ui_event(ev, &mut run.st, &mut out, chain);
                 }
             }
             // Se o motor caiu ou a saída completa das ferramentas não chegou a tempo, libera as
@@ -1781,65 +2233,48 @@ impl Host {
             if run.st.end.is_some() {
                 // Drena eventos de controle e de dados já enfileirados desta execução (como
                 // `QueuedUserAdded`, `JobsChanged`, `SubagentsChanged`) sem invadir a próxima.
-                loop {
-                    match self.peek_ctrl.next(&ch.events) {
-                        Ok(ev) => {
-                            drained = true;
-                            project(ev, &mut run.st, &mut out);
+                let mut ignored_cancels = Vec::new();
+                dead |= self.drain_ctrl_lane(
+                    &mut run.st,
+                    &mut out,
+                    &mut ignored_cancels,
+                    &mut drained,
+                    false,
+                );
+                while let Some(ev) = self.poll_data(&mut drained, &mut dead) {
+                    match ev {
+                        UiEvent::RunStarted { run_id, .. }
+                            if run.st.ended_run_id == Some(run_id) =>
+                        {
+                            // `RunCancelled` na fila de controle ultrapassou o `RunStarted`
+                            // desta mesma execução na fila de dados; descarta em vez de guardar.
                         }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            dead = true;
+                        UiEvent::PromptRunStarted {
+                            admission, run_id, ..
+                        } if run.st.ended_run_id == Some(run_id)
+                            || run.st.ended_admission == Some(admission) => {}
+                        ev @ (UiEvent::RunStarted { .. } | UiEvent::PromptRunStarted { .. }) => {
+                            self.peek_data = Peek::Item(ev);
                             break;
+                        }
+                        ev => {
+                            if !run.st.skip_cancelled_run || !is_run_scoped_event(&ev) {
+                                self.handle_run_ui_event(ev, &mut run.st, &mut out, false);
+                            }
                         }
                     }
                 }
-                loop {
-                    match self.peek_data.next(&ch.events_data) {
-                        Ok(ev @ UiEvent::RunStarted { run_id, .. }) => {
-                            if run.st.ended_run_id == Some(run_id) {
-                                // `RunCancelled` na fila de controle ultrapassou o `RunStarted`
-                                // desta mesma execução na fila de dados; descarta em vez de guardar.
-                                drained = true;
-                            } else {
-                                self.peek_data = Peek::Item(ev);
-                                break;
-                            }
-                        }
-                        Ok(
-                            ev @ UiEvent::PromptRunStarted {
-                                admission, run_id, ..
-                            },
-                        ) => {
-                            if run.st.ended_run_id == Some(run_id)
-                                || run.st.ended_admission == Some(admission)
-                            {
-                                drained = true;
-                            } else {
-                                self.peek_data = Peek::Item(ev);
-                                break;
-                            }
-                        }
-                        Ok(ev) => {
-                            drained = true;
-                            project(ev, &mut run.st, &mut out);
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            dead = true;
-                            break;
-                        }
-                    }
-                }
+                flush_held_tools(&mut run.st, &mut out);
             }
             // Libera quem estava esperando espaço nas filas do Slim.
             if drained {
-                ch.lane_space.notify_waiter();
+                self.engine.channels.lane_space.notify_waiter();
             }
             for command in take_commands(&mut run.st) {
-                let _ = ch.commands.send(command);
+                let _ = self.engine.channels.commands.send(command);
             }
             if run.st.end.is_none() && run.st.refused.is_some_and(|t| t.elapsed() > REFUSAL_WAIT) {
+                run.st.admission = None;
                 fail(
                     &mut run.st,
                     &mut out,
@@ -1850,11 +2285,12 @@ impl Host {
                 && !g.refused
                 && run.st.end.is_none()
             {
-                fail(
-                    &mut run.st,
-                    &mut out,
-                    "O Slim não confirmou o modo e as imagens da mensagem a tempo.".into(),
-                );
+                let msg = if g.wait_prior.is_some() || g.model || g.effort {
+                    "O Slim não confirmou a troca de modelo ou o preparo da mensagem a tempo."
+                } else {
+                    "O Slim não confirmou o modo e as imagens da mensagem a tempo."
+                };
+                abort_gate(&mut run.st, &mut out, true, msg.into());
             }
             if let Some(s) = run.st.session.take() {
                 if self.forks(&s) {
@@ -1890,6 +2326,28 @@ impl Host {
             if let Some(labels) = run.st.attached.take() {
                 self.attached = labels;
             }
+            let mut key_changed = false;
+            if run.st.pending_model.as_ref().is_some_and(|pm| pm.confirmed)
+                && let Some(pm) = run.st.pending_model.take()
+            {
+                self.key.provider = pm.provider;
+                self.key.model = pm.model;
+                self.key.effort = pm.effort;
+                key_changed = true;
+            }
+            if std::mem::take(&mut run.st.commit_options) && !run.st.busy {
+                if let Some(thinking) = run.st.pending_thinking.take() {
+                    self.key.thinking = thinking;
+                    key_changed = true;
+                }
+                if let Some(fast) = run.st.pending_fast.take() {
+                    self.key.anthropic_fast = fast;
+                    key_changed = true;
+                }
+            }
+            if key_changed {
+                self.sync_entry_key();
+            }
             for n in std::mem::take(&mut run.st.notices) {
                 match n {
                     Notice::JobOutput { id, text, .. } => self.job_notice(id, text),
@@ -1903,14 +2361,18 @@ impl Host {
                 self.set_subagents(subagents);
             }
             if !run.st.usage.context_updates.is_empty() {
+                let key = self.session.as_deref().or(self.pending_key.as_deref());
                 update_live_context(
                     &self.cwd,
-                    self.session.as_deref(),
+                    key,
                     std::mem::take(&mut run.st.usage.context_updates),
                 );
             }
             if let Some(text) = run.st.mcp.take() {
                 self.mcp_notice(text);
+            }
+            if std::mem::take(&mut run.st.trust_changed) {
+                bump_trust_epoch(&self.cwd);
             }
             // O Slim estava numa execução que começou sozinho: a mensagem vai quando ela acabar.
             if std::mem::take(&mut run.st.busy) && run.after.is_none() {
@@ -1918,7 +2380,27 @@ impl Host {
             }
             dead |= run.st.dead;
             let ended = run.st.end;
-            if ended.is_some() && run.after.is_some() {
+            let autonomous_ended = ended.is_some()
+                && !dead
+                && ended != Some(End::Cancelled)
+                && !run.detached
+                && run.sub.is_some()
+                && run.cancel_at.is_none()
+                && !run.st.ours
+                && run.st.ended_run_id.is_some()
+                && run.st.ended_admission.is_none()
+                && run.st.admission.is_some()
+                && run.after.is_none();
+            if autonomous_ended && run.st.gate.as_ref().is_some_and(|g| g.refused) {
+                run.after = run.sent.take();
+            }
+            let awaiting_in_flight_prompt = autonomous_ended
+                && run.st.gate.as_ref().is_none_or(|g| !g.refused)
+                && run.after.is_none();
+            if (ended.is_some() && (run.after.is_some() || awaiting_in_flight_prompt))
+                || run.st.refused.is_some()
+                || run.st.end == Some(End::Failed)
+            {
                 out.retain(|e| !matches!(e, AgentEvent::Done { .. }));
             }
             coalesce_deltas(&mut out);
@@ -1947,6 +2429,38 @@ impl Host {
                 crate::agent::wake();
             }
             if let Some(end) = ended {
+                if awaiting_in_flight_prompt {
+                    if let Some(sub) = &run.sub {
+                        for text in std::mem::take(&mut run.st.steers)
+                            .into_iter()
+                            .chain(std::mem::take(&mut run.st.steer_backlog))
+                        {
+                            sub.say(AgentEvent::Requeue { text, shown: false });
+                        }
+                    }
+                    self.remember(&run.st);
+                    let admission = run.st.admission;
+                    let pending_thinking = run.st.pending_thinking;
+                    let pending_fast = run.st.pending_fast;
+                    let options_refused = run.st.options_refused;
+                    let pending_model = run.st.pending_model.take();
+                    let live_busy_expected = run.st.live_busy_expected;
+                    let gate = run.st.gate.take();
+                    run.st = self.state();
+                    run.st.admission = admission;
+                    run.st.pending_thinking = pending_thinking;
+                    run.st.pending_fast = pending_fast;
+                    run.st.options_refused = options_refused;
+                    run.st.pending_model = pending_model;
+                    run.st.live_busy_expected = live_busy_expected;
+                    run.st.gate = gate;
+                    if self.in_flight_model.is_none()
+                        && run.st.gate.as_ref().is_some_and(|g| g.wait_prior.is_some())
+                    {
+                        self.advance_wait_prior(&mut run.st, &mut out, true);
+                    }
+                    continue;
+                }
                 if !dead
                     && end != End::Cancelled
                     && !run.detached
@@ -1979,7 +2493,7 @@ impl Host {
                 self.finish(run, final_end);
                 // A mensagem falhou antes de o Slim criar a sessão: ninguém acha este motor (a
                 // próxima mensagem abre outro), então ele não fica parado à toa com MCP e LSP.
-                let orphan = self.session.is_none() && self.jobs == 0;
+                let orphan = self.session.is_none() && self.jobs == 0 && self.subagents == 0;
                 return if dead || orphan {
                     Next::Close
                 } else {
@@ -1997,6 +2511,8 @@ impl Host {
                 if !st.running && st.shell.pending.is_none() {
                     if st.gate.take().is_some() {
                         // A mensagem nem foi ao Slim (esperava o modo e as imagens): para aqui.
+                        st.pending_thinking = None;
+                        st.pending_fast = None;
                         flush_pages(st, &mut out);
                         st.end = Some(End::Cancelled);
                     } else if let Some(admission) = st.admission
@@ -2035,7 +2551,7 @@ impl Host {
                     // ganha mais um prazo: o Slim força o fim sozinho, e fechar já faria a
                     // próxima mensagem pagar a retomada fria.
                     run.cancel_at = None;
-                    if self.jobs == 0 {
+                    if self.jobs == 0 && self.subagents == 0 {
                         run.close_at.get_or_insert(Instant::now() + STOP_GRACE * 2);
                     }
                     continue;
@@ -2077,10 +2593,7 @@ impl Host {
             };
             if !wait_for.is_zero() {
                 let _ = self.engine.channels.wake.wait_armed_timeout(wait_for, || {
-                    let ctl_ready = run
-                        .sub
-                        .as_mut()
-                        .is_some_and(|s| s.peek_ctl.probe(&s.ctl));
+                    let ctl_ready = run.sub.as_mut().is_some_and(|s| s.peek_ctl.probe(&s.ctl));
                     self.peek_msg.probe(&self.msgs)
                         || ctl_ready
                         || self.peek_ctrl.probe(&self.engine.channels.events)
@@ -2129,6 +2642,7 @@ impl Host {
             done,
             cwd,
             session,
+            pending_key: None,
             key: EngineKey::default(),
             modes: Modes::new(OperatingMode::Auto),
             attached: Vec::new(),
@@ -2138,9 +2652,12 @@ impl Host {
             peek_msg: Peek::Empty,
             peek_ctrl: Peek::Empty,
             peek_data: Peek::Empty,
+            cancelled_runs: HashSet::new(),
             jobs: 0,
+            subagents: 0,
             memory: Memory::default(),
             mcp_asked: false,
+            in_flight_model: None,
         };
         FakeHostRig {
             host,
@@ -2150,6 +2667,10 @@ impl Host {
             cmds_rx,
             wake,
         }
+    }
+
+    pub(super) fn begin_for_test(&mut self, msg: HostMsg) -> Option<Run> {
+        self.begin(msg, true)
     }
 
     pub(super) fn drive_for_test(&mut self, run: &mut Run) -> Next {
@@ -2163,6 +2684,127 @@ impl Host {
     pub(super) fn pending_len_for_test(&self) -> usize {
         self.pending.len()
     }
+
+    pub(super) fn key_for_test(&self) -> &EngineKey {
+        &self.key
+    }
+
+    pub(super) fn set_key_for_test(&mut self, key: EngineKey) {
+        self.key = key.clone();
+        self.entry(|e| e.key = key);
+    }
+
+    pub(super) fn expire_gate_for_test(&self, run: &mut Run) {
+        if let Some(g) = run.st.gate.as_mut() {
+            g.since = Instant::now() - GATE_WAIT - Duration::from_secs(1);
+        }
+    }
+
+    pub(super) fn adopt_for_test(&mut self, st: State, out: Vec<AgentEvent>) -> Run {
+        self.adopt(st, out)
+    }
+}
+
+fn model_cmd_expects_effort(cmd: &UiCommand) -> bool {
+    !matches!(
+        cmd,
+        UiCommand::SetAntigravityModel { effort: None, .. }
+            | UiCommand::SetDevinModel { effort: None, .. }
+    )
+}
+
+fn cancel_info(ev: &UiEvent) -> Option<(u64, Option<PromptAdmission>)> {
+    match ev {
+        UiEvent::RunCancelled { run_id } => Some((*run_id, None)),
+        UiEvent::PromptRunCancelled { admission, run_id } => Some((*run_id, Some(*admission))),
+        _ => None,
+    }
+}
+
+fn start_info(ev: &UiEvent) -> Option<(u64, Option<PromptAdmission>)> {
+    match ev {
+        UiEvent::RunStarted { run_id, .. } => Some((*run_id, None)),
+        UiEvent::PromptRunStarted {
+            admission, run_id, ..
+        } => Some((*run_id, Some(*admission))),
+        _ => None,
+    }
+}
+
+fn active_run_id(st: &State) -> Option<u64> {
+    st.run_id.or_else(|| {
+        st.tools.deferred.as_ref().and_then(|(ev, _)| match ev {
+            UiEvent::RunCompleted { run_id }
+            | UiEvent::PromptRunCompleted { run_id, .. }
+            | UiEvent::RunStopped { run_id, .. }
+            | UiEvent::PromptRunStopped { run_id, .. }
+            | UiEvent::RunFailed {
+                run_id: Some(run_id),
+                ..
+            }
+            | UiEvent::PromptRunFailed {
+                run_id: Some(run_id),
+                ..
+            } => Some(*run_id),
+            _ => None,
+        })
+    })
+}
+
+fn cancel_matches_ended(st: &State, run_id: u64, admission: Option<PromptAdmission>) -> bool {
+    st.ended_run_id == Some(run_id) || admission.is_some_and(|a| st.ended_admission == Some(a))
+}
+
+fn is_run_scoped_event(ev: &UiEvent) -> bool {
+    matches!(
+        ev,
+        UiEvent::AssistantDelta { .. }
+            | UiEvent::AssistantEnded
+            | UiEvent::ThinkingStarted
+            | UiEvent::ThinkingDelta { .. }
+            | UiEvent::ThinkingEnded
+            | UiEvent::ThinkingClassificationChanged { .. }
+            | UiEvent::ToolStarted { .. }
+            | UiEvent::ToolPrepared { .. }
+            | UiEvent::ToolAdmitted { .. }
+            | UiEvent::ToolOutput { .. }
+            | UiEvent::ToolProgress { .. }
+            | UiEvent::ToolDiff { .. }
+            | UiEvent::ToolSource { .. }
+            | UiEvent::ToolEnded { .. }
+            | UiEvent::ToolStepEnded { .. }
+            | UiEvent::TodoChanged { .. }
+            | UiEvent::ActivityChanged { .. }
+            | UiEvent::ProviderPhaseChanged { .. }
+            | UiEvent::RetryScheduled { .. }
+            | UiEvent::CompactionState { .. }
+            | UiEvent::CompactionCompleted
+            | UiEvent::QuestionRequired { .. }
+            | UiEvent::InputRequired { .. }
+            | UiEvent::ApprovalRequired { .. }
+            | UiEvent::InteractionAcknowledged { .. }
+            | UiEvent::UsagePartial { .. }
+            | UiEvent::Usage { .. }
+            | UiEvent::UsageBreakdown { .. }
+            | UiEvent::UsageEstimate { .. }
+            | UiEvent::UsageEstimateForRun { .. }
+            | UiEvent::ContextTelemetry { .. }
+            | UiEvent::CacheDriftDetected { .. }
+            | UiEvent::SpeculativeCompactionReady { .. }
+            | UiEvent::RequestCompleted { .. }
+            | UiEvent::UserMessageAdded { .. }
+            | UiEvent::RunCompleted { .. }
+            | UiEvent::PromptRunCompleted { .. }
+            | UiEvent::RunStopped { .. }
+            | UiEvent::PromptRunStopped { .. }
+            | UiEvent::RunFailed {
+                run_id: Some(_),
+                ..
+            }
+            | UiEvent::PromptRunFailed { .. }
+            | UiEvent::RunCancelled { .. }
+            | UiEvent::PromptRunCancelled { .. }
+    )
 }
 
 /// A mensagem que esperava a execução volta para a fila do app (sai da conversa, que a mostra de
@@ -2213,27 +2855,29 @@ pub(super) fn take_commands(st: &mut State) -> Vec<UiCommand> {
 /// Zera o que é de uma mensagem antes de mandar outra na mesma execução.
 pub(super) fn reset_for_prompt(st: &mut State) {
     st.end = None;
+    st.run_id = None;
+    st.skip_cancelled_run = false;
     st.ended_run_id = None;
     st.ended_admission = None;
     st.running = false;
+    st.echo = false;
     st.refused = None;
     st.ours = false;
     st.busy = false;
     st.gate = None;
+    st.pending_model = None;
+    st.pending_thinking = None;
+    st.pending_fast = None;
+    st.live_busy_expected = 0;
+    st.commit_options = false;
+    st.options_refused = false;
     st.admission = None;
     st.compact = false;
     st.shell.pending = None;
     st.shell.ran = false;
     st.shell.note = None;
     st.usage.cache_read = 0;
-    st.usage.cache_write = 0;
     st.usage.last_compaction = None;
-}
-
-pub(super) fn image_label(p: &Path) -> String {
-    p.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| p.display().to_string())
 }
 
 /// A lista do `/mcp` em português, um servidor por linha.

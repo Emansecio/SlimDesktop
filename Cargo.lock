@@ -3799,6 +3799,7 @@ dependencies = [
 name = "slim-core"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "bytes",
  "flate2",
@@ -3806,6 +3807,7 @@ dependencies = [
  "httpdate",
  "ignore",
  "libc",
+ "memchr",
  "reqwest",
  "rquickjs",
  "rusqlite",
@@ -3824,7 +3826,6 @@ dependencies = [
  "eframe",
  "image",
  "libc",
- "png",
  "portable-pty",
  "reqwest",
  "rfd",

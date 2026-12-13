@@ -40,7 +40,7 @@ void main() {
     // Gradiente contínuo do limbo orbital (topo azul elétrico -> faixa âmbar/carmesim -> vazio pontilhado).
     vec3 sky_blue = mix(vec3(0.03, 0.14, 0.34), vec3(0.08, 0.46, 0.78), smoothstep(-0.28, -0.04, d));
     float blue_band = smoothstep(0.03, -0.18, d);
-    float ember_rim = exp(-pow((d - 0.025) / 0.068, 2.0));
+    float ember_rim = exp(-bd_sq((d - 0.025) / 0.068));
     float ember_tail = exp(-max(d - 0.01, 0.0) * 6.5) * smoothstep(-0.02, 0.05, d);
 
     vec3 glow = vec3(0.0);

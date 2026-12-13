@@ -47,6 +47,94 @@ pub fn fmt_ms(ms: u64) -> String {
     }
 }
 
+/// Converte token de duração ("776ms", "38s", "2m", "1m 12s", "1,2 s") para o formato PT-BR
+/// padronizado com espaço ("776 ms", "38 s", "2 min", "1 min 12 s", "1,2 s"), devolvendo os
+/// segundos inteiros quando aplicável.
+pub fn parse_duration_token(tok: &str) -> Option<(Option<u64>, String)> {
+    let t = tok.trim();
+    if let Some(ms) = t.strip_suffix("ms") {
+        let num = ms.trim();
+        if let Ok(n) = num.parse::<u64>() {
+            return Some((None, format!("{n} ms")));
+        }
+        return None;
+    }
+    if t.contains('m') || t.contains('h') {
+        let mut secs_total: Option<u64> = Some(0);
+        let mut matched_any = false;
+        let mut rest = t;
+        while !rest.is_empty() {
+            rest = rest.trim_start();
+            let digits_end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            if digits_end == 0 {
+                secs_total = None;
+                break;
+            }
+            let val: u64 = match rest[..digits_end].parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    secs_total = None;
+                    break;
+                }
+            };
+            let after_num = rest[digits_end..].trim_start();
+            let (mult, consumed) = if let Some(tail) = after_num.strip_prefix("min") {
+                (60u64, tail)
+            } else if let Some(tail) = after_num.strip_prefix('h') {
+                (3600u64, tail)
+            } else if let Some(tail) = after_num.strip_prefix('m') {
+                (60u64, tail)
+            } else if let Some(tail) = after_num.strip_prefix('s') {
+                (1u64, tail)
+            } else {
+                secs_total = None;
+                break;
+            };
+            if let Some(acc) = secs_total.as_mut() {
+                *acc = acc.saturating_add(val.saturating_mul(mult));
+            }
+            matched_any = true;
+            rest = consumed;
+        }
+        if matched_any && let Some(s) = secs_total {
+            return Some((Some(s), fmt_secs(s)));
+        }
+    }
+    if let Some(s) = t.strip_suffix('s') {
+        let num = s.trim();
+        if let Ok(n) = num.parse::<u64>() {
+            return Some((Some(n), fmt_secs(n)));
+        }
+        let norm = num.replace(',', ".");
+        if let Ok(f) = norm.parse::<f64>()
+            && f.is_finite()
+            && f >= 0.0
+        {
+            return Some((None, fmt_ms((f * 1000.0).round() as u64)));
+        }
+    }
+    None
+}
+
+/// Extrai o número de um código de saída no formato `"exit N"` ou `"código N"`.
+pub fn parse_exit_code(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    t.strip_prefix("exit ")
+        .or_else(|| t.strip_prefix("código "))
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+}
+
+/// Formata código de saída para exibição em português ("exit 2" -> "código 2").
+pub fn format_exit_code(raw: &str) -> String {
+    match parse_exit_code(raw) {
+        Some(n) => format!("código {n}"),
+        None => raw.trim().to_string(),
+    }
+}
+
 /// Quanto tempo levou um passo (`started_ms..end_ms`); vazio quando < 1 s ou sem medida.
 pub fn step_took(started_ms: u64, end_ms: u64) -> String {
     let d = if started_ms > 0 && end_ms >= started_ms {
@@ -133,10 +221,23 @@ pub fn fmt_tokens(n: u64) -> String {
 /// Contagem compacta de tokens para badges de subagente (`450 tok`, `1,2k tok`, `2,5M tok`).
 pub fn compact_tokens_short(n: u64) -> String {
     if n >= 1_000_000 {
-        format!("{:.1}M tok", n as f64 / 1_000_000.0)
+        format!("{}M tok", decimal_br(n as f64 / 1_000_000.0, 1))
     } else if n >= 1_000 {
-        format!("{:.1}k tok", n as f64 / 1_000.0)
+        format!("{}k tok", decimal_br(n as f64 / 1_000.0, 1))
     } else {
         format!("{n} tok")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_tokens_short_uses_brazilian_decimal() {
+        assert_eq!(compact_tokens_short(450), "450 tok");
+        assert_eq!(compact_tokens_short(1_200), "1,2k tok");
+        assert_eq!(compact_tokens_short(15_400), "15,4k tok");
+        assert_eq!(compact_tokens_short(2_500_000), "2,5M tok");
     }
 }

@@ -414,15 +414,15 @@ impl Roster {
                         member.agent = c.spec.agent;
                     }
                     // Só canais que existem e estão abertos, sem repetir.
-                    let mut seen = Vec::new();
-                    member.channels.retain(|c| {
-                        self.open_channel(c) && !seen.contains(c) && {
-                            seen.push(c.clone());
-                            true
+                    let mut chans = Vec::new();
+                    for ch in member.channels.drain(..) {
+                        if self.open_channel(&ch) && !chans.contains(&ch) {
+                            chans.push(ch);
                         }
-                    });
+                    }
+                    member.channels = chans;
                     self.members.push(Member {
-                        spec: member.clone(),
+                        spec: member,
                         added_n: n,
                         brief_n: None,
                         last_post_n: 0,

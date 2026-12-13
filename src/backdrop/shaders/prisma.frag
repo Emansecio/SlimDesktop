@@ -8,7 +8,7 @@ float prisma_main_curve(float x, float t) {
     float peak_x = 0.43 + 0.024 * sin(t * 0.14);
     float dx = (x - peak_x);
     float dome = exp(-dx * dx * 7.2) * 0.25;
-    float shoulder_l = exp(-pow(x - 0.08, 2.0) * 14.0) * 0.045;
+    float shoulder_l = exp(-bd_sq(x - 0.08) * 14.0) * 0.045;
     float slope_r = 0.10 * smoothstep(0.42, 1.05, x);
     return 0.81 - dome - shoulder_l + slope_r + drift;
 }
@@ -56,21 +56,21 @@ void main() {
 
     // 1) Véus translúcidos superiores (dobras de seda azul-petróleo atrás da crista principal).
     float in_veil1 = smoothstep(-0.008, 0.025, d_veil1) * (1.0 - smoothstep(-0.01, 0.025, d_main));
-    float veil1_rim = exp(-pow(d_veil1 / 0.016, 2.0)) * smoothstep(0.02, 0.98, x);
+    float veil1_rim = exp(-bd_sq(d_veil1 / 0.016)) * smoothstep(0.02, 0.98, x);
     float veil1_grad = exp(-max(d_veil1, 0.0) * 5.2);
     dark_col += vec3(0.085, 0.160, 0.245) * in_veil1 * (0.35 + 0.65 * veil1_grad);
     dark_col += vec3(0.32, 0.49, 0.65) * veil1_rim * 0.44;
 
     float in_veil2 = smoothstep(-0.006, 0.022, d_veil2) * (1.0 - smoothstep(-0.01, 0.02, d_main));
-    float veil2_rim = exp(-pow(d_veil2 / 0.013, 2.0)) * smoothstep(0.14, 0.92, x);
+    float veil2_rim = exp(-bd_sq(d_veil2 / 0.013)) * smoothstep(0.14, 0.92, x);
     dark_col += vec3(0.055, 0.120, 0.205) * in_veil2 * 0.52;
     dark_col += vec3(0.25, 0.41, 0.58) * veil2_rim * 0.30;
 
     // 2) Corpo da onda principal (seda azul-marinho profunda clareando suavemente na base direita).
     float inside = smoothstep(-0.012, 0.028, d_main);
     float depth = clamp(d_main / 0.48, 0.0, 1.0);
-    float sheen_lobe = exp(-pow((x - 0.72) / 0.55, 2.0)) * smoothstep(0.12, 0.92, depth);
-    float deep_hollow = exp(-pow((x - 0.38) / 0.34, 2.0)) * exp(-pow((depth - 0.34) / 0.28, 2.0));
+    float sheen_lobe = exp(-bd_sq((x - 0.72) / 0.55)) * smoothstep(0.12, 0.92, depth);
+    float deep_hollow = exp(-bd_sq((x - 0.38) / 0.34)) * exp(-bd_sq((depth - 0.34) / 0.28));
 
     vec3 body_dark = mix(vec3(0.030, 0.058, 0.110), vec3(0.19, 0.31, 0.44), pow(depth, 1.25));
     body_dark += vec3(0.13, 0.22, 0.32) * sheen_lobe;
@@ -79,10 +79,10 @@ void main() {
 
     // 3) Dispersão cromática / refração espectral ao longo da crista principal.
     float disp = 0.012 * shoulder_boost;
-    float g_warm = exp(-pow((d_main + disp * 0.70) / (w * 0.95), 2.0));
-    float g_core = exp(-pow((d_main - disp * 0.05) / (w * 0.58), 2.0));
-    float g_cyan = exp(-pow((d_main - disp * 1.15) / (w * 1.15), 2.0));
-    float g_blue = exp(-pow((d_main - disp * 2.45) / (w * 1.90), 2.0));
+    float g_warm = exp(-bd_sq((d_main + disp * 0.70) / (w * 0.95)));
+    float g_core = exp(-bd_sq((d_main - disp * 0.05) / (w * 0.58)));
+    float g_cyan = exp(-bd_sq((d_main - disp * 1.15) / (w * 1.15)));
+    float g_blue = exp(-bd_sq((d_main - disp * 2.45) / (w * 1.90)));
 
     float crest_mod = mix(0.60, 0.96, smoothstep(0.06, 0.38, abs(x - 0.43)));
 

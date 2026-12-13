@@ -148,7 +148,7 @@ fn skipping_offscreen_turns_draws_the_same_screen() {
                 texts(&s.shape, s.clip_rect.intersect(screen), &mut shown);
             }
             shown.sort();
-            seen.push((app.chat_scroll_prev.get(&sid).copied(), shown));
+            seen.push((app.ui_state(sid).and_then(|u| u.chat_scroll_prev), shown));
         }
         skipped_any |= a.tcache.turn_layout.get(&sid).is_some_and(|l| {
             l.segs
@@ -435,5 +435,385 @@ fn perf_frame_with_a_big_session() {
     }
     println!(
         "quadro: {per:.3} ms; com resposta chegando: {live:.3} ms; ler as entradas dos passos sem guardar: {scan:.1} µs"
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_50x_suite() {
+    use std::time::Instant;
+
+    fn median_us(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    }
+
+    // 1. Sidebar search across 200 sessions x 60 msgs (query refinement + 30 steady frames).
+    let mut search_store = Store::default();
+    let pid = search_store.add_project(
+        "bench",
+        std::env::temp_dir(),
+        AgentKind::Slim,
+        crate::agent::Autonomy::Edit,
+    );
+    for s_idx in 0..200 {
+        let sid = search_store.add_session(pid);
+        let s = search_store.session_mut(sid).unwrap();
+        s.title = format!("Sessão de trabalho {s_idx:03}");
+        for m_idx in 0..30 {
+            s.messages.push(Msg::User {
+                text: format!(
+                    "Analise o módulo workspace_{m_idx} e valide os invariantes de concorrência sem travar."
+                ),
+                at_ms: 1_700_000_000_000 + m_idx as u64,
+                model: String::new(),
+            });
+            let tail = if s_idx % 5 == 0 && m_idx == 29 {
+                " O parser principal passou nos testes."
+            } else {
+                " Nenhuma alteração extra necessária aqui."
+            };
+            s.messages.push(Msg::Assistant {
+                text: format!(
+                    "Verificado bloco {m_idx} em src/modulo_{m_idx}.rs com sucesso.{tail}"
+                ),
+            });
+        }
+    }
+    let mut app_search = App::new(search_store, None, None);
+    let mut search_samples = Vec::new();
+    let mut search_counts = Vec::new();
+    for _ in 0..5 {
+        app_search.sidebar.memo = (String::new(), Default::default());
+        let t0 = Instant::now();
+        let mut counts = Vec::new();
+        for q in ["par", "pars", "parser"] {
+            counts.push(app_search.search_hits(q).len());
+        }
+        for _ in 0..30 {
+            counts.push(app_search.search_hits("parser").len());
+        }
+        search_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        search_counts = counts;
+    }
+    assert_eq!(search_counts[..3], [40, 40, 40]);
+
+    // 2. Workspace @mention file ranking across 10,000 paths x 5 queries.
+    let mut files = Vec::with_capacity(10_000);
+    for i in 0..10_000usize {
+        let sub = i % 25;
+        let mod_name = match i % 5 {
+            0 => "Widget",
+            1 => "Sidebar",
+            2 => "Parser",
+            3 => "Transport",
+            _ => "Settings",
+        };
+        files.push(format!(
+            "src/layer_{sub:02}/sub_{}/Module{mod_name}_{i}.rs",
+            (i / 25) % 20
+        ));
+    }
+    let file_idx = workspace::FileIndex::new(files.clone());
+    for q in ["wid", "widget", "parser", "sidebar_1", "transport_4"] {
+        let hits = file_idx.match_files(q, 12);
+        assert!(!hits.is_empty());
+        assert_eq!(hits, file_idx.match_files(q, 12));
+    }
+    let mut mention_samples = Vec::new();
+    let mut mention_checksum = 0usize;
+    for _ in 0..7 {
+        let t0 = Instant::now();
+        let mut acc = 0usize;
+        for q in ["wid", "widget", "parser", "sidebar_1", "transport_4"] {
+            let hits = file_idx.match_files(q, 12);
+            acc += hits.len() + hits.first().map_or(0, String::len);
+        }
+        mention_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        mention_checksum = acc;
+    }
+    assert!(mention_checksum > 0);
+
+    // 3. Word diff over 80 pairs of ~195-token lines differing near both ends.
+    let mut diff_lines_base = Vec::with_capacity(160);
+    let prefix: String = (0..95).map(|k| format!("tok_{k:03} ")).collect();
+    for i in 0..80usize {
+        diff_lines_base.push(workspace::DiffLine {
+            kind: workspace::DiffKind::Del,
+            old: Some(i as u32 + 1),
+            new: None,
+            text: format!("let alpha_{i} = old_start_{i}({prefix} old_end_{i});"),
+            raw_hunk: None,
+            highlights: Vec::new(),
+            no_newline: false,
+            crlf: false,
+        });
+        diff_lines_base.push(workspace::DiffLine {
+            kind: workspace::DiffKind::Add,
+            old: None,
+            new: Some(i as u32 + 1),
+            text: format!("let alpha_{i} = new_start_{i}({prefix} new_end_{i});"),
+            raw_hunk: None,
+            highlights: Vec::new(),
+            no_newline: false,
+            crlf: false,
+        });
+    }
+    let mut wdiff_samples = Vec::new();
+    let mut wdiff_total_hl = 0usize;
+    for _ in 0..7 {
+        let mut work = diff_lines_base.clone();
+        let t0 = Instant::now();
+        workspace::apply_word_diffs(&mut work);
+        wdiff_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        wdiff_total_hl = work.iter().map(|l| l.highlights.len()).sum();
+    }
+    assert_eq!(wdiff_total_hl, 320);
+
+    // 4. ToolFacts::read extraction across 240 rich tool calls.
+    let big_old = "    let old_line = compute_value(x, y, z);\n".repeat(45);
+    let big_new = "    let new_line = compute_fast(x, y, z);\n".repeat(60);
+    let tool_inputs: Vec<(&'static str, String)> = (0..240usize)
+        .map(|i| match i % 4 {
+            0 => (
+                "Edit",
+                serde_json::json!({
+                    "file_path": format!("src/app/file_{i}.rs"),
+                    "old_string": big_old,
+                    "new_string": big_new,
+                })
+                .to_string(),
+            ),
+            1 => (
+                "MultiEdit",
+                serde_json::json!({
+                    "file_path": format!("src/swarm/m_{i}.rs"),
+                    "edits": [
+                        {"old_string": "a\nb\nc", "new_string": "x\ny\nz\nw"},
+                        {"old_string": big_old, "new_string": big_new},
+                    ],
+                })
+                .to_string(),
+            ),
+            2 => (
+                "Write",
+                serde_json::json!({
+                    "file_path": format!("src/gen_{i}.rs"),
+                    "content": big_new,
+                })
+                .to_string(),
+            ),
+            _ => (
+                "TodoWrite",
+                serde_json::json!({
+                    "todos": [
+                        {"content": "Step 1", "status": "completed"},
+                        {"content": "Step 2", "status": "in_progress"},
+                        {"content": "Step 3", "status": "pending"},
+                    ]
+                })
+                .to_string(),
+            ),
+        })
+        .collect();
+    let mut tf_samples = Vec::new();
+    let mut tf_sum = 0usize;
+    for _ in 0..9 {
+        let t0 = Instant::now();
+        let mut s = 0usize;
+        for (n, inp) in &tool_inputs {
+            let f = ToolFacts::read(n, inp);
+            s += f.files.len() + f.summary.len() + f.stats.map_or(0, |(a, d)| a + d);
+        }
+        tf_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        tf_sum = s;
+    }
+    assert!(tf_sum > 0);
+
+    // 5. Swarm 10,000-post board ready time + idle Board::read_from(head) poll.
+    let tmp_board = crate::util::TestDir::new("bench50x-board");
+    let board_file = crate::swarm::board::Board::at(tmp_board.path());
+    for i in 0..1000usize {
+        let msg = format!(
+            "@{} step {i}: checked `parse_line` in src/parser{i}.rs, see #{}.",
+            if i % 2 == 0 { "writer" } else { "backend" },
+            i / 2 + 1
+        );
+        board_file
+            .append(crate::swarm::board::Entry::post(
+                if i % 2 == 0 { "backend" } else { "writer" },
+                &msg,
+                Vec::new(),
+            ))
+            .unwrap();
+    }
+    let head_off = board_file.read_from(0).unwrap().offset;
+    let t_poll0 = Instant::now();
+    for _ in 0..200 {
+        assert!(board_file.read_from(head_off).unwrap().entries.is_empty());
+    }
+    let board_idle_us = t_poll0.elapsed().as_secs_f64() * 1e6 / 200.0;
+    let board_ready_us = crate::app::swarm_panel::tests::bench_board_10k_ready_us();
+
+    // 6. Store steady-state save_sharded_with_header_hash check across 200 unchanged sessions.
+    let tmp_save = crate::util::TestDir::new("bench50x-store");
+    let state_path = tmp_save.join("state.json");
+    let mut revs = std::collections::HashMap::new();
+    let mut hdr = None;
+    let mut buf = Vec::with_capacity(4096);
+    store::save_sharded_with_header_hash(
+        &state_path,
+        &app_search.store,
+        &mut revs,
+        &mut hdr,
+        &mut buf,
+    )
+    .unwrap();
+    let mut save_samples = Vec::new();
+    for _ in 0..7 {
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            store::save_sharded_with_header_hash(
+                &state_path,
+                &app_search.store,
+                &mut revs,
+                &mut hdr,
+                &mut buf,
+            )
+            .unwrap();
+        }
+        save_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+
+    let report = serde_json::json!({
+        "sidebar_search_us": median_us(search_samples),
+        "mention_rank_10k_us": median_us(mention_samples),
+        "word_diff_80_pairs_us": median_us(wdiff_samples),
+        "tool_facts_240_us": median_us(tf_samples),
+        "board_10k_ready_us": board_ready_us,
+        "board_idle_poll_us": board_idle_us,
+        "store_unchanged_50x_us": median_us(save_samples),
+    });
+    println!("BENCH_50X_JSON={}", report);
+    if let Ok(out) = std::env::var("SLIM_BENCH_OUT") {
+        std::fs::write(out, serde_json::to_string_pretty(&report).unwrap() + "\n").unwrap();
+    }
+}
+
+#[test]
+fn subagents_panel_12_entries_and_streaming_markdown_stays_fast() {
+    let dir = crate::util::TestDir::new("perf-subagents-12");
+    let mut st = Store::default();
+    let pid = st.add_project(
+        "p",
+        dir.path().to_path_buf(),
+        AgentKind::Slim,
+        Autonomy::Edit,
+    );
+    let sid = st.add_session(pid);
+    st.selected_session = Some(sid);
+    st.session_mut(sid).unwrap().agent_session = Some("perf-sub-12".into());
+    let mut app = App::new(st, None, None);
+
+    let mut subs = Vec::with_capacity(12);
+    let base_md = "## Análise do módulo\n\n- Verificado `src/app/run.rs` e `src/slim/pool.rs`\n- Nenhum bloqueio encontrado no caminho quente.\n\n".repeat(30);
+    for i in 0..12usize {
+        let status = match i {
+            0..=3 => crate::slim::SubagentStatus::Running,
+            4..=9 => crate::slim::SubagentStatus::Completed,
+            _ => crate::slim::SubagentStatus::Failed,
+        };
+        subs.push(crate::slim::SubagentInfo {
+            id: format!("sa-{i}"),
+            role: format!("Trabalhador {i}: auditar camada de dados"),
+            prompt_summary: "Analisar concorrência e memória".into(),
+            mode: slim_core::OperatingMode::Auto,
+            status,
+            activity: "executando verificação".into(),
+            steps: (0..8)
+                .map(|k| crate::slim::SubagentStep {
+                    id: format!("st-{k}"),
+                    name: "read".into(),
+                    target: format!("src/mod_{k}.rs"),
+                    running: i < 4 && k == 7,
+                    is_error: i >= 10 && k == 7,
+                    duration_ms: 120,
+                    preview: String::new(),
+                    started_elapsed_ms: k as u64 * 200,
+                })
+                .collect(),
+            live_text: if i == 0 {
+                base_md.clone()
+            } else {
+                String::new()
+            },
+            thinking: false,
+            live_thinking: String::new(),
+            result: (4..10)
+                .contains(&i)
+                .then(|| "Resumo concluído sem erros.".into()),
+            error: (i >= 10).then(|| "timeout ao executar comando".into()),
+            elapsed_ms: (i as u64 + 1) * 4_500,
+            input_tokens: 12_000,
+            output_tokens: 1_500,
+            cache_read_tokens: 9_000,
+            cache_write_tokens: 1_000,
+            model: Some("anthropic/claude-sonnet-4".into()),
+            model_tier: Default::default(),
+            worktree_path: (i % 3 == 0).then(|| format!("/tmp/wt-{i}")),
+            pending_steers: 0,
+            queued_messages: 0,
+            uncached_input_tokens: 2_000,
+            reasoning_tokens: 0,
+            turns_used: 3,
+            max_turns: 40,
+            total_steps: 8,
+            update_seq: 10 + i as u64,
+            tool_call_id: Some(format!("tc-{i}")),
+        });
+    }
+    crate::slim::demo_live_subagents(dir.path(), "perf-sub-12", subs.clone());
+
+    let ctx = crate::app::tests::headless();
+    // Aquecimento + medição de 15 quadros da aba de subagentes.
+    let mut tab_samples = Vec::new();
+    for frame in 0..16usize {
+        let t0 = Instant::now();
+        let _ = crate::app::tests::run_frame(&ctx, 0.05 + frame as f64 * 0.016, |ui| {
+            app.subagents_tab(ui);
+        });
+        if frame > 0 {
+            tab_samples.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    tab_samples.sort_by(|a, b| a.total_cmp(b));
+    let tab_median_ms = tab_samples[tab_samples.len() / 2];
+
+    // Medição do detalhe com streaming incremental (acrescentando tokens a cada quadro).
+    app.subagent_ui.focus = Some((sid, "sa-0".into()));
+    let mut detail_samples = Vec::new();
+    for frame in 0..16usize {
+        subs[0].live_text.push_str(" mais texto em stream");
+        subs[0].update_seq += 1;
+        crate::slim::demo_live_subagents(dir.path(), "perf-sub-12", subs.clone());
+        let t0 = Instant::now();
+        let _ = crate::app::tests::run_frame(&ctx, 1.0 + frame as f64 * 0.016, |ui| {
+            assert!(app.subagent_detail_view(ui, sid));
+        });
+        if frame > 0 {
+            detail_samples.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    detail_samples.sort_by(|a, b| a.total_cmp(b));
+    let detail_median_ms = detail_samples[detail_samples.len() / 2];
+    crate::slim::demo_live_subagents(dir.path(), "perf-sub-12", Vec::new());
+
+    assert!(
+        tab_median_ms < 50.0,
+        "subagents_tab (12 entries) too slow in debug: {tab_median_ms:.2}ms"
+    );
+    assert!(
+        detail_median_ms < 80.0,
+        "subagent_detail_view streaming markdown too slow in debug: {detail_median_ms:.2}ms"
     );
 }

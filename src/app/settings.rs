@@ -21,154 +21,149 @@ impl App {
             SettingsTab::Providers => self.settings_providers(ui),
             SettingsTab::Mcp => self.settings_mcp(ui),
             SettingsTab::Projects => self.settings_projects(ui),
-            SettingsTab::About => {
-                // O nome do app é o título da página, com a marca e a versão ao lado.
-                page_header_with(
+            SettingsTab::About => self.settings_about(ui),
+        }
+    }
+
+    fn settings_about(&mut self, ui: &mut Ui) {
+        let p = self.theme.palette;
+        page_header_with(
+            ui,
+            &p,
+            "Seus agentes de código, nas pastas dos seus projetos.",
+            |ui| {
+                wordmark_large(ui, &p);
+                ui.add_space(theme::SPACE_XXS);
+                providers::pill(ui, concat!("v", env!("CARGO_PKG_VERSION")), p.text2, 1.0);
+            },
+            |_| {},
+        );
+        const ABOUT_ROWS: [(&str, &str); 3] = [
+            (
+                "Plano",
+                "Tudo liberado: sem assinatura, sem limites e sem recursos bloqueados.",
+            ),
+            (
+                "Onde roda",
+                "Só no seu computador, nas pastas dos seus projetos. Sem VM e sem nuvem própria.",
+            ),
+            (
+                "Custo",
+                "O uso de IA é cobrado só pela conta do provedor que você conecta ao Slim (Anthropic, OpenAI, OpenCode, Devin e outros).",
+            ),
+        ];
+        option_group(ui, |ui| {
+            for (i, (title, desc)) in ABOUT_ROWS.iter().enumerate() {
+                if i > 0 {
+                    providers::hairline(ui, &p);
+                }
+                info_row(ui, &p, title, desc);
+            }
+        });
+        ui.add_space(GROUP_GAP);
+        settings_group(ui, &p, "Seus dados e suporte");
+        let copy_id = Id::unique("suporte-copiado");
+        let now = ui.input(|i| i.time);
+        let copied_fresh = ui
+            .data(|d| d.get_temp::<f64>(copy_id))
+            .is_some_and(|at| now - at < 1.8);
+        if copied_fresh {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        option_group(ui, |ui| {
+            if let Some(path) = self.save.state_path.clone() {
+                let full = agent::short_path(&path);
+                let open = Btn::new("Abrir pasta de dados", Kind::Secondary).small();
+                let reserve = open.width(ui) + 16.0;
+                setting_row(
                     ui,
                     &p,
-                    "Seus agentes de código, nas pastas dos seus projetos.",
+                    "Sessões e ajustes",
+                    &elide_middle(&full, 56),
+                    reserve,
                     |ui| {
-                        wordmark_large(ui, &p);
-                        ui.add_space(theme::SPACE_XXS);
-                        providers::pill(ui, concat!("v", env!("CARGO_PKG_VERSION")), p.text2, 1.0);
+                        if open
+                            .show(ui, &p)
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            open_in_file_manager(path.parent().unwrap_or(&path));
+                        }
                     },
-                    |_| {},
                 );
-                option_group(ui, |ui| {
-                    info_row(
-                        ui,
-                        &p,
-                        "Plano",
-                        "Tudo liberado: sem assinatura, sem limites e sem recursos bloqueados.",
-                    );
-                    providers::hairline(ui, &p);
-                    info_row(
-                        ui,
-                        &p,
-                        "Onde roda",
-                        "Só no seu computador, nas pastas dos seus projetos. Sem VM e sem nuvem própria.",
-                    );
-                    providers::hairline(ui, &p);
-                    info_row(
-                        ui,
-                        &p,
-                        "Custo",
-                        "O uso de IA é cobrado só pela conta do provedor que você conecta ao Slim (Anthropic, OpenAI, OpenCode, Devin e outros).",
-                    );
-                });
-                ui.add_space(GROUP_GAP);
-                settings_group(ui, &p, "Seus dados e suporte");
-                let copy_id = Id::unique("suporte-copiado");
-                let now = ui.input(|i| i.time);
-                let copied_fresh = ui
-                    .data(|d| d.get_temp::<f64>(copy_id))
-                    .is_some_and(|at| now - at < 1.8);
-                if copied_fresh {
-                    ui.ctx().request_repaint_after(Duration::from_millis(200));
-                }
-                option_group(ui, |ui| {
-                    if let Some(path) = self.save.state_path.clone() {
-                        let full = agent::short_path(&path);
-                        // O texto usa tudo até o botão (uma reserva fixa quebrava a descrição cedo).
-                        let open = Btn::new("Abrir pasta de dados", Kind::Secondary).small();
-                        let reserve = open.width(ui, &p) + 16.0;
-                        setting_row(
-                            ui,
-                            &p,
-                            "Sessões e ajustes",
-                            &elide_middle(&full, 56),
-                            reserve,
-                            |ui| {
-                                if open
-                                    .show(ui, &p)
-                                    .on_hover_text(path.display().to_string())
-                                    .clicked()
-                                {
-                                    open_in_file_manager(path.parent().unwrap_or(&path));
-                                }
-                            },
-                        );
-                    }
-                    let copy = if copied_fresh {
-                        Btn::new("Copiado", Kind::Secondary)
-                            .small()
-                            .icon("✓", p.success)
-                    } else {
-                        Btn::new("Copiar", Kind::Secondary).small()
-                    };
-                    let reserve = copy.width(ui, &p) + 16.0;
-                    setting_row(
-                        ui,
-                        &p,
-                        "Informações para suporte",
-                        "Versão, sistema e quantos projetos e sessões há. Sem conversas nem contas.",
-                        reserve,
-                        |ui| {
-                            if copy.show(ui, &p).clicked() {
-                                ui.ctx().copy_text(self.support_info());
-                                ui.data_mut(|d| d.insert_temp(copy_id, now));
-                            }
-                        },
-                    );
-                });
-                ui.add_space(GROUP_GAP);
-                // Créditos: uma linha do cartão que abre a lista logo abaixo, no mesmo cartão.
-                option_group(ui, |ui| {
-                    let id = Id::unique("creditos");
-                    let mut open: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false);
-                    ui.add_space(theme::SPACE_XS);
-                    let (r, resp) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), SETTING_ROW_H),
-                        Sense::click(),
-                    );
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::Role::Button,
-                            true,
-                            open,
-                            "Créditos e licenças",
-                        )
-                    });
-                    let h = anim(ui, resp.id.with("hover"), resp.hovered());
-                    let title = ui.painter().text(
-                        r.left_center() - Vec2::new(0.0, 8.0),
-                        egui::Align2::LEFT_CENTER,
-                        "Créditos e licenças",
-                        FontId::proportional(theme::FS_UI),
-                        p.ink,
-                    );
-                    ui.painter().text(
-                        egui::pos2(title.left(), r.center().y + 9.0),
-                        egui::Align2::LEFT_CENTER,
-                        "Fontes, ícones e logos usados no app.",
-                        FontId::proportional(theme::FS_SMALL),
-                        p.text3,
-                    );
-                    paint_chevron(
-                        ui.painter(),
-                        egui::pos2(r.right() - 8.0, r.center().y),
-                        anim(ui, id.with("seta"), open),
-                        p.text3.lerp_to_gamma(p.ink, h),
-                    );
-                    focus_ring(ui, &resp, r.expand(4.0), theme::RADIUS_S, &p);
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.clicked() {
-                        open = !open;
-                        ui.data_mut(|d| d.insert_temp(id, open));
-                        if open {
-                            resp.scroll_to_me(Some(Align::Center));
-                        }
-                    }
-                    ui.add_space(theme::SPACE_XS);
-                    providers::reveal(ui, id.with("painel"), open, |ui| {
-                        for (what, license) in CREDITS.iter() {
-                            providers::hairline(ui, &p);
-                            info_row(ui, &p, what, license);
-                        }
-                    });
-                });
             }
-        }
+            let copy = if copied_fresh {
+                Btn::new("Copiado", Kind::Secondary)
+                    .small()
+                    .icon("✓", p.success)
+            } else {
+                Btn::new("Copiar", Kind::Secondary).small()
+            };
+            let reserve = copy.width(ui) + 16.0;
+            setting_row(
+                ui,
+                &p,
+                "Informações para suporte",
+                "Versão, sistema e quantos projetos e sessões há. Sem conversas nem contas.",
+                reserve,
+                |ui| {
+                    if copy.show(ui, &p).clicked() {
+                        ui.ctx().copy_text(self.support_info());
+                        set_temp(ui.ctx(), copy_id, now);
+                    }
+                },
+            );
+        });
+        ui.add_space(GROUP_GAP);
+        option_group(ui, |ui| {
+            let id = Id::unique("creditos");
+            let mut open = temp_flag(ui, id);
+            ui.add_space(theme::SPACE_XS);
+            let (r, resp) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), SETTING_ROW_H),
+                Sense::click(),
+            );
+            ax_sel(&resp, open, "Créditos e licenças");
+            let h = hover_anim(ui, &resp);
+            let title = paint_text(
+                ui.painter(),
+                r.left_center() - Vec2::new(0.0, 8.0),
+                egui::Align2::LEFT_CENTER,
+                "Créditos e licenças",
+                FontId::proportional(theme::FS_UI),
+                p.ink,
+            );
+            paint_text(
+                ui.painter(),
+                egui::pos2(title.left(), r.center().y + 9.0),
+                egui::Align2::LEFT_CENTER,
+                "Fontes, ícones e logos usados no app.",
+                FontId::proportional(theme::FS_SMALL),
+                p.text3,
+            );
+            paint_chevron(
+                ui.painter(),
+                egui::pos2(r.right() - 8.0, r.center().y),
+                anim(ui, id.with("seta"), open),
+                p.text3.lerp_to_gamma(p.ink, h),
+            );
+            focus_ring(ui, &resp, r.expand(4.0), theme::RADIUS_S, &p);
+            let resp = hand(resp);
+            if resp.clicked() {
+                open = !open;
+                set_temp(ui.ctx(), id, open);
+                if open {
+                    resp.scroll_to_me(Some(Align::Center));
+                }
+            }
+            ui.add_space(theme::SPACE_XS);
+            eased_collapse(ui, id.with("painel"), open, |ui| {
+                for (what, license) in CREDITS {
+                    providers::hairline(ui, &p);
+                    info_row(ui, &p, what, license);
+                }
+            });
+        });
     }
 
     pub(in crate::app) fn settings_general(&mut self, ui: &mut Ui) {
@@ -180,10 +175,9 @@ impl App {
             ui,
             &p,
             "Geral",
-            "Aparência, sidebar, conversa, agente e avisos.",
+            "Preferências visuais e comportamento padrão do app.",
             |_| {},
         );
-        // As seções em links de texto; a que está à vista fica sublinhada (lida no quadro anterior).
         let area = ui
             .data(|d| d.get_temp::<egui::Rect>(settings_area_id()))
             .unwrap_or_else(|| ui.clip_rect());
@@ -194,7 +188,7 @@ impl App {
             .horizontal(|ui| {
                 if let Some(k) = section_links(ui, &p, &GENERAL_SECTIONS, current) {
                     jump_to = Some(k);
-                    ui.data_mut(|d| d.insert_temp(jump_id, k));
+                    set_temp(ui.ctx(), jump_id, k);
                 }
             })
             .response
@@ -202,11 +196,9 @@ impl App {
         ui.add_space(theme::SPACE_L);
         let want_jump = jump_to.or_else(|| ui.data_mut(|d| d.remove_temp::<usize>(jump_id)));
         let mut seen = [0.0f32; 6];
-        // Ao pular, a seção para logo abaixo da barra de links presa no alto.
         let mut anchor = |ui: &mut Ui, idx: usize| {
-            let r = ui
-                .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover())
-                .0;
+            let (r, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
             seen[idx] = r.top();
             if want_jump == Some(idx) {
                 ui.scroll_to_rect(
@@ -215,10 +207,8 @@ impl App {
                 );
             }
         };
-        // A primeira seção fica sem nome: ele já está logo acima, no link marcado.
         anchor(ui, 0);
         option_group(ui, |ui| {
-            // Cada seletor do tamanho do próprio texto, todos encostados na direita.
             let w = seg_fit_width(ui, &theme_items(&p));
             setting_row(
                 ui,
@@ -226,51 +216,30 @@ impl App {
                 "Tema",
                 "Claro, escuro ou igual ao sistema.",
                 w + 12.0,
-                |ui| self.theme_picker(ui, "tema", w),
+                |ui| {
+                    self.theme_picker(ui, "tema", w);
+                },
             );
             let scale = self.store.settings.text_scale;
-            let items: Vec<(&str, Option<(&str, Color32)>)> = ["90%", "100%", "110%", "125%"]
-                .iter()
-                .map(|s| (*s, None))
-                .collect();
-            let w = seg_fit_width(ui, &items);
-            setting_row(
+            self.seg_set(
                 ui,
-                &p,
-                "Tamanho do texto",
-                "Também muda com ⌘ + e ⌘ −.",
-                w + 12.0,
-                |ui| {
-                    if let Some(i) = segmented(
-                        ui,
-                        &p,
-                        Id::unique("tamanho"),
-                        w,
-                        &items,
-                        nearest_step(scale),
-                    ) {
-                        self.store.settings.text_scale = ZOOM_STEPS[i];
-                        self.save.dirty = true;
-                    }
-                },
+                "tamanho",
+                ("Tamanho do texto", "Também muda com ⌘ + e ⌘ −."),
+                &["90%", "100%", "110%", "125%"],
+                nearest_step(scale),
+                |s, i| s.text_scale = ZOOM_STEPS[i],
             );
-            let compact = self.store.settings.compact_chat;
-            let items = [("Confortável", None), ("Compacta", None)];
-            let w = seg_fit_width(ui, &items);
-            setting_row(
+            let compact = self.store.settings.compact_chat as usize;
+            self.seg_set(
                 ui,
-                &p,
-                "Densidade",
-                "Compacta aperta a conversa, a lista de sessões e o quadro do Swarm.",
-                w + 12.0,
-                |ui| {
-                    if let Some(i) =
-                        segmented(ui, &p, Id::unique("densidade"), w, &items, compact as usize)
-                    {
-                        self.store.settings.compact_chat = i == 1;
-                        self.save.dirty = true;
-                    }
-                },
+                "densidade",
+                (
+                    "Densidade",
+                    "Compacta aperta a conversa, a lista de sessões e o quadro do Swarm.",
+                ),
+                &["Confortável", "Compacta"],
+                compact,
+                |s, i| s.compact_chat = i == 1,
             );
             self.save.dirty |= switch_row(
                 ui,
@@ -284,41 +253,28 @@ impl App {
         anchor(ui, 1);
         settings_group(ui, &p, "Sidebar");
         option_group(ui, |ui| {
-            let two = self.store.settings.two_line_rows;
-            let items = [("Uma linha", None), ("Duas linhas", None)];
-            let w = seg_fit_width(ui, &items);
-            setting_row(
+            let two_line = self.store.settings.two_line_rows as usize;
+            self.seg_set(
                 ui,
-                &p,
-                "Linhas da sessão",
-                "Duas linhas mostram estado e hora.",
-                w + 12.0,
-                |ui| {
-                    if let Some(i) =
-                        segmented(ui, &p, Id::unique("linhas"), w, &items, two as usize)
-                    {
-                        self.store.settings.two_line_rows = i == 1;
-                        self.save.dirty = true;
-                    }
-                },
+                "linhas",
+                ("Linhas da sessão", "Duas linhas mostram estado e hora."),
+                &["Uma linha", "Duas linhas"],
+                two_line,
+                |s, i| s.two_line_rows = i == 1,
             );
             let sort = self.store.settings.sort;
-            let items: Vec<(&str, Option<(&str, Color32)>)> =
-                SortOrder::ALL.iter().map(|s| (s.label(), None)).collect();
-            let w = seg_fit_width(ui, &items);
-            setting_row(
+            let labels: Vec<&str> = SortOrder::ALL.iter().map(|s| s.label()).collect();
+            let at = SortOrder::ALL.iter().position(|s| *s == sort).unwrap_or(0);
+            self.seg_set(
                 ui,
-                &p,
-                "Ordem dos projetos",
-                "Como os projetos aparecem na sidebar.",
-                w + 12.0,
-                |ui| {
-                    let at = SortOrder::ALL.iter().position(|s| *s == sort).unwrap_or(0);
-                    if let Some(i) = segmented(ui, &p, Id::unique("ordem"), w, &items, at) {
-                        self.store.settings.sort = SortOrder::ALL[i];
-                        self.save.dirty = true;
-                    }
-                },
+                "ordem",
+                (
+                    "Ordem dos projetos",
+                    "Como os projetos aparecem na sidebar.",
+                ),
+                &labels,
+                at,
+                |s, i| s.sort = SortOrder::ALL[i],
             );
         });
         ui.add_space(GROUP_GAP);
@@ -326,41 +282,33 @@ impl App {
         settings_group(ui, &p, "Conversa");
         option_group(ui, |ui| {
             let s = &mut self.store.settings;
-            let mut changed = switch_row(
+            switch_rows(
                 ui,
                 &p,
-                "Mostrar o raciocínio",
-                "Desligado, o modelo continua pensando, mas o resumo não aparece e a resposta começa mais cedo.",
-                &mut s.show_thinking,
+                &mut self.save.dirty,
+                &mut [
+                    (
+                        "Mostrar o raciocínio",
+                        "Desligado, o modelo continua pensando, mas o resumo não aparece e a resposta começa mais cedo.",
+                        &mut s.show_thinking,
+                    ),
+                    (
+                        "Títulos automáticos",
+                        "Gera um título curto para a conversa após a primeira resposta.",
+                        &mut s.auto_titles,
+                    ),
+                    (
+                        "Agrupar frases de transição",
+                        "Recolhe frases curtas antes das chamadas de ferramentas no bloco de passos.",
+                        &mut s.collapse_lead_ins,
+                    ),
+                ],
             );
-            changed |= switch_row(
-                ui,
-                &p,
-                "Anthropic Fast Mode (2× custo)",
-                "Usa speed: \"fast\" em modelos Claude Opus compatíveis na API oficial (até 2,5× mais rápido na geração, com custo 2× por token).",
-                &mut s.anthropic_fast,
-            );
-            changed |= switch_row(
-                ui,
-                &p,
-                "Títulos automáticos",
-                "Gera um título curto para a conversa após a primeira resposta.",
-                &mut s.auto_titles,
-            );
-            changed |= switch_row(
-                ui,
-                &p,
-                "Agrupar frases de transição",
-                "Recolhe frases curtas antes das chamadas de ferramentas no bloco de passos.",
-                &mut s.collapse_lead_ins,
-            );
-            self.save.dirty |= changed;
         });
         ui.add_space(GROUP_GAP);
         anchor(ui, 3);
         settings_group(ui, &p, "Agente");
         option_group(ui, |ui| {
-            // Só os níveis que o Slim distingue: "Editar" nele roda como acesso total.
             let all = AgentKind::Slim.autonomy_choices();
             let current = self
                 .store
@@ -372,33 +320,32 @@ impl App {
                 .map(|a| (a.short(), Some(mode_icon(*a, &p))))
                 .collect();
             let at = all.iter().position(|a| *a == current).unwrap_or(0);
-            let w = seg_fit_width(ui, &items);
             let desc = format!(
                 "{} Vale para projetos novos; cada projeto troca o seu no campo de mensagem.",
                 current.hint()
             );
-            setting_row(ui, &p, "Modo padrão", &desc, w + 12.0, |ui| {
-                if let Some(i) = segmented(ui, &p, Id::unique("modo-padrao"), w, &items, at) {
-                    self.store.settings.default_autonomy = all[i];
-                    self.save.dirty = true;
-                }
-            });
+            if let Some(i) = seg_setting(ui, &p, "modo-padrao", "Modo padrão", &desc, &items, at) {
+                self.store.settings.default_autonomy = all[i];
+                self.save.dirty = true;
+            }
             let s = &mut self.store.settings;
-            let mut changed = switch_row(
+            switch_rows(
                 ui,
                 &p,
-                "Sessões paralelas isoladas (worktree)",
-                "Cria uma cópia isolada do git automaticamente ao abrir conversas em paralelo no mesmo projeto.",
-                &mut s.auto_lanes,
+                &mut self.save.dirty,
+                &mut [
+                    (
+                        "Sessões paralelas isoladas (worktree)",
+                        "Cria uma cópia isolada do git automaticamente ao abrir conversas em paralelo no mesmo projeto.",
+                        &mut s.auto_lanes,
+                    ),
+                    (
+                        "Manter o computador acordado",
+                        "Impede a suspensão do sistema enquanto um agente ou tarefa estiver rodando.",
+                        &mut s.keep_awake,
+                    ),
+                ],
             );
-            changed |= switch_row(
-                ui,
-                &p,
-                "Manter o computador acordado",
-                "Impede a suspensão do sistema enquanto um agente ou tarefa estiver rodando.",
-                &mut s.keep_awake,
-            );
-            self.save.dirty |= changed;
         });
         ui.add_space(GROUP_GAP);
         anchor(ui, 4);
@@ -413,8 +360,7 @@ impl App {
             );
         });
         seen[5] = ui.min_rect().bottom();
-        ui.data_mut(|d| d.insert_temp(tops_id, seen));
-        // Rolou para além dos links: uma cópia deles fica presa no alto da área, sobre a página.
+        set_temp(ui.ctx(), tops_id, seen);
         if nav.top() < clip.top() {
             let bar =
                 egui::Rect::from_min_size(clip.left_top(), Vec2::new(clip.width(), SECTION_BAR_H));
@@ -424,15 +370,16 @@ impl App {
                 bar.bottom() - 0.5,
                 Stroke::new(1.0, p.border),
             );
-            // A barra segura o clique: o que está embaixo dela na página não responde.
             ui.interact(bar, jump_id.with("barra"), Sense::click());
-            let mut row = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(bar)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            if let Some(k) = section_links(&mut row, &p, &GENERAL_SECTIONS, current) {
-                ui.data_mut(|d| d.insert_temp(jump_id, k));
+            let right_pad = if clip.width() < 520.0 { 40.0 } else { 84.0 };
+            let links_rect = bar.with_max_x((bar.right() - right_pad).max(bar.left() + 120.0));
+            if let Some(k) = child_in(
+                ui,
+                links_rect,
+                Layout::left_to_right(Align::Center),
+                |row| section_links(row, &p, &GENERAL_SECTIONS, current),
+            ) {
+                set_temp(ui.ctx(), jump_id, k);
             }
         }
     }
@@ -446,7 +393,6 @@ impl App {
 
         option_group(ui, |ui| {
             let total_count = catalog::BUILTINS.len() + self.backdrop.user_wallpapers().len();
-            // Filtros aparecem automaticamente quando o catálogo crescer acima de 6 itens.
             if total_count > 6 {
                 let mut cats: Vec<Option<BackdropCategory>> = vec![
                     None,
@@ -461,6 +407,9 @@ impl App {
                 }
                 if !self.backdrop.user_wallpapers().is_empty() {
                     cats.push(Some(BackdropCategory::Custom));
+                }
+                if !cats.contains(&self.backdrop.filter) {
+                    self.backdrop.filter = None;
                 }
                 let labels: Vec<(&str, Option<(&str, Color32)>)> = cats
                     .iter()
@@ -486,24 +435,26 @@ impl App {
                 Add,
             }
 
-            let mut tiles: Vec<Tile> = Vec::new();
-            for spec in catalog::BUILTINS {
-                if self.backdrop.filter.is_none_or(|f| f == spec.category) {
-                    tiles.push(Tile::Builtin(spec));
-                }
-            }
+            let mut tiles: Vec<Tile> = catalog::BUILTINS
+                .iter()
+                .filter(|s| self.backdrop.filter.is_none_or(|f| f == s.category))
+                .map(Tile::Builtin)
+                .collect();
             if self
                 .backdrop
                 .filter
                 .is_none_or(|f| f == BackdropCategory::Custom)
             {
-                for u in self.backdrop.user_wallpapers().iter().cloned() {
-                    tiles.push(Tile::User(u));
-                }
+                tiles.extend(
+                    self.backdrop
+                        .user_wallpapers()
+                        .iter()
+                        .cloned()
+                        .map(Tile::User),
+                );
             }
             tiles.push(Tile::Add);
 
-            // Grade responsiva de 3 colunas (2 em telas estreitas), proporção 16:10.
             let avail = ui.available_width();
             let gap = 12.0;
             let cols = if avail >= 420.0 { 3 } else { 2 };
@@ -512,11 +463,8 @@ impl App {
                 .max(110.0);
             let thumb_h = (tile_w * 0.60).round().clamp(72.0, 118.0);
             let label_h = 22.0;
-
             let selected_id = self.store.settings.backdrop.id.clone();
-            let mut pick_id: Option<String> = None;
-            let mut remove_id: Option<String> = None;
-            let mut trigger_import = false;
+            let (mut pick_id, mut remove_id, mut trigger_import) = (None, None, false);
 
             ui.add_space(theme::SPACE_XS);
             for chunk in tiles.chunks(cols) {
@@ -531,20 +479,11 @@ impl App {
                             egui::Rect::from_min_size(full_r.min, Vec2::new(tile_w, thumb_h));
                         let label_pos =
                             egui::pos2(full_r.center().x, thumb_r.bottom() + label_h * 0.54);
-                        let hovered = resp.hovered();
-                        let h = anim(ui, resp.id.with("hover"), hovered);
+                        let h = hover_anim(ui, &resp);
 
                         match tile {
                             Tile::Builtin(spec) => {
                                 let active = selected_id == spec.id;
-                                resp.widget_info(|| {
-                                    egui::WidgetInfo::selected(
-                                        egui::Role::Button,
-                                        true,
-                                        active,
-                                        spec.name,
-                                    )
-                                });
                                 self.backdrop.paint_builtin_thumb(
                                     ui,
                                     thumb_r,
@@ -552,86 +491,23 @@ impl App {
                                     &p,
                                     spec,
                                 );
-
-                                let stroke = if active {
-                                    Stroke::new(2.0, p.accent)
-                                } else {
-                                    Stroke::new(1.0, p.border.lerp_to_gamma(p.border_strong, h))
-                                };
-                                ui.painter().rect_stroke(
-                                    thumb_r,
-                                    CornerRadius::same(theme::RADIUS_M),
-                                    stroke,
-                                    egui::StrokeKind::Inside,
+                                paint_backdrop_tile_chrome(
+                                    ui, &p, &resp, thumb_r, label_pos, spec.name, active, h,
                                 );
-
-                                // Selo discreto nos fundos animados.
                                 if spec.is_animated() {
-                                    let badge = egui::Rect::from_min_size(
-                                        egui::pos2(thumb_r.right() - 24.0, thumb_r.top() + 6.0),
-                                        Vec2::splat(18.0),
-                                    );
-                                    ui.painter().rect_filled(
-                                        badge,
-                                        CornerRadius::same(theme::RADIUS_FULL),
-                                        Color32::from_black_alpha(if p.dark { 130 } else { 85 }),
-                                    );
-                                    paint_glyph(
-                                        ui.painter(),
-                                        badge,
+                                    paint_tile_badge(
+                                        ui,
+                                        thumb_r,
                                         "spark",
-                                        Color32::from_rgb(0xf2, 0xf2, 0xf5),
+                                        if p.dark { 130 } else { 85 },
                                     );
                                 }
-                                if active {
-                                    let check = egui::Rect::from_min_size(
-                                        egui::pos2(thumb_r.left() + 6.0, thumb_r.top() + 6.0),
-                                        Vec2::splat(18.0),
-                                    );
-                                    ui.painter().rect_filled(
-                                        check,
-                                        CornerRadius::same(theme::RADIUS_FULL),
-                                        p.accent,
-                                    );
-                                    let check_ink = if p.dark {
-                                        Color32::from_rgb(0x14, 0x14, 0x16)
-                                    } else {
-                                        Color32::WHITE
-                                    };
-                                    paint_glyph(ui.painter(), check, "✓", check_ink);
-                                }
-
-                                let name_col = if active {
-                                    p.ink
-                                } else {
-                                    p.text2.lerp_to_gamma(p.ink, h)
-                                };
-                                ui.painter().text(
-                                    label_pos,
-                                    egui::Align2::CENTER_CENTER,
-                                    spec.name,
-                                    FontId::proportional(theme::FS_SMALL),
-                                    name_col,
-                                );
-                                focus_ring(ui, &resp, thumb_r, theme::RADIUS_M, &p);
-                                if resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                    && !active
-                                {
+                                if hand(resp).clicked() && !active {
                                     pick_id = Some(spec.id.to_string());
                                 }
                             }
                             Tile::User(item) => {
                                 let active = selected_id == item.id;
-                                resp.widget_info(|| {
-                                    egui::WidgetInfo::selected(
-                                        egui::Role::Button,
-                                        true,
-                                        active,
-                                        &item.name,
-                                    )
-                                });
                                 self.backdrop.paint_user_thumb(
                                     ui,
                                     thumb_r,
@@ -639,89 +515,33 @@ impl App {
                                     &p,
                                     item,
                                 );
-
-                                let stroke = if active {
-                                    Stroke::new(2.0, p.accent)
-                                } else {
-                                    Stroke::new(1.0, p.border.lerp_to_gamma(p.border_strong, h))
-                                };
-                                ui.painter().rect_stroke(
+                                paint_backdrop_tile_chrome(
+                                    ui,
+                                    &p,
+                                    &resp,
                                     thumb_r,
-                                    CornerRadius::same(theme::RADIUS_M),
-                                    stroke,
-                                    egui::StrokeKind::Inside,
+                                    label_pos,
+                                    &elide_chars(&item.name, 16),
+                                    active,
+                                    h,
                                 );
-
-                                if active {
-                                    let check = egui::Rect::from_min_size(
-                                        egui::pos2(thumb_r.left() + 6.0, thumb_r.top() + 6.0),
-                                        Vec2::splat(18.0),
-                                    );
-                                    ui.painter().rect_filled(
-                                        check,
-                                        CornerRadius::same(theme::RADIUS_FULL),
-                                        p.accent,
-                                    );
-                                    let check_ink = if p.dark {
-                                        Color32::from_rgb(0x14, 0x14, 0x16)
-                                    } else {
-                                        Color32::WHITE
-                                    };
-                                    paint_glyph(ui.painter(), check, "✓", check_ink);
-                                }
-
-                                // Botão "✕" para remover papel de parede importado ao passar o mouse.
-                                let x_rect = egui::Rect::from_min_size(
-                                    egui::pos2(thumb_r.right() - 24.0, thumb_r.top() + 6.0),
-                                    Vec2::splat(18.0),
-                                );
-                                let pointer_over_tile = ui
+                                let pointer_over = ui
                                     .input(|i| i.pointer.hover_pos())
                                     .is_some_and(|pt| full_r.contains(pt));
-                                let x_resp =
-                                    ui.interact(x_rect, resp.id.with("remover"), Sense::click());
+                                let x_resp = ui.interact(
+                                    tile_badge_rect(thumb_r),
+                                    resp.id.with("remover"),
+                                    Sense::click(),
+                                );
                                 let x_hovered = x_resp.hovered();
-                                if pointer_over_tile || x_hovered {
-                                    let xh = anim(ui, x_resp.id.with("hover"), x_hovered);
-                                    ui.painter().rect_filled(
-                                        x_rect,
-                                        CornerRadius::same(theme::RADIUS_FULL),
-                                        Color32::from_black_alpha((130.0 + 70.0 * xh) as u8),
-                                    );
-                                    paint_glyph(
-                                        ui.painter(),
-                                        x_rect,
-                                        "✕",
-                                        Color32::from_rgb(0xf2, 0xf2, 0xf5),
-                                    );
+                                if pointer_over || x_hovered {
+                                    let xh = hover_anim(ui, &x_resp);
+                                    paint_tile_badge(ui, thumb_r, "✕", (130.0 + 70.0 * xh) as u8);
                                 }
-                                if x_resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Remover fundo")
-                                    .clicked()
-                                {
+                                if hand(x_resp).on_hover_text("Remover fundo").clicked() {
                                     remove_id = Some(item.id.clone());
                                 }
-
-                                let name_col = if active {
-                                    p.ink
-                                } else {
-                                    p.text2.lerp_to_gamma(p.ink, h)
-                                };
-                                ui.painter().text(
-                                    label_pos,
-                                    egui::Align2::CENTER_CENTER,
-                                    elide_chars(&item.name, 16),
-                                    FontId::proportional(theme::FS_SMALL),
-                                    name_col,
-                                );
-                                focus_ring(ui, &resp, thumb_r, theme::RADIUS_M, &p);
-                                if resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                    && !x_hovered
-                                    && !active
-                                {
+                                if hand(resp).clicked() && !x_hovered && !active {
                                     pick_id = Some(item.id.clone());
                                 }
                             }
@@ -735,11 +555,11 @@ impl App {
                                 resp.widget_info(|| {
                                     egui::WidgetInfo::labeled(egui::Role::Button, !importing, label)
                                 });
-                                let fill = p.highlight.gamma_multiply(0.45 + 0.35 * h);
-                                ui.painter().rect_filled(
+                                rect_fill(
+                                    ui.painter(),
                                     thumb_r,
-                                    CornerRadius::same(theme::RADIUS_M),
-                                    fill,
+                                    theme::RADIUS_M,
+                                    p.highlight.gamma_multiply(0.45 + 0.35 * h),
                                 );
                                 let stroke =
                                     Stroke::new(1.0, p.border.lerp_to_gamma(p.border_strong, h));
@@ -752,6 +572,7 @@ impl App {
                                     5.0,
                                     4.0,
                                 ));
+                                let text_col = p.text2.lerp_to_gamma(p.ink, h);
                                 paint_glyph(
                                     ui.painter(),
                                     egui::Rect::from_center_size(
@@ -759,18 +580,18 @@ impl App {
                                         Vec2::splat(20.0),
                                     ),
                                     "＋",
-                                    p.text2.lerp_to_gamma(p.ink, h),
+                                    text_col,
                                 );
-                                ui.painter().text(
+                                paint_text(
+                                    ui.painter(),
                                     label_pos,
                                     egui::Align2::CENTER_CENTER,
                                     label,
                                     FontId::proportional(theme::FS_SMALL),
-                                    p.text2.lerp_to_gamma(p.ink, h),
+                                    text_col,
                                 );
                                 focus_ring(ui, &resp, thumb_r, theme::RADIUS_M, &p);
-                                if resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                if hand(resp)
                                     .on_hover_text("Importar PNG, JPG ou WebP do computador")
                                     .clicked()
                                     && !importing
@@ -793,6 +614,11 @@ impl App {
                     .backdrop
                     .remove_user(&id, &mut self.store.settings.backdrop)
             {
+                if self.backdrop.filter == Some(BackdropCategory::Custom)
+                    && self.backdrop.user_wallpapers().is_empty()
+                {
+                    self.backdrop.filter = None;
+                }
                 self.mark_dirty();
                 self.toast("Fundo removido.");
             }
@@ -800,34 +626,25 @@ impl App {
                 self.backdrop.start_import(ui.ctx());
             }
 
-            // Controles de customização: mostrados quando o fundo escolhido é animado ou imagem.
             let resolved = self.backdrop.resolve(&self.store.settings.backdrop.id);
             if resolved.is_rich() {
                 providers::hairline(ui, &p);
-                let scope = self.store.settings.backdrop.scope;
-                let items: Vec<(&str, Option<(&str, Color32)>)> = BackdropScope::ALL
+                let scope_labels: Vec<&str> =
+                    BackdropScope::ALL.iter().map(|s| s.label()).collect();
+                let at = BackdropScope::ALL
                     .iter()
-                    .map(|s| (s.label(), None))
-                    .collect();
-                let w = seg_fit_width(ui, &items);
-                setting_row(
+                    .position(|s| *s == self.store.settings.backdrop.scope)
+                    .unwrap_or(1);
+                self.seg_set(
                     ui,
-                    &p,
-                    "Onde mostrar",
-                    "Em conversas abertas um véu suave protege a leitura do texto e do código.",
-                    w + 12.0,
-                    |ui| {
-                        let at = BackdropScope::ALL
-                            .iter()
-                            .position(|s| *s == scope)
-                            .unwrap_or(1);
-                        if let Some(i) =
-                            segmented(ui, &p, Id::unique("fundo-escopo"), w, &items, at)
-                        {
-                            self.store.settings.backdrop.scope = BackdropScope::ALL[i];
-                            self.mark_dirty();
-                        }
-                    },
+                    "fundo-escopo",
+                    (
+                        "Onde mostrar",
+                        "Em conversas abertas um véu suave protege a leitura do texto e do código.",
+                    ),
+                    &scope_labels,
+                    at,
+                    |s, i| s.backdrop.scope = BackdropScope::ALL[i],
                 );
 
                 const INTENSITY_STEPS: [f32; 3] = [0.40, 0.75, 1.0];
@@ -837,22 +654,16 @@ impl App {
                     .enumerate()
                     .min_by(|(_, a), (_, b)| (cur_i - **a).abs().total_cmp(&(cur_i - **b).abs()))
                     .map_or(1, |(i, _)| i);
-                let items = [("Sutil", None), ("Equilibrada", None), ("Forte", None)];
-                let w = seg_fit_width(ui, &items);
-                setting_row(
+                self.seg_set(
                     ui,
-                    &p,
-                    "Intensidade",
-                    "Controla a presença visual do fundo em relação à cor da página.",
-                    w + 12.0,
-                    |ui| {
-                        if let Some(i) =
-                            segmented(ui, &p, Id::unique("fundo-intensidade"), w, &items, at_i)
-                        {
-                            self.store.settings.backdrop.intensity = INTENSITY_STEPS[i];
-                            self.mark_dirty();
-                        }
-                    },
+                    "fundo-intensidade",
+                    (
+                        "Intensidade",
+                        "Controla a presença visual do fundo em relação à cor da página.",
+                    ),
+                    &["Sutil", "Equilibrada", "Forte"],
+                    at_i,
+                    |s, i| s.backdrop.intensity = INTENSITY_STEPS[i],
                 );
 
                 if resolved.is_animated() {
@@ -872,56 +683,38 @@ impl App {
                             }
                         });
                     });
-
                     if on {
                         const SPEED_STEPS: [f32; 2] = [0.5, 1.0];
                         let cur_s = self.store.settings.backdrop.speed;
                         let at_s = usize::from((cur_s - 1.0).abs() < (cur_s - 0.5).abs());
-                        let items = [("Calmo", None), ("Normal", None)];
-                        let w = seg_fit_width(ui, &items);
-                        setting_row(
+                        self.seg_set(
                             ui,
-                            &p,
-                            "Ritmo",
-                            "Velocidade de respiração das ondas e da névoa.",
-                            w + 12.0,
-                            |ui| {
-                                if let Some(i) =
-                                    segmented(ui, &p, Id::unique("fundo-ritmo"), w, &items, at_s)
-                                {
-                                    self.store.settings.backdrop.speed = SPEED_STEPS[i];
-                                    self.mark_dirty();
-                                }
-                            },
+                            "fundo-ritmo",
+                            ("Ritmo", "Velocidade de respiração das ondas e da névoa."),
+                            &["Calmo", "Normal"],
+                            at_s,
+                            |s, i| s.backdrop.speed = SPEED_STEPS[i],
                         );
                     }
                 }
 
                 if resolved.is_image() {
-                    let blur = self.store.settings.backdrop.blur;
-                    let items: Vec<(&str, Option<(&str, Color32)>)> = BackdropBlur::ALL
+                    let blur_labels: Vec<&str> =
+                        BackdropBlur::ALL.iter().map(|b| b.label()).collect();
+                    let at = BackdropBlur::ALL
                         .iter()
-                        .map(|b| (b.label(), None))
-                        .collect();
-                    let w = seg_fit_width(ui, &items);
-                    setting_row(
+                        .position(|b| *b == self.store.settings.backdrop.blur)
+                        .unwrap_or(0);
+                    self.seg_set(
                         ui,
-                        &p,
-                        "Desfoque",
-                        "Suaviza detalhes da imagem para destacar o conteúdo na frente.",
-                        w + 12.0,
-                        |ui| {
-                            let at = BackdropBlur::ALL
-                                .iter()
-                                .position(|b| *b == blur)
-                                .unwrap_or(0);
-                            if let Some(i) =
-                                segmented(ui, &p, Id::unique("fundo-desfoque"), w, &items, at)
-                            {
-                                self.store.settings.backdrop.blur = BackdropBlur::ALL[i];
-                                self.mark_dirty();
-                            }
-                        },
+                        "fundo-desfoque",
+                        (
+                            "Desfoque",
+                            "Suaviza detalhes da imagem para destacar o conteúdo na frente.",
+                        ),
+                        &blur_labels,
+                        at,
+                        |s, i| s.backdrop.blur = BackdropBlur::ALL[i],
                     );
                 }
             }
@@ -944,16 +737,18 @@ impl App {
             .map(|a| (a.short(), Some(mode_icon(*a, &p))))
             .collect();
         let at = choices.iter().position(|a| *a == shown).unwrap_or(0);
-        let width = ui.available_width();
-        if let Some(i) = segmented(ui, &p, Id::unique("modo-projeto"), width, &items, at) {
+        if let Some(i) = segmented(
+            ui,
+            &p,
+            Id::unique("modo-projeto"),
+            ui.available_width(),
+            &items,
+            at,
+        ) {
             *autonomy = choices[i];
         }
         ui.add_space(theme::SPACE_XXS);
-        ui.label(
-            RichText::new(shown.hint())
-                .size(theme::FS_SMALL)
-                .color(p.text3),
-        );
+        lbl_c(ui, shown.hint(), theme::FS_SMALL, p.text3);
     }
 
     pub(in crate::app) fn settings_projects(&mut self, ui: &mut Ui) {
@@ -972,7 +767,6 @@ impl App {
             },
         );
         if self.store.projects.is_empty() {
-            // Lista vazia: um convite no meio, com o mesmo botão do cabeçalho.
             ui.add_space(EMPTY_STATE_TOP);
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -1038,46 +832,30 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&proj.name).font(theme::medium(theme::FS_UI)),
+                                    RichText::new(&proj.name)
+                                        .font(theme::medium(theme::FS_UI))
+                                        .color(p.ink),
                                 )
                                 .truncate(),
                             );
-                            ui.label(
-                                RichText::new(&sessions)
-                                    .size(theme::FS_SMALL)
-                                    .color(p.text3),
-                            );
+                            lbl_c(ui, &sessions, theme::FS_SMALL, p.text3);
                             if missing {
                                 providers::pill(ui, "Pasta ausente", p.danger, 1.0);
                             } else {
                                 providers::pill(ui, shown_mode, p.text2, 1.0);
-                                ui.label(
-                                    RichText::new(&shown_model)
-                                        .size(theme::FS_CAPTION)
-                                        .color(p.text3),
-                                );
+                                lbl_c(ui, &shown_model, theme::FS_CAPTION, p.text3);
                             }
                         });
                         ui.horizontal(|ui| {
-                            // Só a pasta: o motor é sempre o Slim, repetir o nome em cada linha não diz nada.
-                            // Corta por pasta ("~/…/app"), nunca no meio de um nome.
                             let full = agent::short_path(&proj.path);
                             let font = FontId::monospace(theme::MONO_SMALL);
                             let max_w = ui.available_width() - 4.0;
                             let shown = elide_path(&full, |t| {
-                                ui.painter()
-                                    .layout_no_wrap(
-                                        t.to_owned(),
-                                        font.clone(),
-                                        Color32::PLACEHOLDER,
-                                    )
-                                    .size()
-                                    .x
-                                    <= max_w
+                                plain_width(ui.painter(), t, font.clone()) <= max_w
                             });
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(shown).font(font.clone()).color(if missing {
+                                    RichText::new(&shown).font(font).color(if missing {
                                         p.danger
                                     } else {
                                         p.text3
@@ -1090,8 +868,7 @@ impl App {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let dots = icon_button(ui, "⋯", "Ações do projeto", &p);
-                        egui::Popup::menu(&dots).show(|ui| {
-                            ui.set_width(ACTION_MENU_W);
+                        action_popup(&dots, |ui| {
                             ui.spacing_mut().item_spacing.y = theme::SPACE_XXS;
                             if menu_item(ui, &p, "✏", "Editar projeto", "").clicked() {
                                 self.edit_project(&proj);
@@ -1109,6 +886,117 @@ impl App {
             }
         });
     }
+
+    fn seg_set(
+        &mut self,
+        ui: &mut Ui,
+        id: &'static str,
+        (title, desc): (&str, &str),
+        labels: &[&str],
+        selected: usize,
+        set: impl FnOnce(&mut store::Settings, usize),
+    ) {
+        let p = self.theme.palette;
+        let items: Vec<(&str, Option<(&str, Color32)>)> =
+            labels.iter().map(|s| (*s, None)).collect();
+        if let Some(i) = seg_setting(ui, &p, id, title, desc, &items, selected) {
+            set(&mut self.store.settings, i);
+            self.mark_dirty();
+        }
+    }
+}
+
+fn seg_setting(
+    ui: &mut Ui,
+    p: &Palette,
+    id: &'static str,
+    title: &str,
+    desc: &str,
+    items: &[(&str, Option<(&str, Color32)>)],
+    selected: usize,
+) -> Option<usize> {
+    let w = seg_fit_width(ui, items);
+    let mut picked = None;
+    setting_row(ui, p, title, desc, w + 12.0, |ui| {
+        picked = segmented(ui, p, Id::unique(id), w, items, selected);
+    });
+    picked
+}
+
+fn tile_badge_rect(thumb_r: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(thumb_r.right() - 24.0, thumb_r.top() + 6.0),
+        Vec2::splat(18.0),
+    )
+}
+
+fn paint_tile_badge(ui: &Ui, thumb_r: egui::Rect, glyph: &str, alpha: u8) {
+    let r = tile_badge_rect(thumb_r);
+    rect_fill(
+        ui.painter(),
+        r,
+        theme::RADIUS_FULL,
+        Color32::from_black_alpha(alpha),
+    );
+    paint_glyph(ui.painter(), r, glyph, Color32::from_rgb(0xf2, 0xf2, 0xf5));
+}
+
+fn switch_rows(ui: &mut Ui, p: &Palette, dirty: &mut bool, rows: &mut [(&str, &str, &mut bool)]) {
+    for (title, desc, flag) in rows {
+        *dirty |= switch_row(ui, p, title, desc, flag);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_backdrop_tile_chrome(
+    ui: &mut Ui,
+    p: &Palette,
+    resp: &egui::Response,
+    thumb_r: egui::Rect,
+    label_pos: egui::Pos2,
+    name: &str,
+    active: bool,
+    h: f32,
+) {
+    ax_sel(resp, active, name);
+    let stroke = if active {
+        Stroke::new(2.0, p.accent)
+    } else {
+        Stroke::new(1.0, p.border.lerp_to_gamma(p.border_strong, h))
+    };
+    ui.painter().rect_stroke(
+        thumb_r,
+        CornerRadius::same(theme::RADIUS_M),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    if active {
+        let check = egui::Rect::from_min_size(
+            egui::pos2(thumb_r.left() + 6.0, thumb_r.top() + 6.0),
+            Vec2::splat(18.0),
+        );
+        rect_fill(ui.painter(), check, theme::RADIUS_FULL, p.accent);
+        let check_ink = if p.dark {
+            Color32::from_rgb(0x14, 0x14, 0x16)
+        } else {
+            Color32::WHITE
+        };
+        paint_glyph(ui.painter(), check, "✓", check_ink);
+    }
+    let name_col = if active {
+        p.ink
+    } else {
+        p.text2.lerp_to_gamma(p.ink, h)
+    };
+    paint_text(
+        ui.painter(),
+        label_pos,
+        egui::Align2::CENTER_CENTER,
+        name,
+        FontId::proportional(theme::FS_SMALL),
+        name_col,
+    );
+    focus_ring(ui, resp, thumb_r, theme::RADIUS_M, p);
 }
 
 /// O que vai junto com o app e sob qual licença (os textos completos ficam em `assets/`).
@@ -1181,8 +1069,7 @@ pub(in crate::app) fn logo_ring_width(r: f32) -> f32 {
 }
 
 /// Grupo de opções das Configurações: sem caixa. O diálogo já é a superfície; o nome do grupo
-/// e as linhas finas entre as opções separam o bastante, e uma moldura dentro da outra só
-/// somava traço.
+/// e as linhas finas entre as opções separam o bastante.
 pub(in crate::app) fn option_group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.scope(|ui| {
         ui.set_width(ui.available_width());
@@ -1191,8 +1078,6 @@ pub(in crate::app) fn option_group(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 /// Cabeçalho de cada página das Configurações: título, ação à direita (se houver) e subtítulo.
-/// A altura é a mesma com ou sem botão, e toda página tem subtítulo: o conteúdo começa no mesmo
-/// lugar em todas as abas. A direita guarda a coluna do × de fechar.
 pub(in crate::app) fn page_header(
     ui: &mut Ui,
     p: &Palette,
@@ -1236,8 +1121,7 @@ pub(in crate::app) fn page_header_with(
     ui.add_space(theme::SPACE_XL);
 }
 
-/// Nome de um grupo de ajustes, logo acima do cartão: menor e em peso médio, para não se
-/// confundir com o título das linhas.
+/// Nome de um grupo de ajustes, logo acima do cartão.
 pub(in crate::app) fn settings_group(ui: &mut Ui, p: &Palette, title: &str) {
     ui.label(
         RichText::new(title)
@@ -1260,8 +1144,7 @@ pub(in crate::app) const GENERAL_SECTIONS: [&str; 5] =
 pub(in crate::app) const SECTION_BAR_H: f32 = 36.0;
 
 /// A seção à vista: a última cujo começo já passou do alto da área (`top`). No fim da página
-/// (o fim dela à vista, depois de rolar), a última que começa dentro da área, que talvez nunca
-/// chegue ao alto. `tops` traz o começo de cada seção e, por último, o fim da página.
+/// (o fim dela à vista, depois de rolar), a última que começa dentro da área.
 pub(in crate::app) fn section_in_view(tops: &[f32], top: f32, bottom: f32) -> usize {
     let (starts, end) = tops.split_at(tops.len().saturating_sub(1));
     let passed = starts
@@ -1287,40 +1170,52 @@ pub(in crate::app) fn section_links(
     current: usize,
 ) -> Option<usize> {
     let mut pick = None;
+    let baseline = ui.painter().add(egui::Shape::Noop);
+    let mut bar_rect = egui::Rect::NOTHING;
+    let right_edge = ui.max_rect().right();
     ui.spacing_mut().item_spacing.x = 16.0;
     for (k, label) in labels.iter().enumerate() {
-        let galley = ui.painter().layout_no_wrap(
-            (*label).to_owned(),
-            FontId::proportional(theme::FS_SMALL),
-            Color32::PLACEHOLDER,
-        );
-        let (r, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(0.0, 8.0), Sense::click());
+        let galley = measure_text(ui.painter(), label, FontId::proportional(theme::FS_SMALL));
+        let (r, resp) =
+            ui.allocate_exact_size(galley.size() + Vec2::new(0.0, 12.0), Sense::click());
+        bar_rect = bar_rect.union(r);
         resp.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::Link, true, k == current, *label)
         });
-        let h = anim(ui, resp.id.with("hover"), resp.hovered());
+        let h = hover_anim(ui, &resp);
         let on = k == current;
         let color = if on {
             p.ink
         } else {
             p.text3.lerp_to_gamma(p.ink, h)
         };
-        let text_r = egui::Rect::from_center_size(r.center(), galley.size());
+        let text_r = egui::Rect::from_center_size(
+            egui::pos2(r.center().x, r.top() + (r.height() - 4.0) * 0.5),
+            galley.size(),
+        );
         ui.painter().galley(text_r.min, galley, color);
         if on {
             ui.painter().hline(
                 text_r.x_range(),
-                text_r.bottom() + 3.0,
+                text_r.bottom() + 5.0,
                 Stroke::new(1.5, p.ink),
             );
         }
         focus_ring(ui, &resp, r.expand(2.0), theme::RADIUS_XS, p);
-        if resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
+        if hand(resp).clicked() {
             pick = Some(k);
         }
+    }
+    if bar_rect.is_positive() {
+        let y = bar_rect.bottom() - 3.0;
+        ui.painter().set(
+            baseline,
+            egui::Shape::hline(
+                bar_rect.left()..=right_edge.max(bar_rect.right()),
+                y,
+                Stroke::new(1.0, p.border),
+            ),
+        );
     }
     pick
 }
@@ -1329,17 +1224,14 @@ pub(in crate::app) fn section_links(
 pub(in crate::app) const SWITCH_W: f32 = 36.0;
 pub(in crate::app) const SWITCH_H: f32 = 20.0;
 
-/// Trilha do interruptor (`t`: 0 desligado → 1 ligado; `h`: mouse em cima). Desligado é neutra e
-/// escurece com o mouse; ligado é a cor de destaque, que ganha contraste com o mouse.
+/// Trilha do interruptor (`t`: 0 desligado → 1 ligado; `h`: mouse em cima).
 pub(in crate::app) fn switch_track(p: &Palette, t: f32, h: f32) -> Color32 {
-    let off = p.border_strong.lerp_to_gamma(p.text3, 0.35 * h);
+    let off = p.control_border.lerp_to_gamma(p.text3, 0.35 * h);
     let on = p.accent.lerp_to_gamma(p.ink, 0.12 * h);
     off.lerp_to_gamma(on, t)
 }
 
-/// Interruptor liga/desliga: trilha na cor de destaque quando ligado e bolinha que desliza;
-/// pressionada, a bolinha estica para o lado para onde vai. Devolve a resposta; quem chama inverte
-/// o valor no clique.
+/// Interruptor liga/desliga: trilha na cor de destaque quando ligado e bolinha que desliza.
 pub(in crate::app) fn switch(ui: &mut Ui, p: &Palette, on: bool, label: &str) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(SWITCH_W, SWITCH_H), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
@@ -1349,11 +1241,12 @@ pub(in crate::app) fn switch(ui: &mut Ui, p: &Palette, on: bool, label: &str) ->
         motion(ui.ctx(), theme::MOTION_MOVE),
         egui::emath::easing::cubic_out,
     );
-    let h = anim(ui, resp.id.with("hover"), resp.hovered());
+    let h = hover_anim(ui, &resp);
     let down = anim(ui, resp.id.with("down"), resp.is_pointer_button_down_on());
-    ui.painter().rect_filled(
+    rect_fill(
+        ui.painter(),
         r,
-        CornerRadius::same((SWITCH_H / 2.0) as u8),
+        (SWITCH_H / 2.0) as u8,
         switch_track(p, t, h),
     );
     let knob_r = SWITCH_H / 2.0 - 2.0;
@@ -1376,7 +1269,6 @@ pub(in crate::app) fn switch(ui: &mut Ui, p: &Palette, on: bool, label: &str) ->
         }
         .as_shape(knob, round),
     );
-    // No escuro a trilha ligada é clara: a bolinha escurece junto para não sumir nela.
     let knob_fill = if p.dark {
         Color32::WHITE.lerp_to_gamma(p.page, t)
     } else {
@@ -1384,7 +1276,7 @@ pub(in crate::app) fn switch(ui: &mut Ui, p: &Palette, on: bool, label: &str) ->
     };
     ui.painter().rect_filled(knob, round, knob_fill);
     focus_ring(ui, &resp, r, (SWITCH_H / 2.0) as u8, p);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    hand(resp)
 }
 
 /// Altura mínima de uma linha de ajuste (sem o respiro de 4 px em cima e embaixo).
@@ -1396,7 +1288,13 @@ pub(in crate::app) fn info_row(ui: &mut Ui, p: &Palette, title: &str, desc: &str
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(RichText::new(title).size(theme::FS_UI));
-        ui.add(egui::Label::new(RichText::new(desc).size(theme::FS_SMALL).color(p.text2)).wrap());
+        wrap_label(
+            ui,
+            desc,
+            FontId::proportional(theme::FS_SMALL),
+            p.text2,
+            false,
+        );
     });
     ui.add_space(theme::SPACE_XS);
 }
@@ -1427,7 +1325,6 @@ pub(in crate::app) fn settings_shortcuts(ui: &mut Ui, p: &Palette) {
         ("⌘ ⇧ P", "Fixar a sessão"),
         ("⌘ ⇧ A", "Arquivar a sessão"),
     ];
-    /// Altura de uma linha de atalho e da tecla dentro dela.
     const KEY_ROW_H: f32 = theme::LIST_STEP;
     const KEY_CAP_H: f32 = 20.0;
     page_header(
@@ -1463,20 +1360,13 @@ pub(in crate::app) fn settings_shortcuts(ui: &mut Ui, p: &Palette) {
                 ui.horizontal(|ui| {
                     let (slot, _) =
                         ui.allocate_exact_size(Vec2::new(cap_w, KEY_ROW_H), Sense::hover());
-                    key_cap(
-                        ui.painter(),
-                        egui::Rect::from_min_size(
-                            slot.min + Vec2::new(0.0, (KEY_ROW_H - KEY_CAP_H) / 2.0),
-                            Vec2::new(cap_w, KEY_CAP_H),
-                        ),
-                        k,
-                        p,
+                    let cap_r = egui::Rect::from_min_size(
+                        slot.min + Vec2::new(0.0, (KEY_ROW_H - KEY_CAP_H) / 2.0),
+                        Vec2::new(cap_w, KEY_CAP_H),
                     );
+                    key_cap(ui.painter(), cap_r, k, p);
                     ui.add_space(theme::SPACE_XS);
-                    ui.add(
-                        egui::Label::new(RichText::new(*d).size(theme::FS_UI).color(p.text2))
-                            .truncate(),
-                    );
+                    trunc_c(ui, d, theme::FS_UI, p.text2);
                 });
             }
         }
@@ -1511,22 +1401,15 @@ pub(in crate::app) fn setting_row(
     reserve: f32,
     control: impl FnOnce(&mut Ui),
 ) {
-    // Sem fio entre as linhas: 2 px aqui, a linha de 48 e os 6 px entre itens dão o passo de 56.
     ui.add_space(theme::SPACE_XXS);
     ui.horizontal(|ui| {
-        // Todas as linhas com a mesma altura, com ou sem descrição.
         ui.set_min_height(SETTING_ROW_H);
         if desc.is_empty() {
-            // Só o título: fica centrado na altura do controle à direita.
             ui.label(RichText::new(title).size(theme::FS_UI));
         } else {
-            // A coluna de texto começa no alto da linha; o respiro medido a centra na altura
-            // mínima, como o controle à direita.
             let text_w = ui.available_width() - reserve;
             let desc = prose(ui, desc, p.text2, text_w);
-            let h = ui
-                .painter()
-                .layout_no_wrap(title.to_owned(), FontId::proportional(theme::FS_UI), p.ink)
+            let h = measure_text(ui.painter(), title, FontId::proportional(theme::FS_UI))
                 .size()
                 .y
                 + 2.0
@@ -1564,8 +1447,7 @@ pub(in crate::app) fn pick_row(
 }
 
 /// Linha de menu: ícone, título, descrição opcional, um dado à direita (ex.: "200k") e o ✓ da
-/// escolhida. Alturas fixas (32 ou 48 px) e o mesmo recuo em todos os menus. `hot` é o destaque
-/// do teclado; quando vem, ele manda no fundo em vez do mouse.
+/// escolhida. Alturas fixas (32 ou 48 px) e o mesmo recuo em todos os menus.
 #[derive(Default)]
 pub(in crate::app) struct MenuRow<'a> {
     pub(in crate::app) lead: Option<(&'a str, Color32)>,
@@ -1574,19 +1456,13 @@ pub(in crate::app) struct MenuRow<'a> {
     pub(in crate::app) trailing: &'a str,
     pub(in crate::app) selected: bool,
     pub(in crate::app) hot: Option<bool>,
-    /// Recuo extra à esquerda (modelos sob o provedor).
-    pub(in crate::app) indent: f32,
     /// Ação que apaga algo: texto em vermelho.
     pub(in crate::app) danger: bool,
-    /// O dado à direita é um identificador (ex.: o apelido do modelo): vai em mono.
-    pub(in crate::app) mono_trailing: bool,
 }
 
 /// Recuo do conteúdo das linhas de menu; o ícone da busca usa a mesma vertical.
 pub(in crate::app) const MENU_PAD: f32 = 10.0;
 
-/// Quantas letras de descrição cabem numa linha dos menus do campo, com ícone e ✓: além disso
-/// ela termina em reticências.
 #[cfg(test)]
 pub(in crate::app) const MENU_DESC_MAX: usize = 44;
 /// O swarm no menu de modo: nesta sessão ou numa nova.
@@ -1616,7 +1492,6 @@ impl MenuRow<'_> {
             resp.id.with("hover"),
             self.hot.unwrap_or(resp.hovered()),
         );
-        // A linha sob o mouse (ou o teclado) sobe um degrau; a escolhida recebe fundo sutil em repouso.
         let hover_bg = if p.dark {
             theme::raised_fill(p)
         } else {
@@ -1632,16 +1507,14 @@ impl MenuRow<'_> {
         } else {
             hover_bg.gamma_multiply(rest_alpha.max(lit))
         };
-        // Com recuo, o fundo começa no recuo: a linha fica visivelmente dentro do grupo.
-        let shape = egui::Rect::from_min_max(egui::pos2(r.left() + self.indent, r.top()), r.max);
-        ui.painter()
-            .rect_filled(shape, CornerRadius::same(theme::ROW_RADIUS), fill);
+        let shape = egui::Rect::from_min_max(r.min, r.max);
+        rect_fill(ui.painter(), shape, theme::ROW_RADIUS, fill);
         let title_y = if self.desc.is_empty() {
             r.center().y
         } else {
             r.top() + 16.0
         };
-        let mut x = r.left() + MENU_PAD + self.indent;
+        let mut x = r.left() + MENU_PAD;
         if let Some((glyph, color)) = self.lead {
             paint_icon(
                 ui.painter(),
@@ -1661,26 +1534,16 @@ impl MenuRow<'_> {
                 14.0,
                 p.ink,
             );
-            right -= 14.0 + 10.0;
+            right -= 24.0;
         }
         if !self.trailing.is_empty() {
-            let font = if self.mono_trailing {
-                FontId::monospace(theme::MONO_SMALL)
-            } else {
-                FontId::proportional(theme::FS_CAPTION)
-            };
-            let t = ui
-                .painter()
-                .layout_no_wrap(self.trailing.to_owned(), font, p.text3);
-            ui.painter().galley(
-                egui::pos2(right - t.size().x, title_y - t.size().y / 2.0),
-                t.clone(),
-                p.text3,
-            );
-            right -= t.size().x + 10.0;
+            let font = FontId::proportional(theme::FS_CAPTION);
+            let t = measure_text(ui.painter(), self.trailing, font);
+            let w = t.size().x;
+            galley_mid_y(ui.painter(), right - w, title_y, t, p.text3);
+            right -= w + 10.0;
         }
         let max_w = right - x;
-        // Hierarquia por tom e peso: a escolhida ganha peso médio e tinta plena; as outras ficam um passo abaixo.
         let ink = if self.danger {
             p.danger
         } else if self.selected {

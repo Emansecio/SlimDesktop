@@ -65,7 +65,7 @@ impl ProjectServiceHub {
         config_stamp: u64,
         trust_epoch: u64,
     ) -> Option<CodeIntelligenceHandle> {
-        let key = canonical_key(cwd);
+        let key = canonical_path_or_self(cwd);
         loop {
             let (pool_gen, pool) = {
                 let mut state = lock(&self.lsp);
@@ -137,22 +137,7 @@ impl ProjectServiceHub {
     }
 
     fn shared_mcp(&self, cwd: &Path, config_stamp: u64) -> Option<McpHandle> {
-        struct InflightGuard<'a> {
-            hub: &'a ProjectServiceHub,
-            key: PathBuf,
-            armed: bool,
-        }
-        impl Drop for InflightGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let mut state = lock(&self.hub.mcp);
-                    state.inflight.remove(&self.key);
-                    self.hub.mcp_cv.notify_all();
-                }
-            }
-        }
-
-        let key = canonical_key(cwd);
+        let key = canonical_path_or_self(cwd);
         loop {
             let (mcp_gen, existing_to_reconcile) = {
                 let mut state = lock(&self.mcp);
@@ -171,7 +156,7 @@ impl ProjectServiceHub {
                     (state.mcp_gen, None)
                 }
             };
-            let mut guard = InflightGuard {
+            let mut guard = McpInflightGuard {
                 hub: self,
                 key: key.clone(),
                 armed: true,
@@ -180,15 +165,23 @@ impl ProjectServiceHub {
             if let Some(handle) = existing_to_reconcile {
                 let reconciled =
                     slim_cli::reconcile_project_mcp_handle(&handle, &key, false, None).is_ok();
-                let mut state = lock(&self.mcp);
-                state.inflight.remove(&key);
-                guard.armed = false;
-                self.mcp_cv.notify_all();
-                if state.mcp_gen != mcp_gen {
+                let stale = {
+                    let mut state = lock(&self.mcp);
+                    state.inflight.remove(&key);
+                    guard.armed = false;
+                    self.mcp_cv.notify_all();
+                    if state.mcp_gen != mcp_gen {
+                        true
+                    } else {
+                        if reconciled && let Some(entry) = state.by_cwd.get_mut(&key) {
+                            entry.stamp = config_stamp;
+                        }
+                        false
+                    }
+                };
+                if stale {
+                    slim_cli::shutdown_handles_blocking(vec![handle], None, MIN_SHUTDOWN_GRACE);
                     continue;
-                }
-                if reconciled && let Some(entry) = state.by_cwd.get_mut(&key) {
-                    entry.stamp = config_stamp;
                 }
                 return Some(handle);
             }
@@ -231,10 +224,22 @@ fn hub() -> &'static ProjectServiceHub {
     HUB.get_or_init(ProjectServiceHub::new)
 }
 
-use crate::util::lock_unpoisoned as lock;
+use crate::util::{canonical_path_or_self, lock_unpoisoned as lock};
 
-fn canonical_key(cwd: &Path) -> PathBuf {
-    std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+struct McpInflightGuard<'a> {
+    hub: &'a ProjectServiceHub,
+    key: PathBuf,
+    armed: bool,
+}
+
+impl Drop for McpInflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = lock(&self.hub.mcp);
+            state.inflight.remove(&self.key);
+            self.hub.mcp_cv.notify_all();
+        }
+    }
 }
 
 /// Retorna o `CodeIntelligenceHandle` isolado por `canonical_cwd` (mantendo um
@@ -259,27 +264,55 @@ pub fn shared_mcp(cwd: &Path, config_stamp: u64) -> Option<McpHandle> {
 /// Devolve o conjunto de diretórios canônicos realmente reconciliados no hub.
 pub fn reconcile_mcp(cwd: Option<&Path>, stamp_for: impl Fn(&Path) -> u64) -> HashSet<PathBuf> {
     let hub = hub();
-    let filter = cwd.map(canonical_key);
-    let (mcp_gen, targets): (u64, Vec<(PathBuf, McpHandle)>) = {
+    let filter = cwd.map(canonical_path_or_self);
+    let dirs: Vec<PathBuf> = {
         let state = lock(&hub.mcp);
-        let list = state
+        state
             .by_cwd
-            .iter()
-            .filter(|(k, _)| filter.as_ref().is_none_or(|f| f == *k))
-            .map(|(k, e)| (k.clone(), e.handle.clone()))
-            .collect();
-        (state.mcp_gen, list)
+            .keys()
+            .filter(|k| filter.as_ref().is_none_or(|f| f == *k))
+            .cloned()
+            .collect()
     };
     let mut reconciled = HashSet::new();
-    for (dir, handle) in targets {
-        let pre_stamp = stamp_for(&dir);
-        if slim_cli::reconcile_project_mcp_handle(&handle, &dir, false, None).is_ok() {
+    for dir in dirs {
+        let Some((mcp_gen, handle)) = ({
             let mut state = lock(&hub.mcp);
-            if state.mcp_gen == mcp_gen
-                && let Some(entry) = state.by_cwd.get_mut(&dir)
-            {
-                entry.stamp = pre_stamp;
+            while state.inflight.contains(&dir) {
+                state = hub.mcp_cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
+            let Some(handle) = state.by_cwd.get(&dir).map(|e| e.handle.clone()) else {
+                continue;
+            };
+            state.inflight.insert(dir.clone());
+            Some((state.mcp_gen, handle))
+        }) else {
+            continue;
+        };
+        let mut guard = McpInflightGuard {
+            hub,
+            key: dir.clone(),
+            armed: true,
+        };
+        let pre_stamp = stamp_for(&dir);
+        let ok = slim_cli::reconcile_project_mcp_handle(&handle, &dir, false, None).is_ok();
+        let stale = {
+            let mut state = lock(&hub.mcp);
+            state.inflight.remove(&dir);
+            guard.armed = false;
+            hub.mcp_cv.notify_all();
+            if state.mcp_gen != mcp_gen {
+                true
+            } else {
+                if ok && let Some(entry) = state.by_cwd.get_mut(&dir) {
+                    entry.stamp = pre_stamp;
+                }
+                false
+            }
+        };
+        if stale {
+            slim_cli::shutdown_handles_blocking(vec![handle], None, MIN_SHUTDOWN_GRACE);
+        } else if ok {
             reconciled.insert(dir);
         }
     }
@@ -299,24 +332,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "slim-desktop-hub-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn shared_code_intelligence_deduplicates_isolates_and_rebuilds_cleanly() {
         let hub = Arc::new(ProjectServiceHub::new());
-        let ws_a = temp_dir("a");
-        let ws_b = temp_dir("b");
+        let ws_a = crate::util::TestDir::new("hub-a");
+        let ws_b = crate::util::TestDir::new("hub-b");
         std::fs::write(ws_b.join("slim.toml"), "[lsp]\nenabled = false\n").unwrap();
 
         let a1 = hub
@@ -341,7 +361,7 @@ mod tests {
         let threads: Vec<_> = (0..4)
             .map(|_| {
                 let h = Arc::clone(&hub);
-                let p = ws_a.clone();
+                let p = ws_a.path().to_path_buf();
                 std::thread::spawn(move || h.shared_code_intelligence(&p, 200, 3))
             })
             .collect();
@@ -361,8 +381,5 @@ mod tests {
             "pool must reinitialize cleanly after shutdown_all"
         );
         hub.shutdown_all(Instant::now() + Duration::from_secs(2));
-
-        let _ = std::fs::remove_dir_all(&ws_a);
-        let _ = std::fs::remove_dir_all(&ws_b);
     }
 }

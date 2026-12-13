@@ -234,3 +234,18 @@ pub fn resolve(text: &str, author: &str, roster: &Roster) -> Result<Resolved, Me
     }
     Ok(out)
 }
+
+/// Formata uma lista de membros como "@a, @b and @c".
+pub(super) fn format_members<'a>(list: impl Iterator<Item = &'a str>) -> String {
+    let v: Vec<String> = list.map(|n| format!("@{n}")).collect();
+    match v.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Rodapé padrão de posição no quadro devolvido às ferramentas de swarm.
+pub(super) fn board_footer(head: u64, cursor: u64) -> String {
+    format!("Board head is #{head}; you have read up to #{cursor}.")
+}

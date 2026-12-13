@@ -3,6 +3,7 @@
 //! por clique ou arraste.
 
 use super::*;
+use eframe::egui::{Rect, pos2};
 
 const RAIL_W: f32 = 18.0;
 const RAIL_PAD_Y: f32 = 8.0;
@@ -90,23 +91,31 @@ pub(super) fn paint_minimap(
     ui: &mut Ui,
     p: &Palette,
     id: Id,
-    inner_rect: egui::Rect,
+    inner_rect: Rect,
     scroll_y: f32,
     content_h: f32,
     entries: &[MinimapEntry],
     offset_s: i64,
     now_ms: u64,
-) -> Option<f32> {
+) -> Option<(f32, bool)> {
     let viewport_h = inner_rect.height();
-    if content_h <= viewport_h * 1.8 || entries.len() < 2 || inner_rect.width() < 120.0 {
+    let should_show =
+        content_h > viewport_h * 1.8 && entries.len() >= 2 && inner_rect.width() >= 120.0;
+    let vis = ease_to(
+        ui.ctx(),
+        id.with("vis"),
+        if should_show { 1.0 } else { 0.0 },
+        theme::MOTION_MOVE,
+    );
+    if (!should_show && vis <= 0.01) || entries.is_empty() || inner_rect.width() < 120.0 {
         return None;
     }
-    let rail = egui::Rect::from_min_max(
-        egui::pos2(
+    let rail = Rect::from_min_max(
+        pos2(
             inner_rect.right() - RAIL_W - RAIL_RIGHT_INSET,
             inner_rect.top() + RAIL_PAD_Y,
         ),
-        egui::pos2(
+        pos2(
             inner_rect.right() - RAIL_RIGHT_INSET,
             inner_rect.bottom() - RAIL_PAD_Y,
         ),
@@ -114,77 +123,71 @@ pub(super) fn paint_minimap(
     if rail.height() < 32.0 {
         return None;
     }
-
     let resp = ui.interact(rail, id, Sense::click_and_drag());
     let hover = anim(ui, id.with("hover"), resp.hovered() || resp.dragged());
     let painter = ui.painter().with_clip_rect(inner_rect);
-
-    // Fundo discreto só aparece ao aproximar o ponteiro.
     if hover > 0.01 {
-        let rail_bg = p.hover.gamma_multiply(hover * 0.9);
-        painter.rect_filled(rail, CornerRadius::same(theme::RADIUS_S), rail_bg);
+        rect_fill(
+            &painter,
+            rail,
+            theme::RADIUS_S,
+            p.hover.gamma_multiply(hover * 0.9 * vis),
+        );
     }
-
-    // Faixa sutil da janela visível.
     let (top_f, bot_f) = viewport_band(scroll_y, viewport_h, content_h);
-    let raw_top = rail.top() + top_f * rail.height();
-    let raw_bot = rail.top() + bot_f * rail.height();
-    let band_h = (raw_bot - raw_top).max(14.0).min(rail.height());
-    let band_top = raw_top.min(rail.bottom() - band_h).max(rail.top());
-    let band = egui::Rect::from_min_max(
-        egui::pos2(rail.left() + 1.0, band_top),
-        egui::pos2(rail.right() - 1.0, band_top + band_h),
+    let (raw_top, raw_bot) = (
+        rail.top() + top_f * rail.height(),
+        rail.top() + bot_f * rail.height(),
     );
-    let band_fill = p.ink.gamma_multiply(0.06 + 0.06 * hover);
-    let band_stroke = Stroke::new(1.0, p.border.gamma_multiply(0.55 + 0.45 * hover));
-    painter.rect(
+    let band_h = (raw_bot - raw_top).clamp(14.0, rail.height());
+    let band_top = raw_top.clamp(rail.top(), rail.bottom() - band_h);
+    let band = Rect::from_min_max(
+        pos2(rail.left() + 1.0, band_top),
+        pos2(rail.right() - 1.0, band_top + band_h),
+    );
+    rect_box(
+        &painter,
         band,
-        CornerRadius::same(theme::RADIUS_XS),
-        band_fill,
-        band_stroke,
-        egui::StrokeKind::Inside,
+        theme::RADIUS_XS,
+        p.ink.gamma_multiply((0.06 + 0.06 * hover) * vis),
+        Stroke::new(1.0, p.border.gamma_multiply((0.55 + 0.45 * hover) * vis)),
     );
 
-    // Identifica o marcador sob o ponteiro (para realce e dica).
-    let hovered_idx = if resp.hovered() {
-        ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
-            nearest_tick(entries, pos.y, rail.top(), rail.height(), HOVER_RADIUS_PX)
+    let hovered_idx = resp
+        .hovered()
+        .then(|| {
+            ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+                nearest_tick(entries, pos.y, rail.top(), rail.height(), HOVER_RADIUS_PX)
+            })
         })
-    } else {
-        None
-    };
+        .flatten();
 
-    // Desenha um traço por turno e traços finos extras para ocorrências de ⌘F.
     let base_alpha = 0.55 + 0.40 * hover;
     for (idx, entry) in entries.iter().enumerate() {
         let y = rail.top() + entry.y_frac.clamp(0.0, 1.0) * rail.height();
-        let is_hot = hovered_idx == Some(idx);
+        let hot_t = anim(ui, id.with(("tick", idx)), hovered_idx == Some(idx));
         let standalone_find =
             entry.is_find_hit && entry.preview.is_empty() && !entry.edited && !entry.has_error;
-
         if !standalone_find {
-            let (mut w, h, color): (f32, f32, Color32) = if entry.has_error {
+            let (base_w, h, color) = if entry.has_error {
                 (11.0, 2.5, p.danger)
             } else if entry.edited {
                 (11.0, 2.5, p.accent.lerp_to_gamma(p.ink, 0.35))
             } else {
                 (6.0, 2.0, p.text3)
             };
-            if is_hot {
-                w = (w + 2.5).min(rail.width() - 3.0);
-            }
-            let alpha = if is_hot { 1.0 } else { base_alpha };
-            let tick = egui::Rect::from_min_max(
-                egui::pos2(rail.right() - 2.0 - w, y - h * 0.5),
-                egui::pos2(rail.right() - 2.0, y + h * 0.5),
+            let w = (base_w + 2.5 * hot_t).min(rail.width() - 3.0);
+            let tick = Rect::from_min_max(
+                pos2(rail.right() - 2.0 - w, y - h * 0.5),
+                pos2(rail.right() - 2.0, y + h * 0.5),
             );
-            painter.rect_filled(
+            rect_fill(
+                &painter,
                 tick,
-                CornerRadius::same(theme::RADIUS_XXS),
-                color.gamma_multiply(alpha),
+                theme::RADIUS_XXS,
+                color.gamma_multiply((base_alpha + (1.0 - base_alpha) * hot_t) * vis),
             );
         }
-
         if entry.is_find_hit {
             let fw = if standalone_find { 12.0 } else { 4.0 };
             let fx0 = if standalone_find {
@@ -192,17 +195,15 @@ pub(super) fn paint_minimap(
             } else {
                 rail.left() + 2.0
             };
-            let find_tick =
-                egui::Rect::from_min_max(egui::pos2(fx0, y - 0.75), egui::pos2(fx0 + fw, y + 0.75));
-            painter.rect_filled(
-                find_tick,
-                CornerRadius::same(theme::RADIUS_XXS),
-                p.info.gamma_multiply(if is_hot { 1.0 } else { 0.85 }),
+            rect_fill(
+                &painter,
+                Rect::from_min_max(pos2(fx0, y - 0.75), pos2(fx0 + fw, y + 0.75)),
+                theme::RADIUS_XXS,
+                p.info.gamma_multiply((0.85 + 0.15 * hot_t) * vis),
             );
         }
     }
-
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = hand(resp);
     if let Some(idx) = hovered_idx {
         let entry = &entries[idx];
         let preview = first_line_preview(&entry.preview, PREVIEW_MAX_CHARS);
@@ -231,33 +232,19 @@ pub(super) fn paint_minimap(
     }
 
     let max_scroll = (content_h - viewport_h).max(0.0);
-    if resp.dragged()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        return Some(scroll_for_pointer(
-            pos.y,
-            rail.top(),
-            rail.height(),
-            viewport_h,
-            content_h,
-        ));
-    }
-    if resp.clicked()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        if let Some(idx) = nearest_tick(entries, pos.y, rail.top(), rail.height(), HOVER_RADIUS_PX)
-        {
-            let target =
-                (entries[idx].y_frac.clamp(0.0, 1.0) * content_h - 24.0).clamp(0.0, max_scroll);
-            return Some(target);
+    let pointer = resp.interact_pointer_pos();
+    if let Some(pos) = pointer.filter(|_| resp.dragged() || resp.clicked()) {
+        let scroll = if resp.clicked() {
+            nearest_tick(entries, pos.y, rail.top(), rail.height(), HOVER_RADIUS_PX).map(|idx| {
+                (entries[idx].y_frac.clamp(0.0, 1.0) * content_h - 24.0).clamp(0.0, max_scroll)
+            })
+        } else {
+            None
         }
-        return Some(scroll_for_pointer(
-            pos.y,
-            rail.top(),
-            rail.height(),
-            viewport_h,
-            content_h,
-        ));
+        .unwrap_or_else(|| {
+            scroll_for_pointer(pos.y, rail.top(), rail.height(), viewport_h, content_h)
+        });
+        return Some((scroll, resp.clicked()));
     }
     None
 }

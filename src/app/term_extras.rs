@@ -37,7 +37,7 @@ pub struct ScriptsCache {
 }
 
 impl ScriptsCache {
-    pub fn scripts_for(&mut self, dir: &Path) -> &[ProjectScript] {
+    fn scripts_for(&mut self, dir: &Path) -> &[ProjectScript] {
         let sig = dir_signature(dir);
         if self.dir.as_deref() != Some(dir) || self.sig != Some(sig) {
             self.scripts = detect_scripts(dir);
@@ -92,7 +92,7 @@ fn dir_signature(dir: &Path) -> ManifestSig {
 
 /// Detecta scripts executáveis em `package.json`, `Cargo.toml`, `Makefile`/`GNUmakefile` e
 /// `pyproject.toml` presentes em `dir`.
-pub fn detect_scripts(dir: &Path) -> Vec<ProjectScript> {
+fn detect_scripts(dir: &Path) -> Vec<ProjectScript> {
     let mut out = Vec::new();
     detect_package_json(dir, &mut out);
     detect_cargo_toml(dir, &mut out);
@@ -385,35 +385,14 @@ fn parse_toml_string(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(1);
-            let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "slim-term-extras-{label}-{}-{n}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir).expect("criar pasta temporária");
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::util::TestDir;
 
     #[test]
     fn detects_package_json_and_walks_parents_for_lockfile() {
-        let root = TempDir::new("pkg");
-        let sub = root.0.join("apps/web");
+        let root = TestDir::new("term-pkg");
+        let sub = root.join("apps/web");
         fs::create_dir_all(&sub).unwrap();
-        fs::write(root.0.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
         fs::write(
             sub.join("package.json"),
             r#"{
@@ -447,9 +426,9 @@ mod tests {
 
     #[test]
     fn detects_cargo_toml_defaults_and_bin_targets() {
-        let dir = TempDir::new("cargo");
+        let dir = TestDir::new("term-cargo");
         fs::write(
-            dir.0.join("Cargo.toml"),
+            dir.join("Cargo.toml"),
             r#"
 [package]
 name = "demo"
@@ -465,7 +444,7 @@ name = 'migrator'
         )
         .unwrap();
 
-        let scripts = detect_scripts(&dir.0);
+        let scripts = detect_scripts(&dir);
         assert_eq!(
             scripts,
             vec![
@@ -500,9 +479,9 @@ name = 'migrator'
 
     #[test]
     fn detects_makefile_plain_targets_and_skips_special_or_vars() {
-        let dir = TempDir::new("make");
+        let dir = TestDir::new("term-make");
         fs::write(
-            dir.0.join("Makefile"),
+            dir.join("Makefile"),
             "\
 .PHONY: build test
 CC := clang
@@ -520,7 +499,7 @@ test-unit: build
         )
         .unwrap();
 
-        let scripts = detect_scripts(&dir.0);
+        let scripts = detect_scripts(&dir);
         assert_eq!(
             scripts,
             vec![
@@ -540,15 +519,15 @@ test-unit: build
 
     #[test]
     fn detects_pyproject_scripts_with_uv_poetry_and_pdm() {
-        let dir_uv = TempDir::new("py-uv");
-        fs::write(dir_uv.0.join("uv.lock"), "").unwrap();
+        let dir_uv = TestDir::new("term-py-uv");
+        fs::write(dir_uv.join("uv.lock"), "").unwrap();
         fs::write(
-            dir_uv.0.join("pyproject.toml"),
+            dir_uv.join("pyproject.toml"),
             "[project.scripts]\nserve = \"app:main\"\n\"lint-fix\" = \"app:lint\"\n",
         )
         .unwrap();
         assert_eq!(
-            detect_scripts(&dir_uv.0),
+            detect_scripts(&dir_uv),
             vec![
                 ProjectScript {
                     name: "serve".into(),
@@ -563,14 +542,14 @@ test-unit: build
             ]
         );
 
-        let dir_poetry = TempDir::new("py-poetry");
+        let dir_poetry = TestDir::new("term-py-poetry");
         fs::write(
-            dir_poetry.0.join("pyproject.toml"),
+            dir_poetry.join("pyproject.toml"),
             "[tool.poetry.scripts]\napi = \"pkg.cli:run\"\n",
         )
         .unwrap();
         assert_eq!(
-            detect_scripts(&dir_poetry.0),
+            detect_scripts(&dir_poetry),
             vec![ProjectScript {
                 name: "api".into(),
                 run: "poetry run api".into(),
@@ -578,15 +557,15 @@ test-unit: build
             }]
         );
 
-        let dir_pdm = TempDir::new("py-pdm");
-        fs::write(dir_pdm.0.join("pdm.lock"), "").unwrap();
+        let dir_pdm = TestDir::new("term-py-pdm");
+        fs::write(dir_pdm.join("pdm.lock"), "").unwrap();
         fs::write(
-            dir_pdm.0.join("pyproject.toml"),
+            dir_pdm.join("pyproject.toml"),
             "[project.scripts]\nworker = \"pkg:work\"\n",
         )
         .unwrap();
         assert_eq!(
-            detect_scripts(&dir_pdm.0),
+            detect_scripts(&dir_pdm),
             vec![ProjectScript {
                 name: "worker".into(),
                 run: "pdm run worker".into(),
@@ -597,41 +576,37 @@ test-unit: build
 
     #[test]
     fn scripts_cache_reuses_and_invalidates_on_change() {
-        let dir = TempDir::new("cache");
-        let pkg = dir.0.join("package.json");
+        let dir = TestDir::new("term-cache");
+        let pkg = dir.join("package.json");
         fs::write(&pkg, r#"{"scripts":{"dev":"vite"}}"#).unwrap();
 
         let mut cache = ScriptsCache::default();
-        assert_eq!(cache.scripts_for(&dir.0).len(), 1);
-        assert_eq!(cache.scripts_for(&dir.0)[0].name, "dev");
+        assert_eq!(cache.scripts_for(&dir).len(), 1);
+        assert_eq!(cache.scripts_for(&dir)[0].name, "dev");
 
         // Altera tamanho do manifesto para invalidar imediatamente a assinatura.
         fs::write(&pkg, r#"{"scripts":{"dev":"vite","build":"vite build"}}"#).unwrap();
-        let updated = cache.scripts_for(&dir.0);
+        let updated = cache.scripts_for(&dir);
         assert_eq!(updated.len(), 2);
         assert_eq!(updated[1].name, "build");
     }
 
     #[test]
     fn scripts_cache_throttles_immediate_repoll_but_switches_dirs() {
-        let d1 = TempDir::new("throttle-a");
-        let d2 = TempDir::new("throttle-b");
-        fs::write(d1.0.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
-        fs::write(
-            d2.0.join("package.json"),
-            r#"{"scripts":{"test":"vitest"}}"#,
-        )
-        .unwrap();
+        let d1 = TestDir::new("term-throttle-a");
+        let d2 = TestDir::new("term-throttle-b");
+        fs::write(d1.join("package.json"), r#"{"scripts":{"dev":"vite"}}"#).unwrap();
+        fs::write(d2.join("package.json"), r#"{"scripts":{"test":"vitest"}}"#).unwrap();
         let mut cache = ScriptsCache::default();
-        assert_eq!(cache.scripts_for_throttled(&d1.0)[0].name, "dev");
+        assert_eq!(cache.scripts_for_throttled(&d1)[0].name, "dev");
         fs::write(
-            d1.0.join("package.json"),
+            d1.join("package.json"),
             r#"{"scripts":{"build":"vite build"}}"#,
         )
         .unwrap();
         // Dentro da janela de TTL mantém o cache sem reler o disco a cada quadro.
-        assert_eq!(cache.scripts_for_throttled(&d1.0)[0].name, "dev");
+        assert_eq!(cache.scripts_for_throttled(&d1)[0].name, "dev");
         // Trocar de pasta invalida na hora.
-        assert_eq!(cache.scripts_for_throttled(&d2.0)[0].name, "test");
+        assert_eq!(cache.scripts_for_throttled(&d2)[0].name, "test");
     }
 }

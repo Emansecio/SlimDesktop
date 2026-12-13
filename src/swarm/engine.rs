@@ -23,9 +23,13 @@ use std::time::{Duration, Instant};
 
 /// Agentes ativos por swarm, contando o coordenador.
 pub const DEFAULT_MAX_MEMBERS: usize = 6;
-/// Teto de tokens por swarm (0 = sem teto): soma entrada e saída de cada turno. Também é quanto o
-/// teto sobe quando você retoma um swarm que parou nele.
-pub const DEFAULT_BUDGET_TOKENS: u64 = 20_000_000;
+/// Teto de tokens por swarm (0 = sem teto): soma entrada e saída ponderada de cada turno. Também é
+/// quanto o teto sobe quando você retoma um swarm que parou nele.
+pub const DEFAULT_BUDGET_TOKENS: u64 = 5_000_000;
+/// Quantos posts passivos acumulam antes de acordar o Narrador imediatamente.
+pub const NARRATOR_BATCH_POSTS: usize = 5;
+/// Janela máxima de debounce antes de acordar o Narrador com posts passivos acumulados.
+pub const NARRATOR_DEBOUNCE: Duration = Duration::from_secs(30);
 /// A partir desta fração do teto a tela avisa que ele está perto.
 pub const BUDGET_WARN: f64 = 0.8;
 /// A partir desta fração do teto o swarm entra em wrap-up gracioso (sem novos membros,
@@ -115,6 +119,14 @@ pub trait Host {
     ) -> Result<u64, String>;
     /// Manda uma mensagem à sessão (ou põe na fila, se ela estiver trabalhando).
     fn send(&mut self, session: u64, text: &str);
+    /// Como `send`, devolvendo `false` se a sessão recusou o envio (ex.: `waiting_held` ou fila retida)
+    /// para que o motor não avance o cursor de leitura nem perca o despertar.
+    fn send_accepted(&mut self, session: u64, text: &str) -> bool {
+        self.send(session, text);
+        true
+    }
+    /// Remove uma sessão recém-criada quando o `Control::Add` falha (evita sessão órfã na sidebar).
+    fn delete_session(&mut self, _session: u64) {}
     /// Entrega instrução imediata durante o turno em andamento (`SteerInbox`).
     /// Devolve `false` se o agente não estiver rodando ou não suportar steer.
     fn steer(&mut self, _session: u64, _text: &str) -> bool {
@@ -142,6 +154,10 @@ pub trait Host {
     fn work_land(&mut self, session: u64, expect: &str) -> Result<String, String>;
     /// Apaga a pasta própria da sessão.
     fn work_drop(&mut self, session: u64) -> Result<(), String>;
+    /// Apaga a pasta própria da sessão descartando também o branch git (`git branch -D`).
+    fn work_drop_force(&mut self, session: u64) -> Result<(), String> {
+        self.work_drop(session)
+    }
     /// Arquivos em que o trabalho da sessão conflita com o checkout da pessoa (vazio: junta sem
     /// conflito, ou não deu para prever) e o commit dela que o agente deve juntar na cópia.
     fn work_conflicts(&self, _session: u64) -> Option<(Vec<String>, String)> {
@@ -153,7 +169,6 @@ pub trait Host {
 pub struct Meta {
     pub id: String,
     pub project_id: u64,
-    pub coordinator_session: u64,
     pub created_ms: u64,
     #[serde(default)]
     pub stopped: bool,
@@ -168,6 +183,9 @@ pub struct Meta {
     /// `DEFAULT_BUDGET_TOKENS`, senão o swarm pararia de novo no mesmo instante.
     #[serde(default)]
     pub tokens_at_stop: u64,
+    /// Persistido para não re-disparar `[budget]` duplicado após reiniciar o app em >= 95% do teto.
+    #[serde(default)]
+    pub settling: bool,
 }
 
 fn default_max() -> usize {
@@ -196,6 +214,8 @@ pub struct Engine {
     quiet: Quiet,
     /// Entrou nos últimos 5% do orçamento: bloqueia novos membros e orienta wrap-up.
     settling: bool,
+    /// Acordadas passivas do Narrador aguardando lote (`NARRATOR_BATCH_POSTS`) ou debounce (`NARRATOR_DEBOUNCE`).
+    narrator_pending: HashMap<String, (Ring, Instant)>,
 }
 
 #[derive(Default)]
@@ -257,13 +277,13 @@ impl Engine {
         let meta = Meta {
             id,
             project_id,
-            coordinator_session,
             created_ms,
             stopped: false,
             max_members: DEFAULT_MAX_MEMBERS,
             stop_reason: String::new(),
             budget_tokens: DEFAULT_BUDGET_TOKENS,
             tokens_at_stop: 0,
+            settling: false,
         };
         write_meta(&dir, &meta)?;
         let spec = MemberSpec {
@@ -290,6 +310,7 @@ impl Engine {
     pub fn open(dir: &Path) -> io::Result<Engine> {
         let meta: Meta = serde_json::from_slice(&std::fs::read(dir.join("swarm.json"))?)
             .map_err(io::Error::from)?;
+        let settling = meta.settling;
         let mut e = Engine {
             dir: dir.to_path_buf(),
             meta,
@@ -303,16 +324,11 @@ impl Engine {
             runtime: MemberRuntime::default(),
             starting: Vec::new(),
             quiet: Quiet::default(),
-            settling: false,
+            settling,
+            narrator_pending: HashMap::new(),
         };
         // O quadro inteiro (cada leitura traz no máximo alguns MB).
-        loop {
-            let before = e.offset;
-            e.read_new()?;
-            if e.offset == before {
-                break;
-            }
-        }
+        e.read_all()?;
         let head = e.roster.head;
         e.runtime.stagnation_head = head;
         e.runtime.stagnation_floor = head;
@@ -347,6 +363,16 @@ impl Engine {
         &self.roster.title
     }
 
+    fn read_all(&mut self) -> io::Result<()> {
+        loop {
+            let before = self.offset;
+            self.read_new()?;
+            if self.offset == before {
+                return Ok(());
+            }
+        }
+    }
+
     /// Traz as linhas novas do quadro para o registro, para `entries` e para `unseen`.
     fn read_new(&mut self) -> io::Result<()> {
         let batch = self.board.read_from(self.offset)?;
@@ -354,24 +380,41 @@ impl Engine {
             self.entries.clear();
             self.unseen.clear();
             self.roster = Roster::default();
+            self.wake = Wake::default();
+            self.answered.clear();
+            self.quiet.head = 0;
+            self.quiet.since = None;
             self.runtime.stagnation_head = 0;
             self.runtime.stagnation_floor = 0;
             self.runtime.stagnation_warned.clear();
             super::inprocess::clear_swarm_cursors(&self.dir);
+            super::inprocess::bump_swarm_epoch(&self.dir);
+            cursors::clear_all(&self.dir);
         }
         self.offset = batch.offset;
+        let added_start = self.entries.len();
         for e in batch.entries {
-            // O quadro numera as linhas em ordem. Uma linha escrita por fora com número repetido,
-            // menor ou absurdo (o registro não a aplica) não entra: a tela e as buscas contam
-            // com números únicos e crescentes.
-            let before = self.roster.head;
-            self.roster.apply(&e);
-            if self.roster.head != before {
-                self.entries.push(e.clone());
-                self.unseen.push(e);
-            }
+            self.push_if_new(e);
+        }
+        if self.entries.len() > added_start {
+            super::inprocess::record_swarm_entries(
+                &self.dir,
+                added_start,
+                &self.entries[added_start..],
+            );
         }
         Ok(())
+    }
+
+    fn push_if_new(&mut self, e: Entry) {
+        // O quadro numera as linhas em ordem. Uma linha escrita por fora com número repetido,
+        // menor ou absurdo (o registro não a aplica) não entra.
+        let before = self.roster.head;
+        self.roster.apply(&e);
+        if self.roster.head != before {
+            self.entries.push(e.clone());
+            self.unseen.push(e);
+        }
     }
 
     /// Escreve e relê na hora: o registro precisa do agente novo antes do próximo passo, e o que
@@ -379,17 +422,22 @@ impl Engine {
     /// anterior, que tem número menor).
     fn append(&mut self, e: Entry) -> Result<Entry, String> {
         let e = self.board.append(e).map_err(|e| e.to_string())?;
-        if self.read_new().is_err() {
-            self.roster.apply(&e);
+        if self.read_new().is_err() && e.n == self.roster.head.saturating_add(1) {
+            self.push_if_new(e.clone());
         }
         Ok(e)
     }
 
-    fn note(&mut self, text: &str) {
-        let mentions = mentions::resolve(text, APP, &self.roster)
+    fn resolve_mentions(&self, text: &str, actor: &str) -> Vec<super::mentions::Mention> {
+        mentions::resolve(text, actor, &self.roster)
             .map(|r| r.mentions)
-            .unwrap_or_default();
-        let _ = self.append(Entry::note(text, mentions));
+            .unwrap_or_default()
+    }
+
+    fn note(&mut self, text: &str) {
+        let clipped = crate::text_util::clip_ellipsis_bytes(text, super::board::POST_MAX);
+        let mentions = self.resolve_mentions(&clipped, APP);
+        let _ = self.append(Entry::note(&clipped, mentions));
     }
 
     /// O programa (provedor) do swarm: o do coordenador. Todos os agentes rodam nele.
@@ -549,7 +597,8 @@ impl Engine {
                     break;
                 }
                 bytes += block.len();
-                Ring::add(&mut ring, e);
+                let direct = super::wake::is_direct_call(e, m);
+                Ring::add(&mut ring, e, direct);
                 full.push(block);
             } else {
                 digest.push(e);
@@ -601,6 +650,32 @@ impl Engine {
         Some((out, delivered))
     }
 
+    /// Registra o resultado após `host.send`: volta a dormir se não começou a trabalhar, ou marca
+    /// o que foi entregue. Devolve `true` se a sessão entrou em `Working`.
+    fn finish_send(
+        &mut self,
+        name: &str,
+        session: u64,
+        delivered: u64,
+        head: u64,
+        park_unless_working: bool,
+        host: &dyn Host,
+    ) -> bool {
+        let after = host.run_state(session);
+        if after != RunState::Working {
+            if park_unless_working || after == RunState::Waiting {
+                self.wake.park(name, head);
+            }
+            return false;
+        }
+        if delivered > 0 {
+            self.runtime.forked.remove(name);
+            cursors::mark_read(&self.dir, name, delivered);
+            self.wake.on_push_delivered(name, delivered);
+        }
+        true
+    }
+
     /// Acorda `name` com o que ele não leu até `upto`. No meio de um turno (ou esperando você),
     /// nada agora: quando o turno acabar, `turn_ended` vê o que ficou sem ler e toca de uma vez
     /// (senão chegariam dois avisos iguais). O cursor só anda se a sessão começou; se não começou,
@@ -623,13 +698,90 @@ impl Engine {
             (None, None) => return,
         };
         self.runtime.stuck.remove(name);
-        host.send(session, &prompt);
-        if host.run_state(session) != RunState::Working {
-            self.wake.park(name, self.roster.head);
-        } else if delivered > 0 {
-            self.runtime.forked.remove(name);
-            cursors::mark_read(&self.dir, name, delivered);
+        if !host.send_accepted(session, &prompt) {
+            // Não avança cursor nem park em `head`: mantém a menção pendente para entrega futura.
+            let since = self.cursor_of(name);
+            self.wake.park(name, since);
+            return;
         }
+        self.finish_send(name, session, delivered, self.roster.head, true, host);
+    }
+
+    fn is_narrator(&self, name: &str) -> bool {
+        self.roster
+            .get(name)
+            .is_some_and(|m| m.spec.role.hears_everything())
+    }
+
+    fn narrator_should_flush(&self, ring: &Ring, since: Instant, now: Instant) -> bool {
+        ring.direct
+            || ring.count >= NARRATOR_BATCH_POSTS
+            || self.is_done()
+            || self.settling
+            || now.saturating_duration_since(since) >= NARRATOR_DEBOUNCE
+    }
+
+    fn queue_or_deliver_ring(&mut self, name: &str, ring: Ring, head: u64, host: &mut dyn Host) {
+        let now = Instant::now();
+        if self.is_narrator(name) {
+            let flush = {
+                let entry = self
+                    .narrator_pending
+                    .entry(name.to_string())
+                    .or_insert_with(|| (ring.clone(), now));
+                if entry.0.first != ring.first
+                    || entry.0.last != ring.last
+                    || entry.0.count != ring.count
+                {
+                    entry.0.merge(ring);
+                }
+                let (r_ref, since) = (&entry.0, entry.1);
+                r_ref.direct
+                    || r_ref.count >= NARRATOR_BATCH_POSTS
+                    || self.is_done()
+                    || self.settling
+                    || now.saturating_duration_since(since) >= NARRATOR_DEBOUNCE
+            };
+            if !flush {
+                self.wake.park(name, head);
+                return;
+            }
+            if let Some((merged, _)) = self.narrator_pending.remove(name)
+                && let Some(session) = self.session_of(name)
+            {
+                self.deliver(name, session, head, Some(&merged), host);
+            }
+            return;
+        }
+        if let Some(session) = self.session_of(name) {
+            self.deliver(name, session, head, Some(&ring), host);
+        }
+    }
+
+    fn flush_due_narrators(
+        &mut self,
+        head: u64,
+        now: Instant,
+        host: &mut dyn Host,
+    ) -> Option<Duration> {
+        let mut due = Vec::new();
+        let mut next_wait: Option<Duration> = None;
+        for (name, (ring, since)) in &self.narrator_pending {
+            if self.narrator_should_flush(ring, *since, now) {
+                due.push(name.clone());
+            } else {
+                let rem = NARRATOR_DEBOUNCE.saturating_sub(now.saturating_duration_since(*since));
+                next_wait = Some(next_wait.map_or(rem, |w| w.min(rem)));
+            }
+        }
+        for name in due {
+            if let Some((ring, _)) = self.narrator_pending.remove(&name)
+                && let Some(session) = self.session_of(&name)
+            {
+                self.deliver(&name, session, head, Some(&ring), host);
+            }
+        }
+        next_wait
     }
 
     /// Chamado a cada quadro do app: lê o novo, atende pedidos, acorda quem foi chamado e confere
@@ -670,8 +822,7 @@ impl Engine {
                 self.stop(host, Stop::Tokens);
                 return Ok(());
             }
-            if !self.settling
-                && settle_cap(self.meta.budget_tokens).is_some_and(|cap| used >= cap)
+            if !self.settling && settle_cap(self.meta.budget_tokens).is_some_and(|cap| used >= cap)
             {
                 self.enter_settling(used, host);
             }
@@ -684,11 +835,28 @@ impl Engine {
         }
         let head = self.roster.head;
         for (name, ring) in self.wake.take_rings() {
-            if let Some(session) = self.session_of(&name) {
-                self.deliver(&name, session, head, Some(&ring), host);
+            self.queue_or_deliver_ring(&name, ring, head, host);
+        }
+        let _ = self.flush_due_narrators(head, Instant::now(), host);
+        Ok(())
+    }
+
+    fn snapshot_idle_worktrees(&self, label: &str, host: &mut dyn Host) {
+        let targets: Vec<(String, u64)> = self
+            .roster
+            .active()
+            .filter(|m| {
+                m.spec.session_id > 0
+                    && m.spec.workspace != Workspace::Same
+                    && !matches!(m.land, Some((LandState::Asked, _)))
+            })
+            .map(|m| (m.spec.name.clone(), m.spec.session_id))
+            .collect();
+        for (name, session) in targets {
+            if host.run_state(session) == RunState::Waiting {
+                let _ = host.work_snapshot(session, &format!("swarm: {label} of @{name}"));
             }
         }
-        Ok(())
     }
 
     /// Entra na fase de wrap-up gracioso ao atingir 95% do teto de tokens:
@@ -696,26 +864,19 @@ impl Engine {
     /// `steer` para membros trabalhando e avisa `@coordinator`.
     fn enter_settling(&mut self, used: u64, host: &mut dyn Host) {
         self.settling = true;
-        let members: Vec<(String, u64, Role, Workspace, bool)> = self
+        self.meta.settling = true;
+        let _ = write_meta(&self.dir, &self.meta);
+        self.snapshot_idle_worktrees("wrap-up snapshot", host);
+        let active: Vec<u64> = self
             .roster
             .active()
-            .filter(|m| m.spec.session_id > 0)
-            .map(|m| {
-                (
-                    m.spec.name.clone(),
-                    m.spec.session_id,
-                    m.spec.role,
-                    m.spec.workspace,
-                    matches!(m.land, Some((LandState::Asked, _))),
-                )
+            .filter(|m| {
+                m.spec.session_id > 0 && matches!(m.spec.role, Role::Worker | Role::Verifier)
             })
+            .map(|m| m.spec.session_id)
             .collect();
-        for (name, session, role, ws, land_asked) in members {
-            let state = host.run_state(session);
-            if ws != Workspace::Same && !land_asked && state == RunState::Waiting {
-                let _ = host.work_snapshot(session, &format!("swarm: wrap-up snapshot of @{name}"));
-            }
-            if matches!(role, Role::Worker | Role::Verifier) && state == RunState::Working {
+        for session in active {
+            if host.run_state(session) == RunState::Working {
                 let _ = host.steer(
                     session,
                     "[Budget wrap-up] The swarm reached 95% of its token cap. Stop starting new work, post a concise summary of what is done and pending on the board, and end your turn.",
@@ -738,7 +899,10 @@ impl Engine {
         }
         self.runtime.stagnation_head = self.roster.head;
         let newly_from = self.entries.partition_point(|e| e.n <= prev_head);
-        if !self.entries[newly_from..].iter().any(|e| self.is_progress(e)) {
+        if !self.entries[newly_from..]
+            .iter()
+            .any(|e| self.is_progress(e))
+        {
             return;
         }
         let floor = self.roster.done_n.max(self.runtime.stagnation_floor);
@@ -783,37 +947,71 @@ impl Engine {
             ));
         }
 
-        // 2) Ping-pong estrito A <-> B por 3 ciclos consecutivos (6 posts) com >= 2 `fail` de Verifier.
+        // 2) Ping-pong por par (A <-> B) resistente a posts intercalados de terceiros:
+        //    verifica a subsequência de cada par de membros ativos nos últimos posts de progresso.
         if alert.is_none() && window.len() >= 6 {
-            let tail = &window[window.len() - 6..];
-            let a = tail[0].from.as_str();
-            let b = tail[1].from.as_str();
-            let alternates = a != b
-                && tail[2].from == a
-                && tail[3].from == b
-                && tail[4].from == a
-                && tail[5].from == b;
-            if alternates {
-                let fails = tail
-                    .iter()
-                    .filter(|e| {
-                        self.roster
-                            .get(&e.from)
-                            .is_some_and(|m| m.spec.role == Role::Verifier)
-                            && parse_verifier_verdict(&e.text) == Some(false)
-                    })
-                    .count();
-                if fails >= 2 {
-                    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-                    let key = format!("ping:{lo}:{hi}");
-                    if !self.runtime.stagnation_warned.contains(&key) {
-                        alert = Some((
-                            key,
-                            format!(
-                                "members {a} and {b} looped for 3 consecutive fail/fix cycles (#{}..#{})",
-                                tail[0].n, tail[5].n
-                            ),
-                        ));
+            let mut authors: Vec<&str> = Vec::new();
+            for e in window {
+                if !authors.contains(&e.from.as_str()) {
+                    authors.push(e.from.as_str());
+                }
+            }
+            'pairs: for i in 0..authors.len() {
+                for j in (i + 1)..authors.len() {
+                    let (a, b) = (authors[i], authors[j]);
+                    let sub: Vec<&Entry> = window
+                        .iter()
+                        .copied()
+                        .filter(|e| e.from == a || e.from == b)
+                        .collect();
+                    if sub.len() < 6 {
+                        continue;
+                    }
+                    let tail = &sub[sub.len() - 6..];
+                    let first = tail[0].from.as_str();
+                    let second = tail[1].from.as_str();
+                    let alternates = first != second
+                        && tail
+                            .iter()
+                            .enumerate()
+                            .all(|(k, e)| e.from == if k % 2 == 0 { first } else { second });
+                    if !alternates {
+                        continue;
+                    }
+                    let fails = tail
+                        .iter()
+                        .filter(|e| {
+                            self.roster
+                                .get(&e.from)
+                                .is_some_and(|m| m.spec.role == Role::Verifier)
+                                && parse_verifier_verdict(&e.text) == Some(false)
+                        })
+                        .count();
+                    let mentions_pair = tail
+                        .iter()
+                        .filter(|e| {
+                            let peer = if e.from == first { second } else { first };
+                            e.mentions_member(peer)
+                        })
+                        .count();
+                    if fails >= 2 || mentions_pair >= 5 {
+                        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                        let key = format!("ping:{lo}:{hi}");
+                        if !self.runtime.stagnation_warned.contains(&key) {
+                            let reason = if fails >= 2 {
+                                format!(
+                                    "members {first} and {second} looped for 3 consecutive fail/fix cycles (#{}..#{})",
+                                    tail[0].n, tail[5].n
+                                )
+                            } else {
+                                format!(
+                                    "members {first} and {second} exchanged 6 alternating ping-pong posts (#{}..#{})",
+                                    tail[0].n, tail[5].n
+                                )
+                            };
+                            alert = Some((key, reason));
+                            break 'pairs;
+                        }
                     }
                 }
             }
@@ -856,6 +1054,10 @@ impl Engine {
     /// o app avisa o coordenador), no máximo `QUIET_MAX` vezes sem alguém postar algo novo.
     /// Devolve em quanto tempo quer ser chamado de novo (`None`: nada a vigiar).
     pub fn idle_tick(&mut self, host: &mut dyn Host, now: Instant) -> Option<Duration> {
+        let mut narrator_wait = None;
+        if !self.meta.stopped && !self.narrator_pending.is_empty() {
+            narrator_wait = self.flush_due_narrators(self.roster.head, now, host);
+        }
         let waiting = |e: &Engine| {
             e.roster
                 .active()
@@ -867,7 +1069,7 @@ impl Engine {
             || !waiting(self)
         {
             self.quiet.since = None;
-            return None;
+            return narrator_wait;
         }
         if self.roster.head != self.quiet.head {
             // Alguém postou depois do último aviso: a conta de avisos recomeça.
@@ -903,7 +1105,8 @@ impl Engine {
         };
         let waited = now.saturating_duration_since(since);
         if waited < self.quiet.after {
-            return Some(self.quiet.after - waited);
+            let quiet_rem = self.quiet.after - waited;
+            return Some(narrator_wait.map_or(quiet_rem, |n| n.min(quiet_rem)));
         }
         self.quiet.notes += 1;
         self.quiet.since = None;
@@ -927,14 +1130,34 @@ impl Engine {
         match monitor {
             Some((name, session)) => {
                 self.wake.unpark(&name);
-                host.send(session, &format!("Everyone on the swarm is waiting and the work is not marked done.{open_text} Read the board and post one short line to @coordinator saying what is pending, citing the posts. Then end your turn."));
-                if host.run_state(session) != RunState::Working {
-                    self.wake.park(&name, self.roster.head);
+                let base_msg = format!(
+                    "Everyone on the swarm is waiting and the work is not marked done.{open_text} Post one short line to @coordinator saying what is pending, citing the posts. Then end your turn."
+                );
+                let (prompt, delivered) = match self.wake_prompt(&name, self.roster.head, PUSH_MAX)
+                {
+                    Some((delta, del)) => (format!("{delta}\n\n{base_msg}"), del),
+                    None => (
+                        format!(
+                            "Everyone on the swarm is waiting and the work is not marked done.{open_text} Read the board and post one short line to @coordinator saying what is pending, citing the posts. Then end your turn."
+                        ),
+                        0,
+                    ),
+                };
+                if host.send_accepted(session, &prompt) {
+                    self.finish_send(&name, session, delivered, self.roster.head, true, host);
+                } else {
+                    self.wake.park(&name, self.cursor_of(&name));
                 }
             }
-            None => self.note(&format!(
-                "@coordinator [quiet] every member is waiting and the work is not marked done.{open_text} Members only wake up when a post mentions them: call by name whoever must act next, or, if everything is finished, tell the person and call team with action done."
-            )),
+            None => {
+                if self.roster.get(COORDINATOR).is_some_and(|m| m.paused) {
+                    self.quiet.notes = self.quiet.notes.saturating_sub(1);
+                    return None;
+                }
+                self.note(&format!(
+                    "@coordinator [quiet] every member is waiting and the work is not marked done.{open_text} Members only wake up when a post mentions them: call by name whoever must act next, or, if everything is finished, tell the person and call team with action done."
+                ));
+            }
         }
         // O próprio aviso não conta como novidade.
         self.quiet.head = self.roster.head;
@@ -1002,6 +1225,24 @@ impl Engine {
             .collect()
     }
 
+    fn append_land_control(
+        &mut self,
+        name: &str,
+        state: LandState,
+        detail: String,
+        head: String,
+    ) -> Result<Entry, String> {
+        self.append(Entry::control(
+            APP,
+            Control::Land {
+                name: name.to_string(),
+                state,
+                detail,
+                head,
+            },
+        ))
+    }
+
     /// A pessoa respondeu ao pedido de integração do trabalho de `name`. Devolve o que mostrar
     /// a ela.
     pub fn land_decided(
@@ -1011,55 +1252,31 @@ impl Engine {
         host: &mut dyn Host,
     ) -> Result<String, String> {
         let _ = self.read_new();
-        let asked = self
-            .roster
-            .get(name)
-            .is_some_and(|m| !m.removed && matches!(m.land, Some((LandState::Asked, _))));
+        let member = self.roster.get(name).filter(|m| !m.removed);
+        let asked = member.is_some_and(|m| matches!(m.land, Some((LandState::Asked, _))));
         let Some(session) = self.session_of(name).filter(|_| asked) else {
             return Err(format!("não há integração pendente de @{name}"));
         };
         // O commit que ela viu no pedido: só ele entra.
-        let expect = self
-            .roster
-            .get(name)
-            .map(|m| m.land_head.clone())
-            .unwrap_or_default();
+        let expect = member.map(|m| m.land_head.clone()).unwrap_or_default();
         // E o que ela leu na tela tem de ser o que a pasta tem: um pedido que não veio do app
         // (linha escrita por fora no quadro) não passa com outra descrição.
-        let shown_detail = self
-            .roster
-            .get(name)
+        let shown_detail = member
             .and_then(|m| m.land.as_ref())
             .map(|(_, d)| d.clone())
             .unwrap_or_default();
         let mut landed_files: Vec<String> = Vec::new();
-        if accept {
-            let matches_shown = match host.work_pending(session) {
-                Ok(p) if p.commits > 0 && worktree::describe(&p) == shown_detail => {
+        let mismatch = accept
+            && match host.work_pending(session) {
+                Ok(p)
+                    if p.commits > 0 && p.dirty == 0 && worktree::describe(&p) == shown_detail =>
+                {
                     landed_files = p.files;
-                    true
+                    false
                 }
-                _ => false,
+                _ => true,
             };
-            if !matches_shown {
-                let e = "the request no longer matches what is in the folder".to_string();
-                self.append(Entry::control(
-                    APP,
-                    Control::Land {
-                        name: name.to_string(),
-                        state: LandState::Failed,
-                        detail: e.clone(),
-                        head: String::new(),
-                    },
-                ))?;
-                self.note(&format!("@coordinator integrating the work of {name} failed: {e}. Nothing changed in the person's checkout. Ask for team land again."));
-                let _ = self.poll(host);
-                return Err(format!(
-                    "Não integrei o trabalho de @{name}: a pasta mudou desde o pedido. Peça a integração de novo."
-                ));
-            }
-        }
-        let files_summary = summarize_files(&landed_files, 8);
+        let files_summary = worktree::summarize_list(&landed_files, 8, " ");
         let (state, detail, said, shown) = if !accept {
             (
                 LandState::Refused,
@@ -1069,13 +1286,25 @@ impl Engine {
                 ),
                 Ok(format!("O trabalho de @{name} não foi integrado.")),
             )
+        } else if mismatch {
+            let e = "the request no longer matches what is in the folder".to_string();
+            (
+                LandState::Failed,
+                e.clone(),
+                format!(
+                    "@coordinator integrating the work of {name} failed: {e}. Nothing changed in the person's checkout. Ask for team land again."
+                ),
+                Err(format!(
+                    "Não integrei o trabalho de @{name}: a pasta mudou desde o pedido. Peça a integração de novo."
+                )),
+            )
         } else {
             match host.work_land(session, &expect) {
                 Ok(head) => {
                     let touched = if files_summary.is_empty() {
                         String::new()
                     } else {
-                        format!(" Changed files: {files_summary}.")
+                        format!(" Changed files: {}.", files_summary.replace('@', ""))
                     };
                     (
                         LandState::Done,
@@ -1086,26 +1315,21 @@ impl Engine {
                         Ok(format!("Trabalho de @{name} integrado ({head}).")),
                     )
                 }
-                Err(e) => (
-                    LandState::Failed,
-                    e.clone(),
-                    format!(
-                        "@coordinator integrating the work of {name} failed: {e}. Nothing changed in the person's checkout. Have {name} fix it in its folder and ask for team land again."
-                    ),
-                    Err(format!("Não consegui integrar o trabalho de @{name}: {e}")),
-                ),
+                Err(e) => {
+                    let safe_e = e.replace('@', "");
+                    (
+                        LandState::Failed,
+                        e.clone(),
+                        format!(
+                            "@coordinator integrating the work of {name} failed: {safe_e}. Nothing changed in the person's checkout. Have {name} fix it in its folder and ask for team land again."
+                        ),
+                        Err(format!("Não consegui integrar o trabalho de @{name}: {e}")),
+                    )
+                }
             }
         };
         let landed_head = (state == LandState::Done).then(|| detail.clone());
-        let entry = self.append(Entry::control(
-            APP,
-            Control::Land {
-                name: name.to_string(),
-                state,
-                detail,
-                head: String::new(),
-            },
-        ))?;
+        let entry = self.append_land_control(name, state, detail, String::new())?;
         if landed_head.is_some() {
             self.runtime.stagnation_floor = self.runtime.stagnation_floor.max(entry.n);
             self.runtime.stagnation_warned.clear();
@@ -1143,11 +1367,12 @@ impl Engine {
                 let touched = if files_summary.is_empty() {
                     String::new()
                 } else {
-                    format!(" ({files_summary})")
+                    format!(" ({})", files_summary.replace('@', ""))
                 };
+                let conflicts = worktree::summarize_list(&conflict_files, 8, " ").replace('@', "");
+                let safe_cmd = cmd.replace('@', "");
                 self.note(&format!(
-                    "@coordinator @{other} [stale-base] member {landed_name} landed {landed_head}{touched}; your copy now conflicts in {}. Run `{cmd}` inside your copy to sync before calling team land.",
-                    summarize_files(&conflict_files, 8)
+                    "@coordinator @{other} [stale-base] member {landed_name} landed {landed_head}{touched}; your copy now conflicts in {conflicts}. Run `{safe_cmd}` inside your copy to sync before calling team land."
                 ));
             }
         }
@@ -1191,10 +1416,9 @@ impl Engine {
                 ));
                 self.runtime.failed.insert(name.clone(), (e, times));
             }
-            None if error.is_none() => {
+            None => {
                 self.runtime.failed.remove(&name);
             }
-            None => {}
         }
         if let Some(text) = said.filter(|_| name != COORDINATOR && !self.meta.stopped) {
             // O `poll` que o app faz logo depois acorda o coordenador com este aviso.
@@ -1216,7 +1440,7 @@ impl Engine {
             .wake
             .turn_ended(&m, &self.roster, last_read, head, &self.entries[from..])
         {
-            TurnEnd::Ring(r) => self.deliver(&name, session, head, Some(&r), host),
+            TurnEnd::Ring(r) => self.queue_or_deliver_ring(&name, r, head, host),
             TurnEnd::Stuck => {
                 // Sem `@` antes do nome: o aviso não pode acordar o próprio travado (seria um laço).
                 if self.runtime.stuck.insert(name.clone()) && name != COORDINATOR {
@@ -1239,6 +1463,7 @@ impl Engine {
         // própria ou você escrever.
         self.quiet.armed = false;
         self.quiet.since = None;
+        self.narrator_pending.clear();
     }
 
     /// Você escreveu direto para um agente: ele volta a trabalhar, sai da pausa e o swarm, se
@@ -1262,6 +1487,7 @@ impl Engine {
             self.meta.stopped = false;
             self.meta.stop_reason.clear();
             self.settling = false;
+            self.meta.settling = false;
             if self.meta.tokens_at_stop > 0 {
                 self.meta.budget_tokens = self
                     .meta
@@ -1281,41 +1507,25 @@ impl Engine {
         } else {
             0
         };
-        let active: Vec<(String, u64, Workspace, bool)> = self
+        let active: Vec<(String, u64)> = self
             .roster
             .active()
-            .map(|m| {
-                (
-                    m.spec.name.clone(),
-                    m.spec.session_id,
-                    m.spec.workspace,
-                    matches!(m.land, Some((LandState::Asked, _))),
-                )
-            })
+            .map(|m| (m.spec.name.clone(), m.spec.session_id))
             .collect();
-        for (_, session, _, _) in &active {
+        for (_, session) in &active {
             if *session > 0 {
                 host.stop(*session);
             }
         }
         if why == Stop::Tokens {
-            for (name, session, ws, land_asked) in &active {
-                if *session > 0
-                    && *ws != Workspace::Same
-                    && !land_asked
-                    && host.run_state(*session) == RunState::Waiting
-                {
-                    let _ = host.work_snapshot(
-                        *session,
-                        &format!("swarm: budget-cap snapshot of @{name}"),
-                    );
-                }
-            }
+            self.snapshot_idle_worktrees("budget-cap snapshot", host);
         }
-        for (name, _, _, _) in &active {
+        for (name, _) in &active {
             self.wake.park(name, self.roster.head);
         }
         self.settling = false;
+        self.meta.settling = false;
+        self.narrator_pending.clear();
         // O motivo fica em português para a tela; o aviso no quadro, em inglês para os modelos.
         let (shown, said) = match why {
             Stop::Person => ("parado por você".to_string(), "by the person".to_string()),
@@ -1364,8 +1574,7 @@ impl Engine {
         self.wake.unpark(name);
         self.quiet.notes = 0;
         host.send(session, &text);
-        if host.run_state(session) != RunState::Working {
-            self.wake.park(name, head);
+        if !self.finish_send(name, session, 0, head, true, host) {
             return Err(format!("Não consegui acordar @{name}."));
         }
         self.runtime.failed.remove(name);
@@ -1402,6 +1611,11 @@ impl Engine {
             .then(|| self.weighted_tokens(host) as f64 / self.meta.budget_tokens as f64)
     }
 
+    #[cfg(test)]
+    pub(super) fn is_parked(&self, name: &str) -> bool {
+        self.wake.is_parked(name)
+    }
+
     /// A pessoa mudou os limites pelo painel (0 nos tetos = sem teto). Um teto novo vale no lugar
     /// da subida automática de quando o swarm parou nele. O erro é o texto para mostrar a ela.
     pub fn person_limits(
@@ -1435,6 +1649,7 @@ impl Engine {
         self.meta.tokens_at_stop = 0;
         if tokens == 0 || settle_cap(tokens).is_none_or(|cap| used < cap) {
             self.settling = false;
+            self.meta.settling = false;
         }
         write_meta(&self.dir, &self.meta)
             .map_err(|e| format!("Não consegui salvar os limites: {e}"))
@@ -1450,7 +1665,7 @@ impl Engine {
         let _ = self.read_new();
         if self
             .session_of(name)
-            .is_some_and(|s| host.run_state(s) == RunState::Working)
+            .is_some_and(|s| host.run_state(s) != RunState::Waiting)
         {
             return Err(format!(
                 "@{name} está no meio de um turno; troque o modelo quando ele estiver esperando."
@@ -1479,7 +1694,7 @@ impl Engine {
                 "A integração do trabalho de @{name} já espera a sua confirmação."
             ));
         }
-        if host.run_state(m.spec.session_id) == RunState::Working {
+        if host.run_state(m.spec.session_id) != RunState::Waiting {
             return Err(format!(
                 "@{name} está no meio de um turno; integre quando ele estiver esperando."
             ));
@@ -1549,10 +1764,7 @@ impl Engine {
         let _ = self.read_new();
         let res = self.dispatch_team(actor, args, host);
         let cursor = self.cursor_of(actor);
-        let footer = format!(
-            "Board head is #{}; you have read up to #{}.",
-            self.roster.head, cursor
-        );
+        let footer = mentions::board_footer(self.roster.head, cursor);
         res.map(|t| format!("{t}\n\n{footer}"))
             .map_err(|e| format!("{e}\n\n{footer}"))
     }
@@ -1590,100 +1802,94 @@ impl Engine {
         args: &Value,
         host: &mut dyn Host,
     ) -> Result<String, String> {
-        let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
-        match args.get("action").and_then(Value::as_str).unwrap_or("") {
+        let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+        let b = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let target = || args.get("name").and_then(Value::as_str).unwrap_or(actor);
+        match s("action") {
             "add" => self.add(actor, args, host),
             "bootstrap" => self.bootstrap(actor, args, host),
-            "remove" => self.remove(
-                actor,
-                &s("name").unwrap_or_default(),
-                args.get("discard")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                host,
-            ),
-            "land" => self.land(
-                actor,
-                &s("name").unwrap_or_else(|| actor.to_string()),
-                args.get("force").and_then(Value::as_bool).unwrap_or(false),
-                host,
-            ),
-            "steer" => self.steer_member(
-                actor,
-                &s("name").unwrap_or_default(),
-                &s("text").unwrap_or_default(),
-                host,
-            ),
-            "model" => self.switch_model(
-                actor,
-                &s("name").unwrap_or_else(|| actor.to_string()),
-                &s("model").unwrap_or_default(),
-                host,
-            ),
+            "remove" => self.remove(actor, s("name"), b("discard"), host),
+            "land" => self.land(actor, target(), b("force"), host),
+            "steer" => self.steer_member(actor, s("name"), s("text"), host),
+            "model" => self.switch_model(actor, target(), s("model"), host),
             "models" => Ok(models_text(&host.models(self.meta.project_id))),
             "channels" => Ok(self.channels_text()),
-            "channel_create" => self.channel_create(actor, &s("channel").unwrap_or_default()),
-            "channel_archive" => self.channel_archive(actor, &s("channel").unwrap_or_default()),
-            act @ ("subscribe" | "unsubscribe") => self.subscribe(
-                actor,
-                &s("name").unwrap_or_else(|| actor.to_string()),
-                &s("channel").unwrap_or_default(),
-                act == "subscribe",
-            ),
-            "status" => Ok(self.status_text(host)),
-            "title" if actor == COORDINATOR => match s("title").filter(|t| !t.trim().is_empty()) {
-                Some(t) => self
-                    .append(Entry::control(
-                        APP,
-                        Control::Title {
-                            title: t.trim().to_string(),
-                        },
-                    ))
-                    .map(|_| format!("The swarm is now called {:?}.", t.trim())),
-                None => Err("missing `title`".into()),
-            },
-            "title" => Err("only @coordinator names the swarm".into()),
-            "done" if actor == COORDINATOR => {
-                if self.is_done() {
-                    Err("the work is already marked done; a new result from a worker or verifier reopens it".into())
-                } else {
-                    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-                    if !force {
-                        let fails = unresolved_verifier_failures(&self.entries, &self.roster);
-                        if !fails.is_empty() {
-                            let list = fails
-                                .iter()
-                                .map(|(target, verifier, n)| {
-                                    format!("@{verifier}'s fail (#{n}) for @{target}")
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            return Err(format!(
-                                "cannot mark done while unresolved verifier failures remain ({list}); have them fixed and re-verified, or call team done with force: true to close anyway"
-                            ));
-                        }
-                    }
-                    let pending_lands = self.lands_asked();
-                    let extra = if pending_lands.is_empty() {
-                        String::new()
-                    } else {
-                        let who = pending_lands
-                            .iter()
-                            .map(|(n, _)| format!("@{n}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!(" Note: integrations for {who} are still awaiting the person's confirmation.")
-                    };
-                    self.append(Entry::control(APP, Control::Done)).map(|_| {
-                        format!(
-                            "Marked the work as done. Tell the person what was done; nobody is called for silence anymore unless a worker or verifier posts a new result.{extra}"
-                        )
-                    })
-                }
+            "channel_create" => self.channel_create(actor, s("channel")),
+            "channel_archive" => self.channel_archive(actor, s("channel")),
+            act @ ("subscribe" | "unsubscribe") => {
+                self.subscribe(actor, target(), s("channel"), act == "subscribe")
             }
+            "status" => Ok(self.status_text(host)),
+            "title" if actor == COORDINATOR => {
+                let title = s("title").trim();
+                if title.is_empty() {
+                    return Err("missing `title`".into());
+                }
+                self.append(Entry::control(
+                    APP,
+                    Control::Title {
+                        title: title.to_string(),
+                    },
+                ))
+                .map(|_| format!("The swarm is now called {title:?}."))
+            }
+            "title" => Err("only @coordinator names the swarm".into()),
+            "done" if actor == COORDINATOR => self.team_done(b("force")),
             "done" => Err("only @coordinator marks the work as done".into()),
             other => Err(format!("unknown action {other:?}")),
         }
+    }
+
+    fn team_done(&mut self, force: bool) -> Result<String, String> {
+        if self.is_done() {
+            return Err(
+                "the work is already marked done; a new result from a worker or verifier reopens it"
+                    .into(),
+            );
+        }
+        if !force {
+            let fails = unresolved_verifier_failures(&self.entries, &self.roster);
+            if !fails.is_empty() {
+                let list = fails
+                    .iter()
+                    .map(|(target, verifier, n)| format!("@{verifier}'s fail (#{n}) for @{target}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "cannot mark done while unresolved verifier failures remain ({list}); have them fixed and re-verified, or call team done with force: true to close anyway"
+                ));
+            }
+        }
+        let pending_lands = self.lands_asked();
+        let extra = if pending_lands.is_empty() {
+            String::new()
+        } else {
+            let who = pending_lands
+                .iter()
+                .map(|(n, _)| format!("@{n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" Note: integrations for {who} are still awaiting the person's confirmation.")
+        };
+        self.append(Entry::control(APP, Control::Done)).map(|_| {
+            format!(
+                "Marked the work as done. Tell the person what was done; nobody is called for silence anymore unless a worker or verifier posts a new result.{extra}"
+            )
+        })
+    }
+
+    fn check_add_allowed(&self) -> Result<(), String> {
+        if self.meta.stopped {
+            return Err(
+                "the swarm is stopped; nobody can be added until the person writes again".into(),
+            );
+        }
+        if self.settling {
+            return Err(
+                "the swarm is wrapping up near its token cap; no new members can be added".into(),
+            );
+        }
+        Ok(())
     }
 
     fn bootstrap(
@@ -1695,16 +1901,7 @@ impl Engine {
         if actor != COORDINATOR {
             return Err("only @coordinator may bootstrap a team in batch".into());
         }
-        if self.meta.stopped {
-            return Err(
-                "the swarm is stopped; nobody can be added until the person writes again".into(),
-            );
-        }
-        if self.settling {
-            return Err(
-                "the swarm is wrapping up near its token cap; no new members can be added".into(),
-            );
-        }
+        self.check_add_allowed()?;
         let members = args
             .get("members")
             .and_then(Value::as_array)
@@ -1734,6 +1931,19 @@ impl Engine {
                 self.meta.max_members
             ));
         }
+        let pending_channels = validate_bootstrap_channels(args, &self.roster)?;
+        let mut pending_members: Vec<String> = Vec::new();
+        for spec in members {
+            let parsed = ParsedAdd::parse(
+                spec,
+                &self.roster,
+                actor,
+                &pending_channels,
+                &pending_members,
+            )?;
+            let base = spec.get("name").and_then(Value::as_str).unwrap_or("");
+            pending_members.extend(parsed.names(&self.roster, base)?);
+        }
         let mut out = Vec::new();
         if let Some(title) = args
             .get("title")
@@ -1749,13 +1959,8 @@ impl Engine {
             ))?;
             out.push(format!("Title: {title:?}."));
         }
-        if let Some(channels) = args.get("channels").and_then(Value::as_array) {
-            for ch in channels.iter().filter_map(Value::as_str) {
-                let clean = mentions::clean_channel(ch);
-                if !clean.is_empty() && self.roster.channel(clean).is_none() {
-                    self.channel_create(actor, clean)?;
-                }
-            }
+        for clean in &pending_channels {
+            self.channel_create(actor, clean)?;
         }
         for spec in members {
             match self.add(actor, spec, host) {
@@ -1775,29 +1980,15 @@ impl Engine {
     }
 
     fn add(&mut self, actor: &str, args: &Value, host: &mut dyn Host) -> Result<String, String> {
-        if self.meta.stopped {
-            return Err(
-                "the swarm is stopped; nobody can be added until the person writes again".into(),
-            );
-        }
-        if self.settling {
-            return Err(
-                "the swarm is wrapping up near its token cap; no new members can be added".into(),
-            );
-        }
-        let s = |k: &str| {
-            args.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        };
+        self.check_add_allowed()?;
+        let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         let base = s("name");
         let brief = s("brief");
         if brief.trim().is_empty() {
             return Err("missing `brief`".into());
         }
         let parsed = ParsedAdd::parse(args, &self.roster, actor, &[], &[])?;
-        let names = parsed.names(&self.roster, &base)?;
+        let names = parsed.names(&self.roster, base)?;
         let tasks = parsed.tasks.unwrap_or_default();
         let k = if parsed.n.is_some() || !tasks.is_empty() {
             names.len()
@@ -1817,7 +2008,7 @@ impl Engine {
             ));
         }
         let available_models = host.models(self.meta.project_id);
-        let mut model = s("model");
+        let mut model = s("model").to_string();
         if model.is_empty()
             && matches!(role, Role::Monitor | Role::Narrator)
             && let Some(fast) = pick_fast_swarm_model(&available_models)
@@ -1837,7 +2028,7 @@ impl Engine {
                 .roster
                 .get(fork)
                 .ok_or_else(|| format!("there is no member named @{fork}"))?;
-            if fork != actor && host.run_state(src.spec.session_id) == RunState::Working {
+            if fork != actor && host.run_state(src.spec.session_id) != RunState::Waiting {
                 return Err(format!(
                     "@{fork} is in the middle of a turn; fork it once team status shows it waiting"
                 ));
@@ -1870,14 +2061,17 @@ impl Engine {
         let channels = parsed.channels;
         // Mesmo agente (programa) do coordenador: um swarm não cruza provedores.
         let agent = self.agent();
-        // Verificador só lê, a menos que o pedido diga o contrário. Quem só lê não cria ajudante
-        // que escreve (a autonomia nunca sobe pela cadeia de ajudantes).
+        // Verificador, Monitor e Narrador só leem por padrão, a menos que o pedido diga o contrário.
+        // Quem só lê não cria ajudante que escreve (a autonomia nunca sobe pela cadeia de ajudantes).
         let actor_readonly = self.roster.get(actor).is_some_and(|m| m.spec.readonly);
         let readonly = actor_readonly
             || args
                 .get("readonly")
                 .and_then(Value::as_bool)
-                .unwrap_or(role == Role::Verifier);
+                .unwrap_or(matches!(
+                    role,
+                    Role::Verifier | Role::Monitor | Role::Narrator
+                ));
         // Os briefs inteiros antes de criar qualquer sessão: um grande demais não deixa agente
         // criado sem atribuição.
         let briefs: Vec<String> = names
@@ -1904,14 +2098,28 @@ impl Engine {
                 super::board::POST_MAX
             ));
         }
+        if briefs.iter().any(|b| {
+            mentions::tokens(b)
+                .into_iter()
+                .any(|t| matches!(t, mentions::Token::Channel(c) if c == "main"))
+        }) {
+            return Err(mentions::MentionError::Main.to_string());
+        }
         let lazy =
             parsed.start == "on_mention" || args.get("lazy").and_then(Value::as_bool) == Some(true);
         let raw_role_line = s("role_line");
-        let role_line = {
-            let cut = crate::text_util::floor_char_boundary(&raw_role_line, 256);
-            raw_role_line[..cut].to_string()
-        };
+        let role_line = crate::text_util::truncate_utf8(raw_role_line, 256).to_string();
         let mut added = Vec::new();
+        let add_err = |e: String, added: &[String]| -> String {
+            if added.is_empty() {
+                e
+            } else {
+                format!(
+                    "{e}\n\nAlready added before this error (do not add them again): {}.",
+                    added.join(", ")
+                )
+            }
+        };
         for (name, text) in names.iter().zip(briefs) {
             let mut spec = MemberSpec {
                 name: name.clone(),
@@ -1926,33 +2134,19 @@ impl Engine {
                 with: with.clone(),
                 channels: channels.clone(),
             };
-            spec.session_id = match host.create_session(&self.meta.id, &spec, fork_session) {
-                Ok(id) => id,
-                Err(e) if added.is_empty() => return Err(e),
-                Err(e) => {
-                    return Err(format!(
-                        "{e}\n\nAlready added before this error (do not add them again): {}.",
-                        added.join(", ")
-                    ));
-                }
-            };
+            spec.session_id = host
+                .create_session(&self.meta.id, &spec, fork_session)
+                .map_err(|e| add_err(e, &added))?;
             let created_sid = spec.session_id;
             if let Err(e) = self.append(Entry::control(APP, Control::Add { member: spec })) {
                 host.stop(created_sid);
                 if workspace != Workspace::Same {
-                    let _ = host.work_drop(created_sid);
+                    let _ = host.work_drop_force(created_sid);
                 }
-                if added.is_empty() {
-                    return Err(e);
-                }
-                return Err(format!(
-                    "{e}\n\nAlready added before this error (do not add them again): {}.",
-                    added.join(", ")
-                ));
+                host.delete_session(created_sid);
+                return Err(add_err(e, &added));
             }
-            let mentions = mentions::resolve(&text, actor, &self.roster)
-                .map(|r| r.mentions)
-                .unwrap_or_default();
+            let mentions = self.resolve_mentions(&text, actor);
             let post = match self.append(Entry {
                 brief_for: Some(name.clone()),
                 channel: channels.first().cloned(),
@@ -1962,10 +2156,7 @@ impl Engine {
                 Err(e) => {
                     self.wake.park(name, self.roster.head);
                     added.push(format!("@{name} (no brief)"));
-                    return Err(format!(
-                        "{e}\n\nAlready added before this error (do not add them again): {}.",
-                        added.join(", ")
-                    ));
+                    return Err(add_err(e, &added));
                 }
             };
             // Ainda não leu o brief: ele chega na primeira mensagem, com quem é o time.
@@ -1989,11 +2180,16 @@ impl Engine {
         Ok(format!("Added {}.", added.join(", ")))
     }
 
-    fn channel_create(&mut self, actor: &str, channel: &str) -> Result<String, String> {
-        let c = mentions::clean_channel(channel);
+    fn ensure_active(&self, actor: &str) -> Result<(), String> {
         if !self.roster.get(actor).is_some_and(|m| !m.removed) {
             return Err(format!("@{actor} is not an active member of this swarm"));
         }
+        Ok(())
+    }
+
+    fn channel_create(&mut self, actor: &str, channel: &str) -> Result<String, String> {
+        let c = mentions::clean_channel(channel);
+        self.ensure_active(actor)?;
         mentions::check_name(c).map_err(|e| format!("invalid channel name {c:?}: {e}"))?;
         if self.roster.channel(c).is_some() {
             return Err(format!(
@@ -2040,6 +2236,7 @@ impl Engine {
 
     fn channel_archive(&mut self, actor: &str, channel: &str) -> Result<String, String> {
         let c = mentions::clean_channel(channel);
+        self.ensure_active(actor)?;
         let ch = self
             .roster
             .channel(c)
@@ -2191,11 +2388,17 @@ impl Engine {
             },
         ))?;
         self.forget(name);
+        self.narrator_pending.remove(name);
         let mut folder = String::new();
         if let Some(s) = session {
             host.stop(s);
             if owns_folder {
-                folder = match host.work_drop(s) {
+                let drop_res = if discard {
+                    host.work_drop_force(s)
+                } else {
+                    host.work_drop(s)
+                };
+                folder = match drop_res {
                     Ok(()) => " Its folder was deleted.".into(),
                     Err(e) => format!(" Its folder could not be deleted: {e}."),
                 };
@@ -2250,15 +2453,12 @@ impl Engine {
             ));
         }
         let session = m.spec.session_id;
-        if actor != name && host.run_state(session) == RunState::Working {
+        if actor != name && host.run_state(session) != RunState::Waiting {
             return Err(format!(
                 "@{name} is in the middle of a turn; ask for integration once team status shows it waiting"
             ));
         }
-        let has_verifier = self
-            .roster
-            .active()
-            .any(|x| x.spec.role == Role::Verifier);
+        let has_verifier = self.roster.active().any(|x| x.spec.role == Role::Verifier);
         let verdict = has_verifier
             .then(|| latest_verifier_verdict(&self.entries, &self.roster, name))
             .flatten();
@@ -2284,23 +2484,16 @@ impl Engine {
             ));
         }
         let detail = worktree::describe(&pending);
-        self.append(Entry::control(
-            APP,
-            Control::Land {
-                name: name.to_string(),
-                state: LandState::Asked,
-                detail: detail.clone(),
-                head: pending.head.clone(),
-            },
-        ))?;
+        self.append_land_control(name, LandState::Asked, detail.clone(), pending.head.clone())?;
         let verify_note = match verdict {
             Some(v) if v.passed && !v.stale => {
                 format!(" Verified by @{} in #{}.", v.verifier, v.post_n)
             }
             _ if has_verifier => {
                 // Sem `@name` para não acordar o worker enquanto aguarda o humano.
+                let safe_detail = detail.replace('@', "");
                 self.note(&format!(
-                    "[unverified] member {name}'s work ({detail}) was submitted for integration without a fresh verifier pass."
+                    "[unverified] member {name}'s work ({safe_detail}) was submitted for integration without a fresh verifier pass."
                 ));
                 " Warning: no fresh verifier pass was recorded for this work yet.".to_string()
             }
@@ -2323,17 +2516,7 @@ impl Engine {
                 "the swarm is stopped; nobody can be steered until the person writes again".into(),
             );
         }
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Err("steer needs a non-empty `text`".into());
-        }
-        if text.len() > super::board::POST_MAX {
-            return Err(format!(
-                "steer text is too long ({} bytes, limit {})",
-                text.len(),
-                super::board::POST_MAX
-            ));
-        }
+        let trimmed = validate_steer_text(text)?;
         self.roster
             .check(actor, Act::Steer, name)
             .map_err(|e| e.to_string())?;
@@ -2368,12 +2551,7 @@ impl Engine {
                 msg
             };
             host.send(session, &payload);
-            if host.run_state(session) != RunState::Working {
-                self.wake.park(name, self.roster.head);
-            } else if delivered > 0 {
-                self.runtime.forked.remove(name);
-                cursors::mark_read(&self.dir, name, delivered);
-            }
+            self.finish_send(name, session, delivered, self.roster.head, false, host);
             if state == RunState::Waiting {
                 Ok(format!(
                     "@{name} was not mid-turn; delivered the instruction as its next message."
@@ -2401,7 +2579,7 @@ impl Engine {
             .map_err(|e| e.to_string())?;
         check_model(model, &host.models(self.meta.project_id))?;
         let session = self.session_of(name).unwrap_or(0);
-        if host.run_state(session) == RunState::Working {
+        if host.run_state(session) != RunState::Waiting {
             return Err(format!(
                 "@{name} is in the middle of a turn; switch its model once team status shows it waiting"
             ));
@@ -2531,12 +2709,9 @@ impl<'a> ParsedAdd<'a> {
         let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         let role = Role::parse(text("role"))?;
         let mut channels = Vec::new();
-        if let Some(list) = args.get("channels").filter(|v| !v.is_null()) {
-            let list = list
-                .as_array()
-                .filter(|l| l.iter().all(Value::is_string))
-                .ok_or("`channels` is a list of channel names")?;
-            for c in list.iter().filter_map(Value::as_str) {
+        if let Some(list) = str_list_arg(args, "channels", "`channels` is a list of channel names")?
+        {
+            for c in list {
                 let clean = mentions::clean_channel(c);
                 if !roster.open_channel(clean) && !pending_channels.iter().any(|p| p == clean) {
                     return Err(format!(
@@ -2578,21 +2753,8 @@ impl<'a> ParsedAdd<'a> {
             Some(v) => Some(int_arg(v).ok_or("`n` must be a number of copies")? as usize),
             None => None,
         };
-        let tasks = match args.get("tasks") {
-            Some(v) if !v.is_null() => {
-                let arr = v
-                    .as_array()
-                    .filter(|t| t.iter().all(Value::is_string))
-                    .ok_or("`tasks` is a list of texts")?;
-                Some(
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect::<Vec<_>>(),
-                )
-            }
-            _ => None,
-        };
+        let tasks = str_list_arg(args, "tasks", "`tasks` is a list of texts")?
+            .map(|list| list.into_iter().map(str::to_string).collect::<Vec<_>>());
         if let (Some(k), Some(t)) = (n, tasks.as_ref())
             && t.len() < k
         {
@@ -2620,6 +2782,58 @@ impl<'a> ParsedAdd<'a> {
             (None, None) => Ok(vec![base.to_string()]),
         }
     }
+}
+
+/// Valida os canais de `bootstrap` antes de gravar título/canais e devolve os novos canais únicos.
+pub(super) fn validate_bootstrap_channels(
+    args: &Value,
+    roster: &Roster,
+) -> Result<Vec<String>, String> {
+    let mut pending_channels: Vec<String> = Vec::new();
+    if let Some(list) = str_list_arg(args, "channels", "`channels` is a list of channel names")? {
+        for c in list {
+            let clean = mentions::clean_channel(c);
+            mentions::check_name(clean)
+                .map_err(|e| format!("invalid channel name {clean:?}: {e}"))?;
+            if roster.channel(clean).is_none() && !pending_channels.iter().any(|p| p == clean) {
+                pending_channels.push(clean.to_string());
+            }
+        }
+        if roster.channels.len() + pending_channels.len() > CHANNEL_MAX {
+            return Err(format!(
+                "this swarm allows at most {CHANNEL_MAX} channels ({} already exist, {} new requested)",
+                roster.channels.len(),
+                pending_channels.len()
+            ));
+        }
+    }
+    Ok(pending_channels)
+}
+
+fn str_list_arg<'a>(args: &'a Value, key: &str, err: &str) -> Result<Option<Vec<&'a str>>, String> {
+    let Some(v) = args.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = v
+        .as_array()
+        .filter(|a| a.iter().all(Value::is_string))
+        .ok_or(err)?;
+    Ok(Some(arr.iter().filter_map(Value::as_str).collect()))
+}
+
+pub(super) fn validate_steer_text(text: &str) -> Result<&str, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("steer needs a non-empty `text`".into());
+    }
+    if text.len() > super::board::POST_MAX {
+        return Err(format!(
+            "steer text is too long ({} bytes, limit {})",
+            text.len(),
+            super::board::POST_MAX
+        ));
+    }
+    Ok(trimmed)
 }
 
 /// Número que o modelo às vezes manda como texto (`"3"`).
@@ -2687,7 +2901,12 @@ pub(super) struct VerifierVerdict {
 /// falsos positivos com negações ("did not pass").
 pub(super) fn parse_verifier_verdict(text: &str) -> Option<bool> {
     let mut chosen: Option<(String, Vec<String>)> = None;
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()).take(3) {
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(3)
+    {
         let lower = line.to_ascii_lowercase();
         let words: Vec<String> = lower
             .split_whitespace()
@@ -2739,14 +2958,17 @@ pub(super) fn latest_verifier_verdict(
 ) -> Option<VerifierVerdict> {
     let mut target_posted_after = false;
     for e in entries.iter().rev() {
-        if matches!(
-            &e.control,
-            Some(Control::Land {
-                name,
-                state: LandState::Done,
-                ..
-            }) if name == target
-        ) {
+        if e.kind == Kind::Control
+            && e.from == APP
+            && matches!(
+                &e.control,
+                Some(Control::Land {
+                    name,
+                    state: LandState::Done,
+                    ..
+                }) if name == target
+            )
+        {
             break;
         }
         if e.kind != Kind::Post || e.brief_for.is_some() {
@@ -2833,26 +3055,7 @@ pub(super) fn normalize_post_fingerprint(text: &str) -> String {
             out.push_str(&tok);
         }
     }
-    if out.len() < 24 {
-        String::new()
-    } else {
-        out
-    }
-}
-
-fn summarize_files(files: &[String], max: usize) -> String {
-    if files.is_empty() {
-        return String::new();
-    }
-    if files.len() <= max {
-        files.join(", ")
-    } else {
-        format!(
-            "{} (+{} more)",
-            files[..max].join(", "),
-            files.len() - max
-        )
-    }
+    if out.len() < 24 { String::new() } else { out }
 }
 
 use crate::text_util::one_line;

@@ -37,8 +37,12 @@ pub fn clip_ellipsis_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let end = floor_char_boundary(s, max_bytes);
-    format!("{}…", &s[..end])
+    const ELLIPSIS: &str = "…";
+    if max_bytes < ELLIPSIS.len() {
+        return truncate_utf8(s, max_bytes).to_string();
+    }
+    let end = floor_char_boundary(s, max_bytes - ELLIPSIS.len());
+    format!("{}{ELLIPSIS}", &s[..end])
 }
 
 /// Mantém os últimos `max_bytes` bytes de `s` precedidos por `prefix` quando corta.
@@ -144,4 +148,29 @@ pub fn first_line_preview(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_ellipsis_bytes_never_exceeds_max_bytes() {
+        for max in 0..=12 {
+            let ascii = clip_ellipsis_bytes("abcdefghijkl", max);
+            assert!(
+                ascii.len() <= max,
+                "max={max}: {ascii:?} tem {} bytes",
+                ascii.len()
+            );
+            let utf8 = clip_ellipsis_bytes("ação-ééé-🚀", max);
+            assert!(
+                utf8.len() <= max,
+                "max={max}: {utf8:?} tem {} bytes",
+                utf8.len()
+            );
+        }
+        assert_eq!(clip_ellipsis_bytes("abcdef", 4), "a…");
+        assert_eq!(clip_ellipsis_bytes("abcd", 4), "abcd");
+    }
 }

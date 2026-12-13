@@ -25,6 +25,7 @@ mod ids;
 mod lanes;
 pub(crate) mod mcp;
 mod minimap;
+mod prompt_audit;
 mod providers;
 mod review;
 mod subagents;
@@ -33,6 +34,7 @@ mod swarm_panel;
 mod term_extras;
 mod timeline_polish;
 
+use prompt_audit::PROMPT_AUDIT_COMMAND;
 use subagents::SUBAGENTS_COMMAND;
 
 mod composer;
@@ -71,14 +73,14 @@ impl WsTab {
     pub(in crate::app) fn label(self) -> &'static str {
         match self {
             WsTab::Files => "Arquivos",
-            WsTab::Changes => "Mudanças",
+            WsTab::Changes => "Diffs",
             WsTab::Terminal => "Terminal",
             WsTab::Context => "Contexto",
             WsTab::Subagents => "Subagentes",
         }
     }
 
-    /// O ícone que fica no lugar do nome quando o painel não tem largura para os nomes.
+    /// O ícone da superfície no seletor do painel direito.
     pub(in crate::app) fn icon(self) -> &'static str {
         match self {
             WsTab::Files => "📁",
@@ -88,13 +90,71 @@ impl WsTab {
             WsTab::Subagents => "◇",
         }
     }
+
+    pub(in crate::app) fn shortcut(self) -> &'static str {
+        match self {
+            WsTab::Files => "⌘⇧1",
+            WsTab::Changes => "⌘⇧2",
+            WsTab::Terminal => "⌘⇧3",
+            WsTab::Subagents => "⌘⇧4",
+            WsTab::Context => "⌘⇧5",
+        }
+    }
+
+    /// Tecla única exibida e aceita quando o seletor "Abrir painel" está aberto.
+    pub(in crate::app) fn surface_key(self) -> &'static str {
+        match self {
+            WsTab::Terminal => "T",
+            WsTab::Files => "F",
+            WsTab::Changes => "D",
+            WsTab::Context => "C",
+            WsTab::Subagents => "A",
+        }
+    }
 }
 
-/// Abas do painel do projeto, na ordem em que aparecem, e a altura do seletor delas.
+/// Superfície exibida dentro da barra lateral direita unificada.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum RightSurface {
+    Ws(WsTab),
+    Swarm,
+}
+
+impl RightSurface {
+    pub(in crate::app) fn label(self) -> &'static str {
+        match self {
+            RightSurface::Ws(t) => t.label(),
+            RightSurface::Swarm => "Swarm",
+        }
+    }
+
+    pub(in crate::app) fn icon(self) -> &'static str {
+        match self {
+            RightSurface::Ws(t) => t.icon(),
+            RightSurface::Swarm => "swarm",
+        }
+    }
+
+    pub(in crate::app) fn surface_key(self) -> &'static str {
+        match self {
+            RightSurface::Ws(t) => t.surface_key(),
+            RightSurface::Swarm => "S",
+        }
+    }
+
+    pub(in crate::app) fn shortcut(self) -> &'static str {
+        match self {
+            RightSurface::Ws(t) => t.shortcut(),
+            RightSurface::Swarm => "",
+        }
+    }
+}
+
+/// Superfícies padrão do painel direito, na ordem em que aparecem no seletor.
 pub(in crate::app) const WS_TABS: [WsTab; 4] = [
+    WsTab::Terminal,
     WsTab::Files,
     WsTab::Changes,
-    WsTab::Terminal,
     WsTab::Context,
 ];
 pub(in crate::app) const WS_TABS_H: f32 = theme::BUTTON_HEIGHT_SM;
@@ -113,6 +173,7 @@ pub(in crate::app) enum Dialog {
         path: String,
         agent: AgentKind,
         model: String,
+        provider: String,
         autonomy: Autonomy,
         error: String,
     },
@@ -139,9 +200,10 @@ pub(in crate::app) enum Dialog {
         query: String,
         focus: bool,
     },
-    /// Fechar o app com comandos em segundo plano rodando (eles param junto).
+    /// Fechar o app com comandos em segundo plano ou subagentes ativos (eles param junto).
     CloseApp {
         jobs: usize,
+        subagents: usize,
     },
     /// Voltar a conversa e (opcionalmente) o disco para o início de um turno.
     RewindTurn {
@@ -164,7 +226,7 @@ pub(in crate::app) struct Recover {
     /// "Recuperar" clicado com trabalho pendente: falta confirmar o abandono.
     pub(in crate::app) confirm: bool,
     /// A recuperação rodando fora da tela.
-    pub(in crate::app) rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    pub(in crate::app) rx: bg::BgSlot<Result<(), String>>,
 }
 
 /// O que foi desenhado no último quadro (o --self-test confere a interface por aqui).
@@ -177,7 +239,6 @@ pub struct Drawn {
     pub composer: bool,
     pub messages: usize,
     pub workspace: bool,
-    pub stall_notice: bool,
 }
 
 pub(in crate::app) type DiffReadResult = (String, bool, Result<workspace::Diff, String>);
@@ -190,8 +251,40 @@ pub(in crate::app) type WorkGroupValue = (
     String,
 );
 pub(in crate::app) type SkillsList = std::sync::Arc<Vec<(String, String)>>;
-pub(in crate::app) type SkillsRx = std::sync::mpsc::Receiver<(PathBuf, Vec<(String, String)>)>;
 pub(in crate::app) type FindHitsCache = (u64, u64, usize, String, std::rc::Rc<[usize]>);
+
+/// Estado ortogonal de UI associado a uma sessão aberta (agrupado para limpeza sem vazamentos).
+pub(in crate::app) struct SessionUi {
+    pub(in crate::app) tray_open: Option<TrayPart>,
+    pub(in crate::app) chat_pinned: bool,
+    pub(in crate::app) chat_scroll_prev: Option<(f32, f32)>,
+    pub(in crate::app) live_weighted_synced: u64,
+    pub(in crate::app) live_subagent_synced: u64,
+    pub(in crate::app) jobs_dismissed: HashSet<String>,
+    pub(in crate::app) jobs_show_done: bool,
+    pub(in crate::app) mode_hint: Option<ModeTransitionHint>,
+    pub(in crate::app) handoff: Option<PendingHandoff>,
+    pub(in crate::app) pending_mode_marker: Option<Autonomy>,
+    pub(in crate::app) context_notice_dismissed: Option<u8>,
+}
+
+impl Default for SessionUi {
+    fn default() -> Self {
+        Self {
+            tray_open: None,
+            chat_pinned: true,
+            chat_scroll_prev: None,
+            live_weighted_synced: 0,
+            live_subagent_synced: 0,
+            jobs_dismissed: HashSet::new(),
+            jobs_show_done: false,
+            mode_hint: None,
+            handoff: None,
+            pending_mode_marker: None,
+            context_notice_dismissed: None,
+        }
+    }
+}
 
 pub(in crate::app) struct FilePreview {
     pub(in crate::app) file: Option<PathBuf>,
@@ -280,6 +373,8 @@ pub(in crate::app) struct ChangesView {
     pub(in crate::app) commit_rx: bg::BgSlot<(PathBuf, Result<String, String>)>,
     /// Confirmação de descarte por arquivo em 2 cliques.
     pub(in crate::app) discard_confirm: Option<String>,
+    /// Branch git atual do diretório em uso (atualizado junto ao status git).
+    pub(in crate::app) branch: Option<String>,
 }
 
 #[derive(Default)]
@@ -292,6 +387,7 @@ pub(in crate::app) struct FileTree {
     pub(in crate::app) filter: String,
     /// Todos os caminhos do projeto (para busca rápida por nome/caminho), lidos fora da tela.
     pub(in crate::app) all_files: Option<Vec<String>>,
+    pub(in crate::app) all_files_index: Option<workspace::FileIndex>,
     pub(in crate::app) all_files_rx: bg::BgSlot<Vec<String>>,
     /// A lista pode estar velha (o git mudou, ou pediram para atualizar): é lida de novo fora da
     /// tela, e a anterior segue à vista até a nova chegar (sem "Indexando…" piscando).
@@ -347,20 +443,13 @@ pub(in crate::app) struct WsState {
     pub(in crate::app) code_wrap: bool,
     /// Pedir foco no campo do terminal ao abrir a aba.
     pub(in crate::app) focus_term: bool,
+    /// Instante (tempo do egui) do último clique em atualizar, para animar o ícone.
+    pub(in crate::app) refresh_since: f64,
 }
 
 impl Default for WsState {
     fn default() -> Self {
-        WsState {
-            split_frac: 0.36,
-            ..WsState::default_fields()
-        }
-    }
-}
-
-impl WsState {
-    pub(in crate::app) fn default_fields() -> Self {
-        WsState {
+        Self {
             project: None,
             dir: None,
             tab: None,
@@ -373,6 +462,7 @@ impl WsState {
             split_frac: 0.36,
             code_wrap: false,
             focus_term: false,
+            refresh_since: f64::NEG_INFINITY,
         }
     }
 }
@@ -391,7 +481,10 @@ pub(in crate::app) struct SaveState {
 }
 
 impl SaveState {
-    pub(in crate::app) fn new(state_path: Option<PathBuf>, initial_revs: HashMap<u64, u64>) -> Self {
+    pub(in crate::app) fn new(
+        state_path: Option<PathBuf>,
+        initial_revs: HashMap<u64, u64>,
+    ) -> Self {
         Self {
             state_path,
             dirty: false,
@@ -419,8 +512,13 @@ pub(in crate::app) struct ModelMenu {
 #[derive(Default)]
 pub(in crate::app) struct SidebarSearch {
     pub(in crate::app) query: String,
-    /// Busca da sidebar já feita: o texto buscado e, por sessão, o que ela era na hora e se bateu.
-    pub(in crate::app) memo: (String, HashMap<u64, (SearchStamp, SearchMatch)>),
+    /// Busca da sidebar já feita: o texto buscado e, por sessão, o que ela era, o resultado e o
+    /// índice 1-based da mensagem que casou (0 se título ou sem match).
+    pub(in crate::app) memo: (String, HashMap<u64, (SearchStamp, SearchMatch, usize)>),
+    /// Cache exato dos ids que bateram para `(q, sessions_sig)` quando nada mudou entre quadros.
+    pub(in crate::app) hits_cache: (String, u64, std::sync::Arc<HashSet<u64>>),
+    /// Filtro Bloom 1024-bit de bigramas e trigramas ASCII por sessão (recalculado só quando `SearchStamp` muda).
+    pub(in crate::app) blooms: HashMap<u64, (SearchStamp, [u64; 16])>,
     /// Filtro da busca da sidebar ("Rodando", "Não lidas", "Deste projeto").
     pub(in crate::app) filter: Option<SearchFilter>,
     pub(in crate::app) open: bool,
@@ -450,6 +548,7 @@ impl Default for ThemeAnim {
     }
 }
 
+#[derive(Default)]
 pub(in crate::app) struct DialogState {
     pub(in crate::app) dialog: Option<Dialog>,
     /// Entrada do diálogo aberto (tempo do egui), para a animação de surgimento.
@@ -458,8 +557,8 @@ pub(in crate::app) struct DialogState {
     pub(in crate::app) exit: Option<(Dialog, f64)>,
     /// Janela de escolher pasta aberta: o resultado chega por aqui, sem travar a interface.
     pub(in crate::app) folder_pick: bg::BgSlot<Option<PathBuf>>,
-    /// Painel de anexar aberto: o projeto e onde chegam os arquivos escolhidos.
-    pub(in crate::app) attach_pick: bg::BgSlot<(u64, Option<Vec<PathBuf>>)>,
+    /// Painel de anexar aberto: sessão de origem, projeto e arquivos escolhidos.
+    pub(in crate::app) attach_pick: bg::BgSlot<(Option<u64>, u64, Option<Vec<PathBuf>>)>,
     /// Navegação por teclado na paleta rápida (⌘ P).
     pub(in crate::app) palette_nav: ListNav,
     /// "Desconectar" clicado: qual provedor espera a confirmação, e desde quando.
@@ -469,23 +568,10 @@ pub(in crate::app) struct DialogState {
     pub(in crate::app) settings_tab: SettingsTab,
     /// Aba das Configurações desenhada no último quadro e quando ela entrou (anima a troca).
     pub(in crate::app) settings_shown: Option<(SettingsTab, f64)>,
-}
-
-impl Default for DialogState {
-    fn default() -> Self {
-        Self {
-            dialog: None,
-            since: None,
-            exit: None,
-            folder_pick: bg::BgSlot::default(),
-            attach_pick: bg::BgSlot::default(),
-            palette_nav: ListNav::default(),
-            ask_disconnect: None,
-            focus_key: false,
-            settings_tab: SettingsTab::General,
-            settings_shown: None,
-        }
-    }
+    /// Foco ativo antes da abertura do diálogo, para restaurar ao fechar.
+    pub(in crate::app) opener_focus: Option<Id>,
+    /// Se o foco inicial já foi movido para dentro do diálogo aberto.
+    pub(in crate::app) focus_entered: bool,
 }
 
 #[derive(Default)]
@@ -502,6 +588,7 @@ pub(in crate::app) struct Terminals {
     pub(in crate::app) scripts_cache: term_extras::ScriptsCache,
 }
 
+#[derive(Default)]
 pub(in crate::app) struct SwarmState {
     /// Swarms abertos (por id) e onde ficam as pastas deles.
     pub(in crate::app) engines: HashMap<String, crate::swarm::engine::Engine>,
@@ -522,13 +609,8 @@ pub(in crate::app) struct SwarmState {
 impl SwarmState {
     pub(in crate::app) fn new(root: PathBuf) -> Self {
         Self {
-            engines: HashMap::new(),
             root,
-            rings: HashMap::new(),
-            polled: None,
-            quiet: None,
-            halted: HashSet::new(),
-            ui: swarm_panel::SwarmUi::default(),
+            ..Self::default()
         }
     }
 }
@@ -566,17 +648,18 @@ pub(in crate::app) struct ComposerState {
     pub(in crate::app) cmd_hidden: Option<String>,
     pub(in crate::app) cmd_seen: String,
     pub(in crate::app) cmd_menu_rect: Option<egui::Rect>,
-    /// Arquivos do projeto para o "@" (pasta, quando foram lidos, caminhos) e a leitura em andamento.
-    pub(in crate::app) files_index: Option<(PathBuf, Instant, std::sync::Arc<Vec<String>>)>,
+    /// Arquivos do projeto para o "@" (pasta, quando foram lidos, índice) e a leitura em andamento.
+    pub(in crate::app) files_index:
+        Option<(PathBuf, Instant, std::sync::Arc<workspace::FileIndex>)>,
     pub(in crate::app) files_gen: u64,
-    pub(in crate::app) files_rx: bg::BgSlot<(PathBuf, Vec<String>)>,
+    pub(in crate::app) files_rx: bg::BgSlot<(PathBuf, workspace::FileIndex)>,
     /// A última busca do "@" (geração da lista, busca, resultado), para não refiltrar a cada quadro.
     pub(in crate::app) mention_hits: (u64, String, Vec<String>),
     /// Focar o campo de mensagem no próximo quadro (ex.: "Continuar em sessão nova").
     pub(in crate::app) focus: bool,
     /// Skills do projeto para o menu "/": a pasta, quando foram lidas e a lista (nome, descrição).
     pub(in crate::app) skills_index: Option<(PathBuf, Instant, SkillsList)>,
-    pub(in crate::app) skills_rx: Option<SkillsRx>,
+    pub(in crate::app) skills_rx: bg::BgSlot<(PathBuf, Vec<(String, String)>)>,
     /// Branch do git do projeto da tela nova (pasta, quando foi lido, nome).
     pub(in crate::app) branch: Option<(PathBuf, Instant, Option<String>)>,
     /// A primeira mensagem da fila leva anexo? (sessão, texto, resposta), para não ler o disco a
@@ -584,6 +667,11 @@ pub(in crate::app) struct ComposerState {
     pub(in crate::app) head_attached: Option<(u64, String, bool)>,
     /// Instante da última troca de modo (dá um micro-destaque suave no chip do composer).
     pub(in crate::app) mode_changed_at: Option<Instant>,
+    /// Retângulo externo unificado da bandeja (`dock` + campo) para ancorar toasts e menus.
+    pub(in crate::app) tray_rect: Option<egui::Rect>,
+    /// Navegação pelo histórico de prompts da sessão com ↑ / ↓ (preserva o rascunho atual).
+    pub(in crate::app) history_idx: Option<usize>,
+    pub(in crate::app) history_stash: String,
 }
 
 pub struct App {
@@ -600,12 +688,18 @@ pub struct App {
     pub closing: HashMap<u64, (RunHandle, Option<Instant>)>,
     /// Mensagem já na conversa esperando o agente anterior sair para começar.
     pub(in crate::app) waiting: HashMap<u64, String>,
+    /// Mensagem restaurada de `Session::waiting` ao abrir (já na conversa e expandida), pausada
+    /// até a pessoa confirmar e retomada direto com `start_run`.
+    pub(in crate::app) waiting_held: HashMap<u64, String>,
+    /// Rótulo visível capturado ao restaurar `waiting_held` para que comandos posteriores (como
+    /// `/jobs` ou `/compact` via `push_command`) não troquem o título na bandeja da fila.
+    pub(in crate::app) waiting_held_labels: HashMap<u64, String>,
     /// Pedido do agente esperando a pessoa (permissão, pergunta), por sessão.
     pub(in crate::app) asks: HashMap<u64, PendingAsk>,
     /// Permissões dadas com "Sempre nesta conversa": (sessão, o pedido exato).
     pub(in crate::app) always: HashSet<(u64, String)>,
-    /// A peça aberta na linha de chips da bandeja de cada sessão (`None`: todas recolhidas).
-    pub(in crate::app) tray_open: HashMap<u64, Option<TrayPart>>,
+    /// Estado ortogonal de UI por sessão (bandeja, pin de scroll, avisos, handoff).
+    pub(in crate::app) session_ui: HashMap<u64, SessionUi>,
     /// O que se tira da entrada de cada passo (lida uma vez, não a cada quadro), por (sessão, índice).
     pub(in crate::app) tool_facts: HashMap<(u64, usize), std::sync::Arc<ToolFacts>>,
     /// Cache de resumo e estatísticas de grupos `SmartGroup::CodeMode` por `(sid, idx)`.
@@ -648,10 +742,6 @@ pub struct App {
     pub(in crate::app) auto_closed: HashSet<(u64, usize)>,
     /// Blocos que a pessoa abriu ou fechou manualmente (o auto-recolhimento nunca sobrescreve).
     pub(in crate::app) user_toggled_work: HashSet<(u64, usize)>,
-    /// Auto-scroll cooperativo por sessão: `true` acompanha o fim; desengata ao subir o chat.
-    pub(in crate::app) chat_pinned: HashMap<u64, bool>,
-    /// Último `(offset_y, content_h)` do transcript por sessão, para detectar arrasto da barra ou PageUp.
-    pub(in crate::app) chat_scroll_prev: HashMap<u64, (f32, f32)>,
     pub(in crate::app) user_name: String,
     pub(in crate::app) user_initials: String,
     /// Vigia de cada agente em execução (regras do vigia nativo do original, ver watchdog.rs).
@@ -679,12 +769,20 @@ pub struct App {
     pub(in crate::app) attention: bool,
     /// Último pré-aquecimento do motor: janela em foco, rascunho não vazio e quando disparou.
     pub(in crate::app) prewarm_mark: (bool, bool, Instant),
+    /// Próxima verificação agendada de keep-alive (evita travas/syscalls a cada quadro da UI).
+    pub(in crate::app) keep_alive_next_check: Option<(Option<u64>, Instant)>,
     /// Avisos para a notificação do sistema (título da sessão, o que houve), mostrados só com a
     /// janela fora de foco.
     pub(in crate::app) notices: Vec<(String, String)>,
     pub(in crate::app) toast_layers: Vec<Id>,
     /// Sessões saindo da lista ao arquivar: a linha encolhe e só então vira arquivada.
     pub(in crate::app) archiving: HashMap<u64, f64>,
+    /// Sessões recém-desarquivadas: entram crescendo suavemente na lista.
+    pub(in crate::app) unarchived_at: HashMap<u64, f64>,
+    /// Último tempo `egui` visto no quadro (usado para timestamps determinísticos de animações).
+    pub(in crate::app) ui_time: f64,
+    /// Progresso atual de abertura da sidebar (0 = trilho, 1 = aberta) para sincronizar o cabeçalho.
+    pub(in crate::app) sidebar_open_t: f32,
     /// Login do Slim: provedores conectados, o que está em uso e os modelos (ver accounts.rs).
     pub(in crate::app) accounts: crate::accounts::Accounts,
     /// Logos dos provedores, carregados na primeira vez em que aparecem.
@@ -697,18 +795,8 @@ pub struct App {
     pub(in crate::app) fs_seen: std::cell::RefCell<HashMap<PathBuf, (Instant, FsKind)>>,
     /// Gasto somado por sessão (`session_spend`).
     pub(in crate::app) spend: std::cell::RefCell<HashMap<u64, SpendCache>>,
-    /// IDs de comandos em segundo plano já terminados e dispensados pela pessoa (ou no turno seguinte).
-    pub(in crate::app) jobs_dismissed: HashMap<u64, std::collections::HashSet<String>>,
-    /// Enquanto há comandos rodando, mostra os terminados abaixo só quando a pessoa expandir.
-    pub(in crate::app) jobs_show_done: HashMap<u64, bool>,
     /// Estado dos planos de fundo (shaders OpenGL, imagens e papéis importados).
     pub(in crate::app) backdrop: BackdropState,
-    /// Sugestão contextual acima do composer ao cruzar a fronteira `Code Mode ↔ Acesso total`.
-    pub(in crate::app) mode_hints: HashMap<u64, ModeTransitionHint>,
-    /// Contexto herdado anexado como chip no composer de uma sessão nova (handoff).
-    pub(in crate::app) handoffs: HashMap<u64, PendingHandoff>,
-    /// Próximo divisor sutil de modo a registrar na timeline se a pessoa continuar na mesma sessão.
-    pub(in crate::app) pending_mode_marker: HashMap<u64, Autonomy>,
     /// Estado da aba Configurações → MCP (snapshot, polling em tempo real e formulário de adição).
     pub(in crate::app) mcp_ui: mcp::McpUiState,
     /// Estado de UI dos subagentes avulsos em tempo real (sidebar, faixa ativa e visão focada).
@@ -831,8 +919,6 @@ pub(in crate::app) struct TurnSeg {
     pub(in crate::app) user: Option<egui::Rect>,
     /// Desenhado recolhido (turno antigo, numa linha) no último quadro.
     pub(in crate::app) folded: bool,
-    /// Passos e arquivos editados, contados na primeira vez em que o turno aparece recolhido.
-    pub(in crate::app) fold_meta: Option<(u16, u16)>,
 }
 
 impl TurnSeg {
@@ -840,12 +926,16 @@ impl TurnSeg {
         self.sizes.get(w, 0.5)
     }
 
+    pub(in crate::app) fn clear_heights(&mut self) {
+        self.sizes = TwoWidths::default();
+        self.last = (0.0, 0.0);
+    }
+
     /// Recolher ou abrir muda a altura: as medidas guardadas deixam de valer.
     pub(in crate::app) fn set_folded(&mut self, folded: bool) {
         if self.folded != folded {
             self.folded = folded;
-            self.sizes = TwoWidths::default();
-            self.last = (0.0, 0.0);
+            self.clear_heights();
         }
     }
 
@@ -879,7 +969,91 @@ pub(in crate::app) struct TurnKey {
     pub(in crate::app) today: i64,
 }
 
-pub(in crate::app) type CodeModeSummaryEntry = ((usize, usize), String, Option<(usize, usize)>);
+pub(in crate::app) type CodeModeSummaryEntry = (
+    (usize, usize, usize, bool),
+    String,
+    Option<(usize, usize)>,
+    Option<String>,
+);
+
+/// Metadados derivados e cacheados por turno (atualizados só quando o turno muda).
+#[derive(Clone, Debug, Default)]
+pub(in crate::app) struct TurnMeta {
+    pub(in crate::app) files: Vec<TurnFile>,
+    pub(in crate::app) minimap_preview: String,
+    pub(in crate::app) reply_preview: String,
+    pub(in crate::app) step_count: u16,
+    pub(in crate::app) file_count: u16,
+    pub(in crate::app) error_count: u16,
+    pub(in crate::app) reply_idx: Option<usize>,
+    pub(in crate::app) status_idx: Option<usize>,
+    pub(in crate::app) headings: Vec<(u8, String)>,
+}
+
+fn clean_md_heading_text(raw: &str) -> Option<(u8, String)> {
+    let trimmed = raw.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=3).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed[hashes..].strip_prefix(' ')?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((hashes as u8, rest.to_string()))
+}
+
+fn extract_turn_headings(text: &str) -> Vec<(u8, String)> {
+    if text.len() <= 1200 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut in_fence: Option<u8> = None;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if let Some(ch) = in_fence {
+            if t.bytes().take_while(|&b| b == ch).count() >= 3 {
+                in_fence = None;
+            }
+            continue;
+        }
+        if t.starts_with("```") {
+            in_fence = Some(b'`');
+            continue;
+        }
+        if t.starts_with("~~~") {
+            in_fence = Some(b'~');
+            continue;
+        }
+        if let Some(h) = clean_md_heading_text(t) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+fn extract_reply_preview(text: &str) -> String {
+    for raw in text.lines() {
+        let t = raw.trim();
+        if t.is_empty()
+            || t.starts_with("```")
+            || t.starts_with("~~~")
+            || t.chars()
+                .all(|c| c == '-' || c == '=' || c == '*' || c == '_')
+        {
+            continue;
+        }
+        let cleaned = t
+            .trim_start_matches('#')
+            .trim_start()
+            .trim_start_matches(['-', '*', '>', '`'])
+            .trim_start();
+        if !cleaned.is_empty() {
+            return minimap::first_line_preview(cleaned, 96);
+        }
+    }
+    String::new()
+}
 
 /// Os turnos de uma conversa como o transcript os mediu. Com a conversa parada (`rev` igual),
 /// conferir isto custa O(1); o desenho passa só pelos turnos perto da tela.
@@ -891,6 +1065,7 @@ pub(in crate::app) struct TurnLayout {
     pub(in crate::app) busy: bool,
     pub(in crate::app) force_full: bool,
     pub(in crate::app) segs: Vec<TurnSeg>,
+    pub(in crate::app) meta: Vec<TurnMeta>,
     /// Mensagens da pessoa e respostas do agente (o botão "ir para o fim" conta as novas).
     pub(in crate::app) talk: usize,
     /// Mensagens de `talk` contadas no último turno (para atualização incremental O(1) em streaming).
@@ -901,7 +1076,14 @@ impl TurnLayout {
     /// Põe os turnos em dia com as mensagens. Só relê a conversa quando ela pode ter mudado; um
     /// turno que continua igual (mesmo lugar, mesma assinatura) mantém as alturas.
     /// Durante streaming (`busy`), reprocessa apenas o último turno em O(1) sobre o histórico.
-    pub(in crate::app) fn sync(&mut self, msgs: &[Msg], rev: u64, key: TurnKey, busy: bool) {
+    pub(in crate::app) fn sync_with_facts(
+        &mut self,
+        msgs: &[Msg],
+        rev: u64,
+        key: TurnKey,
+        busy: bool,
+        mut facts_for: impl FnMut(usize, &str, &str) -> std::sync::Arc<ToolFacts>,
+    ) {
         let fresh = self.segs.is_empty() && !msgs.is_empty();
         let forced = std::mem::take(&mut self.force_full);
         if fresh || forced || self.rev != rev || self.len != msgs.len() {
@@ -916,17 +1098,22 @@ impl TurnLayout {
                 });
             self.rev = rev;
             self.len = msgs.len();
-            let (mut segs, old, mut i, mut talk) = if can_incremental {
+            let (mut segs, mut meta_vec, old, mut old_meta, mut i, mut talk) = if can_incremental {
                 let last_old = self.segs.pop();
+                let last_old_meta = self.meta.pop();
                 let start = last_old.as_ref().map_or(0, |s| s.start as usize);
                 let base_talk = self.talk.saturating_sub(self.last_turn_talk);
                 let segs = std::mem::take(&mut self.segs);
+                let meta_vec = std::mem::take(&mut self.meta);
                 let old = last_old.into_iter().collect::<Vec<_>>();
-                (segs, old, start, base_talk)
+                let old_meta = last_old_meta.into_iter().collect::<Vec<_>>();
+                (segs, meta_vec, old, old_meta, start, base_talk)
             } else {
                 let old = std::mem::take(&mut self.segs);
+                let old_meta = std::mem::take(&mut self.meta);
                 let segs = Vec::with_capacity(old.len() + 1);
-                (segs, old, 0usize, 0usize)
+                let meta_vec = Vec::with_capacity(old.len() + 1);
+                (segs, meta_vec, old, old_meta, 0usize, 0usize)
             };
             let old_base = segs.len();
             let mut last_turn_talk = 0usize;
@@ -998,17 +1185,19 @@ impl TurnLayout {
                     Msg::User { at_ms, .. } => (true, *at_ms),
                     _ => (false, 0),
                 };
-                let kept = old
-                    .get(segs.len().saturating_sub(old_base))
-                    .filter(|o| o.start as usize == start && o.len == len && o.sig == sig);
-                segs.push(match kept {
-                    Some(o) => TurnSeg {
+                let old_pos = segs.len().saturating_sub(old_base);
+                let kept_idx = old
+                    .get(old_pos)
+                    .filter(|o| o.start as usize == start && o.len == len && o.sig == sig)
+                    .map(|_| old_pos);
+                let seg = match kept_idx {
+                    Some(oi) => TurnSeg {
                         busy_dep,
                         from_user,
                         user_at,
                         edited,
                         has_error,
-                        ..*o
+                        ..old[oi]
                     },
                     None => TurnSeg {
                         start: start as u32,
@@ -1023,26 +1212,67 @@ impl TurnLayout {
                         last: (0.0, 0.0),
                         user: None,
                         folded: false,
-                        fold_meta: None,
                     },
-                });
+                };
+                let tmeta = match kept_idx.and_then(|oi| old_meta.get_mut(oi)) {
+                    Some(prev_meta) => std::mem::take(prev_meta),
+                    None => {
+                        let mut m = TurnMeta::default();
+                        if let Msg::User { text, .. } = &msgs[start] {
+                            m.minimap_preview = minimap::first_line_preview(text, 90);
+                        }
+                        for (idx, msg) in msgs.iter().enumerate().take(i).skip(start) {
+                            match msg {
+                                Msg::Tool {
+                                    name,
+                                    input,
+                                    is_error,
+                                    ..
+                                } => {
+                                    m.step_count = m.step_count.saturating_add(1);
+                                    if *is_error {
+                                        m.error_count = m.error_count.saturating_add(1);
+                                    } else {
+                                        let f = facts_for(idx, name, input);
+                                        add_turn_files(&mut m.files, &f.files, f.stats);
+                                    }
+                                }
+                                Msg::Assistant { text } => {
+                                    m.reply_idx = Some(idx);
+                                    m.reply_preview = extract_reply_preview(text);
+                                    m.headings = extract_turn_headings(text);
+                                }
+                                Msg::Status { is_error, .. } => {
+                                    if *is_error {
+                                        m.error_count = m.error_count.saturating_add(1);
+                                    }
+                                    m.status_idx = Some(idx);
+                                }
+                                _ => {}
+                            }
+                        }
+                        m.file_count = m.files.len().min(usize::from(u16::MAX)) as u16;
+                        m
+                    }
+                };
+                segs.push(seg);
+                meta_vec.push(tmeta);
             }
             self.segs = segs;
+            self.meta = meta_vec;
             self.talk = talk;
             self.last_turn_talk = last_turn_talk;
         }
         if self.key != key {
             self.key = key;
             for s in &mut self.segs {
-                s.sizes = TwoWidths::default();
-                s.last = (0.0, 0.0);
+                s.clear_heights();
             }
         }
         if self.busy != busy {
             self.busy = busy;
             for s in self.segs.iter_mut().filter(|s| s.busy_dep) {
-                s.sizes = TwoWidths::default();
-                s.last = (0.0, 0.0);
+                s.clear_heights();
             }
         }
     }
@@ -1074,6 +1304,7 @@ pub(in crate::app) const SPEND_SESSIONS_MAX: usize = 256;
 pub(in crate::app) struct SpendCache {
     pub(in crate::app) rev: u64,
     pub(in crate::app) len: usize,
+    pub(in crate::app) was_busy: bool,
     /// Por pedaço: assinatura das linhas de status, tokens e custo.
     pub(in crate::app) chunks: Vec<(u64, u64, f64)>,
     pub(in crate::app) tokens: u64,
@@ -1081,17 +1312,31 @@ pub(in crate::app) struct SpendCache {
 }
 
 impl SpendCache {
-    pub(in crate::app) fn sync(&mut self, msgs: &[Msg], rev: u64) -> (u64, f64) {
+    pub(in crate::app) fn sync(&mut self, msgs: &[Msg], rev: u64, busy: bool) -> (u64, f64) {
         if self.rev == rev
             && self.len == msgs.len()
             && self.chunks.len() == msgs.len().div_ceil(SPEND_CHUNK)
         {
+            self.was_busy = busy;
             return (self.tokens, self.cost);
         }
+        let incremental_tail =
+            busy && self.was_busy && msgs.len() >= self.len && !self.chunks.is_empty();
+        let start_chunk = if incremental_tail {
+            self.chunks.len() - 1
+        } else {
+            0
+        };
         self.rev = rev;
         self.len = msgs.len();
+        self.was_busy = busy;
         self.chunks.truncate(msgs.len().div_ceil(SPEND_CHUNK));
-        for (k, chunk) in msgs.chunks(SPEND_CHUNK).enumerate() {
+        let mut changed = false;
+        for (offset, chunk) in msgs[start_chunk * SPEND_CHUNK..]
+            .chunks(SPEND_CHUNK)
+            .enumerate()
+        {
+            let k = start_chunk + offset;
             let mut h = crate::util::Fnv64::new();
             for (i, m) in chunk.iter().enumerate() {
                 if let Msg::Status { text, at_ms, .. } = m {
@@ -1107,10 +1352,13 @@ impl SpendCache {
                     Some(c) => *c = fresh,
                     None => self.chunks.push(fresh),
                 }
+                changed = true;
             }
         }
-        self.tokens = self.chunks.iter().fold(0, |a, c| a.saturating_add(c.1));
-        self.cost = self.chunks.iter().map(|c| c.2).sum();
+        if !incremental_tail || changed {
+            self.tokens = self.chunks.iter().fold(0, |a, c| a.saturating_add(c.1));
+            self.cost = self.chunks.iter().map(|c| c.2).sum();
+        }
         (self.tokens, self.cost)
     }
 }
@@ -1145,15 +1393,16 @@ pub(in crate::app) struct StreamMdState {
 }
 
 /// O que uma sessão era quando a busca a leu (ver `App::search_hits`).
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) struct SearchStamp {
     pub(in crate::app) messages: usize,
     pub(in crate::app) updated_ms: u64,
-    pub(in crate::app) title: String,
+    pub(in crate::app) title_hash: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::app) enum SettingsTab {
+    #[default]
     General,
     Backdrop,
     Providers,
@@ -1163,15 +1412,40 @@ pub(in crate::app) enum SettingsTab {
     About,
 }
 
-/// Nome da pessoa no computador (macOS: nome completo da conta).
+/// Nome da pessoa no computador (macOS/Unix: `getpwuid` direto sem fork de `id -F`).
 pub(in crate::app) fn user_name() -> String {
-    let full = std::process::Command::new("id")
-        .arg("-F")
-        .output()
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` e `getpwuid` são chamadas POSIX padrão; copiamos os bytes
+        // imediatamente antes de retornar (e rodamos na thread principal do boot).
+        let gecos = unsafe {
+            let pw = libc::getpwuid(libc::geteuid());
+            if pw.is_null() || (*pw).pw_gecos.is_null() {
+                None
+            } else {
+                let raw = std::ffi::CStr::from_ptr((*pw).pw_gecos).to_string_lossy();
+                let full = raw.split(',').next().unwrap_or("").trim();
+                (!full.is_empty()).then(|| full.to_owned())
+            }
+        };
+        if let Some(full) = gecos {
+            return full;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let full = std::process::Command::new("id")
+            .arg("-F")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        if let Some(full) = full.filter(|s| !s.is_empty()) {
+            return full;
+        }
+    }
+    std::env::var("USER")
         .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    full.filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("USER").ok())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Você".into())
 }

@@ -105,6 +105,10 @@ fn repo_root(dir: &Path) -> Result<PathBuf, String> {
     git(dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
 }
 
+fn rev_head(dir: &Path) -> Result<String, String> {
+    git(dir, &["rev-parse", "--verify", "HEAD"])
+}
+
 /// Quem assina os commits feitos pelo app quando o git da pessoa não tem nome configurado.
 fn identity(cwd: &Path) -> Vec<&'static str> {
     if git(cwd, &["config", "user.email"]).is_ok_and(|e| !e.is_empty()) {
@@ -120,7 +124,7 @@ fn identity(cwd: &Path) -> Vec<&'static str> {
 }
 
 fn short(commit: &str) -> &str {
-    &commit[..commit.len().min(8)]
+    crate::text_util::truncate_utf8(commit, 8)
 }
 
 /// Resultado da previsão não-destrutiva de integração de uma pasta isolada no checkout da pessoa.
@@ -176,7 +180,7 @@ pub fn lane_branch(slug: &str, sid: u64) -> String {
 /// commit atual do checkout da pessoa. Mudanças sem commit no checkout dela não vão junto.
 pub fn create(project: &Path, dest: &Path, branch: &str, kind: Workspace) -> Result<Work, String> {
     let top = repo_root(project).map(|p| p.to_string_lossy().into_owned()).map_err(|_| "the project folder is not a git repository, so members cannot get their own copy; use workspace \"same\"".to_string())?;
-    let base = git(project, &["rev-parse", "--verify", "HEAD"]).map_err(|_| {
+    let base = rev_head(project).map_err(|_| {
         "the repository has no commit yet, so there is nothing to copy; use workspace \"same\""
             .to_string()
     })?;
@@ -233,25 +237,46 @@ fn clone_heavy_ignored_caches(repo_top: &Path, dest: &Path) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    for dir_name in ["target", "node_modules"] {
-        let src = repo_top.join(dir_name);
-        let dst = dest.join(dir_name);
+    let try_clone = |rel: &Path| {
+        let src = repo_top.join(rel);
+        let dst = dest.join(rel);
         if !src.is_dir() || dst.exists() {
-            continue;
+            return;
         }
-        // Só clona se estiver explicitamente ignorado pelo Git para manter `git status` limpo.
-        if git(repo_top, &["check-ignore", "-q", dir_name]).is_err() {
-            continue;
+        let Some(rel_str) = rel.to_str() else {
+            return;
+        };
+        if git(repo_top, &["check-ignore", "-q", rel_str]).is_err() {
+            return;
         }
         let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
-            continue;
+            return;
         };
         let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) else {
-            continue;
+            return;
         };
         // SAFETY: ambos os ponteiros são CStrings NUL-terminados válidos durante toda a chamada.
         unsafe {
             let _ = libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0);
+        }
+    };
+
+    for dir_name in ["target", "node_modules"] {
+        try_clone(Path::new(dir_name));
+    }
+    // Também cobre sub-diretórios de 1º nível (ex.: `app/target`, `web/node_modules`).
+    if let Ok(entries) = std::fs::read_dir(repo_top) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with('.') || s == "target" || s == "node_modules" {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                for dir_name in ["target", "node_modules"] {
+                    try_clone(&Path::new(&name).join(dir_name));
+                }
+            }
         }
     }
 }
@@ -262,7 +287,7 @@ fn clone_heavy_ignored_caches(_repo_top: &Path, _dest: &Path) {}
 /// O que a cópia tem a mais que o que já entrou no checkout da pessoa.
 pub fn pending(w: &Work) -> Result<Pending, String> {
     let from = w.since();
-    let head = git(&w.root, &["rev-parse", "--verify", "HEAD"])?;
+    let head = rev_head(&w.root)?;
     let range = format!("{from}..HEAD");
     let commits = git(&w.root, &["rev-list", "--count", &range])?
         .parse()
@@ -335,14 +360,51 @@ fn parse_numstat(out: &str) -> (Vec<FileStat>, usize) {
     (files, total)
 }
 
+fn is_unsafe_snapshot_untracked(root: &Path, rel: &str) -> bool {
+    const MAX_UNTRACKED_BYTES: u64 = 10 * 1024 * 1024;
+    let file_name = Path::new(rel)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".p12")
+        || file_name.starts_with("id_rsa")
+        || file_name.starts_with("id_ed25519")
+    {
+        return true;
+    }
+    std::fs::metadata(root.join(rel)).is_ok_and(|m| m.is_file() && m.len() > MAX_UNTRACKED_BYTES)
+}
+
 /// Guarda num commit o que o agente deixou sem commit (ele não precisa de shell para integrar) e
-/// devolve o que há para integrar.
+/// devolve o que há para integrar. Nunca commita arquivos untracked sensíveis (`.env*`, chaves)
+/// nem binários acima de 10 MiB.
 pub fn snapshot(w: &Work, message: &str) -> Result<Pending, String> {
     if pending(w)?.dirty > 0 {
-        git(&w.root, &["add", "-A"])?;
-        let mut args = identity(&w.root);
-        args.extend(["commit", "--quiet", "--no-verify", "-m", message]);
-        git(&w.root, &args)?;
+        git(&w.root, &["add", "-u"])?;
+        let untracked = git(
+            &w.root,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )?;
+        let safe_untracked: Vec<&str> = untracked
+            .split('\0')
+            .filter(|p| !p.is_empty() && !is_unsafe_snapshot_untracked(&w.root, p))
+            .collect();
+        for chunk in safe_untracked.chunks(64) {
+            let mut add_args = vec!["add", "--"];
+            add_args.extend(chunk.iter().copied());
+            git(&w.root, &add_args)?;
+        }
+        let staged = git(&w.root, &["diff", "--cached", "--name-only"])?;
+        if !staged.trim().is_empty() {
+            let mut args = identity(&w.root);
+            args.extend(["commit", "--quiet", "--no-verify", "-m", message]);
+            git(&w.root, &args)?;
+        }
     }
     pending(w)
 }
@@ -373,7 +435,7 @@ fn busy(top: &Path) -> Option<&'static str> {
 /// conflito, desfaz e devolve os arquivos em conflito; o checkout dela fica como estava.
 pub fn land(project: &Path, w: &mut Work, expect: &str) -> Result<String, String> {
     let top = repo_root(project)?;
-    let head = git(&w.root, &["rev-parse", "--verify", "HEAD"])?;
+    let head = rev_head(&w.root)?;
     if !expect.is_empty() && head != expect {
         return Err(format!(
             "the folder changed after the person was asked (it was at {}, now at {}); ask for team land again",
@@ -409,11 +471,14 @@ pub fn land(project: &Path, w: &mut Work, expect: &str) -> Result<String, String
     if let Err(e) = git(&top, &args) {
         // Só desfaz a junção que esta chamada começou.
         if git(&top, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
-            let files = git(&top, &["diff", "--name-only", "--diff-filter=U"])
-                .unwrap_or_default()
+            let raw_files =
+                git(&top, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+            let all: Vec<String> = raw_files
                 .lines()
-                .collect::<Vec<_>>()
-                .join(", ");
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect();
+            let files = summarize_list(&all, 8, ", ");
             let _ = git(&top, &["merge", "--abort"]);
             return Err(if files.is_empty() {
                 format!("the merge failed and was undone: {e}")
@@ -424,7 +489,7 @@ pub fn land(project: &Path, w: &mut Work, expect: &str) -> Result<String, String
         return Err(format!("git refused to merge: {e}"));
     }
     w.landed = head;
-    git(&top, &["rev-parse", "--verify", "HEAD"]).map(|h| short(&h).to_string())
+    rev_head(&top).map(|h| short(&h).to_string())
 }
 
 /// Previsão não-destrutiva de integração no checkout da pessoa via `git merge-tree`.
@@ -515,10 +580,7 @@ pub fn conflict_help(project: &Path, w: &Work) -> Option<(Vec<String>, String)> 
     let command = if w.kind == Workspace::Clone {
         "git fetch origin HEAD && git merge FETCH_HEAD".to_string()
     } else {
-        format!(
-            "git merge {}",
-            git(project, &["rev-parse", "--verify", "HEAD"]).ok()?
-        )
+        format!("git merge {}", rev_head(project).ok()?)
     };
     Some((files, command))
 }
@@ -526,6 +588,15 @@ pub fn conflict_help(project: &Path, w: &Work) -> Option<(Vec<String>, String)> 
 /// Apaga a pasta de trabalho somente se estiver diretamente dentro de `allowed_root` (ou em
 /// `work/<membro>` para swarms), usando apenas segmentos normais (nunca `..`).
 pub fn remove_under(project: &Path, allowed_root: &Path, w: &Work) -> Result<(), String> {
+    remove_under_with(project, allowed_root, w, false)
+}
+
+pub fn remove_under_with(
+    project: &Path,
+    allowed_root: &Path,
+    w: &Work,
+    force_branch: bool,
+) -> Result<(), String> {
     let has_parent = w
         .root
         .components()
@@ -546,6 +617,7 @@ pub fn remove_under(project: &Path, allowed_root: &Path, w: &Work) -> Result<(),
             allowed_root.display()
         ));
     }
+    let del_flag = if force_branch { "-D" } else { "-d" };
     match w.kind {
         Workspace::Same => return Ok(()),
         Workspace::Copy => {
@@ -557,7 +629,7 @@ pub fn remove_under(project: &Path, allowed_root: &Path, w: &Work) -> Result<(),
                 )?;
             }
             let _ = git(&top, &["worktree", "prune"]);
-            let _ = git(&top, &["branch", "-d", &w.branch]);
+            let _ = git(&top, &["branch", del_flag, &w.branch]);
         }
         Workspace::Clone => {
             if w.root.exists() {
@@ -565,7 +637,7 @@ pub fn remove_under(project: &Path, allowed_root: &Path, w: &Work) -> Result<(),
                     .map_err(|e| format!("could not delete the work folder: {e}"))?;
             }
             if let Ok(top) = repo_root(project) {
-                let _ = git(&top, &["branch", "-d", &w.branch]);
+                let _ = git(&top, &["branch", del_flag, &w.branch]);
             }
         }
     }
@@ -573,8 +645,17 @@ pub fn remove_under(project: &Path, allowed_root: &Path, w: &Work) -> Result<(),
 }
 
 /// Apaga a pasta do agente. `swarm_dir` é a pasta do swarm: nada fora dela é apagado. O branch
-/// fica quando tem commits que não entraram (o `git branch -d` só apaga o que já foi juntado).
+/// fica quando tem commits que não entraram (a menos que `force_branch == true`, ex.: `discard: true`).
 pub fn remove(project: &Path, swarm_dir: &Path, w: &Work) -> Result<(), String> {
+    remove_with(project, swarm_dir, w, false)
+}
+
+pub fn remove_with(
+    project: &Path,
+    swarm_dir: &Path,
+    w: &Work,
+    force_branch: bool,
+) -> Result<(), String> {
     // Só `work/<agente>`, sem `..` nem nada que saia da pasta do swarm.
     let inside = w.root.strip_prefix(swarm_dir).is_ok_and(|rest| {
         rest.components().count() == 2
@@ -589,7 +670,19 @@ pub fn remove(project: &Path, swarm_dir: &Path, w: &Work) -> Result<(), String> 
             w.root.display()
         ));
     }
-    remove_under(project, swarm_dir, w)
+    remove_under_with(project, swarm_dir, w, force_branch)
+}
+
+pub(super) fn summarize_list(items: &[String], max: usize, sep: &str) -> String {
+    if items.len() <= max {
+        items.join(", ")
+    } else {
+        format!(
+            "{}{sep}(+{} more)",
+            items[..max].join(", "),
+            items.len() - max
+        )
+    }
 }
 
 /// Linha curta do que há para integrar ("2 commits, 3 files: a.py, b.py, c.py").
@@ -1264,7 +1357,9 @@ mod tests {
                     "esperava conflito em a.txt, veio: {files:?}"
                 );
             }
-            other => panic!("esperava MergeForecast::Conflict em Workspace::Clone, veio: {other:?}"),
+            other => {
+                panic!("esperava MergeForecast::Conflict em Workspace::Clone, veio: {other:?}")
+            }
         }
     }
 }

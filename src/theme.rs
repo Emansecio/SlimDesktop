@@ -19,6 +19,7 @@ pub struct Palette {
     pub text3: Color32,
     pub border: Color32,
     pub border_strong: Color32,
+    pub control_border: Color32,
     pub highlight: Color32,
     pub hover: Color32,
     pub raised: Color32,
@@ -46,6 +47,7 @@ pub fn mix(a: &Palette, b: &Palette, t: f32) -> Palette {
         text3: m(a.text3, b.text3),
         border: m(a.border, b.border),
         border_strong: m(a.border_strong, b.border_strong),
+        control_border: m(a.control_border, b.control_border),
         highlight: m(a.highlight, b.highlight),
         hover: m(a.hover, b.hover),
         raised: m(a.raised, b.raised),
@@ -92,8 +94,11 @@ pub fn hue(n: usize, p: &Palette) -> Color32 {
 /// O tom de um nome: sempre o mesmo para o mesmo nome (FNV-1a, sem acaso entre aberturas).
 pub fn tag_hue(name: &str) -> usize {
     let mut h: u32 = 0x811c_9dc5;
-    for b in name.trim().to_lowercase().bytes() {
-        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    let mut buf = [0u8; 4];
+    for ch in name.trim().chars().flat_map(char::to_lowercase) {
+        for &b in ch.encode_utf8(&mut buf).as_bytes() {
+            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        }
     }
     (h % 8) as usize
 }
@@ -109,8 +114,8 @@ pub struct Syntax {
 
 const SYNTAX_LIGHT: Syntax = Syntax {
     keyword: Color32::from_rgb(0x7a, 0x4f, 0xb5),
-    string: Color32::from_rgb(0x3a, 0x7d, 0x4e),
-    number: Color32::from_rgb(0xa8, 0x62, 0x1f),
+    string: Color32::from_rgb(0x2d, 0x70, 0x44),
+    number: Color32::from_rgb(0x91, 0x52, 0x16),
     ty: Color32::from_rgb(0x2e, 0x74, 0x8c),
     func: Color32::from_rgb(0x3d, 0x63, 0xb0),
 };
@@ -139,6 +144,7 @@ pub const LIGHT: Palette = Palette {
     text3: rgba(0x0e, 0x0e, 0x10, 0x94),
     border: rgba(0x0e, 0x0e, 0x10, 0x17),
     border_strong: rgba(0x0e, 0x0e, 0x10, 0x33),
+    control_border: rgba(0x0e, 0x0e, 0x10, 0x78),
     highlight: Color32::from_rgb(0xec, 0xec, 0xf0),
     hover: rgba(0x0e, 0x0e, 0x10, 0x0b),
     raised: Color32::WHITE,
@@ -161,13 +167,14 @@ pub const DARK: Palette = Palette {
     ink: Color32::from_rgb(0xe6, 0xe6, 0xec),
     text2: rgba(0xf2, 0xf2, 0xf5, 0xb8),
     text3: rgba(0xf2, 0xf2, 0xf5, 0x8a),
-    border: rgba(0xf2, 0xf2, 0xf5, 0x16),
+    border: rgba(0xf2, 0xf2, 0xf5, 0x1e),
     border_strong: rgba(0xf2, 0xf2, 0xf5, 0x30),
+    control_border: rgba(0xf2, 0xf2, 0xf5, 0x62),
     highlight: Color32::from_rgb(0x1c, 0x1c, 0x20),
     hover: rgba(0xf2, 0xf2, 0xf5, 0x0a),
     raised: Color32::from_rgb(0x27, 0x27, 0x2c),
     menu: Color32::from_rgb(0x1f, 0x1f, 0x23),
-    surface: Color32::from_rgb(0x19, 0x19, 0x1c),
+    surface: Color32::from_rgb(0x1b, 0x1b, 0x20),
     accent: Color32::from_rgb(0xc9, 0xc9, 0xd2),
     danger: Color32::from_rgb(0xcf, 0x7a, 0x72),
     warning: Color32::from_rgb(0xc4, 0xa4, 0x69),
@@ -209,7 +216,7 @@ pub const RADIUS_XXS: u8 = 2;
 pub const RADIUS_XS: u8 = 4;
 pub const RADIUS_S: u8 = 6;
 pub const RADIUS_M: u8 = 10;
-pub const RADIUS_L: u8 = 14;
+const RADIUS_L: u8 = 14;
 pub const RADIUS_XL: u8 = 18;
 /// Pílulas e selos redondos: o raio é cortado na metade da altura da peça.
 pub const RADIUS_FULL: u8 = u8::MAX;
@@ -340,41 +347,38 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     } else {
         Visuals::light()
     };
+    let stroke = |c| Stroke::new(1.0, c);
     v.panel_fill = p.page;
     v.window_fill = p.menu;
     v.extreme_bg_color = if p.dark { p.highlight } else { p.raised };
     v.faint_bg_color = p.sidebar;
     v.code_bg_color = p.code_bg;
-    v.window_stroke = Stroke::new(1.0, p.border);
+    v.window_stroke = stroke(p.border);
     v.window_corner_radius = CornerRadius::same(RADIUS_XL);
     v.menu_corner_radius = CornerRadius::same(MENU_RADIUS);
     v.selection.bg_fill = p.accent.gamma_multiply(0.35);
-    v.selection.stroke = Stroke::new(1.0, p.accent);
+    v.selection.stroke = stroke(p.accent);
     v.hyperlink_color = p.accent;
     v.override_text_color = Some(p.ink);
-    for w in [
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
+    v.widgets.noninteractive.bg_stroke = stroke(p.border);
+    v.widgets.noninteractive.fg_stroke = stroke(p.ink);
+    // Contorno fino em campos de texto, caixas de escolha e bolinhas: atende contraste 3:1 (WCAG 1.4.11).
+    for (w, weak, border) in [
+        (
+            &mut v.widgets.inactive,
+            Color32::TRANSPARENT,
+            p.control_border,
+        ),
+        (&mut v.widgets.hovered, p.hover, p.text3),
+        (&mut v.widgets.active, p.highlight, p.text3),
     ] {
         w.corner_radius = CornerRadius::same(ROW_RADIUS);
+        w.weak_bg_fill = weak;
+        w.bg_fill = p.highlight;
+        w.bg_stroke = stroke(border);
+        w.fg_stroke = stroke(p.ink);
     }
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.ink);
-    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    v.widgets.inactive.bg_fill = p.highlight;
-    // Contorno fino em campos de texto, caixas de escolha e bolinhas: sem ele somem sobre o cartão.
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.ink);
-    v.widgets.hovered.weak_bg_fill = p.hover;
-    v.widgets.hovered.bg_fill = p.highlight;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.ink);
-    v.widgets.active.weak_bg_fill = p.highlight;
-    v.widgets.active.bg_fill = p.highlight;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, p.border_strong);
-    v.widgets.active.fg_stroke = Stroke::new(1.0, p.ink);
+    v.widgets.open.corner_radius = CornerRadius::same(ROW_RADIUS);
     v.widgets.open.weak_bg_fill = p.highlight;
     v.popup_shadow = shadow_float(p);
     v.window_shadow = shadow_modal(p);
@@ -399,7 +403,7 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
         dormant_background_opacity: 0.0,
         active_background_opacity: 0.15,
         interact_background_opacity: 0.25,
-        dormant_handle_opacity: 0.0,
+        dormant_handle_opacity: 0.22,
         active_handle_opacity: 0.45,
         interact_handle_opacity: 0.75,
         ..egui::style::ScrollStyle::floating()
@@ -409,21 +413,15 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     style.interaction.tooltip_delay = 0.35;
     style.interaction.tooltip_grace_time = 0.4;
     // Texto sem tamanho explícito cai na escala do app (`FS_*`), não nos padrões do egui.
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(FS_UI));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Button, egui::FontId::proportional(FS_UI));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Small, egui::FontId::proportional(FS_SMALL));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Heading, medium(FS_PAGE));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Monospace, egui::FontId::monospace(MONO));
+    for (kind, font) in [
+        (egui::TextStyle::Body, egui::FontId::proportional(FS_UI)),
+        (egui::TextStyle::Button, egui::FontId::proportional(FS_UI)),
+        (egui::TextStyle::Small, egui::FontId::proportional(FS_SMALL)),
+        (egui::TextStyle::Heading, medium(FS_PAGE)),
+        (egui::TextStyle::Monospace, egui::FontId::monospace(MONO)),
+    ] {
+        style.text_styles.insert(kind, font);
+    }
     style.animation_time = MOTION_MOVE;
     ctx.set_global_style(style);
 }
@@ -464,28 +462,31 @@ pub fn semibold(size: f32) -> egui::FontId {
 /// Letras que a interface mostra (ASCII, português acentuado e símbolos de uso frequente).
 const WARM_CHARS: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~áàâãéêíóôõúüçÁÀÂÃÉÊÍÓÔÕÚÇ…·—–•✓×→←↑↓⌘⇧⌥⌃°ºª";
 
-/// Os 12 tamanhos/pesos de texto mais usados na interface, distribuídos em 12 quadros para evitar
+/// Os 14 tamanhos/pesos de texto mais usados na interface, distribuídos em 14 quadros para evitar
 /// engasgos na primeira exibição de chat, títulos, diálogos e configurações.
 fn warm_font(step: usize) -> Option<egui::FontId> {
-    match step {
-        0 => Some(egui::FontId::proportional(FS_UI)),
-        1 => Some(medium(FS_UI)),
-        2 => Some(egui::FontId::proportional(FS_SMALL)),
-        3 => Some(medium(FS_SMALL)),
-        4 => Some(egui::FontId::proportional(FS_CAPTION)),
-        5 => Some(egui::FontId::proportional(FS_READ)),
-        6 => Some(semibold(FS_READ)),
-        7 => Some(semibold(FS_TITLE)),
-        8 => Some(medium(FS_TITLE)),
-        9 => Some(medium(FS_PAGE)),
-        10 => Some(egui::FontId::monospace(MONO)),
-        11 => Some(egui::FontId::monospace(MONO_SMALL)),
-        _ => None,
-    }
+    [
+        egui::FontId::proportional(FS_UI),
+        medium(FS_UI),
+        egui::FontId::proportional(FS_SMALL),
+        medium(FS_SMALL),
+        egui::FontId::proportional(FS_CAPTION),
+        egui::FontId::proportional(FS_READ),
+        semibold(FS_READ),
+        semibold(FS_TITLE),
+        medium(FS_TITLE),
+        medium(FS_PAGE),
+        semibold(FS_PAGE),
+        semibold(FS_H2),
+        egui::FontId::monospace(MONO),
+        egui::FontId::monospace(MONO_SMALL),
+    ]
+    .into_iter()
+    .nth(step)
 }
 
 /// Número de passos de `warm_glyphs`.
-pub const WARM_GLYPH_STEPS: usize = 12;
+pub const WARM_GLYPH_STEPS: usize = 14;
 
 /// Rasteriza de antemão, um tamanho por chamada, os glifos que a interface vai usar: sem isso,
 /// a primeira abertura de Configurações, paleta ou outra conversa paga a rasterização no meio
@@ -521,16 +522,18 @@ pub fn install_fonts(ctx: &egui::Context) {
 
 fn build_fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    let mut add = |name: &str, bytes: &'static [u8]| {
+    for (name, bytes) in [
+        ("inter", INTER_400),
+        ("inter-medium", INTER_500),
+        ("inter-semibold", INTER_600),
+        ("mono", MONO_400),
+        ("icons", ICONS),
+    ] {
         fonts
             .font_data
             .insert(name.into(), Arc::new(FontData::from_static(bytes)));
-    };
-    add("inter", INTER_400);
-    add("inter-medium", INTER_500);
-    add("inter-semibold", INTER_600);
-    add("mono", MONO_400);
-    add("icons", ICONS);
+    }
+    #[cfg(not(test))]
     let symbols = std::fs::read("/System/Library/Fonts/SFNS.ttf")
         .ok()
         .map(|b| {
@@ -539,6 +542,8 @@ fn build_fonts() -> FontDefinitions {
                 .insert("system-symbols".into(), Arc::new(FontData::from_owned(b)));
             "system-symbols".to_string()
         });
+    #[cfg(test)]
+    let symbols: Option<String> = None;
     let defaults = fonts
         .families
         .get(&FontFamily::Proportional)
@@ -560,17 +565,15 @@ fn build_fonts() -> FontDefinitions {
         v.extend(defaults.iter().cloned());
         v
     };
-    fonts
-        .families
-        .insert(FontFamily::Proportional, chain("inter"));
-    fonts
-        .families
-        .insert(FONT_MEDIUM.clone(), chain("inter-medium"));
-    fonts
-        .families
-        .insert(FONT_SEMIBOLD.clone(), chain("inter-semibold"));
+    for (fam, first) in [
+        (FontFamily::Proportional, "inter"),
+        (FONT_MEDIUM.clone(), "inter-medium"),
+        (FONT_SEMIBOLD.clone(), "inter-semibold"),
+    ] {
+        fonts.families.insert(fam, chain(first));
+    }
     let mut mono = vec!["mono".to_string(), "inter".to_string()];
-    mono.extend(symbols.clone());
+    mono.extend(symbols);
     mono.extend(mono_defaults);
     fonts.families.insert(FontFamily::Monospace, mono);
     fonts
@@ -585,7 +588,12 @@ pub const FS_SMALL: f32 = 12.5;
 pub const FS_UI: f32 = 13.5;
 pub const FS_READ: f32 = 14.5;
 pub const FS_TITLE: f32 = 16.0;
+pub const FS_H2: f32 = 17.5;
 pub const FS_PAGE: f32 = 20.0;
+/// Grade horizontal única da timeline (a partir da borda esquerda da coluna da conversa).
+pub const TIMELINE_CHEVRON_X: f32 = 14.0;
+pub const TIMELINE_TEXT_X: f32 = 28.0;
+pub const TIMELINE_ICON_SIZE: f32 = 14.0;
 /// Dois tamanhos de fonte fixa: código e metadados (caminhos, apelidos, durações).
 pub const MONO: f32 = 12.5;
 pub const MONO_SMALL: f32 = 11.5;
@@ -658,6 +666,296 @@ pub const CHAT_COMPACT: ChatDensity = ChatDensity {
     line_height: 1.45,
 };
 
+/// Papel visual de uma superfície adaptativa sobre papel de parede/shader (`rich_bg`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceRole {
+    Card,
+    StickyBar,
+    Quote,
+    CodeBlock,
+    InlineCode,
+    Composer,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceStyle {
+    pub fill: Color32,
+    pub stroke: Color32,
+}
+
+/// Calcula preenchimento e borda consistentes para cards, citações, blocos de código e barras
+/// sobre fundo simples ou backdrop rico (`rich_bg`), preservando contraste em claro e escuro.
+pub fn adaptive_surface(
+    p: &Palette,
+    role: SurfaceRole,
+    rich_bg: bool,
+    tint: Option<Color32>,
+) -> SurfaceStyle {
+    match role {
+        SurfaceRole::Card => {
+            let alpha = if rich_bg {
+                if p.dark { 0.86 } else { 0.90 }
+            } else {
+                if p.dark { 0.92 } else { 0.82 }
+            };
+            let base = p.surface.gamma_multiply(alpha);
+            let fill = tint.map_or(base, |c| {
+                base.lerp_to_gamma(c, if p.dark { 0.035 } else { 0.025 })
+            });
+            let border = if rich_bg {
+                p.border_strong
+                    .gamma_multiply(if p.dark { 0.55 } else { 0.45 })
+            } else {
+                p.border
+            };
+            let stroke = tint.map_or(border, |c| border.lerp_to_gamma(c, 0.25));
+            SurfaceStyle { fill, stroke }
+        }
+        SurfaceRole::StickyBar => SurfaceStyle {
+            fill: p.page.gamma_multiply(if rich_bg { 0.88 } else { 1.0 }),
+            stroke: p.border,
+        },
+        SurfaceRole::Quote => match tint {
+            Some(accent) => {
+                let base = if rich_bg {
+                    p.surface.gamma_multiply(if p.dark { 0.86 } else { 0.90 })
+                } else {
+                    p.page
+                };
+                SurfaceStyle {
+                    fill: base.lerp_to_gamma(accent, if p.dark { 0.09 } else { 0.06 }),
+                    stroke: accent.gamma_multiply(if rich_bg { 0.34 } else { 0.24 }),
+                }
+            }
+            None => {
+                let fill = if rich_bg {
+                    p.surface.gamma_multiply(if p.dark { 0.86 } else { 0.90 })
+                } else {
+                    p.surface
+                };
+                let stroke = p.border.gamma_multiply(if rich_bg { 0.95 } else { 0.65 });
+                SurfaceStyle { fill, stroke }
+            }
+        },
+        SurfaceRole::CodeBlock => {
+            let alpha = if rich_bg {
+                if p.dark { 0.88 } else { 0.92 }
+            } else {
+                1.0
+            };
+            SurfaceStyle {
+                fill: p.code_bg.gamma_multiply(alpha),
+                stroke: if rich_bg {
+                    p.border_strong
+                        .gamma_multiply(if p.dark { 0.55 } else { 0.45 })
+                } else {
+                    p.border
+                },
+            }
+        }
+        SurfaceRole::InlineCode => {
+            let fill = if p.dark {
+                p.surface.lerp_to_gamma(p.raised, 0.48)
+            } else {
+                p.code_bg
+                    .lerp_to_gamma(p.border, if rich_bg { 0.14 } else { 0.04 })
+            };
+            let stroke = p.border.gamma_multiply(if rich_bg { 1.0 } else { 0.85 });
+            SurfaceStyle { fill, stroke }
+        }
+        SurfaceRole::Composer => {
+            let alpha = if rich_bg { 0.95 } else { 1.0 };
+            SurfaceStyle {
+                fill: p.raised.gamma_multiply(alpha),
+                stroke: if rich_bg {
+                    p.border.lerp_to_gamma(p.border_strong, 0.35)
+                } else {
+                    p.border
+                },
+            }
+        }
+    }
+}
+
+/// Cores do contêiner unificado `composer_tray`: `(composer_fill, dock_fill, idle_border)`.
+pub fn composer_surfaces(p: &Palette, rich_bg: bool) -> (Color32, Color32, Color32) {
+    let comp = adaptive_surface(p, SurfaceRole::Composer, rich_bg, None);
+    let dock_fill = if rich_bg {
+        p.surface.gamma_multiply(if p.dark { 0.86 } else { 0.90 })
+    } else {
+        p.surface
+    };
+    (comp.fill, dock_fill, comp.stroke)
+}
+
 pub fn chat_density(compact: bool) -> ChatDensity {
     if compact { CHAT_COMPACT } else { CHAT_COMFY }
+}
+
+const _: () = {
+    assert!(!LIGHT.dark && DARK.dark);
+    assert!(SIDEBAR_MIN <= SIDEBAR_WIDTH);
+    assert!(SIDEBAR_WIDTH <= SIDEBAR_MAX);
+    assert!(PANEL_MIN <= PANEL_WIDTH);
+    assert!(PROSE_MAX <= TRANSCRIPT_MAX);
+    assert!(BUTTON_RADIUS == RADIUS_M);
+    assert!(MENU_RADIUS == RADIUS_L);
+    assert!(COMPOSER_RADIUS == RADIUS_XL);
+    assert!(ROW_RADIUS == RADIUS_M);
+    assert!(CARD_RADIUS == RADIUS_L);
+    assert!(!INTER_400.is_empty());
+    assert!(!INTER_500.is_empty());
+    assert!(!INTER_600.is_empty());
+    assert!(!MONO_400.is_empty());
+    assert!(!ICONS.is_empty());
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luma(c: Color32) -> f32 {
+        0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b())
+    }
+
+    #[test]
+    fn palettes_have_strong_ink_contrast() {
+        assert!(luma(LIGHT.page) > luma(LIGHT.ink) + 180.0);
+        assert!(luma(DARK.ink) > luma(DARK.page) + 180.0);
+        assert!(luma(strong_ink(&LIGHT)) <= luma(LIGHT.ink));
+        assert!(luma(strong_ink(&DARK)) >= luma(DARK.ink));
+    }
+
+    #[test]
+    fn bundled_fonts_are_installed() {
+        let defs = build_fonts();
+        assert!(defs.font_data.contains_key("inter"));
+        assert!(defs.font_data.contains_key("mono"));
+        assert!(defs.font_data.contains_key("icons"));
+    }
+
+    fn rel_luminance(c: Color32) -> f32 {
+        let lin = |u: u8| {
+            let s = f32::from(u) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    fn over_srgb(fg: Color32, bg: Color32) -> Color32 {
+        // `Color32` do egui já armazena canais pré-multiplicados em sRGB.
+        let a = f32::from(fg.a()) / 255.0;
+        let ch = |f: u8, b: u8| {
+            (f32::from(f) + f32::from(b) * (1.0 - a))
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Color32::from_rgb(ch(fg.r(), bg.r()), ch(fg.g(), bg.g()), ch(fg.b(), bg.b()))
+    }
+
+    fn contrast_ratio(fg: Color32, bg: Color32) -> f32 {
+        let solid_fg = over_srgb(fg, bg);
+        let l1 = rel_luminance(solid_fg);
+        let l2 = rel_luminance(bg);
+        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn adaptive_surface_preserves_contrast_and_rich_alpha() {
+        let dark_bgs = [
+            DARK.page,
+            Color32::from_rgb(0x0b, 0x28, 0x2c),
+            Color32::from_rgb(0x11, 0x6c, 0x7e),
+            Color32::from_rgb(0x43, 0x6e, 0x95),
+        ];
+        let light_bgs = [LIGHT.page, Color32::from_rgb(0xa0, 0xe5, 0xf3)];
+        for pal in [&LIGHT, &DARK] {
+            let bgs: &[Color32] = if pal.dark { &dark_bgs } else { &light_bgs };
+            for role in [
+                SurfaceRole::Card,
+                SurfaceRole::StickyBar,
+                SurfaceRole::Quote,
+                SurfaceRole::CodeBlock,
+                SurfaceRole::InlineCode,
+                SurfaceRole::Composer,
+            ] {
+                let plain = adaptive_surface(pal, role, false, None);
+                let rich = adaptive_surface(pal, role, true, None);
+                assert!(plain.fill.a() > 0 && rich.fill.a() > 0);
+                assert!(plain.stroke.a() > 0 && rich.stroke.a() > 0);
+                if role != SurfaceRole::InlineCode {
+                    for &bg in bgs {
+                        let surface_bg = over_srgb(rich.fill, bg);
+                        for (name, fg) in [
+                            ("ink", pal.ink),
+                            ("text2", pal.text2),
+                            ("text3", pal.text3),
+                            ("danger", pal.danger),
+                        ] {
+                            let ratio = contrast_ratio(fg, surface_bg);
+                            assert!(
+                                ratio >= 4.5,
+                                "WCAG AA < 4.5 ({ratio:.2}) para dark={} role={role:?} fg={name}",
+                                pal.dark
+                            );
+                        }
+                    }
+                }
+            }
+            let (comp_fill, dock_fill, comp_border) = composer_surfaces(pal, true);
+            assert!(comp_border.a() > 0);
+            for &bg in bgs {
+                assert!(contrast_ratio(pal.text3, over_srgb(comp_fill, bg)) >= 4.5);
+                assert!(contrast_ratio(pal.text3, over_srgb(dock_fill, bg)) >= 4.5);
+            }
+            let tinted = adaptive_surface(pal, SurfaceRole::Card, true, Some(pal.danger));
+            let base = adaptive_surface(pal, SurfaceRole::Card, true, None);
+            assert_ne!(tinted.fill, base.fill);
+        }
+        let light_inline_plain = adaptive_surface(&LIGHT, SurfaceRole::InlineCode, false, None);
+        let light_inline_rich = adaptive_surface(&LIGHT, SurfaceRole::InlineCode, true, None);
+        assert!(luma(light_inline_rich.fill) <= luma(light_inline_plain.fill));
+    }
+
+    #[test]
+    fn wcag_control_border_syntax_and_disabled_contrast() {
+        for pal in [&LIGHT, &DARK] {
+            for (bg_name, bg) in [
+                ("page", pal.page),
+                ("surface", pal.surface),
+                ("raised", pal.raised),
+            ] {
+                let ratio = contrast_ratio(pal.control_border, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "control_border < 3.0 ({ratio:.2}) para dark={} bg={bg_name}",
+                    pal.dark
+                );
+            }
+            let sb_ratio = contrast_ratio(pal.text3, pal.sidebar);
+            assert!(
+                sb_ratio >= 4.5,
+                "text3 sobre sidebar < 4.5 ({sb_ratio:.2}) para dark={}",
+                pal.dark
+            );
+        }
+        for (tok_name, fg) in [
+            ("keyword", SYNTAX_LIGHT.keyword),
+            ("string", SYNTAX_LIGHT.string),
+            ("number", SYNTAX_LIGHT.number),
+            ("ty", SYNTAX_LIGHT.ty),
+            ("func", SYNTAX_LIGHT.func),
+        ] {
+            let ratio = contrast_ratio(fg, LIGHT.code_bg);
+            assert!(
+                ratio >= 4.5,
+                "SYNTAX_LIGHT.{tok_name} < 4.5 ({ratio:.2}) sobre LIGHT.code_bg"
+            );
+        }
+    }
 }

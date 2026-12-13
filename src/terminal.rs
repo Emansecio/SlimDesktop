@@ -113,6 +113,16 @@ fn pty_size(rows: u16, cols: u16) -> PtySize {
     }
 }
 
+struct ChildGuard(Option<Box<dyn portable_pty::Child + Send + Sync>>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            kill_and_reap_child(child);
+        }
+    }
+}
+
 impl TerminalSession {
     pub fn spawn(cwd: &Path, rows: u16, cols: u16) -> Result<Self, String> {
         let rows = rows.max(MIN_ROWS);
@@ -122,7 +132,10 @@ impl TerminalSession {
             .openpty(pty_size(rows, cols))
             .map_err(|e| format!("Não consegui abrir o PTY: {e}"))?;
 
-        let shell = default_shell();
+        #[cfg(all(unix, test))]
+        let shell = "/bin/sh".to_string();
+        #[cfg(not(all(unix, test)))]
+        let shell = crate::util::user_shell();
         let shell_name = Path::new(&shell)
             .file_name()
             .and_then(|n| n.to_str())
@@ -130,7 +143,7 @@ impl TerminalSession {
             .to_string();
 
         let mut cmd = CommandBuilder::new(&shell);
-        #[cfg(unix)]
+        #[cfg(all(unix, not(test)))]
         cmd.arg("-l");
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
@@ -143,26 +156,16 @@ impl TerminalSession {
             .map_err(|e| format!("Não consegui iniciar {shell}: {e}"))?;
         // Fecha o lado slave no processo pai para receber EOF limpo quando o shell encerrar.
         drop(pair.slave);
-        let mut child_guard = Some(child);
+        let mut child_guard = ChildGuard(Some(child));
 
-        let mut reader = match pair.master.try_clone_reader() {
-            Ok(r) => r,
-            Err(e) => {
-                if let Some(c) = child_guard.take() {
-                    kill_and_reap_child(c);
-                }
-                return Err(format!("Não consegui ler do PTY: {e}"));
-            }
-        };
-        let mut writer = match pair.master.take_writer() {
-            Ok(w) => w,
-            Err(e) => {
-                if let Some(c) = child_guard.take() {
-                    kill_and_reap_child(c);
-                }
-                return Err(format!("Não consegui escrever no PTY: {e}"));
-            }
-        };
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("Não consegui ler do PTY: {e}"))?;
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("Não consegui escrever no PTY: {e}"))?;
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)));
         let exited = Arc::new(AtomicBool::new(false));
@@ -172,7 +175,7 @@ impl TerminalSession {
         let visible = Arc::new(AtomicBool::new(true));
         let (generation_bg, visible_bg) = (Arc::clone(&generation), Arc::clone(&visible));
 
-        if let Err(e) = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name(format!("slim-pty-{shell_name}"))
             .spawn(move || {
                 let mut buf = [0u8; 8192];
@@ -197,15 +200,10 @@ impl TerminalSession {
                     }
                 }
             })
-        {
-            if let Some(c) = child_guard.take() {
-                kill_and_reap_child(c);
-            }
-            return Err(format!("Não consegui iniciar a thread do terminal: {e}"));
-        }
+            .map_err(|e| format!("Não consegui iniciar a thread do terminal: {e}"))?;
 
         let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(128);
-        if let Err(e) = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name(format!("slim-pty-w-{shell_name}"))
             .spawn(move || {
                 while let Ok(bytes) = writer_rx.recv() {
@@ -214,14 +212,7 @@ impl TerminalSession {
                     }
                 }
             })
-        {
-            if let Some(c) = child_guard.take() {
-                kill_and_reap_child(c);
-            }
-            return Err(format!(
-                "Não consegui iniciar a thread de escrita do terminal: {e}"
-            ));
-        }
+            .map_err(|e| format!("Não consegui iniciar a thread de escrita do terminal: {e}"))?;
 
         Ok(Self {
             id: NEXT_TERM_ID.fetch_add(1, Ordering::Relaxed),
@@ -230,7 +221,7 @@ impl TerminalSession {
             parser,
             master: pair.master,
             writer_tx: Some(writer_tx),
-            child: child_guard,
+            child: child_guard.0.take(),
             exited,
             rows,
             cols,
@@ -296,6 +287,11 @@ impl TerminalSession {
 
     pub fn queue_text(&mut self, text: String) {
         self.pending_input = Some(text);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_text(&self) -> Option<&str> {
+        self.pending_input.as_deref()
     }
 
     fn flush_pending(&mut self) {
@@ -403,12 +399,14 @@ pub fn show_terminal(
         });
     }
 
-    // Um poço no painel: o fundo já o separa do resto, e o contorno só marca o foco do teclado.
-    let stroke = if focused {
-        Stroke::new(1.0, p.border_strong)
-    } else {
-        Stroke::NONE
-    };
+    // Um poço bem definido no painel: borda fina permanente que se ilumina suavemente ao focar.
+    let focus_t =
+        ui.ctx()
+            .animate_bool_with_time(term_id.with("focus"), focused, theme::MOTION_FAST);
+    let border_c = p
+        .border
+        .lerp_to_gamma(p.accent.gamma_multiply(0.75), focus_t);
+    let stroke = Stroke::new(1.0 + 0.5 * focus_t, border_c);
     ui.painter().rect(
         outer,
         CornerRadius::same(theme::RADIUS_M),
@@ -416,6 +414,16 @@ pub fn show_terminal(
         stroke,
         egui::StrokeKind::Inside,
     );
+    if p.dark {
+        let inset = f32::from(theme::RADIUS_M);
+        ui.painter().line_segment(
+            [
+                Pos2::new(outer.left() + inset, outer.top() + 1.0),
+                Pos2::new(outer.right() - inset, outer.top() + 1.0),
+            ],
+            Stroke::new(1.0, Color32::from_white_alpha(0x0c)),
+        );
+    }
 
     let pad = Margin::symmetric(10, 8);
     let canvas = Rect::from_min_max(
@@ -645,29 +653,64 @@ pub fn show_terminal(
         }
     }
 
-    // O estado que a aba não mostra, no canto da tela do shell: encerrado, ou quanto a rolagem subiu.
+    // O estado que a aba não mostra, no canto da tela do shell: encerrado (clicável para reiniciar)
+    // ou rolado para cima (clicável para voltar ao final).
     let status = if exited {
-        Some("encerrado".to_owned())
+        Some(("Encerrado · Reiniciar".to_owned(), true))
     } else if session.scroll_offset > 0 {
-        Some(format!("↑ {} linhas", session.scroll_offset))
+        Some((
+            format!("↑ {} linhas · Ir ao fim", session.scroll_offset),
+            false,
+        ))
     } else {
         None
     };
-    if let Some(text) = status {
-        let galley =
-            ui.painter()
-                .layout_no_wrap(text, FontId::proportional(theme::FS_CAPTION), p.text3);
-        let pad = Vec2::new(theme::SPACE_S, theme::SPACE_XXS);
+    if let Some((text, is_exited)) = status {
+        let tone = if is_exited { p.warning } else { p.ink };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text, FontId::monospace(theme::MONO_SMALL), tone);
+        let pad = Vec2::new(theme::SPACE_M, theme::SPACE_XS);
         let tag = Rect::from_min_size(
             Pos2::new(
                 outer.right() - theme::SPACE_M - galley.size().x - 2.0 * pad.x,
-                outer.top() + theme::SPACE_S,
+                outer.top() + theme::SPACE_M,
             ),
             galley.size() + 2.0 * pad,
         );
-        ui.painter()
-            .rect_filled(tag, CornerRadius::same(theme::RADIUS_XS), p.raised);
-        ui.painter().galley(tag.min + pad, galley, p.text3);
+        let tag_resp = ui.interact(tag, term_id.with("status-pill"), Sense::click());
+        let h = ui.ctx().animate_bool_with_time(
+            tag_resp.id.with("h"),
+            tag_resp.hovered(),
+            theme::MOTION_FAST,
+        );
+        if tag_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let fill = p.raised.lerp_to_gamma(p.highlight, 0.5 * h);
+        let border = if is_exited {
+            p.warning.gamma_multiply(0.45 + 0.35 * h)
+        } else {
+            p.border.lerp_to_gamma(p.border_strong, h)
+        };
+        ui.painter().rect(
+            tag,
+            CornerRadius::same(theme::RADIUS_S),
+            fill,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(tag.min + pad, galley, tone);
+        if tag_resp.clicked() {
+            if is_exited {
+                action = TermUiAction::Restart;
+            } else {
+                session.scroll_offset = 0;
+                if let Ok(mut parser) = session.parser.lock() {
+                    parser.set_scrollback(0);
+                }
+            }
+        }
     }
 
     action
@@ -787,17 +830,6 @@ fn build_grid(
     Some((jobs, bgs, hollow))
 }
 
-fn default_shell() -> String {
-    #[cfg(unix)]
-    {
-        crate::util::user_shell()
-    }
-    #[cfg(windows)]
-    {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
-    }
-}
-
 fn normalize_selection(a: (u16, u16), b: (u16, u16)) -> (u16, u16, u16, u16) {
     if a <= b {
         (a.0, a.1, b.0, b.1)
@@ -825,40 +857,21 @@ fn encode_key(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
             _ => {}
         }
     }
+    if let Some(dir) = match key {
+        Key::ArrowUp => Some(b'A'),
+        Key::ArrowDown => Some(b'B'),
+        Key::ArrowRight => Some(b'C'),
+        Key::ArrowLeft => Some(b'D'),
+        _ => None,
+    } {
+        return Some(vec![0x1b, if app_cursor { b'O' } else { b'[' }, dir]);
+    }
     let bytes: &[u8] = match key {
         Key::Enter => b"\r",
         Key::Backspace => b"\x7f",
         Key::Tab if mods.shift => b"\x1b[Z",
         Key::Tab => b"\t",
         Key::Escape => b"\x1b",
-        Key::ArrowUp => {
-            if app_cursor {
-                b"\x1bOA"
-            } else {
-                b"\x1b[A"
-            }
-        }
-        Key::ArrowDown => {
-            if app_cursor {
-                b"\x1bOB"
-            } else {
-                b"\x1b[B"
-            }
-        }
-        Key::ArrowRight => {
-            if app_cursor {
-                b"\x1bOC"
-            } else {
-                b"\x1b[C"
-            }
-        }
-        Key::ArrowLeft => {
-            if app_cursor {
-                b"\x1bOD"
-            } else {
-                b"\x1b[D"
-            }
-        }
         Key::Home => b"\x1b[H",
         Key::End => b"\x1b[F",
         Key::Insert => b"\x1b[2~",
@@ -909,57 +922,26 @@ fn map_color(color: vt100::Color, default: Color32, dark: bool, bold_bright: boo
 
 fn ansi_256_color(idx: u8, dark: bool) -> Color32 {
     // Paleta ANSI 16 cores ajustada para contraste limpo em tema escuro e claro.
-    const DARK16: [(u8, u8, u8); 16] = [
-        (0x28, 0x2a, 0x30),
-        (0xe0, 0x6c, 0x75),
-        (0x98, 0xc3, 0x79),
-        (0xe5, 0xc0, 0x7b),
-        (0x61, 0xaf, 0xef),
-        (0xc6, 0x78, 0xdd),
-        (0x56, 0xb6, 0xc2),
-        (0xd8, 0xdc, 0xe4),
-        (0x6c, 0x73, 0x80),
-        (0xf2, 0x8b, 0x94),
-        (0xb4, 0xdc, 0x96),
-        (0xf2, 0xd2, 0x94),
-        (0x84, 0xc4, 0xf8),
-        (0xd8, 0x9b, 0xec),
-        (0x78, 0xcf, 0xda),
-        (0xf4, 0xf6, 0xfa),
+    const DARK16: [u32; 16] = [
+        0x282a30, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xd8dce4, 0x6c7380,
+        0xf28b94, 0xb4dc96, 0xf2d294, 0x84c4f8, 0xd89bec, 0x78cfda, 0xf4f6fa,
     ];
-    const LIGHT16: [(u8, u8, u8); 16] = [
-        (0x1f, 0x23, 0x28),
-        (0xc0, 0x39, 0x2b),
-        (0x2e, 0x7d, 0x32),
-        (0x9a, 0x67, 0x00),
-        (0x1f, 0x6f, 0xeb),
-        (0x82, 0x50, 0xdf),
-        (0x1b, 0x7c, 0x83),
-        (0x57, 0x60, 0x6a),
-        (0x6e, 0x77, 0x81),
-        (0xd7, 0x3a, 0x49),
-        (0x22, 0x86, 0x3a),
-        (0xb0, 0x88, 0x00),
-        (0x03, 0x66, 0xd6),
-        (0x6f, 0x42, 0xc1),
-        (0x31, 0x92, 0xaa),
-        (0x24, 0x29, 0x2f),
+    const LIGHT16: [u32; 16] = [
+        0x1f2328, 0xc0392b, 0x2e7d32, 0x9a6700, 0x1f6feb, 0x8250df, 0x1b7c83, 0x57606a, 0x6e7781,
+        0xd73a49, 0x22863a, 0xb08800, 0x0366d6, 0x6f42c1, 0x3192aa, 0x24292f,
     ];
     if idx < 16 {
-        let (r, g, b) = if dark {
-            DARK16[idx as usize]
-        } else {
-            LIGHT16[idx as usize]
-        };
-        return Color32::from_rgb(r, g, b);
+        let hex = if dark { DARK16 } else { LIGHT16 }[idx as usize];
+        return Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
     }
     if idx < 232 {
         let n = idx - 16;
         let levels = [0u8, 95, 135, 175, 215, 255];
-        let r = levels[(n / 36) as usize];
-        let g = levels[((n % 36) / 6) as usize];
-        let b = levels[(n % 6) as usize];
-        return Color32::from_rgb(r, g, b);
+        return Color32::from_rgb(
+            levels[(n / 36) as usize],
+            levels[((n % 36) / 6) as usize],
+            levels[(n % 6) as usize],
+        );
     }
     let v = 8 + (idx - 232) * 10;
     Color32::from_rgb(v, v, v)
@@ -968,7 +950,7 @@ fn ansi_256_color(idx: u8, dark: bool) -> Color32 {
 /// Extrai URLs locais (`http(s)://(localhost|127.0.0.1|0.0.0.0|[::1]):<porta>[/caminho]`) de um
 /// texto de terminal. Normaliza `0.0.0.0` para `localhost`, limpa pontuação à direita e remove
 /// duplicatas mantendo as até 3 mais recentes.
-pub fn extract_local_urls(text: &str) -> Vec<String> {
+fn extract_local_urls(text: &str) -> Vec<String> {
     const MAX_URLS: usize = 3;
     let mut found: Vec<String> = Vec::new();
     let bytes = text.as_bytes();
@@ -1047,36 +1029,31 @@ pub fn extract_local_urls(text: &str) -> Vec<String> {
 }
 
 fn match_scheme_prefix(s: &str) -> Option<usize> {
-    let b = s.as_bytes();
-    if b.get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
-    {
-        Some(8)
-    } else if b
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
-    {
-        Some(7)
-    } else {
-        None
-    }
+    [b"https://".as_slice(), b"http://".as_slice()]
+        .into_iter()
+        .find(|p| {
+            s.as_bytes()
+                .get(..p.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(p))
+        })
+        .map(<[u8]>::len)
 }
 
 fn match_local_host(s: &str) -> Option<(usize, &'static str)> {
-    let b = s.as_bytes();
-    if b.get(..9)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"localhost"))
-    {
-        Some((9, "localhost"))
-    } else if s.starts_with("127.0.0.1") {
-        Some((9, "127.0.0.1"))
-    } else if s.starts_with("0.0.0.0") {
-        Some((7, "localhost"))
-    } else if s.starts_with("[::1]") {
-        Some((5, "[::1]"))
-    } else {
-        None
-    }
+    const HOSTS: [(&str, &str); 4] = [
+        ("localhost", "localhost"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("0.0.0.0", "localhost"),
+        ("[::1]", "[::1]"),
+    ];
+    HOSTS
+        .into_iter()
+        .find(|(pat, _)| {
+            s.as_bytes()
+                .get(..pat.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(pat.as_bytes()))
+        })
+        .map(|(pat, norm)| (pat.len(), norm))
 }
 
 fn is_url_tail_char(c: char) -> bool {

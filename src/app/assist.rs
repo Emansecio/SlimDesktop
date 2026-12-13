@@ -141,65 +141,66 @@ fn strip_ci_prefix(s: &str, prefixes: &[&str]) -> Option<String> {
     None
 }
 
+fn strip_wrappers(mut s: String, pairs: &[(&str, &str)]) -> String {
+    for &(l, r) in pairs {
+        if s.starts_with(l) && s.ends_with(r) && s.len() > l.len() + r.len() {
+            s = s[l.len()..s.len() - r.len()].trim().to_string();
+        }
+    }
+    s
+}
+
 /// Limpa a saída do modelo para título de sessão: linha única, sem aspas, sem markdown,
 /// sem ponto final e com no máximo 60 caracteres.
 pub(super) fn clean_title(raw: &str) -> Option<String> {
-    let mut line = "";
-    for l in raw.lines() {
-        let t = l.trim();
-        if t.is_empty() || t.starts_with("```") {
-            continue;
-        }
-        line = t;
-        break;
-    }
-    if line.is_empty() {
-        return None;
-    }
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|t| !t.is_empty() && !t.starts_with("```"))?;
     let mut s = line.to_string();
     loop {
         let before = s.clone();
-        s = s.trim().to_string();
         s = s
+            .trim()
             .trim_start_matches(['#', '*', '-', '•', '>', '_'])
             .trim()
             .to_string();
         if let Some(rest) = strip_ci_prefix(&s, &["título:", "titulo:", "title:"]) {
             s = rest.trim_start_matches(['*', '_', ' ']).trim().to_string();
         }
-        for (l, r) in [
-            ("**", "**"),
-            ("__", "__"),
-            ("`", "`"),
-            ("\"", "\""),
-            ("'", "'"),
-            ("“", "”"),
-            ("‘", "’"),
-            ("«", "»"),
-            ("*", "*"),
-            ("_", "_"),
-        ] {
-            if s.starts_with(l) && s.ends_with(r) && s.len() > l.len() + r.len() {
-                s = s[l.len()..s.len() - r.len()].trim().to_string();
-            }
-        }
+        s = strip_wrappers(
+            s,
+            &[
+                ("**", "**"),
+                ("__", "__"),
+                ("`", "`"),
+                ("\"", "\""),
+                ("'", "'"),
+                ("“", "”"),
+                ("‘", "’"),
+                ("«", "»"),
+                ("*", "*"),
+                ("_", "_"),
+            ],
+        );
         s = s
             .trim_matches(['"', '\'', '`', '“', '”', '‘', '’'])
             .trim()
+            .trim_end_matches(['.', ':', ';'])
+            .trim()
             .to_string();
-        s = s.trim_end_matches(['.', ':', ';']).trim().to_string();
         if s == before {
             break;
         }
     }
     let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut cut: String = collapsed.chars().take(MAX_TITLE_CHARS).collect();
-    cut = cut
+    let cut: String = collapsed.chars().take(MAX_TITLE_CHARS).collect();
+    let cut = cut
         .trim()
         .trim_end_matches(['.', ':', ';'])
         .trim()
         .to_string();
-    if cut.is_empty() { None } else { Some(cut) }
+    (!cut.is_empty()).then_some(cut)
 }
 
 /// Limpa a saída do modelo para mensagem de commit: remove cercas de código, prefixo
@@ -223,11 +224,7 @@ pub(super) fn clean_commit(raw: &str) -> Option<String> {
         }
         text = slice.join("\n").trim().to_string();
     }
-    for (l, r) in [("\"", "\""), ("'", "'"), ("`", "`")] {
-        if text.starts_with(l) && text.ends_with(r) && text.len() > l.len() + r.len() {
-            text = text[l.len()..text.len() - r.len()].trim().to_string();
-        }
-    }
+    text = strip_wrappers(text, &[("\"", "\""), ("'", "'"), ("`", "`")]);
     let mut lines: std::collections::VecDeque<String> =
         text.lines().map(|l| l.trim_end().to_string()).collect();
     while lines.front().is_some_and(|l| l.trim().is_empty()) {
@@ -249,15 +246,15 @@ pub(super) fn clean_commit(raw: &str) -> Option<String> {
     while lines.front().is_some_and(|l| l.trim().is_empty()) {
         lines.pop_front();
     }
-    let first_line = lines.pop_front()?;
-    let mut subject = first_line.trim().to_string();
+    let mut subject = lines.pop_front()?.trim().to_string();
     loop {
         let before = subject.clone();
         subject = subject
             .trim_matches(['"', '\'', '`', '*'])
             .trim()
+            .trim_end_matches('.')
+            .trim()
             .to_string();
-        subject = subject.trim_end_matches('.').trim().to_string();
         if subject == before {
             break;
         }
@@ -340,18 +337,16 @@ Se estiver tudo sólido, confirme brevemente.\n\n";
     out
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    crate::workspace::run_git_stdout(dir, args)
-}
-
 /// Coleta contexto do stage (`git diff --cached` <= 12 KB, lista de arquivos preparados e últimos 8 commits).
 pub(super) fn collect_commit_context(dir: &Path) -> Result<String, String> {
-    let staged_files = run_git(dir, &["diff", "--cached", "--name-status"])?;
+    let staged_files =
+        crate::workspace::run_git_stdout(dir, &["diff", "--cached", "--name-status"])?;
     if staged_files.trim().is_empty() {
         return Err("Nenhum arquivo preparado (staged) para gerar a mensagem.".into());
     }
-    let diff_raw = run_git(dir, &["diff", "--cached"])?;
-    let recent = run_git(dir, &["log", "-n", "8", "--pretty=%s"]).unwrap_or_default();
+    let diff_raw = crate::workspace::run_git_stdout(dir, &["diff", "--cached"])?;
+    let recent = crate::workspace::run_git_stdout(dir, &["log", "-n", "8", "--pretty=%s"])
+        .unwrap_or_default();
 
     let mut out = String::new();
     if !recent.trim().is_empty() {
@@ -415,7 +410,7 @@ pub(super) struct AssistState {
 
 fn collect_turn_diffs(dir: &Path, files: &[String]) -> String {
     if files.is_empty() {
-        return run_git(dir, &["diff", "HEAD"]).unwrap_or_default();
+        return crate::workspace::run_git_stdout(dir, &["diff", "HEAD"]).unwrap_or_default();
     }
     let mut out = String::new();
     for f in files {
@@ -450,7 +445,11 @@ impl App {
         self.assist.commit_draft.is_some()
     }
 
-    fn resolve_assist_provider(&self, pid: Option<u64>) -> Option<LoginProvider> {
+    pub(in crate::app) fn resolve_assist_provider(
+        &mut self,
+        pid: Option<u64>,
+    ) -> Option<LoginProvider> {
+        self.accounts.ensure_status();
         let from_proj = pid
             .and_then(|id| self.store.project(id))
             .filter(|p| !p.provider.is_empty())
@@ -535,6 +534,13 @@ impl App {
         }
     }
 
+    fn fast_model_for_project(&self, pid: Option<u64>, prov: LoginProvider) -> String {
+        let fallback = pid
+            .and_then(|id| self.store.project(id))
+            .map_or("", |p| p.model.as_str());
+        fast_model_for(prov, self.accounts.catalog(prov), fallback)
+    }
+
     /// Dispara uma única geração de título curto após o primeiro turno bem-sucedido.
     pub(super) fn maybe_request_title(&mut self, sid: u64) {
         if !self.store.settings.auto_titles
@@ -555,20 +561,26 @@ impl App {
                 Msg::Assistant { text } if !text.trim().is_empty() => Some(text.clone()),
                 _ => None,
             })?;
-            let cwd = self.run_cwd(s)?;
-            Some((s.project_id, cwd, u, a))
+            Some((s.project_id, self.run_cwd(s)?, u, a))
         }) else {
             return;
         };
+        // Zero-token local titling when the user's opening prompt is already
+        // a clean, single-line short phrase (<= 55 chars, no code fences/URLs).
+        if let Some(local_title) = Self::local_short_title(&user_text) {
+            if let Some(s) = self.store.session_mut(sid) {
+                s.title_asked = true;
+                if !s.title_custom {
+                    s.title = local_title;
+                }
+            }
+            self.mark_dirty();
+            return;
+        }
         let Some(prov) = self.resolve_assist_provider(Some(pid)) else {
             return;
         };
-        let fallback = self
-            .store
-            .project(pid)
-            .map(|p| p.model.as_str())
-            .unwrap_or("");
-        let model = fast_model_for(prov, self.accounts.catalog(prov), fallback);
+        let model = self.fast_model_for_project(Some(pid), prov);
         if let Some(s) = self.store.session_mut(sid) {
             s.title_asked = true;
         }
@@ -582,11 +594,11 @@ impl App {
 sem aspas, sem ponto final, sem markdown, apenas primeira letra maiúscula) para esta conversa:\n\n\
 Pedido: {u_snip}\n\nResposta: {a_snip}"
         );
-        let tx = self.assist.ch.sender();
         let kind = accounts::meta(prov).kind;
-        if std::thread::Builder::new()
-            .name("assist-title".into())
-            .spawn(move || {
+        if self
+            .assist
+            .ch
+            .spawn_wake("assist-title", move || {
                 let res = run_oneshot(
                     OneshotRequest {
                         provider: kind,
@@ -601,8 +613,7 @@ Pedido: {u_snip}\n\nResposta: {a_snip}"
                     },
                     CancellationToken::new(),
                 );
-                let _ = tx.send(AssistDone::Title { sid, res });
-                crate::agent::wake();
+                AssistDone::Title { sid, res }
             })
             .is_err()
         {
@@ -610,15 +621,42 @@ Pedido: {u_snip}\n\nResposta: {a_snip}"
         }
     }
 
+    /// Generates a clean local session title at zero LLM token cost when the
+    /// user's opening prompt is already a short single-line request (<= 55 chars).
+    fn local_short_title(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\n')
+            || trimmed.contains("```")
+            || trimmed.contains("http://")
+            || trimmed.contains("https://")
+            || trimmed.starts_with('/')
+        {
+            return None;
+        }
+        let clean = trimmed
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+            .trim_end_matches(['.', '!', '?', ':', ';'])
+            .trim();
+        let count = clean.chars().count();
+        if !(4..=55).contains(&count) {
+            return None;
+        }
+        let mut chars = clean.chars();
+        let first = chars.next()?;
+        let mut out = String::with_capacity(clean.len() + 4);
+        for ch in first.to_uppercase() {
+            out.push(ch);
+        }
+        out.push_str(chars.as_str());
+        Some(out)
+    }
+
     /// Gera sugestão de mensagem de commit a partir do stage atual e preenche `self.ws.changes.commit_msg`
     /// (nunca faz commit automaticamente).
     pub(super) fn request_commit_draft(&mut self, dir: PathBuf) {
         if self.accounts.offline {
-            self.toast_with(
-                "Sugestão de commit indisponível no modo offline.",
-                ToastIcon::Info,
-                None,
-            );
+            self.toast("Sugestão de commit indisponível no modo offline.");
             return;
         }
         if self.assist.commit_draft.is_some() {
@@ -626,68 +664,59 @@ Pedido: {u_snip}\n\nResposta: {a_snip}"
         }
         let pid = self.selected_project_id();
         let Some(prov) = self.resolve_assist_provider(pid) else {
-            self.toast_with(
-                "Conecte um provedor em Configurações → Provedores.",
-                ToastIcon::Info,
-                None,
-            );
+            self.toast("Conecte um provedor em Configurações → Provedores.");
             return;
         };
-        let fallback = pid
-            .and_then(|id| self.store.project(id))
-            .map(|p| p.model.as_str())
-            .unwrap_or("");
-        let model = fast_model_for(prov, self.accounts.catalog(prov), fallback);
+        let model = self.fast_model_for_project(pid, prov);
         let cancel = CancellationToken::new();
         self.assist.commit_draft = Some((dir.clone(), cancel.clone()));
-        let tx = self.assist.ch.sender();
         let kind = accounts::meta(prov).kind;
-        if let Err(err) = std::thread::Builder::new()
-            .name("assist-commit".into())
-            .spawn(move || {
-                let res = collect_commit_context(&dir).and_then(|ctx| {
-                    let prompt = format!(
-                        "Escreva uma mensagem de commit concisa para o diff preparado abaixo. \
+        if let Err(err) = self.assist.ch.spawn_wake("assist-commit", move || {
+            let res = collect_commit_context(&dir).and_then(|ctx| {
+                let prompt = format!(
+                    "Escreva uma mensagem de commit concisa para o diff preparado abaixo. \
 Assunto no imperativo (até 60 caracteres, sem ponto final), corpo opcional só se ajudar. \
 Responda apenas com a mensagem de commit, sem cercas de código nem explicações.\n\n{ctx}"
-                    );
-                    run_oneshot(
-                        OneshotRequest {
-                            provider: kind,
-                            model,
-                            cwd: dir.clone(),
-                            mode: OperatingMode::ReadOnly,
-                            prompt,
-                            max_output_tokens: Some(256),
-                            max_turns: Some(1),
-                            max_tool_calls: Some(0),
-                            timeout: Duration::from_secs(25),
-                        },
-                        cancel,
-                    )
-                });
-                let _ = tx.send(AssistDone::CommitDraft { dir, res });
-                crate::agent::wake();
-            })
-        {
+                );
+                run_oneshot(
+                    OneshotRequest {
+                        provider: kind,
+                        model,
+                        cwd: dir.clone(),
+                        mode: OperatingMode::ReadOnly,
+                        prompt,
+                        max_output_tokens: Some(256),
+                        max_turns: Some(1),
+                        max_tool_calls: Some(0),
+                        timeout: Duration::from_secs(25),
+                    },
+                    cancel,
+                )
+            });
+            AssistDone::CommitDraft { dir, res }
+        }) {
             self.assist.commit_draft = None;
             self.toast_error(format!("Não consegui iniciar sugestão de commit: {err}"));
         }
     }
 
-    /// Solicita revisão em modo somente leitura para o turno encerrado em `msg_idx`.
-    pub(super) fn request_turn_review(
+    pub(in crate::app) fn resolve_turn_review_target(
         &mut self,
-        sid: u64,
-        msg_idx: usize,
-        override_target: Option<(LoginProvider, String)>,
-    ) {
+        proj: &Project,
+        cur_model: &str,
+    ) -> Option<(LoginProvider, String)> {
+        self.accounts.ensure_status();
+        let cur_provider = (!proj.provider.is_empty())
+            .then(|| accounts::by_key(&proj.provider))
+            .flatten()
+            .or(self.accounts.active);
+        pick_reviewer(&self.accounts, cur_provider, cur_model)
+    }
+
+    /// Solicita revisão em modo somente leitura para o turno encerrado em `msg_idx`.
+    pub(super) fn request_turn_review(&mut self, sid: u64, msg_idx: usize) {
         if self.accounts.offline {
-            self.toast_with(
-                "Revisão indisponível no modo offline.",
-                ToastIcon::Info,
-                None,
-            );
+            self.toast("Revisão indisponível no modo offline.");
             return;
         }
         if let Some(prev) = self.assist.reviews.remove(&(sid, msg_idx))
@@ -702,24 +731,14 @@ Responda apenas com a mensagem de commit, sem cercas de código nem explicaçõe
             return;
         };
         let cwd = self.run_cwd(&s_arc).unwrap_or_else(|| proj.path.clone());
-        let cur_provider = (!proj.provider.is_empty())
-            .then(|| accounts::by_key(&proj.provider))
-            .flatten()
-            .or(self.accounts.active);
         let cur_model = s_arc
             .model_override
             .as_deref()
             .filter(|m| !m.is_empty())
             .unwrap_or(&proj.model)
             .to_string();
-        let Some((rev_prov, rev_model)) =
-            override_target.or_else(|| pick_reviewer(&self.accounts, cur_provider, &cur_model))
-        else {
-            self.toast_with(
-                "Conecte um provedor para revisar este turno.",
-                ToastIcon::Info,
-                None,
-            );
+        let Some((rev_prov, rev_model)) = self.resolve_turn_review_target(&proj, &cur_model) else {
+            self.toast("Conecte um provedor para revisar este turno.");
             return;
         };
 
@@ -769,36 +788,39 @@ Responda apenas com a mensagem de commit, sem cercas de código nem explicaçõe
             },
         );
 
-        let tx = self.assist.ch.sender();
         let kind = accounts::meta(rev_prov).kind;
-        if let Err(err) = std::thread::Builder::new()
-            .name("assist-review".into())
-            .spawn(move || {
-                let diffs = collect_turn_diffs(&cwd, &files);
-                let brief = build_review_brief(&user_prompt, &files, &diffs);
-                let res = run_oneshot(
-                    OneshotRequest {
-                        provider: kind,
-                        model: rev_model,
-                        cwd,
-                        mode: OperatingMode::ReadOnly,
-                        prompt: brief,
-                        max_output_tokens: Some(1500),
-                        max_turns: Some(4),
-                        max_tool_calls: Some(8),
-                        timeout: Duration::from_secs(90),
-                    },
-                    cancel,
-                );
-                let _ = tx.send(AssistDone::Review {
-                    sid,
-                    msg_idx,
-                    req_id,
-                    res,
-                });
-                crate::agent::wake();
-            })
-            && let Some(rev) = self.assist.reviews.get_mut(&(sid, msg_idx))
+        if let Err(err) = self.assist.ch.spawn_wake("assist-review", move || {
+            let diffs = collect_turn_diffs(&cwd, &files);
+            let brief = build_review_brief(&user_prompt, &files, &diffs);
+            // When the collected diff is complete and compact (<= 6 KiB, <= 5 files),
+            // run single-shot micro-completion (0 tools, no workspace snapshot)
+            // instead of launching a multi-turn flagship agent loop.
+            let single_shot = !diffs.is_empty()
+                && diffs.len() <= 6 * 1024
+                && files.len() <= 5
+                && !diffs.contains("diff truncado")
+                && !diffs.contains("truncated");
+            let res = run_oneshot(
+                OneshotRequest {
+                    provider: kind,
+                    model: rev_model,
+                    cwd,
+                    mode: OperatingMode::ReadOnly,
+                    prompt: brief,
+                    max_output_tokens: Some(1500),
+                    max_turns: Some(if single_shot { 1 } else { 4 }),
+                    max_tool_calls: Some(if single_shot { 0 } else { 8 }),
+                    timeout: Duration::from_secs(90),
+                },
+                cancel,
+            );
+            AssistDone::Review {
+                sid,
+                msg_idx,
+                req_id,
+                res,
+            }
+        }) && let Some(rev) = self.assist.reviews.get_mut(&(sid, msg_idx))
             && rev.req_id == req_id
         {
             rev.status = ReviewStatus::Error(format!("Não consegui iniciar a revisão: {err}"));
@@ -883,35 +905,16 @@ Responda apenas com a mensagem de commit, sem cercas de código nem explicaçõe
                                 )
                                 .sense(Sense::click()),
                             );
-                            if title
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                toggle = true;
-                            }
+                            toggle |= hand(title).clicked();
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if is_running {
-                                if Btn::new("Parar", Kind::Secondary)
-                                    .small()
-                                    .show(ui, &p)
-                                    .clicked()
-                                {
-                                    do_stop = true;
-                                }
+                                do_stop = btn_sm(ui, "Parar", Kind::Secondary, &p).clicked();
                             } else {
-                                if Btn::new("Fechar", Kind::Quiet)
-                                    .small()
-                                    .show(ui, &p)
-                                    .clicked()
-                                {
-                                    do_close = true;
-                                }
+                                do_close = btn_sm(ui, "Fechar", Kind::Quiet, &p).clicked();
                                 if let Some(body) = &done_text
-                                    && Btn::new("Enviar achados p/ campo", Kind::Secondary)
-                                        .small()
-                                        .show(ui, &p)
+                                    && btn_sm(ui, "Enviar achados p/ campo", Kind::Secondary, &p)
                                         .clicked()
                                 {
                                     send_to_composer = Some(body.clone());
@@ -949,7 +952,17 @@ Responda apenas com a mensagem de commit, sem cercas de código nem explicaçõe
         } else if do_close {
             self.assist.reviews.remove(&(sid, msg_idx));
         } else if let Some(body) = send_to_composer {
-            self.composer = format!("Corrija os pontos encontrados na revisão:\n\n{body}");
+            let prompt = format!("Corrija os pontos encontrados na revisão:\n\n{body}");
+            if self.composer.trim().is_empty() {
+                self.composer = prompt;
+            } else {
+                self.composer = format!("{}\n\n{prompt}", self.composer.trim_end());
+                self.toast_with(
+                    "Achados adicionados ao rascunho atual.",
+                    ToastIcon::Info,
+                    None,
+                );
+            }
             focus_composer_at_end(ui.ctx(), &self.composer);
         }
     }
@@ -1108,7 +1121,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("slim-assist-commit-{}", store::now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let g = |args: &[&str]| run_git(&dir, args).unwrap();
+        let g = |args: &[&str]| crate::workspace::run_git_stdout(&dir, args).unwrap();
         g(&["init", "-q", "-b", "main"]);
         g(&["config", "user.name", "Teste"]);
         g(&["config", "user.email", "t@example.invalid"]);
@@ -1181,5 +1194,18 @@ mod tests {
         app.maybe_request_title(sid2);
         assert!(!app.store.session(sid2).unwrap().title_asked);
         assert!(app.assist.title_in_flight.is_empty());
+    }
+
+    #[test]
+    fn local_short_title_handles_clean_short_prompts_at_zero_token_cost() {
+        assert_eq!(
+            App::local_short_title("corrigir bug no parser de json.").as_deref(),
+            Some("Corrigir bug no parser de json")
+        );
+        assert_eq!(App::local_short_title("/review"), None);
+        assert_eq!(App::local_short_title("oi"), None);
+        assert_eq!(App::local_short_title("linha 1\nlinha 2"), None);
+        assert_eq!(App::local_short_title("veja https://example.com"), None);
+        assert_eq!(App::local_short_title(&"a".repeat(60)), None);
     }
 }

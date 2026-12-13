@@ -60,6 +60,16 @@ pub(super) struct DiffReviewCtx<'a> {
     pub lines: &'a [DiffLine],
 }
 
+impl DiffReviewCtx<'_> {
+    fn matches_editor(&self, e: &ReviewEditor) -> bool {
+        e.sid == self.sid && e.scope == self.scope && e.file == self.file
+    }
+
+    fn matches_comment(&self, c: &ReviewComment) -> bool {
+        c.scope == self.scope && c.file == self.file
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ReviewState {
     next_id: u64,
@@ -74,30 +84,33 @@ pub(super) const CHANGES_STAGED: &str = "changes:staged";
 
 fn line_span(iter: impl Iterator<Item = u32>) -> Option<(u32, u32)> {
     iter.fold(None, |acc, n| {
-        Some(match acc {
-            None => (n, n),
-            Some((lo, hi)) => (lo.min(n), hi.max(n)),
-        })
+        Some(acc.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))))
     })
 }
 
 /// Rótulo legível da faixa de linhas comentadas (ex.: "linha 12", "linhas 12–15", "linhas removidas 3–4").
 pub(super) fn range_label(lines: &[ReviewLine]) -> Option<String> {
-    if let Some((lo, hi)) = line_span(lines.iter().filter_map(|l| l.new)) {
-        return Some(if lo == hi {
-            format!("linha {lo}")
-        } else {
-            format!("linhas {lo}–{hi}")
-        });
-    }
-    if let Some((lo, hi)) = line_span(lines.iter().filter_map(|l| l.old)) {
-        return Some(if lo == hi {
-            format!("linha removida {lo}")
-        } else {
-            format!("linhas removidas {lo}–{hi}")
-        });
-    }
-    None
+    let fmt = |iter: Option<(u32, u32)>, one: &str, many: &str| {
+        iter.map(|(lo, hi)| {
+            if lo == hi {
+                format!("{one} {lo}")
+            } else {
+                format!("{many} {lo}–{hi}")
+            }
+        })
+    };
+    fmt(
+        line_span(lines.iter().filter_map(|l| l.new)),
+        "linha",
+        "linhas",
+    )
+    .or_else(|| {
+        fmt(
+            line_span(lines.iter().filter_map(|l| l.old)),
+            "linha removida",
+            "linhas removidas",
+        )
+    })
 }
 
 /// Ordena comentários pela ordem de entrada dos arquivos e depois pelo primeiro número de linha.
@@ -292,70 +305,83 @@ fn match_line(a: &DiffLine, b: &ReviewLine) -> bool {
     a.kind == b.kind && a.old == b.old && a.new == b.new && a.text == b.text
 }
 
-fn comment_anchor_idx(c: &ReviewComment, lines: &[DiffLine], hint: Option<usize>) -> Option<usize> {
-    let last = c.lines.last()?;
-    if let Some(i) = hint
-        && lines.get(i).is_some_and(|l| match_line(l, last))
-    {
-        return Some(i);
-    }
-    if !c.lines.is_empty() && c.lines.len() <= lines.len() {
-        for start in 0..=lines.len() - c.lines.len() {
-            if c.lines
-                .iter()
-                .enumerate()
-                .all(|(k, rl)| match_line(&lines[start + k], rl))
-            {
-                return Some(start + c.lines.len() - 1);
-            }
-        }
-    }
-    if (last.new.is_some() || last.old.is_some())
-        && let Some(i) = lines
-            .iter()
-            .position(|l| l.kind == last.kind && l.old == last.old && l.new == last.new)
+fn find_fallback_line(
+    lines: &[DiffLine],
+    target: &ReviewLine,
+    match_kind_on_nums: bool,
+) -> Option<usize> {
+    if (target.new.is_some() || target.old.is_some())
+        && let Some(i) = lines.iter().position(|l| {
+            l.old == target.old
+                && l.new == target.new
+                && (!match_kind_on_nums || l.kind == target.kind)
+        })
     {
         return Some(i);
     }
     lines
         .iter()
-        .position(|l| l.kind == last.kind && l.text == last.text)
+        .position(|l| l.kind == target.kind && l.text == target.text)
+}
+
+fn comment_anchor_idx(c: &ReviewComment, lines: &[DiffLine], hint: Option<usize>) -> Option<usize> {
+    let last = c.lines.last()?;
+    if let Some(i) = hint.filter(|&i| lines.get(i).is_some_and(|l| match_line(l, last))) {
+        return Some(i);
+    }
+    if !c.lines.is_empty()
+        && let Some(start) = lines
+            .windows(c.lines.len())
+            .position(|w| w.iter().zip(&c.lines).all(|(a, b)| match_line(a, b)))
+    {
+        return Some(start + c.lines.len() - 1);
+    }
+    find_fallback_line(lines, last, true)
+}
+
+fn review_card(
+    ui: &mut Ui,
+    card_w: f32,
+    fill: Color32,
+    stroke: Color32,
+    margin: Margin,
+    spacing_y: f32,
+    body: impl FnOnce(&mut Ui),
+) {
+    ui.add_space(theme::SPACE_XS);
+    ui.horizontal(|ui| {
+        ui.add_space(theme::SPACE_M);
+        card(ui, fill, stroke, theme::RADIUS_S, margin, |ui| {
+            ui.set_width(card_w);
+            ui.spacing_mut().item_spacing.y = spacing_y;
+            body(ui);
+        });
+    });
+    ui.add_space(theme::SPACE_XS);
 }
 
 impl ReviewState {
     pub(super) fn has_inline_widgets(&self, sid: u64, scope: &str, file: &str) -> bool {
-        if self
-            .editor
+        self.editor
             .as_ref()
             .is_some_and(|e| e.sid == sid && e.scope == scope && e.file == file)
-        {
-            return true;
-        }
-        self.comments
-            .get(&sid)
-            .is_some_and(|list| list.iter().any(|c| c.scope == scope && c.file == file))
+            || self
+                .comments
+                .get(&sid)
+                .is_some_and(|list| list.iter().any(|c| c.scope == scope && c.file == file))
     }
 
     pub(super) fn is_line_selected(&self, ctx: &DiffReviewCtx<'_>, idx: usize) -> bool {
-        self.editor.as_ref().is_some_and(|e| {
-            e.sid == ctx.sid
-                && e.scope == ctx.scope
-                && e.file == ctx.file
-                && idx >= e.start_idx
-                && idx <= e.end_idx
-        })
+        self.editor
+            .as_ref()
+            .is_some_and(|e| ctx.matches_editor(e) && idx >= e.start_idx && idx <= e.end_idx)
     }
 
     pub(super) fn click_line(&mut self, ctx: &DiffReviewCtx<'_>, idx: usize, shift: bool) {
         if ctx.lines.get(idx).is_none_or(|l| l.kind == DiffKind::Hunk) {
             return;
         }
-        if shift
-            && let Some(ed) = self.editor.as_mut()
-            && ed.sid == ctx.sid
-            && ed.scope == ctx.scope
-            && ed.file == ctx.file
-        {
+        if shift && let Some(ed) = self.editor.as_mut().filter(|e| ctx.matches_editor(e)) {
             ed.start_idx = ed.start_idx.min(idx);
             ed.end_idx = ed.end_idx.max(idx);
             ed.focus = true;
@@ -382,7 +408,10 @@ impl ReviewState {
             self.editor = Some(ed);
             return false;
         }
-        let end = ed.end_idx.min(lines.len().saturating_sub(1));
+        if lines.is_empty() {
+            return false;
+        }
+        let end = ed.end_idx.min(lines.len() - 1);
         let start = ed.start_idx.min(end);
         let captured: Vec<ReviewLine> = lines[start..=end]
             .iter()
@@ -390,8 +419,10 @@ impl ReviewState {
             .map(ReviewLine::from_diff)
             .collect();
         if let Some(id) = ed.editing_id {
-            if let Some(list) = self.comments.get_mut(&ed.sid)
-                && let Some(c) = list.iter_mut().find(|c| c.id == id)
+            if let Some(c) = self
+                .comments
+                .get_mut(&ed.sid)
+                .and_then(|list| list.iter_mut().find(|c| c.id == id))
             {
                 c.text = body;
                 if !captured.is_empty() {
@@ -434,6 +465,48 @@ impl ReviewState {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn has_pending_jump(&self) -> bool {
+        self.pending_jump.is_some()
+    }
+
+    /// Remove comentários e editor de revisão ligados a passos truncados (`step:{sid}:{idx}` com `idx >= cut`).
+    pub(super) fn prune_step_from(&mut self, sid: u64, cut: usize) {
+        let prefix = format!("step:{sid}:");
+        let is_pruned = |scope: &str| {
+            scope
+                .strip_prefix(&prefix)
+                .and_then(|s| s.parse::<usize>().ok())
+                .is_some_and(|idx| idx >= cut)
+        };
+        let mut removed_ids = Vec::new();
+        if let Some(list) = self.comments.get_mut(&sid) {
+            list.retain(|c| {
+                if is_pruned(&c.scope) {
+                    removed_ids.push(c.id);
+                    false
+                } else {
+                    true
+                }
+            });
+            if list.is_empty() {
+                self.comments.remove(&sid);
+                if self.discard_confirm.is_some_and(|(s, _)| s == sid) {
+                    self.discard_confirm = None;
+                }
+            }
+        }
+        for id in &removed_ids {
+            self.anchors.remove(id);
+        }
+        if self.editor.as_ref().is_some_and(|e| {
+            e.sid == sid
+                && (is_pruned(&e.scope) || e.editing_id.is_some_and(|id| removed_ids.contains(&id)))
+        }) {
+            self.editor = None;
+        }
+    }
+
     /// Resolve um salto pendente do popup de revisão assim que o diff do arquivo estiver carregado.
     pub(super) fn take_jump(
         &mut self,
@@ -445,25 +518,11 @@ impl ReviewState {
         if jump.file != file || jump.staged != staged || lines.is_empty() {
             return None;
         }
-        let jump = self.pending_jump.take()?;
-        let target = jump.target?;
+        let target = self.pending_jump.take()?.target?;
         lines
             .iter()
             .position(|l| match_line(l, &target))
-            .or_else(|| {
-                (target.new.is_some() || target.old.is_some())
-                    .then(|| {
-                        lines
-                            .iter()
-                            .position(|l| l.new == target.new && l.old == target.old)
-                    })
-                    .flatten()
-            })
-            .or_else(|| {
-                lines
-                    .iter()
-                    .position(|l| l.kind == target.kind && l.text == target.text)
-            })
+            .or_else(|| find_fallback_line(lines, &target, false))
     }
 
     /// Botão `+` na calha esquerda de uma linha de diff (aparece no hover; `⇧+clique` amplia o intervalo).
@@ -492,39 +551,60 @@ impl ReviewState {
             Sense::click(),
         );
         let selected = self.is_line_selected(ctx, idx);
-        let visible = row_hovered || resp.hovered() || selected;
-        if visible {
+        if row_hovered || resp.hovered() || selected {
+            let hot = resp.hovered() || selected;
             let h = anim(ui, resp.id.with("h"), resp.hovered());
-            let fill = if resp.hovered() || selected {
-                p.info
-            } else {
-                theme::raised_fill(p)
-            };
-            let fg = if resp.hovered() || selected {
+            let fill = if hot { p.info } else { theme::raised_fill(p) };
+            let fg = if hot {
                 if p.dark { p.page } else { Color32::WHITE }
             } else {
                 p.text2.lerp_to_gamma(p.ink, h)
             };
-            let stroke = if resp.hovered() || selected {
+            let stroke = if hot {
                 Stroke::NONE
             } else {
                 Stroke::new(1.0, p.border_strong)
             };
-            ui.painter().rect(
-                btn_rect,
-                CornerRadius::same(theme::RADIUS_XS),
-                fill,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
+            rect_box(ui.painter(), btn_rect, theme::RADIUS_XS, fill, stroke);
             paint_icon(ui.painter(), btn_rect.center(), "＋", 10.5, fg);
         }
-        let resp = resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Comentar esta linha (⇧+clique para intervalo)");
-        if resp.clicked() {
-            let shift = ui.input(|i| i.modifiers.shift);
-            self.click_line(ctx, idx, shift);
+        if hand(resp)
+            .on_hover_text("Comentar esta linha (⇧+clique para intervalo)")
+            .clicked()
+        {
+            self.click_line(ctx, idx, ui.input(|i| i.modifiers.shift));
+        }
+    }
+
+    /// Resolve os índices ancorados quando há widgets para `ctx`.
+    pub(super) fn refresh_for(&mut self, ctx: &DiffReviewCtx<'_>) -> (bool, HashSet<usize>) {
+        let has = self.has_inline_widgets(ctx.sid, ctx.scope, ctx.file);
+        let anchored = if has {
+            self.refresh_anchors(ctx)
+        } else {
+            HashSet::new()
+        };
+        (has, anchored)
+    }
+
+    /// Pinta realce de seleção, `+` na calha e (se `show_cards`) cartões/editor após a linha.
+    pub(super) fn paint_line_overlay(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        ctx: &DiffReviewCtx<'_>,
+        row: (usize, egui::Rect, bool),
+        max_w: f32,
+        show_cards: bool,
+    ) {
+        let (idx, row_rect, row_hovered) = row;
+        if show_cards && self.is_line_selected(ctx, idx) {
+            ui.painter()
+                .rect_filled(row_rect, CornerRadius::ZERO, p.info.gamma_multiply(0.14));
+        }
+        self.paint_gutter_plus(ui, p, ctx, idx, row_rect, row_hovered);
+        if show_cards {
+            self.show_after_line(ui, p, ctx, idx, max_w);
         }
     }
 
@@ -532,19 +612,12 @@ impl ReviewState {
     /// por quadro, evitando varreduras O(N^2 * C) linha a linha.
     pub(super) fn refresh_anchors(&mut self, ctx: &DiffReviewCtx<'_>) -> HashSet<usize> {
         let mut anchored_lines = HashSet::new();
-        if let Some(ed) = self.editor.as_ref()
-            && ed.sid == ctx.sid
-            && ed.scope == ctx.scope
-            && ed.file == ctx.file
-        {
+        if let Some(ed) = self.editor.as_ref().filter(|e| ctx.matches_editor(e)) {
             anchored_lines.insert(ed.end_idx);
         }
         let editing_id = self.editor.as_ref().and_then(|e| e.editing_id);
         if let Some(list) = self.comments.get(&ctx.sid) {
-            for c in list {
-                if c.scope != ctx.scope || c.file != ctx.file {
-                    continue;
-                }
+            for c in list.iter().filter(|c| ctx.matches_comment(c)) {
                 let hint = self.anchors.get(&c.id).copied().flatten();
                 let resolved = comment_anchor_idx(c, ctx.lines, hint);
                 self.anchors.insert(c.id, resolved);
@@ -574,7 +647,7 @@ impl ReviewState {
             .get(&ctx.sid)
             .into_iter()
             .flatten()
-            .filter(|c| c.scope == ctx.scope && c.file == ctx.file && editing_id != Some(c.id))
+            .filter(|c| ctx.matches_comment(c) && editing_id != Some(c.id))
             .filter(|c| match self.anchors.get(&c.id).copied() {
                 Some(cached) => cached == Some(idx),
                 None => comment_anchor_idx(c, ctx.lines, None) == Some(idx),
@@ -585,53 +658,48 @@ impl ReviewState {
         let mut start_edit: Option<ReviewComment> = None;
         let mut delete_id: Option<u64> = None;
         for c in &anchored {
-            ui.add_space(theme::SPACE_XS);
-            ui.horizontal(|ui| {
-                ui.add_space(theme::SPACE_M);
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border_strong))
-                    .corner_radius(CornerRadius::same(theme::RADIUS_S))
-                    .inner_margin(Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.set_width(card_w);
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.horizontal(|ui| {
-                            let lbl = range_label(&c.lines).unwrap_or_else(|| "comentário".into());
-                            ui.label(RichText::new(lbl).size(theme::FS_CAPTION).color(p.text3));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                if bar_icon(ui, "🗑", "Remover comentário", p).clicked() {
-                                    delete_id = Some(c.id);
-                                }
-                                if bar_icon(ui, "✏", "Editar comentário", p).clicked() {
-                                    start_edit = Some(c.clone());
-                                }
-                            });
+            review_card(
+                ui,
+                card_w,
+                p.surface,
+                p.border_strong,
+                Margin::symmetric(10, 7),
+                4.0,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let lbl = range_label(&c.lines).unwrap_or_else(|| "comentário".into());
+                        ui.label(RichText::new(lbl).size(theme::FS_CAPTION).color(p.text3));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if bar_icon(ui, "🗑", "Remover comentário", p).clicked() {
+                                delete_id = Some(c.id);
+                            }
+                            if bar_icon(ui, "✏", "Editar comentário", p).clicked() {
+                                start_edit = Some(c.clone());
+                            }
                         });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&c.text).size(theme::FS_SMALL).color(p.ink),
-                            )
-                            .wrap(),
-                        );
                     });
-            });
-            ui.add_space(theme::SPACE_XS);
+                    wrap_label(
+                        ui,
+                        &c.text,
+                        FontId::proportional(theme::FS_SMALL),
+                        p.ink,
+                        false,
+                    );
+                },
+            );
         }
         if let Some(id) = delete_id {
             self.remove_comment(ctx.sid, id);
         }
         if let Some(c) = start_edit {
-            let end =
-                comment_anchor_idx(&c, ctx.lines, self.anchors.get(&c.id).copied().flatten())
-                    .unwrap_or(idx);
-            let start = end.saturating_sub(c.lines.len().saturating_sub(1));
+            let end = comment_anchor_idx(&c, ctx.lines, self.anchors.get(&c.id).copied().flatten())
+                .unwrap_or(idx);
             self.editor = Some(ReviewEditor {
                 sid: ctx.sid,
                 scope: c.scope,
                 file: c.file,
-                start_idx: start,
+                start_idx: end.saturating_sub(c.lines.len().saturating_sub(1)),
                 end_idx: end,
                 draft: c.text,
                 editing_id: Some(c.id),
@@ -639,109 +707,104 @@ impl ReviewState {
             });
         }
 
-        let show_ed = self.editor.as_ref().is_some_and(|e| {
-            e.sid == ctx.sid && e.scope == ctx.scope && e.file == ctx.file && e.end_idx == idx
-        });
-        if !show_ed {
+        if !self
+            .editor
+            .as_ref()
+            .is_some_and(|e| ctx.matches_editor(e) && e.end_idx == idx)
+        {
             return;
         }
         let mut save = false;
         let mut cancel = false;
-        ui.add_space(theme::SPACE_XS);
-        ui.horizontal(|ui| {
-            ui.add_space(theme::SPACE_M);
-            egui::Frame::new()
-                .fill(theme::raised_fill(p))
-                .stroke(Stroke::new(1.0, p.info.gamma_multiply(0.55)))
-                .corner_radius(CornerRadius::same(theme::RADIUS_S))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.set_width(card_w);
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    if let Some(ed) = self.editor.as_mut() {
-                        let end = ed.end_idx.min(ctx.lines.len().saturating_sub(1));
-                        let start = ed.start_idx.min(end);
-                        let sel_lines: Vec<ReviewLine> = ctx.lines[start..=end]
-                            .iter()
-                            .filter(|l| l.kind != DiffKind::Hunk)
-                            .map(ReviewLine::from_diff)
-                            .collect();
-                        let title = match (ed.editing_id.is_some(), range_label(&sel_lines)) {
-                            (true, Some(lbl)) => format!("Editar comentário · {lbl}"),
-                            (true, None) => "Editar comentário".into(),
-                            (false, Some(lbl)) => format!("Novo comentário · {lbl}"),
-                            (false, None) => "Novo comentário".into(),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).size(theme::FS_CAPTION).color(p.text2));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new("⌘Enter salva · Esc cancela")
-                                        .size(theme::FS_CAPTION)
-                                        .color(p.text3),
-                                );
-                            });
-                        });
-                        let edit_id = Id::unique(("rev-edit", ed.sid, ed.scope.as_str()));
-                        let focused = ui.ctx().memory(|m| m.has_focus(edit_id));
-                        if focused && consume_exact_key(ui, egui::Modifiers::COMMAND, Key::Enter) {
-                            save = true;
-                        }
-                        if focused && consume_exact_key(ui, egui::Modifiers::NONE, Key::Escape) {
-                            cancel = true;
-                        }
-                        egui::Frame::new()
-                            .fill(p.code_bg)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(CornerRadius::same(theme::RADIUS_XS))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                let resp = ui.add(
-                                    TextEdit::multiline(&mut ed.draft)
-                                        .id(edit_id)
-                                        .frame(egui::Frame::NONE)
-                                        .desired_rows(2)
-                                        .desired_width(f32::INFINITY)
+        review_card(
+            ui,
+            card_w,
+            theme::raised_fill(p),
+            p.info.gamma_multiply(0.55),
+            Margin::symmetric(10, 8),
+            6.0,
+            |ui| {
+                let Some(ed) = self.editor.as_mut() else {
+                    return;
+                };
+                let end = ed.end_idx.min(ctx.lines.len().saturating_sub(1));
+                let start = ed.start_idx.min(end);
+                let sel_lines: Vec<ReviewLine> = ctx.lines[start..=end]
+                    .iter()
+                    .filter(|l| l.kind != DiffKind::Hunk)
+                    .map(ReviewLine::from_diff)
+                    .collect();
+                let (prefix, action_label) = if ed.editing_id.is_some() {
+                    ("Editar comentário", "Salvar")
+                } else {
+                    ("Novo comentário", "Comentar")
+                };
+                let title = match range_label(&sel_lines) {
+                    Some(lbl) => format!("{prefix} · {lbl}"),
+                    None => prefix.into(),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(theme::FS_CAPTION).color(p.text2));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("⌘Enter salva · Esc cancela")
+                                .size(theme::FS_CAPTION)
+                                .color(p.text3),
+                        );
+                    });
+                });
+                let edit_id = Id::unique(("rev-edit", ed.sid, ed.scope.as_str()));
+                if ui.ctx().memory(|m| m.has_focus(edit_id)) {
+                    save |= consume_exact_key(ui, egui::Modifiers::COMMAND, Key::Enter);
+                    cancel |= consume_exact_key(ui, egui::Modifiers::NONE, Key::Escape);
+                }
+                card(
+                    ui,
+                    p.code_bg,
+                    p.border,
+                    theme::RADIUS_XS,
+                    Margin::symmetric(8, 6),
+                    |ui| {
+                        let resp = ui.add(
+                            TextEdit::multiline(&mut ed.draft)
+                                .id(edit_id)
+                                .frame(egui::Frame::NONE)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .font(FontId::proportional(theme::FS_SMALL))
+                                .hint_text(
+                                    RichText::new("Escreva seu comentário de revisão…")
                                         .font(FontId::proportional(theme::FS_SMALL))
-                                        .hint_text(
-                                            RichText::new("Escreva seu comentário de revisão…")
-                                                .font(FontId::proportional(theme::FS_SMALL))
-                                                .color(p.text3),
-                                        ),
-                                );
-                                if ed.focus {
-                                    resp.request_focus();
-                                    ed.focus = false;
-                                }
-                            });
-                        let can_save = !ed.draft.trim().is_empty();
-                        let action_label = if ed.editing_id.is_some() {
-                            "Salvar"
-                        } else {
-                            "Comentar"
-                        };
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if Btn::new(action_label, Kind::Primary)
-                                .small()
-                                .enabled(can_save)
-                                .show(ui, p)
-                                .clicked()
-                            {
-                                save = true;
-                            }
-                            if Btn::new("Cancelar", Kind::Ghost)
-                                .small()
-                                .show(ui, p)
-                                .clicked()
-                            {
-                                cancel = true;
-                            }
-                        });
+                                        .color(p.text3),
+                                ),
+                        );
+                        if ed.focus {
+                            resp.request_focus();
+                            ed.focus = false;
+                        }
+                    },
+                );
+                let can_save = !ed.draft.trim().is_empty();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if Btn::new(action_label, Kind::Primary)
+                        .small()
+                        .enabled(can_save)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if Btn::new("Cancelar", Kind::Ghost)
+                        .small()
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        cancel = true;
                     }
                 });
-        });
-        ui.add_space(theme::SPACE_XS);
+            },
+        );
         if cancel {
             self.editor = None;
         } else if save {
@@ -753,12 +816,9 @@ impl ReviewState {
 impl App {
     /// Faixa de revisão acima do composer (`dock::STRIPS`): lista comentários, descarta ou envia o lote.
     pub(super) fn review_strip(&mut self, ui: &mut Ui, sid: u64) {
-        let Some(list) = self.review.comments.get(&sid) else {
+        let Some(list) = self.review.comments.get(&sid).filter(|l| !l.is_empty()) else {
             return;
         };
-        if list.is_empty() {
-            return;
-        }
         let count = list.len();
         let ordered: Vec<ReviewComment> = order_comments(list).into_iter().cloned().collect();
         let p = self.theme.palette;
@@ -813,11 +873,12 @@ impl App {
                                             Vec2::new(row_w, 38.0),
                                             Sense::click(),
                                         );
-                                        let h = anim(ui, resp.id.with("h"), resp.hovered());
+                                        let h = hover_anim(ui, &resp);
                                         if h > 0.0 {
-                                            ui.painter().rect_filled(
+                                            rect_fill(
+                                                ui.painter(),
                                                 r,
-                                                CornerRadius::same(theme::RADIUS_S),
+                                                theme::RADIUS_S,
                                                 p.hover.gamma_multiply(h),
                                             );
                                         }
@@ -850,10 +911,7 @@ impl App {
                                             row_w - 16.0,
                                         );
                                         focus_ring(ui, &resp, r, theme::RADIUS_S, &p);
-                                        if resp
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
+                                        if hand(resp).clicked() {
                                             row_clicked = true;
                                         }
                                         if bar_icon(ui, "✕", "Remover comentário", &p).clicked()
@@ -882,23 +940,20 @@ impl App {
                     {
                         do_send = true;
                     }
-                    if armed {
-                        if Btn::new("Confirmar descarte", Kind::Danger)
-                            .small()
-                            .show(ui, &p)
-                            .clicked()
-                        {
-                            do_discard = true;
-                        }
-                    } else if Btn::new("Descartar", Kind::Quiet)
+                    let (discard_lbl, discard_kind) = if armed {
+                        ("Confirmar descarte", Kind::Danger)
+                    } else {
+                        ("Descartar", Kind::Quiet)
+                    };
+                    if Btn::new(discard_lbl, discard_kind)
                         .small()
                         .show(ui, &p)
                         .clicked()
                     {
-                        if count > 1 {
-                            arm_discard = true;
-                        } else {
+                        if armed || count <= 1 {
                             do_discard = true;
+                        } else {
+                            arm_discard = true;
                         }
                     }
                 });
@@ -916,9 +971,18 @@ impl App {
         }
         if do_send {
             let prompt = format_review_prompt(&ordered);
-            self.clear_session_reviews(sid);
-            if !prompt.is_empty() {
-                self.send(sid, prompt);
+            if !prompt.is_empty() && self.waiting_held.contains_key(&sid) {
+                self.toast("Confira ou cancele a fila pausada antes de enviar a revisão.");
+            } else {
+                self.clear_session_reviews(sid);
+                if !prompt.is_empty() {
+                    if self.busy(sid) {
+                        self.queue_held.remove(&sid);
+                        self.enqueue(sid, prompt);
+                    } else if self.send_inner(sid, prompt) {
+                        self.queue_held.remove(&sid);
+                    }
+                }
             }
         }
         if let Some((file, staged, target)) = jump_to {
@@ -926,7 +990,7 @@ impl App {
         }
     }
 
-    fn jump_to_review(
+    pub(in crate::app) fn jump_to_review(
         &mut self,
         ctx: &egui::Context,
         sid: u64,
@@ -943,6 +1007,8 @@ impl App {
             return;
         };
         let ws_dir = self.active_workspace_dir(&proj);
+        self.switch_ws_project(proj.id);
+        self.sync_ws_dir(ctx, &ws_dir);
         let rel = super::rel_to_workspace(
             Path::new(file.trim_start_matches("./")),
             &ws_dir,
@@ -953,6 +1019,7 @@ impl App {
             staged,
             target,
         });
+        self.swarm.ui.open = false;
         self.panel_swarm = false;
         let already = self.store.settings.show_workspace
             && self.ws.tab == Some(WsTab::Changes)
@@ -1114,6 +1181,7 @@ mod tests {
                 raw_hunk: None,
                 highlights: vec![],
                 no_newline: false,
+                crlf: false,
             },
             DiffLine {
                 kind: DiffKind::Del,
@@ -1123,6 +1191,7 @@ mod tests {
                 raw_hunk: None,
                 highlights: vec![],
                 no_newline: false,
+                crlf: false,
             },
             DiffLine {
                 kind: DiffKind::Add,
@@ -1132,6 +1201,7 @@ mod tests {
                 raw_hunk: None,
                 highlights: vec![],
                 no_newline: false,
+                crlf: false,
             },
             DiffLine {
                 kind: DiffKind::Same,
@@ -1141,6 +1211,7 @@ mod tests {
                 raw_hunk: None,
                 highlights: vec![],
                 no_newline: false,
+                crlf: false,
             },
         ];
         let ctx = DiffReviewCtx {
@@ -1192,6 +1263,7 @@ mod tests {
             raw_hunk: None,
             highlights: vec![],
             no_newline: false,
+            crlf: false,
         }];
         let ctx = DiffReviewCtx {
             sid: 9,
@@ -1219,6 +1291,314 @@ mod tests {
             st.anchors.get(&42),
             Some(&None),
             "comentário sem âncora deve ficar cacheado como Some(None) para evitar O(N) por frame"
+        );
+    }
+
+    #[test]
+    fn invalidate_msg_caches_from_prunes_truncated_step_reviews_and_editor() {
+        let mut st = Store::default();
+        let pid = st.add_project(
+            "App",
+            PathBuf::from("/tmp/proj"),
+            AgentKind::Mock,
+            Autonomy::Edit,
+        );
+        let sid = st.add_session(pid);
+        let other_sid = st.add_session(pid);
+        let sid_only_steps = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+
+        let mk_comment = |id: u64, scope: &str| ReviewComment {
+            id,
+            scope: scope.into(),
+            file: "src/lib.rs".into(),
+            lines: vec![ReviewLine {
+                kind: DiffKind::Add,
+                old: None,
+                new: Some(1),
+                text: "let x = 1;".into(),
+            }],
+            text: format!("nota {id}"),
+        };
+
+        app.review.comments.insert(
+            sid,
+            vec![
+                mk_comment(1, &format!("step:{sid}:1")),
+                mk_comment(2, &format!("step:{sid}:3")),
+                mk_comment(3, "changes:unstaged"),
+            ],
+        );
+        app.review.anchors.insert(1, Some(0));
+        app.review.anchors.insert(2, Some(0));
+        app.review.anchors.insert(3, Some(0));
+        app.review.editor = Some(ReviewEditor {
+            sid,
+            scope: format!("step:{sid}:4"),
+            file: "src/lib.rs".into(),
+            start_idx: 0,
+            end_idx: 0,
+            draft: "rascunho".into(),
+            editing_id: None,
+            focus: false,
+        });
+
+        app.review.comments.insert(
+            other_sid,
+            vec![mk_comment(4, &format!("step:{other_sid}:4"))],
+        );
+        app.review.anchors.insert(4, Some(0));
+
+        app.review.comments.insert(
+            sid_only_steps,
+            vec![mk_comment(5, &format!("step:{sid_only_steps}:2"))],
+        );
+        app.review.anchors.insert(5, Some(0));
+        app.review.discard_confirm = Some((sid_only_steps, Instant::now()));
+
+        app.invalidate_msg_caches_from(sid, 3);
+
+        let kept = &app.review.comments[&sid];
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].scope, format!("step:{sid}:1"));
+        assert_eq!(kept[1].scope, "changes:unstaged");
+        assert!(!app.review.anchors.contains_key(&2));
+        assert!(app.review.anchors.contains_key(&1));
+        assert!(app.review.anchors.contains_key(&3));
+        assert!(app.review.editor.is_none());
+        assert_eq!(app.review.comments[&other_sid].len(), 1);
+        assert!(app.review.anchors.contains_key(&4));
+
+        // Quando só há comentários em passos truncados, remove a entrada da sessão e limpa `discard_confirm`.
+        app.invalidate_msg_caches_from(sid_only_steps, 2);
+        assert!(!app.review.comments.contains_key(&sid_only_steps));
+        assert!(!app.review.anchors.contains_key(&5));
+        assert!(app.review.discard_confirm.is_none());
+    }
+
+    #[test]
+    fn prop_r3_z5_2_invalidate_msg_caches_from_prunes_truncated_step_reviews() {
+        #[derive(Clone, Debug)]
+        enum ScopeSpec {
+            StepTarget(usize),
+            Unstaged,
+            Staged,
+            OtherSidStep(usize),
+            MalformedStep,
+        }
+
+        #[derive(Clone, Debug)]
+        struct CommentSpec {
+            for_sid: bool,
+            scope: ScopeSpec,
+            text: String,
+        }
+
+        #[derive(Clone, Debug)]
+        struct Input {
+            cut: usize,
+            comments: Vec<CommentSpec>,
+            editor: Option<(bool, ScopeSpec, Option<usize>)>,
+            discard_for_sid: bool,
+            discard_for_other: bool,
+        }
+
+        let scope_str = |s: u64, other: u64, spec: &ScopeSpec| match spec {
+            ScopeSpec::StepTarget(idx) => format!("step:{s}:{idx}"),
+            ScopeSpec::Unstaged => "changes:unstaged".to_string(),
+            ScopeSpec::Staged => CHANGES_STAGED.to_string(),
+            ScopeSpec::OtherSidStep(idx) => format!("step:{other}:{idx}"),
+            ScopeSpec::MalformedStep => format!("step:{s}:notanumber"),
+        };
+
+        let gen_scope = |r: &mut crate::prop_harness::PropRng| match r.usize(5) {
+            0 | 1 => ScopeSpec::StepTarget(r.range(0, 12)),
+            2 => ScopeSpec::Unstaged,
+            3 => ScopeSpec::Staged,
+            _ => {
+                if r.bool() {
+                    ScopeSpec::OtherSidStep(r.range(0, 12))
+                } else {
+                    ScopeSpec::MalformedStep
+                }
+            }
+        };
+
+        crate::prop_harness::check(
+            "prop_r3_z5_2_prune_step_reviews",
+            160,
+            |r| {
+                let cut = r.range(0, 10);
+                let comments = r.vec_of(0, 10, |rng| CommentSpec {
+                    for_sid: rng.bool(),
+                    scope: gen_scope(rng),
+                    text: rng.utf8_str(6),
+                });
+                let editor = if r.bool() {
+                    let for_sid = r.bool();
+                    let scope = gen_scope(r);
+                    let editing_idx =
+                        (!comments.is_empty() && r.bool()).then(|| r.usize(comments.len()));
+                    Some((for_sid, scope, editing_idx))
+                } else {
+                    None
+                };
+                let discard_for_sid = r.bool();
+                let discard_for_other = !discard_for_sid && r.bool();
+                Input {
+                    cut,
+                    comments,
+                    editor,
+                    discard_for_sid,
+                    discard_for_other,
+                }
+            },
+            |inp| {
+                crate::prop_harness::shrink_vec(&inp.comments)
+                    .into_iter()
+                    .take(4)
+                    .map(|nc| Input {
+                        comments: nc,
+                        editor: inp
+                            .editor
+                            .as_ref()
+                            .map(|(fs, sc, ei)| (*fs, sc.clone(), ei.filter(|_| false))),
+                        ..inp.clone()
+                    })
+                    .collect()
+            },
+            |inp| {
+                let mut st = Store::default();
+                let pid = st.add_project(
+                    "App",
+                    PathBuf::from("/tmp/proj"),
+                    AgentKind::Mock,
+                    Autonomy::Edit,
+                );
+                let sid = st.add_session(pid);
+                let other_sid = st.add_session(pid);
+                let mut app = App::new(st, None, None);
+
+                let mut expected_kept_sid: Vec<(u64, String)> = Vec::new();
+                let mut expected_kept_other: Vec<(u64, String)> = Vec::new();
+                let mut removed_ids: Vec<u64> = Vec::new();
+                let mut all_ids: Vec<(u64, bool)> = Vec::new();
+
+                for (i, spec) in inp.comments.iter().enumerate() {
+                    let id = (i + 1) as u64;
+                    let target_s = if spec.for_sid { sid } else { other_sid };
+                    let scope = scope_str(target_s, other_sid + 100, &spec.scope);
+                    let c = ReviewComment {
+                        id,
+                        scope: scope.clone(),
+                        file: "src/lib.rs".into(),
+                        lines: vec![rline(DiffKind::Add, None, Some(1), "let x = 1;")],
+                        text: spec.text.clone(),
+                    };
+                    app.review.comments.entry(target_s).or_default().push(c);
+                    app.review.anchors.insert(id, Some(i % 3));
+                    let pruned = spec.for_sid
+                        && matches!(spec.scope, ScopeSpec::StepTarget(idx) if idx >= inp.cut);
+                    all_ids.push((id, pruned));
+                    if pruned {
+                        removed_ids.push(id);
+                    } else if spec.for_sid {
+                        expected_kept_sid.push((id, scope));
+                    } else {
+                        expected_kept_other.push((id, scope));
+                    }
+                }
+
+                let mut expect_editor_cleared = false;
+                if let Some((for_sid, ed_scope, editing_idx)) = &inp.editor {
+                    let ed_sid = if *for_sid { sid } else { other_sid };
+                    let scope = scope_str(ed_sid, other_sid + 100, ed_scope);
+                    let editing_id =
+                        editing_idx.and_then(|idx| inp.comments.get(idx).map(|_| (idx + 1) as u64));
+                    let scope_pruned = *for_sid
+                        && matches!(ed_scope, ScopeSpec::StepTarget(idx) if *idx >= inp.cut);
+                    let editing_pruned =
+                        *for_sid && editing_id.is_some_and(|id| removed_ids.contains(&id));
+                    expect_editor_cleared = scope_pruned || editing_pruned;
+                    app.review.editor = Some(ReviewEditor {
+                        sid: ed_sid,
+                        scope,
+                        file: "src/lib.rs".into(),
+                        start_idx: 0,
+                        end_idx: 0,
+                        draft: "draft".into(),
+                        editing_id,
+                        focus: false,
+                    });
+                }
+
+                if inp.discard_for_sid {
+                    app.review.discard_confirm = Some((sid, Instant::now()));
+                } else if inp.discard_for_other {
+                    app.review.discard_confirm = Some((other_sid, Instant::now()));
+                }
+
+                app.invalidate_msg_caches_from(sid, inp.cut);
+
+                let actual_sid: Vec<(u64, String)> = app
+                    .review
+                    .comments
+                    .get(&sid)
+                    .map(|v| v.iter().map(|c| (c.id, c.scope.clone())).collect())
+                    .unwrap_or_default();
+                if actual_sid != expected_kept_sid {
+                    return Err(format!(
+                        "sid comments mismatch: got {actual_sid:?}, expected {expected_kept_sid:?}"
+                    ));
+                }
+                if expected_kept_sid.is_empty() && app.review.comments.contains_key(&sid) {
+                    return Err("empty comment entry for sid was not removed".into());
+                }
+
+                let actual_other: Vec<(u64, String)> = app
+                    .review
+                    .comments
+                    .get(&other_sid)
+                    .map(|v| v.iter().map(|c| (c.id, c.scope.clone())).collect())
+                    .unwrap_or_default();
+                if actual_other != expected_kept_other {
+                    return Err("other_sid comments were modified".into());
+                }
+
+                for (id, pruned) in all_ids {
+                    if pruned == app.review.anchors.contains_key(&id) {
+                        return Err(format!("anchor mismatch for id={id} pruned={pruned}"));
+                    }
+                }
+
+                let expect_editor_none = inp.editor.is_none() || expect_editor_cleared;
+                if expect_editor_none != app.review.editor.is_none() {
+                    return Err(format!(
+                        "editor cleared mismatch: got is_none={}, expected {expect_editor_none}",
+                        app.review.editor.is_none()
+                    ));
+                }
+
+                if inp.discard_for_sid {
+                    let had_sid_comments = inp.comments.iter().any(|c| c.for_sid);
+                    let expected_present = !had_sid_comments || !expected_kept_sid.is_empty();
+                    if app.review.discard_confirm.is_some() != expected_present {
+                        return Err(format!(
+                            "discard_confirm mismatch: got {:?}, expected present={expected_present}",
+                            app.review.discard_confirm
+                        ));
+                    }
+                } else if inp.discard_for_other
+                    && !app
+                        .review
+                        .discard_confirm
+                        .is_some_and(|(s, _)| s == other_sid)
+                {
+                    return Err("discard_confirm for other_sid was cleared".into());
+                }
+
+                Ok(())
+            },
         );
     }
 }

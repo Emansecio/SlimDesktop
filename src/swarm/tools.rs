@@ -8,6 +8,7 @@
 use super::board::{Board, Entry, Kind, POST_MAX, RateLimit};
 use super::cursors;
 use super::engine::int_arg;
+use super::inprocess::SharedBoardCache;
 use super::mcp::ToolHost;
 use super::mentions::{self, COORDINATOR, Via};
 use super::roster::{
@@ -15,27 +16,32 @@ use super::roster::{
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Quanto esperar a resposta do app a um pedido.
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(test))]
 const REQUEST_POLL: Duration = Duration::from_millis(100);
+#[cfg(test)]
+const REQUEST_POLL: Duration = Duration::from_millis(1);
 const TEAM_ACTIONS: &str = "add, bootstrap, remove, land, steer, model, models, status, title, done, channels, channel_create, channel_archive, subscribe or unsubscribe";
 /// Posts por leitura: padrão e máximo.
 const READ_DEFAULT: usize = 20;
 const READ_MAX: usize = 100;
 
-/// O lado de um agente: o quadro em memória, lido só no que foi acrescentado.
+/// O lado de um agente: o quadro em memória, lido só no que foi acrescentado e compartilhado
+/// entre todos os membros do mesmo swarm no processo.
 pub struct MemberTools {
     dir: PathBuf,
     me: String,
     board: Board,
-    offset: u64,
-    entries: Vec<Entry>,
-    roster: Roster,
+    shared: Arc<Mutex<SharedBoardCache>>,
+    seen_restarts: u64,
     rate: RateLimit,
     team_rate: RateLimit,
     cursor: u64,
+    restart_epoch: u64,
     requests: u32,
     timeout: Duration,
 }
@@ -44,14 +50,17 @@ impl MemberTools {
     pub fn open(dir: PathBuf, me: &str) -> MemberTools {
         let board = Board::at(&dir);
         let cursor = cursors::load(&dir, me);
+        let restart_epoch = super::inprocess::swarm_epoch(&dir);
+        let shared = super::inprocess::shared_board(&dir);
+        let seen_restarts = crate::util::lock_unpoisoned(&shared).restarts;
         MemberTools {
             board,
+            shared,
+            seen_restarts,
             cursor,
+            restart_epoch,
             me: me.to_string(),
             dir,
-            offset: 0,
-            entries: Vec::new(),
-            roster: Roster::default(),
             rate: RateLimit::default(),
             team_rate: RateLimit::default(),
             requests: 0,
@@ -65,34 +74,48 @@ impl MemberTools {
         self
     }
 
-    fn refresh(&mut self) -> Result<(), String> {
+    fn refresh_into(&mut self, cache: &mut SharedBoardCache) -> Result<(), String> {
         loop {
-            let before = self.offset;
+            let before = cache.offset;
             let batch = self
                 .board
-                .read_from(self.offset)
+                .read_from(cache.offset)
                 .map_err(|e| format!("could not read the board: {e}"))?;
             if batch.restarted {
-                self.entries.clear();
-                self.roster = Roster::default();
-                self.cursor = 0;
-                super::inprocess::clear_swarm_cursors(&self.dir);
+                cache.entries.clear();
+                cache.roster = Roster::default();
+                cache.restarts = cache.restarts.wrapping_add(1);
             }
             for e in &batch.entries {
-                self.roster.apply(e);
+                cache.roster.apply(e);
             }
-            self.entries.extend(batch.entries);
-            self.offset = batch.offset;
-            if self.offset == before {
+            cache.entries.extend(batch.entries);
+            cache.offset = batch.offset;
+            if cache.offset == before {
                 break;
             }
         }
+        if cache.restarts != self.seen_restarts {
+            self.seen_restarts = cache.restarts;
+            self.cursor = 0;
+            if !super::inprocess::matches_swarm_board(&self.dir, self.restart_epoch, &cache.entries)
+            {
+                super::inprocess::clear_member_cursor(&self.dir, &self.me);
+                let _ = cursors::save(&self.dir, &self.me, 0);
+            }
+        }
+        self.restart_epoch = super::inprocess::swarm_epoch(&self.dir);
         self.cursor = self.cursor.max(cursors::effective(&self.dir, &self.me));
+        if self.cursor > cache.roster.head {
+            self.cursor = 0;
+            super::inprocess::clear_member_cursor(&self.dir, &self.me);
+            let _ = cursors::save(&self.dir, &self.me, 0);
+        }
         Ok(())
     }
 
-    fn check_me(&self) -> Result<(), String> {
-        match self.roster.get(&self.me) {
+    fn check_me(&self, roster: &Roster) -> Result<(), String> {
+        match roster.get(&self.me) {
             None => Err(format!("@{} is not a member of this swarm", self.me)),
             Some(m) if m.removed => Err(
                 "you were removed from this swarm and can no longer use its tools; end your turn"
@@ -102,11 +125,8 @@ impl MemberTools {
         }
     }
 
-    fn footer(&self) -> String {
-        format!(
-            "Board head is #{}; you have read up to #{}.",
-            self.roster.head, self.cursor
-        )
+    fn footer(&self, roster: &Roster) -> String {
+        mentions::board_footer(roster.head, self.cursor)
     }
 
     fn set_cursor(&mut self, n: u64) {
@@ -122,70 +142,75 @@ impl MemberTools {
             .get("text")
             .and_then(Value::as_str)
             .ok_or("board_post needs `text`")?;
-        self.refresh()?;
-        self.check_me()?;
-        // Sem `channel`, o post vai para a casa do agente (se ele tem uma); `main` é o quadro aberto.
-        let channel = match args
-            .get("channel")
-            .and_then(Value::as_str)
-            .map(mentions::clean_channel)
-            .filter(|c| !c.is_empty())
-        {
-            // O coordenador fala com todos: sem `channel`, o post dele é sempre do quadro aberto.
-            None if self.me == COORDINATOR => None,
-            None => self.roster.home(&self.me).map(str::to_string),
-            Some("main") => None,
-            Some(c) => {
-                match self.roster.channel(c) {
-                    None => {
+        let (channel, resolved, narrator) = {
+            let shared = Arc::clone(&self.shared);
+            let mut cache = crate::util::lock_unpoisoned(&shared);
+            self.refresh_into(&mut cache)?;
+            self.check_me(&cache.roster)?;
+            // Sem `channel`, o post vai para a casa do agente (se ele tem uma); `main` é o quadro aberto.
+            let channel = match args
+                .get("channel")
+                .and_then(Value::as_str)
+                .map(mentions::clean_channel)
+                .filter(|c| !c.is_empty())
+            {
+                // O coordenador fala com todos: sem `channel`, o post dele é sempre do quadro aberto.
+                None if self.me == COORDINATOR => None,
+                None => cache.roster.home(&self.me).map(str::to_string),
+                Some("main") => None,
+                Some(c) => {
+                    match cache.roster.channel(c) {
+                        None => {
+                            return Err(format!(
+                                "there is no channel #{c}; list them with team channels, or post without `channel`"
+                            ));
+                        }
+                        Some(ch) if ch.archived => {
+                            return Err(format!(
+                                "channel #{c} is archived; post without `channel` or pick another one"
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                    if self.me != COORDINATOR
+                        && !cache
+                            .roster
+                            .get(&self.me)
+                            .is_some_and(|m| m.spec.channels.iter().any(|x| x == c))
+                    {
                         return Err(format!(
-                            "there is no channel #{c}; list them with team channels, or post without `channel`"
+                            "you are not in channel #{c}; join it with team subscribe, or post without `channel`"
                         ));
                     }
-                    Some(ch) if ch.archived => {
-                        return Err(format!(
-                            "channel #{c} is archived; post without `channel` or pick another one"
-                        ));
-                    }
-                    Some(_) => {}
+                    Some(c.to_string())
                 }
-                if self.me != COORDINATOR
-                    && !self
-                        .roster
-                        .get(&self.me)
-                        .is_some_and(|m| m.spec.channels.iter().any(|x| x == c))
-                {
-                    return Err(format!(
-                        "you are not in channel #{c}; join it with team subscribe, or post without `channel`"
-                    ));
-                }
-                Some(c.to_string())
+            };
+            let mut resolved =
+                mentions::resolve(text, &self.me, &cache.roster).map_err(|e| e.to_string())?;
+            // O resumo do narrador cita agentes como `@nome` sem chamá-los: ninguém acorda por ele.
+            let narrator = cache
+                .roster
+                .get(&self.me)
+                .is_some_and(|m| m.spec.role == Role::Narrator);
+            if narrator {
+                resolved.mentions.clear();
+                resolved.unknown.clear();
             }
+            // `@all` dentro de um canal chama quem está nele (e o coordenador), não o swarm inteiro.
+            if let Some(c) = &channel {
+                let roster = &cache.roster;
+                resolved.mentions.retain(|m| {
+                    m.via != Via::All
+                        || m.to == COORDINATOR
+                        || roster
+                            .get(&m.to)
+                            .is_some_and(|x| x.spec.channels.contains(c))
+                });
+            }
+            (channel, resolved, narrator)
         };
         if !self.rate.allow(Instant::now()) {
             return Err("posting too fast; slow down and retry in a few seconds".into());
-        }
-        let mut resolved =
-            mentions::resolve(text, &self.me, &self.roster).map_err(|e| e.to_string())?;
-        // O resumo do narrador cita agentes como `@nome` sem chamá-los: ninguém acorda por ele.
-        let narrator = self
-            .roster
-            .get(&self.me)
-            .is_some_and(|m| m.spec.role == Role::Narrator);
-        if narrator {
-            resolved.mentions.clear();
-            resolved.unknown.clear();
-        }
-        // `@all` dentro de um canal chama quem está nele (e o coordenador), não o swarm inteiro.
-        if let Some(c) = &channel {
-            let roster = &self.roster;
-            resolved.mentions.retain(|m| {
-                m.via != Via::All
-                    || m.to == COORDINATOR
-                    || roster
-                        .get(&m.to)
-                        .is_some_and(|x| x.spec.channels.contains(c))
-            });
         }
         let place = channel.as_ref().map_or(String::new(), |c| {
             format!(" in #{c} (only its members read it)")
@@ -197,7 +222,12 @@ impl MemberTools {
                 ..Entry::post(&self.me, text, resolved.mentions.clone())
             })
             .map_err(|e| e.to_string())?;
-        self.refresh()?;
+        let footer = {
+            let shared = Arc::clone(&self.shared);
+            let mut cache = crate::util::lock_unpoisoned(&shared);
+            self.refresh_into(&mut cache)?;
+            self.footer(&cache.roster)
+        };
         let calls = if narrator {
             " A narrator's post calls nobody: `@name` in it is only a citation.".to_string()
         } else if resolved.mentions.is_empty() {
@@ -206,7 +236,7 @@ impl MemberTools {
         } else {
             format!(
                 " It calls {}.",
-                names(resolved.mentions.iter().map(|m| m.to.as_str()))
+                mentions::format_members(resolved.mentions.iter().map(|m| m.to.as_str()))
             )
         };
         let unknown = if resolved.unknown.is_empty() {
@@ -214,162 +244,166 @@ impl MemberTools {
         } else {
             format!(
                 " No member matches {}.",
-                names(resolved.unknown.iter().map(String::as_str))
+                mentions::format_members(resolved.unknown.iter().map(String::as_str))
             )
         };
-        Ok(format!(
-            "Posted #{}{place}.{calls}{unknown} {}",
-            e.n,
-            self.footer()
-        ))
+        Ok(format!("Posted #{}{place}.{calls}{unknown} {footer}", e.n))
     }
 
     fn read(&mut self, args: &Value) -> Result<String, String> {
-        self.refresh()?;
-        self.check_me()?;
-        if args.get("roster").and_then(Value::as_bool).unwrap_or(false) {
-            return Ok(roster_table(&self.roster));
-        }
-        if let Some(only) = args.get("only").and_then(Value::as_array) {
-            let wanted: Vec<u64> = only.iter().filter_map(int_arg).take(READ_MAX).collect();
-            if wanted.is_empty() {
-                return Err("`only` needs post numbers, like [12]".into());
+        let (body, advance_cursor, head) = {
+            let shared = Arc::clone(&self.shared);
+            let mut cache = crate::util::lock_unpoisoned(&shared);
+            self.refresh_into(&mut cache)?;
+            self.check_me(&cache.roster)?;
+            let head = cache.roster.head;
+            if args.get("roster").and_then(Value::as_bool).unwrap_or(false) {
+                return Ok(roster_table(&cache.roster));
             }
-            let mut out = Vec::new();
-            for n in &wanted {
-                match self.entries.iter().find(|e| e.n == *n && shown(e)) {
-                    Some(e) if !self.roster.sees(&self.me, e) => {
-                        out.push(format!("#{n}: posted in a channel you are not in."))
+            if let Some(only) = args.get("only").and_then(Value::as_array) {
+                let wanted: Vec<u64> = only.iter().filter_map(int_arg).take(READ_MAX).collect();
+                if wanted.is_empty() {
+                    return Err("`only` needs post numbers, like [12]".into());
+                }
+                let mut out = Vec::new();
+                for n in &wanted {
+                    match cache.entries.iter().find(|e| e.n == *n && shown(e)) {
+                        Some(e) if !cache.roster.sees(&self.me, e) => {
+                            out.push(format!("#{n}: posted in a channel you are not in."))
+                        }
+                        Some(e) => out.push(render(e)),
+                        None => out.push(format!("#{n}: no such post.")),
                     }
-                    Some(e) => out.push(render(e)),
-                    None => out.push(format!("#{n}: no such post.")),
+                }
+                // Os pedidos logo depois do cursor contam como lidos (sem pular nada que ele não leu).
+                let mut to = self.cursor;
+                for e in cache.entries.iter().filter(|e| e.n > self.cursor) {
+                    if e.n != to + 1
+                        || (shown(e) && cache.roster.sees(&self.me, e) && !wanted.contains(&e.n))
+                    {
+                        break;
+                    }
+                    to = e.n;
+                }
+                (out.join("\n\n"), (to > self.cursor).then_some(to), head)
+            } else {
+                let read_opt = |k: &str, err: &str| match args.get(k) {
+                    Some(v) if !v.is_null() => int_arg(v).ok_or_else(|| err.to_string()).map(Some),
+                    _ => Ok(None),
+                };
+                let start =
+                    read_opt("since", "`since` must be a post number")?.unwrap_or(self.cursor);
+                let limit = read_opt("limit", "`limit` must be a number")?
+                    .map_or(READ_DEFAULT, |n| (n as usize).clamp(1, READ_MAX));
+                // Ler a partir de depois do cursor pularia o que ele não leu: aí o cursor não anda.
+                let moves = start <= self.cursor;
+                // O que foi postado num canal em que ele não está não aparece (nem segura o cursor).
+                let visible: Vec<&Entry> = cache
+                    .entries
+                    .iter()
+                    .filter(|e| e.n > start && shown(e) && cache.roster.sees(&self.me, e))
+                    .collect();
+                if visible.is_empty() {
+                    (
+                        format!(
+                            "Nothing new after #{start}. End your turn; you will be called when someone mentions you."
+                        ),
+                        moves.then_some(head),
+                        head,
+                    )
+                } else {
+                    let page = &visible[..visible.len().min(limit)];
+                    let text: Vec<String> = page.iter().map(|e| render(e)).collect();
+                    let more = visible.len() - page.len();
+                    let last = page.last().map_or(start, |e| e.n);
+                    let tail = if more > 0 {
+                        format!("\n\n{more} more after #{last}: call board_read again.")
+                    } else {
+                        String::new()
+                    };
+                    let next = moves.then_some(if more == 0 { head } else { last });
+                    (format!("{}{tail}", text.join("\n\n")), next, head)
                 }
             }
-            // Os pedidos logo depois do cursor contam como lidos (sem pular nada que ele não leu).
-            let mut to = self.cursor;
-            for e in self.entries.iter().filter(|e| e.n > self.cursor) {
-                if e.n != to + 1
-                    || (shown(e) && self.roster.sees(&self.me, e) && !wanted.contains(&e.n))
-                {
-                    break;
-                }
-                to = e.n;
-            }
-            if to > self.cursor {
-                self.set_cursor(to);
-            }
-            return Ok(format!("{}\n\n{}", out.join("\n\n"), self.footer()));
-        }
-        let start = match args.get("since") {
-            Some(v) if !v.is_null() => int_arg(v).ok_or("`since` must be a post number")?,
-            _ => self.cursor,
         };
-        let limit = match args.get("limit") {
-            Some(v) if !v.is_null() => {
-                (int_arg(v).ok_or("`limit` must be a number")? as usize).clamp(1, READ_MAX)
-            }
-            _ => READ_DEFAULT,
-        };
-        // Ler a partir de depois do cursor pularia o que ele não leu: aí o cursor não anda.
-        let moves = start <= self.cursor;
-        // O que foi postado num canal em que ele não está não aparece (nem segura o cursor).
-        let visible: Vec<&Entry> = self
-            .entries
-            .iter()
-            .filter(|e| e.n > start && shown(e) && self.roster.sees(&self.me, e))
-            .collect();
-        if visible.is_empty() {
-            let head = self.roster.head;
-            if moves {
-                self.set_cursor(head);
-            }
-            return Ok(format!(
-                "Nothing new after #{start}. End your turn; you will be called when someone mentions you. {}",
-                self.footer()
-            ));
+        if let Some(n) = advance_cursor {
+            self.set_cursor(n);
         }
-        let page = &visible[..visible.len().min(limit)];
-        let text: Vec<String> = page.iter().map(|e| render(e)).collect();
-        let more = visible.len() - page.len();
-        let last = page.last().map_or(start, |e| e.n);
-        // Leu tudo o que havia: o cursor vai até o fim (passa por pedidos e respostas escondidos).
-        if moves {
-            self.set_cursor(if more == 0 { self.roster.head } else { last });
-        }
-        let tail = if more > 0 {
-            format!("\n\n{more} more after #{last}: call board_read again.")
+        let sep = if body.starts_with("Nothing new after #") {
+            " "
         } else {
-            String::new()
+            "\n\n"
         };
-        Ok(format!("{}{tail}\n\n{}", text.join("\n\n"), self.footer()))
+        Ok(format!(
+            "{body}{sep}{}",
+            mentions::board_footer(head, self.cursor)
+        ))
     }
 
     pub(crate) fn validate_team_call(&mut self, args: &Value) -> Result<(), String> {
-        self.refresh()?;
-        self.check_me()?;
         let action = args
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| format!("team needs `action`: {TEAM_ACTIONS}"))?;
-        let target = args.get("name").and_then(Value::as_str).unwrap_or(&self.me);
-        let check = |act, who| {
-            self.roster
-                .check(&self.me, act, who)
-                .map_err(|e| e.to_string())
-        };
-        match action {
-            "status" | "models" | "channels" => {}
-            "channel_create" | "channel_archive" => {
-                str_arg(args, "channel")?;
-            }
-            "subscribe" | "unsubscribe" => {
-                str_arg(args, "channel")?;
-                check(Act::Subscribe, target)?;
-            }
-            "add" => self.check_add(args)?,
-            "bootstrap" => self.check_bootstrap(args)?,
-            "remove" => check(Act::Remove, str_arg(args, "name")?)?,
-            "model" => {
-                str_arg(args, "model")?;
-                check(Act::Model, target)?;
-            }
-            "land" => {
-                if args.get("force").and_then(Value::as_bool).unwrap_or(false)
-                    && self.me != COORDINATOR
-                {
-                    return Err(
-                        "only @coordinator may pass `force: true` to override a verifier failure"
-                            .into(),
-                    );
+        {
+            let shared = Arc::clone(&self.shared);
+            let mut cache = crate::util::lock_unpoisoned(&shared);
+            self.refresh_into(&mut cache)?;
+            self.check_me(&cache.roster)?;
+            let target = args.get("name").and_then(Value::as_str).unwrap_or(&self.me);
+            let check = |act, who| {
+                cache
+                    .roster
+                    .check(&self.me, act, who)
+                    .map_err(|e| e.to_string())
+            };
+            match action {
+                "status" | "models" | "channels" => {}
+                "channel_create" | "channel_archive" => {
+                    str_arg(args, "channel")?;
                 }
-                check(Act::Land, target)?;
-            }
-            "steer" => {
-                let target = str_arg(args, "name")?;
-                let text = str_arg(args, "text")?;
-                if text.trim().is_empty() {
-                    return Err("steer needs a non-empty `text`".into());
+                "subscribe" | "unsubscribe" => {
+                    str_arg(args, "channel")?;
+                    check(Act::Subscribe, target)?;
                 }
-                if text.len() > POST_MAX {
-                    return Err(format!(
-                        "steer text is too long ({} bytes, limit {POST_MAX})",
-                        text.len()
-                    ));
+                "add" => self
+                    .check_add_inner(&cache.roster, args, &[], &[])
+                    .map(|_| ())?,
+                "bootstrap" => self.check_bootstrap(&cache.roster, args)?,
+                "remove" => check(Act::Remove, str_arg(args, "name")?)?,
+                "model" => {
+                    str_arg(args, "model")?;
+                    check(Act::Model, target)?;
                 }
-                check(Act::Steer, target)?;
-            }
-            "done" => {
-                if self.me != COORDINATOR {
-                    return Err("only @coordinator marks the work as done; tell @coordinator on the board that your part is finished".into());
+                "land" => {
+                    if args.get("force").and_then(Value::as_bool).unwrap_or(false)
+                        && self.me != COORDINATOR
+                    {
+                        return Err(
+                            "only @coordinator may pass `force: true` to override a verifier failure"
+                                .into(),
+                        );
+                    }
+                    check(Act::Land, target)?;
                 }
-            }
-            "title" => {
-                if self.me != COORDINATOR {
-                    return Err("only @coordinator names the swarm".into());
+                "steer" => {
+                    let target = str_arg(args, "name")?;
+                    super::engine::validate_steer_text(str_arg(args, "text")?)?;
+                    check(Act::Steer, target)?;
                 }
-                str_arg(args, "title")?;
+                "done" => {
+                    if self.me != COORDINATOR {
+                        return Err("only @coordinator marks the work as done; tell @coordinator on the board that your part is finished".into());
+                    }
+                }
+                "title" => {
+                    if self.me != COORDINATOR {
+                        return Err("only @coordinator names the swarm".into());
+                    }
+                    str_arg(args, "title")?;
+                }
+                other => return Err(format!("unknown action {other:?}; use {TEAM_ACTIONS}")),
             }
-            other => return Err(format!("unknown action {other:?}; use {TEAM_ACTIONS}")),
         }
         if !matches!(action, "status" | "models" | "channels")
             && !self.team_rate.allow(Instant::now())
@@ -382,7 +416,9 @@ impl MemberTools {
     }
 
     pub(crate) fn sync_after_rpc(&mut self) -> Result<(), String> {
-        self.refresh()
+        let shared = Arc::clone(&self.shared);
+        let mut cache = crate::util::lock_unpoisoned(&shared);
+        self.refresh_into(&mut cache)
     }
 
     fn team(&mut self, args: &Value) -> Result<String, String> {
@@ -390,20 +426,11 @@ impl MemberTools {
         self.request(args.clone())
     }
 
-    fn check_bootstrap(&self, args: &Value) -> Result<(), String> {
+    fn check_bootstrap(&self, roster: &Roster, args: &Value) -> Result<(), String> {
         if self.me != COORDINATOR {
             return Err("only @coordinator may bootstrap a team in batch".into());
         }
-        let mut pending_channels: Vec<String> = Vec::new();
-        if let Some(chans) = args.get("channels").filter(|v| !v.is_null()) {
-            let arr = chans
-                .as_array()
-                .filter(|a| a.iter().all(Value::is_string))
-                .ok_or("`channels` is a list of channel names")?;
-            for c in arr.iter().filter_map(Value::as_str) {
-                pending_channels.push(mentions::clean_channel(c).to_string());
-            }
-        }
+        let pending_channels = super::engine::validate_bootstrap_channels(args, roster)?;
         let members = args
             .get("members")
             .and_then(Value::as_array)
@@ -411,7 +438,7 @@ impl MemberTools {
             .ok_or("bootstrap needs a non-empty `members` list")?;
         let mut seen_names: Vec<String> = Vec::new();
         for spec in members {
-            let names = self.check_add_inner(spec, &pending_channels, &seen_names)?;
+            let names = self.check_add_inner(roster, spec, &pending_channels, &seen_names)?;
             for n in names {
                 if seen_names.contains(&n) {
                     return Err(format!("duplicate member name @{n} in bootstrap"));
@@ -430,12 +457,9 @@ impl MemberTools {
         Ok(())
     }
 
-    fn check_add(&self, args: &Value) -> Result<(), String> {
-        self.check_add_inner(args, &[], &[]).map(|_| ())
-    }
-
     fn check_add_inner(
         &self,
+        roster: &Roster,
         args: &Value,
         pending_channels: &[String],
         pending_members: &[String],
@@ -453,18 +477,18 @@ impl MemberTools {
         }
         let parsed = super::engine::ParsedAdd::parse(
             args,
-            &self.roster,
+            roster,
             &self.me,
             pending_channels,
             pending_members,
         )?;
-        let names = parsed.names(&self.roster, name)?;
+        let names = parsed.names(roster, name)?;
         // O limite de agentes é do app; aqui só nomes e permissão.
-        self.roster
+        roster
             .check_add(&self.me, &names, parsed.role, usize::MAX)
             .map_err(|e| match &e {
                 // Nome de quem saiu fica reservado: sugere o substituto.
-                RosterError::NameTaken(n) => format!("{e}; @{} is free", self.roster.fresh_name(n)),
+                RosterError::NameTaken(n) => format!("{e}; @{} is free", roster.fresh_name(n)),
                 _ => e.to_string(),
             })?;
         Ok(names)
@@ -489,21 +513,28 @@ impl MemberTools {
         self.board.append(req).map_err(|e| e.to_string())?;
         let until = Instant::now() + self.timeout;
         loop {
-            self.refresh()?;
-            if let Some(r) = self
-                .entries
-                .iter()
-                .rev()
-                .find(|e| e.kind == Kind::Response && e.request_id.as_deref() == Some(&id))
-            {
-                let ok = r
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get("ok"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let text = format!("{} {}", r.text, self.footer());
-                return if ok { Ok(text) } else { Err(text) };
+            let found = {
+                let shared = Arc::clone(&self.shared);
+                let mut cache = crate::util::lock_unpoisoned(&shared);
+                self.refresh_into(&mut cache)?;
+                cache
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == Kind::Response && e.request_id.as_deref() == Some(&id))
+                    .map(|r| {
+                        let ok = r
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("ok"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let text = format!("{} {}", r.text, self.footer(&cache.roster));
+                        if ok { Ok(text) } else { Err(text) }
+                    })
+            };
+            if let Some(res) = found {
+                return res;
             }
             if Instant::now() >= until {
                 return Err(
@@ -520,16 +551,6 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing `{key}`"))
-}
-
-/// "@a, @b and @c".
-fn names<'a>(list: impl Iterator<Item = &'a str>) -> String {
-    let v: Vec<String> = list.map(|n| format!("@{n}")).collect();
-    match v.as_slice() {
-        [] => String::new(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
 }
 
 /// Pedidos e respostas são conversa entre os processos e o app; o agente não os vê.
@@ -565,10 +586,10 @@ pub fn render(e: &Entry) -> String {
                     if direct.is_empty() {
                         " → @all".into()
                     } else {
-                        format!(" → @all, {}", names(direct.into_iter()))
+                        format!(" → @all, {}", mentions::format_members(direct.into_iter()))
                     }
                 } else {
-                    format!(" → {}", names(direct.into_iter()))
+                    format!(" → {}", mentions::format_members(direct.into_iter()))
                 }
             };
             let who = if e.kind == Kind::Note {
