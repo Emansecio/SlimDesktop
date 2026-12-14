@@ -8,13 +8,22 @@
 //! - Quando não há bomba do app ativa (ex.: testes isolados / `--swarm-mcp` manual),
 //!   o `MemberTools::team` cai no fallback de arquivo normalmente.
 
+use super::board::{POST_MAX, RateLimit};
+use super::engine::{Meta, ParsedAdd, int_arg, validate_bootstrap_channels, validate_steer_text};
 use super::mcp::ToolHost;
+use super::mentions::{self, COORDINATOR};
+use super::roster::{Act, Roster, RosterError, Workspace};
 use super::tools::MemberTools;
+use super::worktree::{self, CreateSpec, Work};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 use tokio::sync::oneshot;
+
+const TEAM_ACTIONS: &str = "add, bootstrap, remove, land, steer, model, models, status, title, done, channels, channel_create, channel_archive, subscribe or unsubscribe";
 
 /// Pedido de `team` enviado por um agente ao `Engine` do app em memória.
 pub struct SwarmRpc {
@@ -24,26 +33,258 @@ pub struct SwarmRpc {
     pub reply: oneshot::Sender<Result<String, String>>,
 }
 
+/// Worktree planejado para pré-criação em background antes de `Engine::handle_inprocess`.
+#[derive(Clone, Debug)]
+pub struct PlannedWorktree {
+    pub member: String,
+    pub spec: CreateSpec,
+}
+
+/// RPC pronto para conclusão na thread principal após a criação paralela dos worktrees em background.
+pub struct PreparedSwarmRpc {
+    pub rpc: SwarmRpc,
+    pub worktrees: HashMap<String, Result<Work, String>>,
+    pub project: PathBuf,
+    pub swarm_dir: PathBuf,
+}
+
 static PENDING_RPCS: LazyLock<Mutex<Vec<SwarmRpc>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static READY_RPCS: LazyLock<Mutex<Vec<PreparedSwarmRpc>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+static INFLIGHT_WORKTREE_JOBS: AtomicUsize = AtomicUsize::new(0);
 static SYNCED_CURSORS: LazyLock<Mutex<HashMap<(PathBuf, String), u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Indica se há pelo menos um `App` vivo drenando `PENDING_RPCS`.
-static HUB_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HUB_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn mark_hub_active() {
-    HUB_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+    HUB_ACTIVE.store(true, Ordering::Release);
 }
 
 use crate::util::lock_unpoisoned as lock;
 
 pub fn has_pending_rpcs() -> bool {
-    !lock(&PENDING_RPCS).is_empty()
+    !lock(&PENDING_RPCS).is_empty() || !lock(&READY_RPCS).is_empty()
 }
 
-pub fn take_rpcs() -> Vec<SwarmRpc> {
+pub fn has_inflight_worktrees() -> bool {
+    INFLIGHT_WORKTREE_JOBS.load(Ordering::Acquire) > 0
+}
+
+pub fn take_rpcs(only_dirs: Option<&[PathBuf]>) -> Vec<SwarmRpc> {
     mark_hub_active();
     let mut guard = lock(&PENDING_RPCS);
-    still_wanted(std::mem::take(&mut *guard))
+    let all = still_wanted(std::mem::take(&mut *guard));
+    let Some(dirs) = only_dirs else {
+        return all;
+    };
+    let mut matched = Vec::new();
+    for rpc in all {
+        if dirs.iter().any(|d| d == &rpc.dir) {
+            matched.push(rpc);
+        } else {
+            guard.push(rpc);
+        }
+    }
+    matched
+}
+
+pub fn take_ready_rpcs(only_dirs: Option<&[PathBuf]>) -> Vec<PreparedSwarmRpc> {
+    mark_hub_active();
+    let mut guard = lock(&READY_RPCS);
+    let all = std::mem::take(&mut *guard);
+    let Some(dirs) = only_dirs else {
+        return all;
+    };
+    let mut matched = Vec::new();
+    for prep in all {
+        if dirs.iter().any(|d| d == &prep.rpc.dir) {
+            matched.push(prep);
+        } else {
+            guard.push(prep);
+        }
+    }
+    matched
+}
+
+#[cfg(test)]
+pub(crate) fn enqueue_rpc_for_test(rpc: SwarmRpc) {
+    lock(&PENDING_RPCS).push(rpc);
+}
+
+/// Planeja em memória os worktrees necessários para um RPC `add` ou `bootstrap`, retornando vazio
+/// quando o pedido não cria pastas isoladas ou falhará na validação do `Engine`.
+pub fn plan_rpc_worktrees(
+    actor: &str,
+    args: &Value,
+    roster: &Roster,
+    meta: &Meta,
+    swarm_dir: &Path,
+) -> Vec<PlannedWorktree> {
+    if meta.stopped || meta.settling {
+        return Vec::new();
+    }
+    let Some(action) = args.get("action").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let make_plan = |member: String, kind: Workspace| PlannedWorktree {
+        spec: CreateSpec {
+            dest: swarm_dir.join("work").join(&member),
+            branch: worktree::branch_name(&meta.id, &member),
+            kind,
+        },
+        member,
+    };
+    match action {
+        "add" => {
+            let base = args.get("name").and_then(Value::as_str).unwrap_or("");
+            let brief = args.get("brief").and_then(Value::as_str).unwrap_or("");
+            if brief.trim().is_empty() {
+                return Vec::new();
+            }
+            let Ok(parsed) = ParsedAdd::parse(args, roster, actor, &[], &[]) else {
+                return Vec::new();
+            };
+            if parsed.workspace == Workspace::Same
+                || !parsed.with.is_empty()
+                || !parsed.fork.is_empty()
+            {
+                return Vec::new();
+            }
+            let Ok(names) = parsed.names(roster, base) else {
+                return Vec::new();
+            };
+            if roster
+                .check_add(actor, &names, parsed.role, meta.max_members)
+                .is_err()
+            {
+                return Vec::new();
+            }
+            names
+                .into_iter()
+                .map(|m| make_plan(m, parsed.workspace))
+                .collect()
+        }
+        "bootstrap" => {
+            if actor != COORDINATOR {
+                return Vec::new();
+            }
+            let Some(members) = args
+                .get("members")
+                .and_then(Value::as_array)
+                .filter(|m| !m.is_empty())
+            else {
+                return Vec::new();
+            };
+            let copies = |m: &Value| match m.get("n").and_then(int_arg).unwrap_or(0) as usize {
+                0 => m
+                    .get("tasks")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len)
+                    .max(1),
+                n => n,
+            };
+            let wanted = members
+                .iter()
+                .map(copies)
+                .fold(0usize, usize::saturating_add);
+            let free = meta.max_members.saturating_sub(roster.active().count());
+            if wanted > free {
+                return Vec::new();
+            }
+            let Ok(pending_channels) = validate_bootstrap_channels(args, roster) else {
+                return Vec::new();
+            };
+            let mut pending_members: Vec<String> = Vec::new();
+            let mut plans: Vec<PlannedWorktree> = Vec::new();
+            for spec in members {
+                let base = spec.get("name").and_then(Value::as_str).unwrap_or("");
+                let brief = spec.get("brief").and_then(Value::as_str).unwrap_or("");
+                if brief.trim().is_empty() {
+                    return Vec::new();
+                }
+                let Ok(parsed) =
+                    ParsedAdd::parse(spec, roster, actor, &pending_channels, &pending_members)
+                else {
+                    return Vec::new();
+                };
+                let Ok(names) = parsed.names(roster, base) else {
+                    return Vec::new();
+                };
+                if roster
+                    .check_add(actor, &names, parsed.role, meta.max_members)
+                    .is_err()
+                {
+                    return Vec::new();
+                }
+                for name in names {
+                    if pending_members.contains(&name)
+                        || pending_members.iter().any(|prev| {
+                            mentions::split_group(prev).is_some_and(|(stem, _)| stem == name)
+                                || mentions::split_group(&name)
+                                    .is_some_and(|(stem, _)| stem == prev)
+                        })
+                    {
+                        return Vec::new();
+                    }
+                    pending_members.push(name.clone());
+                    if parsed.workspace != Workspace::Same
+                        && parsed.with.is_empty()
+                        && parsed.fork.is_empty()
+                    {
+                        plans.push(make_plan(name, parsed.workspace));
+                    }
+                }
+            }
+            plans
+        }
+        _ => Vec::new(),
+    }
+}
+
+struct InflightGuard;
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        INFLIGHT_WORKTREE_JOBS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Cria os worktrees planejados fora da thread da UI (em paralelo via `worktree::create_batch`)
+/// e devolve o RPC pronto em `READY_RPCS`, acordando o loop do app.
+pub fn spawn_worktree_prep(
+    rpc: SwarmRpc,
+    project: PathBuf,
+    swarm_dir: PathBuf,
+    planned: Vec<PlannedWorktree>,
+) {
+    INFLIGHT_WORKTREE_JOBS.fetch_add(1, Ordering::AcqRel);
+    std::thread::spawn(move || {
+        let _guard = InflightGuard;
+        let specs: Vec<CreateSpec> = planned.iter().map(|p| p.spec.clone()).collect();
+        let results = worktree::create_batch(&project, &specs);
+        let mut worktrees = HashMap::with_capacity(planned.len());
+        for (plan, res) in planned.into_iter().zip(results) {
+            worktrees.insert(plan.member, res);
+        }
+        if rpc.reply.is_closed() {
+            for w in worktrees.into_values().flatten() {
+                let _ = worktree::remove_with(&project, &swarm_dir, &w, true);
+            }
+            return;
+        }
+        {
+            let mut ready = lock(&READY_RPCS);
+            ready.push(PreparedSwarmRpc {
+                rpc,
+                worktrees,
+                project,
+                swarm_dir,
+            });
+        }
+        drop(_guard);
+        crate::agent::wake();
+    });
 }
 
 /// Só os pedidos que ainda têm quem espere a resposta. Quem desistiu (o turno foi parado, ou os
@@ -115,7 +356,10 @@ pub(super) struct SharedBoardCache {
     pub(super) offset: u64,
     pub(super) restarts: u64,
     pub(super) entries: Vec<super::board::Entry>,
-    pub(super) roster: super::roster::Roster,
+    pub(super) roster: Roster,
+    /// Espelho atualizado em memória pelo `Engine` (`record_swarm_entries` / `bump_swarm_epoch`)
+    /// sem tocar `offset`/`entries`, permitindo validar RPCs `team` sem reler o disco.
+    pub(super) live_roster: Roster,
 }
 
 static SHARED_BOARDS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<SharedBoardCache>>>>> =
@@ -128,7 +372,8 @@ pub(super) fn shared_board(dir: &Path) -> Arc<Mutex<SharedBoardCache>> {
             offset: 0,
             restarts: 0,
             entries: Vec::new(),
-            roster: super::roster::Roster::default(),
+            roster: Roster::default(),
+            live_roster: Roster::default(),
         }))
     }))
 }
@@ -145,17 +390,31 @@ pub fn swarm_epoch(dir: &Path) -> u64 {
 }
 
 pub fn bump_swarm_epoch(dir: &Path) {
-    let mut map = lock(&RESTART_EPOCHS);
-    let slot = map.entry(dir.to_path_buf()).or_default();
-    slot.epoch = slot.epoch.saturating_add(1);
-    slot.hashes.clear();
+    {
+        let mut map = lock(&RESTART_EPOCHS);
+        let slot = map.entry(dir.to_path_buf()).or_default();
+        slot.epoch = slot.epoch.saturating_add(1);
+        slot.hashes.clear();
+    }
+    let shared = shared_board(dir);
+    lock(&shared).live_roster = Roster::default();
 }
 
 pub fn record_swarm_entries(dir: &Path, start: usize, entries: &[super::board::Entry]) {
-    let mut map = lock(&RESTART_EPOCHS);
-    let slot = map.entry(dir.to_path_buf()).or_default();
-    slot.hashes.truncate(start);
-    slot.hashes.extend(entries.iter().map(entry_hash));
+    {
+        let mut map = lock(&RESTART_EPOCHS);
+        let slot = map.entry(dir.to_path_buf()).or_default();
+        slot.hashes.truncate(start);
+        slot.hashes.extend(entries.iter().map(entry_hash));
+    }
+    let shared = shared_board(dir);
+    let mut cache = lock(&shared);
+    if start == 0 {
+        cache.live_roster = Roster::default();
+    }
+    for e in entries {
+        cache.live_roster.apply(e);
+    }
 }
 
 pub fn matches_swarm_board(dir: &Path, prev_epoch: u64, entries: &[super::board::Entry]) -> bool {
@@ -172,10 +431,165 @@ pub fn matches_swarm_board(dir: &Path, prev_epoch: u64, entries: &[super::board:
             .all(|(e, h)| entry_hash(e) == *h)
 }
 
+fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing `{key}`"))
+}
+
+fn check_add_in_memory(
+    roster: &Roster,
+    actor: &str,
+    args: &Value,
+    pending_channels: &[String],
+    pending_members: &[String],
+) -> Result<Vec<String>, String> {
+    let name = str_arg(args, "name")?;
+    let brief = str_arg(args, "brief")?;
+    if brief.trim().is_empty() {
+        return Err("the brief is empty; say what the member owns, what it must not touch and what done looks like".into());
+    }
+    if brief.len() > POST_MAX {
+        return Err(format!(
+            "the brief is too long ({} bytes, limit {POST_MAX}); put the details in a file and cite it",
+            brief.len()
+        ));
+    }
+    let parsed = ParsedAdd::parse(args, roster, actor, pending_channels, pending_members)?;
+    let names = parsed.names(roster, name)?;
+    roster
+        .check_add(actor, &names, parsed.role, usize::MAX)
+        .map_err(|e| match &e {
+            RosterError::NameTaken(n) => format!("{e}; @{} is free", roster.fresh_name(n)),
+            _ => e.to_string(),
+        })?;
+    Ok(names)
+}
+
+fn check_bootstrap_in_memory(roster: &Roster, actor: &str, args: &Value) -> Result<(), String> {
+    if actor != COORDINATOR {
+        return Err("only @coordinator may bootstrap a team in batch".into());
+    }
+    let pending_channels = validate_bootstrap_channels(args, roster)?;
+    let members = args
+        .get("members")
+        .and_then(Value::as_array)
+        .filter(|m| !m.is_empty())
+        .ok_or("bootstrap needs a non-empty `members` list")?;
+    let mut seen_names: Vec<String> = Vec::new();
+    for spec in members {
+        let names = check_add_in_memory(roster, actor, spec, &pending_channels, &seen_names)?;
+        for n in names {
+            if seen_names.contains(&n) {
+                return Err(format!("duplicate member name @{n} in bootstrap"));
+            }
+            if seen_names.iter().any(|prev| {
+                mentions::split_group(prev).is_some_and(|(stem, _)| stem == n)
+                    || mentions::split_group(&n).is_some_and(|(stem, _)| stem == prev)
+            }) {
+                return Err(format!(
+                    "member name @{n} conflicts with a group prefix already in this bootstrap"
+                ));
+            }
+            seen_names.push(n);
+        }
+    }
+    Ok(())
+}
+
+/// Valida um pedido `team` diretamente contra o `Roster` em memória do `SharedBoardCache`,
+/// sem `spawn_blocking` nem leitura de disco quando o cache já está quente.
+fn validate_team_against_roster(roster: &Roster, actor: &str, args: &Value) -> Result<(), String> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("team needs `action`: {TEAM_ACTIONS}"))?;
+    match roster.get(actor) {
+        None => return Err(format!("@{actor} is not a member of this swarm")),
+        Some(m) if m.removed => {
+            return Err(
+                "you were removed from this swarm and can no longer use its tools; end your turn"
+                    .into(),
+            );
+        }
+        Some(_) => {}
+    }
+    let target = args.get("name").and_then(Value::as_str).unwrap_or(actor);
+    let check = |act, who| roster.check(actor, act, who).map_err(|e| e.to_string());
+    match action {
+        "status" | "models" | "channels" => {}
+        "channel_create" | "channel_archive" => {
+            str_arg(args, "channel")?;
+        }
+        "subscribe" | "unsubscribe" => {
+            str_arg(args, "channel")?;
+            check(Act::Subscribe, target)?;
+        }
+        "add" => {
+            check_add_in_memory(roster, actor, args, &[], &[])?;
+        }
+        "bootstrap" => check_bootstrap_in_memory(roster, actor, args)?,
+        "remove" => check(Act::Remove, str_arg(args, "name")?)?,
+        "model" => {
+            str_arg(args, "model")?;
+            check(Act::Model, target)?;
+        }
+        "land" => {
+            if args.get("force").and_then(Value::as_bool).unwrap_or(false) && actor != COORDINATOR {
+                return Err(
+                    "only @coordinator may pass `force: true` to override a verifier failure"
+                        .into(),
+                );
+            }
+            check(Act::Land, target)?;
+        }
+        "steer" => {
+            let target = str_arg(args, "name")?;
+            validate_steer_text(str_arg(args, "text")?)?;
+            check(Act::Steer, target)?;
+        }
+        "done" => {
+            if actor != COORDINATOR {
+                return Err("only @coordinator marks the work as done; tell @coordinator on the board that your part is finished".into());
+            }
+        }
+        "title" => {
+            if actor != COORDINATOR {
+                return Err("only @coordinator names the swarm".into());
+            }
+            str_arg(args, "title")?;
+        }
+        other => return Err(format!("unknown action {other:?}; use {TEAM_ACTIONS}")),
+    }
+    Ok(())
+}
+
+/// Tenta validar em memória usando `SharedBoardCache` (`live_roster` / `roster`).
+/// Retorna `None` apenas quando o cache ainda está frio (nenhuma entrada carregada ou ator ainda
+/// não observado no espelho em memória), sinalizando um único refresh de aquecimento.
+fn try_validate_team_cached(
+    shared: &Arc<Mutex<SharedBoardCache>>,
+    actor: &str,
+    args: &Value,
+) -> Option<Result<(), String>> {
+    let cache = lock(shared);
+    let roster = if cache.live_roster.head >= cache.roster.head {
+        &cache.live_roster
+    } else {
+        &cache.roster
+    };
+    if roster.head == 0 || roster.get(actor).is_none() {
+        return None;
+    }
+    Some(validate_team_against_roster(roster, actor, args))
+}
+
 struct InProcessSwarmHandler {
     dir: PathBuf,
     member: String,
     tools: Arc<Mutex<MemberTools>>,
+    shared: Arc<Mutex<SharedBoardCache>>,
+    team_rate: Arc<Mutex<RateLimit>>,
     instructions: String,
 }
 
@@ -189,21 +603,46 @@ impl slim_cli::InProcessMcpToolHandler for InProcessSwarmHandler {
         name: String,
         arguments: Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>> {
-        if name == "team" && HUB_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        if name == "team" && HUB_ACTIVE.load(Ordering::Acquire) {
             let dir = self.dir.clone();
             let actor = self.member.clone();
             let tools = Arc::clone(&self.tools);
+            let shared = Arc::clone(&self.shared);
+            let team_rate = Arc::clone(&self.team_rate);
             return Box::pin(async move {
-                // Valida argumentos em thread bloqueante para não prender workers do Tokio com
-                // mutex síncrono e leitura de disco (`refresh`).
-                let tools_validate = Arc::clone(&tools);
-                let args_validate = arguments.clone();
-                tokio::task::spawn_blocking(move || {
-                    let mut guard = lock(&tools_validate);
-                    guard.validate_team_call(&args_validate)
-                })
-                .await
-                .map_err(|e| format!("swarm validation task failed: {e}"))??;
+                // Caminho quente: valida direto no `SharedBoardCache` em memória sem
+                // `spawn_blocking` nem leitura de disco. Só aquece do disco se o cache estiver frio.
+                match try_validate_team_cached(&shared, &actor, &arguments) {
+                    Some(res) => res?,
+                    None => {
+                        let tools_sync = Arc::clone(&tools);
+                        tokio::task::spawn_blocking(move || {
+                            let mut guard = lock(&tools_sync);
+                            guard.sync_after_rpc()
+                        })
+                        .await
+                        .map_err(|e| format!("swarm validation task failed: {e}"))??;
+                        let cache = lock(&shared);
+                        let roster = if cache.live_roster.head >= cache.roster.head {
+                            &cache.live_roster
+                        } else {
+                            &cache.roster
+                        };
+                        validate_team_against_roster(roster, &actor, &arguments)?;
+                    }
+                }
+                let action = arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !matches!(action, "status" | "models" | "channels")
+                    && !lock(&team_rate).allow(Instant::now())
+                {
+                    return Err(
+                        "too many team changes in a row; slow down and retry in a few seconds"
+                            .into(),
+                    );
+                }
                 let (tx, rx) = oneshot::channel();
                 {
                     let mut queue = lock(&PENDING_RPCS);
@@ -215,7 +654,7 @@ impl slim_cli::InProcessMcpToolHandler for InProcessSwarmHandler {
                     });
                 }
                 crate::agent::wake();
-                let res = tokio::time::timeout(super::tools::REQUEST_TIMEOUT, rx)
+                tokio::time::timeout(super::tools::REQUEST_TIMEOUT, rx)
                     .await
                     .map_err(|_| {
                         "Slim Desktop did not answer in time (is it open?). Try again in a moment."
@@ -223,14 +662,7 @@ impl slim_cli::InProcessMcpToolHandler for InProcessSwarmHandler {
                     })
                     .and_then(|r| {
                         r.map_err(|_| "Slim Desktop swarm hub closed before answering.".to_string())
-                    })?;
-                // Sincroniza offset local em thread bloqueante depois que o host atualizou o quadro.
-                let _ = tokio::task::spawn_blocking(move || {
-                    let mut guard = lock(&tools);
-                    let _ = guard.sync_after_rpc();
-                })
-                .await;
-                res
+                    })?
             });
         }
 
@@ -280,10 +712,13 @@ pub fn mcp_server(dir: PathBuf, member: &str) -> slim_cli::InProcessMcpServer {
                 .collect()
         })
         .unwrap_or_default();
+    let shared = shared_board(&dir);
     let handler: Arc<dyn slim_cli::InProcessMcpToolHandler> = Arc::new(InProcessSwarmHandler {
         dir,
         member: member.to_string(),
         tools: Arc::new(Mutex::new(tools_state)),
+        shared,
+        team_rate: Arc::new(Mutex::new(RateLimit::default())),
         instructions,
     });
     slim_cli::build_in_process_mcp_server(
@@ -320,6 +755,175 @@ mod tests {
         assert_eq!(
             left.iter().map(|r| r.actor.as_str()).collect::<Vec<_>>(),
             ["waits"]
+        );
+    }
+
+    #[test]
+    fn live_roster_in_shared_board_cache_validates_team_calls_without_disk_refresh() {
+        let dir = crate::util::TestDir::new("inproc-live-roster");
+        let swarm_dir = dir.path();
+        let coord = super::super::roster::MemberSpec {
+            name: COORDINATOR.into(),
+            role: super::super::roster::Role::Coordinator,
+            role_line: String::new(),
+            session_id: 1,
+            agent: crate::agent::AgentKind::Mock,
+            model: String::new(),
+            created_by: super::super::roster::APP.into(),
+            workspace: Workspace::Same,
+            readonly: false,
+            with: String::new(),
+            channels: Vec::new(),
+        };
+        let mut e1 = super::super::board::Entry::control(
+            super::super::roster::APP,
+            super::super::roster::Control::Add { member: coord },
+        );
+        e1.n = 1;
+        let worker = super::super::roster::MemberSpec {
+            name: "api".into(),
+            role: super::super::roster::Role::Worker,
+            role_line: String::new(),
+            session_id: 2,
+            agent: crate::agent::AgentKind::Mock,
+            model: String::new(),
+            created_by: COORDINATOR.into(),
+            workspace: Workspace::Copy,
+            readonly: false,
+            with: String::new(),
+            channels: Vec::new(),
+        };
+        let mut e2 = super::super::board::Entry::control(
+            super::super::roster::APP,
+            super::super::roster::Control::Add { member: worker },
+        );
+        e2.n = 2;
+
+        // Nenhum `board.jsonl` existe em disco; `record_swarm_entries` alimenta `live_roster`.
+        record_swarm_entries(swarm_dir, 0, &[e1, e2]);
+        let shared = shared_board(swarm_dir);
+
+        assert_eq!(
+            try_validate_team_cached(
+                &shared,
+                COORDINATOR,
+                &serde_json::json!({"action": "status"})
+            ),
+            Some(Ok(()))
+        );
+        assert!(
+            try_validate_team_cached(&shared, "api", &serde_json::json!({"action": "done"}))
+                .unwrap()
+                .unwrap_err()
+                .contains("only @coordinator")
+        );
+
+        // Remoção registrada em memória bloqueia chamadas imediatamente sem ler disco.
+        let mut e3 = super::super::board::Entry::control(
+            super::super::roster::APP,
+            super::super::roster::Control::Remove { name: "api".into() },
+        );
+        e3.n = 3;
+        record_swarm_entries(swarm_dir, 2, &[e3]);
+        assert!(
+            try_validate_team_cached(&shared, "api", &serde_json::json!({"action": "status"}))
+                .unwrap()
+                .unwrap_err()
+                .contains("removed from this swarm")
+        );
+
+        // `bump_swarm_epoch` limpa o espelho para que um quadro reiniciado não use estado velho.
+        bump_swarm_epoch(swarm_dir);
+        assert!(
+            try_validate_team_cached(
+                &shared,
+                COORDINATOR,
+                &serde_json::json!({"action": "status"})
+            )
+            .is_none()
+        );
+        evict_swarm(swarm_dir);
+    }
+
+    #[test]
+    fn plan_rpc_worktrees_extracts_bootstrap_and_group_copies_and_skips_same_or_invalid() {
+        let mut roster = Roster::default();
+        let mut e1 = super::super::board::Entry::control(
+            super::super::roster::APP,
+            super::super::roster::Control::Add {
+                member: super::super::roster::MemberSpec {
+                    name: COORDINATOR.into(),
+                    role: super::super::roster::Role::Coordinator,
+                    role_line: String::new(),
+                    session_id: 1,
+                    agent: crate::agent::AgentKind::Mock,
+                    model: String::new(),
+                    created_by: super::super::roster::APP.into(),
+                    workspace: Workspace::Same,
+                    readonly: false,
+                    with: String::new(),
+                    channels: Vec::new(),
+                },
+            },
+        );
+        e1.n = 1;
+        roster.apply(&e1);
+
+        let meta = Meta {
+            id: "s1".into(),
+            project_id: 1,
+            created_ms: 1,
+            stopped: false,
+            max_members: 6,
+            stop_reason: String::new(),
+            budget_tokens: 0,
+            tokens_at_stop: 0,
+            settling: false,
+        };
+        let swarm_dir = Path::new("/tmp/swarms/s1");
+
+        let boot = serde_json::json!({
+            "action": "bootstrap",
+            "members": [
+                {"name": "api", "workspace": "copy", "brief": "Build API"},
+                {"name": "ui", "workspace": "clone", "brief": "Build UI"},
+                {"name": "check", "role": "verifier", "with": "api", "brief": "Check API"},
+                {"name": "worker", "n": 2, "workspace": "copy", "brief": "Parallel work"}
+            ]
+        });
+        let plans = plan_rpc_worktrees(COORDINATOR, &boot, &roster, &meta, swarm_dir);
+        let names: Vec<(&str, Workspace)> = plans
+            .iter()
+            .map(|p| (p.member.as_str(), p.spec.kind))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("api", Workspace::Copy),
+                ("ui", Workspace::Clone),
+                ("worker-1", Workspace::Copy),
+                ("worker-2", Workspace::Copy),
+            ]
+        );
+        assert_eq!(plans[0].spec.dest, swarm_dir.join("work/api"));
+        assert_eq!(plans[0].spec.branch, "swarm/s1/api");
+
+        // Pedido que excede `max_members` não pré-cria worktrees.
+        let too_many = serde_json::json!({
+            "action": "bootstrap",
+            "members": [
+                {"name": "w", "n": 6, "workspace": "copy", "brief": "Too many"}
+            ]
+        });
+        assert!(plan_rpc_worktrees(COORDINATOR, &too_many, &roster, &meta, swarm_dir).is_empty());
+
+        // Swarm parado não pré-cria worktrees.
+        let stopped_meta = Meta {
+            stopped: true,
+            ..meta
+        };
+        assert!(
+            plan_rpc_worktrees(COORDINATOR, &boot, &roster, &stopped_meta, swarm_dir).is_empty()
         );
     }
 }

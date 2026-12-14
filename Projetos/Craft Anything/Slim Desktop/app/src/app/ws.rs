@@ -1607,7 +1607,17 @@ impl App {
         self.ws.changes.discard_confirm = None;
         self.ws.changes.branch = workspace::git_branch(ws_dir);
         self.ws.index.wake = None;
-        self.ws.index.daemon = slim_core::project_index::for_workspace(ws_dir).ok();
+        #[cfg(not(test))]
+        {
+            self.ws.index.daemon = slim_core::project_index::for_workspace(ws_dir).ok();
+        }
+        // Em testes, `for_workspace` deixaria um watcher FSEvents e uma thread de índice por
+        // diretório temporário vivo até o fim do processo; os testes que precisam do índice o
+        // instalam explicitamente.
+        #[cfg(test)]
+        {
+            self.ws.index.daemon = None;
+        }
         self.ws.index.fs_epoch = self.ws.index.daemon.as_ref().map_or(0, |d| d.fs_epoch());
         self.ws.index.git_epoch = 0;
         if let Some(daemon) = &self.ws.index.daemon {

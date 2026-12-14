@@ -70,6 +70,8 @@ pub(super) enum HostMsg {
     Mode(OperatingMode),
     /// Só aquece o motor retomando a sessão sem rodar nenhuma mensagem.
     Prewarm,
+    /// Reaproveita um motor reserva (standby) já aquecido trocando modelo/opções ao vivo.
+    PrewarmSwitch(Box<EngineKey>),
     Shutdown,
 }
 
@@ -79,7 +81,9 @@ impl HostMsg {
             HostMsg::Prompt { req, .. } => Some(req),
             HostMsg::Compact { base, .. } | HostMsg::Shell { base, .. } => Some(base),
             HostMsg::Command { base, .. } => base.as_ref(),
-            HostMsg::Mode(_) | HostMsg::Prewarm | HostMsg::Shutdown => None,
+            HostMsg::Mode(_) | HostMsg::Prewarm | HostMsg::PrewarmSwitch(_) | HostMsg::Shutdown => {
+                None
+            }
         }
     }
 
@@ -88,9 +92,11 @@ impl HostMsg {
             HostMsg::Prompt { sub, .. }
             | HostMsg::Compact { sub, .. }
             | HostMsg::Shell { sub, .. } => Some(sub),
-            HostMsg::Command { .. } | HostMsg::Mode(_) | HostMsg::Prewarm | HostMsg::Shutdown => {
-                None
-            }
+            HostMsg::Command { .. }
+            | HostMsg::Mode(_)
+            | HostMsg::Prewarm
+            | HostMsg::PrewarmSwitch(_)
+            | HostMsg::Shutdown => None,
         }
     }
 
@@ -122,6 +128,7 @@ impl HostMsg {
             HostMsg::Command { base: None, .. }
             | HostMsg::Mode(_)
             | HostMsg::Prewarm
+            | HostMsg::PrewarmSwitch(_)
             | HostMsg::Shutdown => {}
         }
     }
@@ -487,6 +494,9 @@ pub(super) enum ContextUpdate {
     Drift(CacheDriftInfo),
     Compacted(u64, u64, u64),
     SpeculativeReady(bool),
+    /// Contexto real reportado pelo provedor (input + output). Atualiza o medidor sem mexer
+    /// nos totais usados pelo keep-alive de cache.
+    ContextTokens(u64),
 }
 
 pub(super) static LIVE_CONTEXT: LazyLock<Mutex<HashMap<(PathBuf, String), ContextTelemetry>>> =
@@ -567,6 +577,11 @@ pub(super) fn apply_context_update(t: &mut ContextTelemetry, upd: ContextUpdate)
         }
         ContextUpdate::SpeculativeReady(ready) => {
             t.speculative_ready = ready;
+        }
+        ContextUpdate::ContextTokens(tokens) => {
+            if tokens > 0 {
+                t.estimated_tokens = tokens;
+            }
         }
     }
 }
@@ -1276,10 +1291,18 @@ pub(super) fn close_entry(e: &mut HostEntry) {
     }
 }
 
+/// Matches `slim-core` (`compact.rs`): Anthropic only promotes to 1h TTL at >= 50k tokens.
+const ANTHROPIC_ONE_HOUR_TTL_MIN_TOKENS: u64 = 50_000;
+const OPENAI_24H_TTL_MIN_TOKENS: u64 = 8_000;
+
 fn effective_kv_ttl(provider: &str, prefix_tokens: u64) -> Duration {
     match provider {
-        "anthropic" if prefix_tokens >= 8_000 => Duration::from_secs(3_590),
-        "openai" | "openai-compatible" if prefix_tokens >= 8_000 => Duration::from_secs(86_390),
+        "anthropic" if prefix_tokens >= ANTHROPIC_ONE_HOUR_TTL_MIN_TOKENS => {
+            Duration::from_secs(3_590)
+        }
+        "openai" | "openai-compatible" if prefix_tokens >= OPENAI_24H_TTL_MIN_TOKENS => {
+            Duration::from_secs(86_390)
+        }
         _ => Duration::from_secs(295),
     }
 }
@@ -1370,7 +1393,6 @@ pub fn maybe_keep_alive(
     has_draft: bool,
 ) -> Option<Duration> {
     const MIN_CACHED_PREFIX_TOKENS: u64 = 25_000;
-    const ANTHROPIC_ONE_HOUR_TTL_MIN_TOKENS: u64 = 8_000;
     // Renew at 210s (3m30s) with 90s safety margin before 300s 5m TTL expiry.
     const RENEW_FROM: Duration = Duration::from_secs(210);
     const RENEW_BEFORE: Duration = Duration::from_secs(298);
@@ -1404,19 +1426,20 @@ pub fn maybe_keep_alive(
             continue;
         }
         // Provedores com sessão stateful (ACP/Connect) não suportam ping "."
-        // sem corromper o histórico da sessão ativa; Anthropic >= 8k tokens já
-        // usa TTL de 1h e OpenAI oficial usa retenção de 24h.
+        // sem corromper o histórico da sessão ativa; Anthropic >= 50k tokens
+        // usa TTL de 1h e OpenAI oficial >= 8k tokens usa retenção de 24h.
         if matches!(
             e.key.provider.as_str(),
             "devin" | "antigravity-cli" | "antigravity"
         ) {
             continue;
         }
-        if matches!(
-            e.key.provider.as_str(),
-            "anthropic" | "openai" | "openai-compatible"
-        ) && prefix_tokens >= ANTHROPIC_ONE_HOUR_TTL_MIN_TOKENS
-        {
+        let has_long_ttl = match e.key.provider.as_str() {
+            "anthropic" => prefix_tokens >= ANTHROPIC_ONE_HOUR_TTL_MIN_TOKENS,
+            "openai" | "openai-compatible" => prefix_tokens >= OPENAI_24H_TTL_MIN_TOKENS,
+            _ => false,
+        };
+        if has_long_ttl {
             continue;
         }
         let Some(idle_since) = e.idle_since else {

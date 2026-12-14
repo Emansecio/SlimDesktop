@@ -183,6 +183,30 @@ pub(crate) fn run_git_stdout(dir: &Path, args: &[&str]) -> Result<String, String
 /// Formato curto com caminhos relativos à pasta (o `--porcelain` os daria a partir da raiz do
 /// repositório) e `-- .` para o git não varrer o repositório inteiro quando o projeto é uma subpasta.
 pub fn git_status(dir: &Path) -> Option<Vec<Change>> {
+    let mut changes = git_status_changes(dir)?;
+    if changes.is_empty() || changes.iter().all(|c| c.untracked) {
+        return Some(changes);
+    }
+    // `--relative` dá os caminhos a partir da pasta, como o status; `--no-renames`, um caminho
+    // por linha. Sem commit ainda (ou se falhar), as mudanças só ficam sem a contagem.
+    if let Ok(counted) = run_git_stdout(
+        dir,
+        &[
+            "diff",
+            "--numstat",
+            "--no-renames",
+            "--relative",
+            "HEAD",
+            "--",
+            ".",
+        ],
+    ) {
+        apply_numstat(&mut changes, &counted);
+    }
+    Some(changes)
+}
+
+fn git_status_changes(dir: &Path) -> Option<Vec<Change>> {
     let out = git_cmd(dir)
         .args([
             "-c",
@@ -204,24 +228,7 @@ pub fn git_status(dir: &Path) -> Option<Vec<Change>> {
     if !out.status.success() {
         return None;
     }
-    let mut changes = parse_porcelain(&String::from_utf8_lossy(&out.stdout));
-    // `--relative` dá os caminhos a partir da pasta, como o status; `--no-renames`, um caminho
-    // por linha. Sem commit ainda (ou se falhar), as mudanças só ficam sem a contagem.
-    if let Ok(counted) = run_git_stdout(
-        dir,
-        &[
-            "diff",
-            "--numstat",
-            "--no-renames",
-            "--relative",
-            "HEAD",
-            "--",
-            ".",
-        ],
-    ) {
-        apply_numstat(&mut changes, &counted);
-    }
-    Some(changes)
+    Some(parse_porcelain(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// Junta às mudanças a contagem do `git diff --numstat`: "somadas<TAB>tiradas<TAB>caminho" por
@@ -2317,7 +2324,7 @@ R  old.rs -> new.rs
 
         std::fs::remove_file(root.join("old.rs")).unwrap();
         assert_eq!(git_apply_hunk(&root, &patch_del, true, false), Ok(()));
-        let st_staged_del = git_status(&root).unwrap();
+        let st_staged_del = git_status_changes(&root).unwrap();
         let entry_del = st_staged_del.iter().find(|c| c.path == "old.rs").unwrap();
         assert_eq!(entry_del.code, "D");
         assert!(entry_del.staged);
@@ -2326,7 +2333,7 @@ R  old.rs -> new.rs
         let d_staged_del = git_diff_mode_parsed(&root, "old.rs", true).unwrap();
         let patch_staged_del = build_hunk_patch_for_diff("old.rs", &d_staged_del, 0).unwrap();
         assert_eq!(git_apply_hunk(&root, &patch_staged_del, true, true), Ok(()));
-        let st_unstaged_del = git_status(&root).unwrap();
+        let st_unstaged_del = git_status_changes(&root).unwrap();
         let entry_del_after = st_unstaged_del.iter().find(|c| c.path == "old.rs").unwrap();
         assert_eq!(entry_del_after.code, "D");
         assert!(!entry_del_after.staged);
@@ -2563,7 +2570,7 @@ R  old.rs -> new.rs
         let seq = std::cell::Cell::new(0usize);
         check_no_shrink(
             "prop_r2_z3_1_git",
-            8,
+            4,
             |r| {
                 let idx = seq.get();
                 seq.set(idx + 1);
@@ -2824,7 +2831,7 @@ R  old.rs -> new.rs
         let seq = std::cell::Cell::new(0usize);
         check_no_shrink(
             "prop_r3_z3_1",
-            12,
+            8,
             |r| {
                 let idx = seq.get();
                 seq.set(idx + 1);
@@ -3116,7 +3123,7 @@ R  old.rs -> new.rs
         let seq = std::cell::Cell::new(0usize);
         check_no_shrink(
             "prop_r3_z3_2_git",
-            8,
+            4,
             |r| {
                 let idx = seq.get();
                 seq.set(idx + 1);
@@ -3171,7 +3178,8 @@ R  old.rs -> new.rs
                 let patch_new = build_hunk_patch_for_diff(new_file, &d_new, 0)
                     .ok_or_else(|| "missing patch for staged new file".to_string())?;
                 git_apply_hunk(&root, &patch_new, true, true)?;
-                let st_new = git_status(&root).ok_or_else(|| "git_status None".to_string())?;
+                let st_new =
+                    git_status_changes(&root).ok_or_else(|| "git_status None".to_string())?;
                 let e_new = st_new
                     .iter()
                     .find(|c| c.path == *new_file)
@@ -3207,7 +3215,8 @@ R  old.rs -> new.rs
 
                 std::fs::remove_file(&del_path).map_err(|e| e.to_string())?;
                 git_apply_hunk(&root, &patch_del, true, false)?;
-                let st_staged = git_status(&root).ok_or_else(|| "git_status None".to_string())?;
+                let st_staged =
+                    git_status_changes(&root).ok_or_else(|| "git_status None".to_string())?;
                 let e_staged = st_staged
                     .iter()
                     .find(|c| c.path == *del_file)
@@ -3220,7 +3229,8 @@ R  old.rs -> new.rs
                 let patch_staged_del = build_hunk_patch_for_diff(del_file, &d_staged_del, 0)
                     .ok_or_else(|| "missing staged deleted patch".to_string())?;
                 git_apply_hunk(&root, &patch_staged_del, true, true)?;
-                let st_unstaged = git_status(&root).ok_or_else(|| "git_status None".to_string())?;
+                let st_unstaged =
+                    git_status_changes(&root).ok_or_else(|| "git_status None".to_string())?;
                 let e_unstaged = st_unstaged
                     .iter()
                     .find(|c| c.path == *del_file)

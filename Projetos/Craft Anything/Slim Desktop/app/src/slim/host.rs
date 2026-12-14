@@ -29,20 +29,66 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
     // Um comando sem execução não tira o motor da conta dos parados.
     let runs = !matches!(
         msg,
-        HostMsg::Command { .. } | HostMsg::Mode(_) | HostMsg::Prewarm
+        HostMsg::Command { .. } | HostMsg::Mode(_) | HostMsg::Prewarm | HostMsg::PrewarmSwitch(_)
     );
-    let live_switch_flags: (bool, bool) = if prompt {
-        let has_cmd = live_model_command(&key.provider, &key.model, &key.effort).is_some();
-        let allow_cross = has_cmd && cross_provider_live_switch_supported(&key.provider);
-        (has_cmd, allow_cross)
-    } else {
-        (false, false)
-    };
     let Some(id) = base.resume.clone() else {
         if prewarm {
             // Mantém no máximo 1 motor reserva quente por projeto para chats novos,
             // eliminando o cold start do runtime embarcado quando o usuário envia o 1º prompt.
             let canonical_cwd = canonical_path(&base.cwd);
+            let probe = {
+                let pool = lock(&POOL);
+                if pool.values().any(|e| {
+                    e.tx.is_some()
+                        && e.session.is_none()
+                        && !e.standby_claimed
+                        && e.cwd == base.cwd
+                        && serves_prompt(e, &key, config)
+                }) {
+                    return;
+                }
+                let mut need_cmd = false;
+                let mut need_cross = false;
+                let mut has_candidate = false;
+                for e in pool.values() {
+                    if e.tx.is_some()
+                        && e.session.is_none()
+                        && !e.standby_claimed
+                        && e.cwd == base.cwd
+                        && e.key.board == key.board
+                        && !e.no_login
+                        && !keeps_old_key(e)
+                        && e.config == config
+                        && !e.stale
+                    {
+                        has_candidate = true;
+                        if e.key.provider != key.provider
+                            || e.key.model != key.model
+                            || e.key.effort != key.effort
+                        {
+                            need_cmd = true;
+                            if e.key.provider != key.provider {
+                                need_cross = true;
+                            }
+                        }
+                    }
+                }
+                has_candidate.then_some((need_cmd, need_cross))
+            };
+            let (has_cmd, allow_cross) = match probe {
+                Some((need_cmd, need_cross)) => {
+                    let has_cmd = if need_cmd {
+                        live_model_command(&key.provider, &key.model, &key.effort).is_some()
+                    } else {
+                        false
+                    };
+                    let allow_cross = has_cmd
+                        && need_cross
+                        && cross_provider_live_switch_supported(&key.provider);
+                    (has_cmd, allow_cross)
+                }
+                None => (false, false),
+            };
             {
                 let mut pool = lock(&POOL);
                 if pool.values().any(|e| {
@@ -52,6 +98,16 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
                         && e.cwd == base.cwd
                         && serves_prompt(e, &key, config)
                 }) {
+                    return;
+                }
+                if let Some(e) = pool.values_mut().find(|e| {
+                    e.tx.is_some()
+                        && e.session.is_none()
+                        && !e.standby_claimed
+                        && e.cwd == base.cwd
+                        && can_live_switch_model_with_cmd(e, &key, config, has_cmd, allow_cross)
+                }) && send_host(e, HostMsg::PrewarmSwitch(Box::new(key.clone()))).is_ok()
+                {
                     return;
                 }
                 let mut closed = false;
@@ -73,7 +129,64 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
             return;
         }
         if prompt {
-            {
+            let probe = {
+                let mut pool = lock(&POOL);
+                // Fast path: reuse an already matching standby without touching catalog/auth disk I/O.
+                if let Some(e) = pool.values_mut().find(|e| {
+                    e.tx.is_some()
+                        && e.session.is_none()
+                        && !e.standby_claimed
+                        && e.cwd == base.cwd
+                        && serves_prompt(e, &key, config)
+                }) {
+                    match send_host(e, msg) {
+                        Ok(()) => {
+                            e.standby_claimed = true;
+                            e.pending_key = base.local_session_key.clone();
+                            e.idle_since = None;
+                            return;
+                        }
+                        Err(m) => msg = *m,
+                    }
+                }
+                let mut need_cmd = false;
+                let mut need_cross = false;
+                let mut has_candidate = false;
+                for e in pool.values() {
+                    if e.tx.is_some()
+                        && e.session.is_none()
+                        && !e.standby_claimed
+                        && e.cwd == base.cwd
+                        && e.key.board == key.board
+                        && !e.no_login
+                        && !keeps_old_key(e)
+                        && ((e.config == config && !e.stale)
+                            || e.jobs > 0
+                            || e.subagents > 0
+                            || e.shell_notes)
+                    {
+                        has_candidate = true;
+                        if e.key.provider != key.provider
+                            || e.key.model != key.model
+                            || e.key.effort != key.effort
+                        {
+                            need_cmd = true;
+                            if e.key.provider != key.provider {
+                                need_cross = true;
+                            }
+                        }
+                    }
+                }
+                has_candidate.then_some((need_cmd, need_cross))
+            };
+            if let Some((need_cmd, need_cross)) = probe {
+                let has_cmd = if need_cmd {
+                    live_model_command(&key.provider, &key.model, &key.effort).is_some()
+                } else {
+                    false
+                };
+                let allow_cross =
+                    has_cmd && need_cross && cross_provider_live_switch_supported(&key.provider);
                 let mut pool = lock(&POOL);
                 if let Some(e) = pool.values_mut().find(|e| {
                     e.tx.is_some()
@@ -85,8 +198,8 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
                                 e,
                                 &key,
                                 config,
-                                live_switch_flags.0,
-                                live_switch_flags.1,
+                                has_cmd,
+                                allow_cross,
                             ))
                 }) {
                     match send_host(e, msg) {
@@ -107,6 +220,8 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
     };
     let canonical_cwd = canonical_path(&base.cwd);
     let until = Instant::now() + HANDOFF_WAIT;
+    let mut cached_has_cmd: Option<bool> = None;
+    let mut cached_allow_cross: Option<bool> = None;
     loop {
         let waits: Vec<Arc<DoneSignal>> = {
             let mut pool = lock(&POOL);
@@ -125,12 +240,37 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
                     && !e.shell_notes;
                 let serves = serves_prompt(e, &key, config);
                 let live_model = if prompt && !serves {
+                    let target_changed = e.key.provider != key.provider
+                        || e.key.model != key.model
+                        || e.key.effort != key.effort;
+                    let cross_provider = e.key.provider != key.provider;
+                    if target_changed && cached_has_cmd.is_none() {
+                        drop(pool);
+                        let has_cmd =
+                            live_model_command(&key.provider, &key.model, &key.effort).is_some();
+                        cached_has_cmd = Some(has_cmd);
+                        if has_cmd && cross_provider {
+                            cached_allow_cross =
+                                Some(cross_provider_live_switch_supported(&key.provider));
+                        }
+                        continue;
+                    }
+                    if target_changed
+                        && cross_provider
+                        && cached_has_cmd == Some(true)
+                        && cached_allow_cross.is_none()
+                    {
+                        drop(pool);
+                        cached_allow_cross =
+                            Some(cross_provider_live_switch_supported(&key.provider));
+                        continue;
+                    }
                     can_live_switch_model_with_cmd(
                         e,
                         &key,
                         config,
-                        live_switch_flags.0,
-                        live_switch_flags.1,
+                        cached_has_cmd.unwrap_or(false),
+                        cached_allow_cross.unwrap_or(false),
                     )
                 } else {
                     false
@@ -913,6 +1053,98 @@ pub(super) enum Next {
     Close,
 }
 
+/// Intervalo mínimo entre `agent::wake()` consecutivos quando chegam apenas eventos transitórios
+/// de passos internos de uma célula `codemode`/`batch_code` (ex.: rajada `Promise.all`).
+pub(super) const STEP_WAKE_COALESCE: Duration = Duration::from_millis(32);
+
+/// Coalesce wakeups de tela durante rajadas de passos internos de uma célula CodeMode sem atrasar
+/// eventos visíveis de resposta, diff, erro ou conclusão da célula.
+#[derive(Default)]
+pub(super) struct StepWakeCoalescer {
+    active_cells: HashSet<String>,
+    last_wake: Option<Instant>,
+    pending_at: Option<Instant>,
+}
+
+impl StepWakeCoalescer {
+    fn is_active_cell_child(&self, child_id: &str) -> bool {
+        let Some((head, _seq)) = child_id.rsplit_once(':') else {
+            return false;
+        };
+        self.active_cells.iter().any(|parent_id| {
+            head == parent_id
+                || head
+                    .strip_suffix(parent_id.as_str())
+                    .is_some_and(|prefix| prefix.ends_with(':'))
+        })
+    }
+
+    pub(super) fn reset_cells(&mut self) {
+        self.active_cells.clear();
+    }
+
+    pub(super) fn next_deadline(&self, now: Instant) -> Option<Duration> {
+        self.pending_at.map(|at| at.saturating_duration_since(now))
+    }
+
+    pub(super) fn observe_and_should_wake(&mut self, events: &[AgentEvent], now: Instant) -> bool {
+        let mut any_visible = false;
+        let mut urgent = false;
+        for ev in events {
+            match ev {
+                AgentEvent::Beat => {}
+                AgentEvent::ToolStart { id, name, .. } => {
+                    any_visible = true;
+                    if name.eq_ignore_ascii_case("codemode")
+                        || name.eq_ignore_ascii_case("batch_code")
+                    {
+                        if !id.is_empty() {
+                            self.active_cells.insert(id.clone());
+                        }
+                        urgent = true;
+                    } else if !self.is_active_cell_child(id) {
+                        urgent = true;
+                    }
+                }
+                AgentEvent::ToolSource { id, .. } => {
+                    any_visible = true;
+                    if !self.active_cells.contains(id) {
+                        urgent = true;
+                    }
+                }
+                AgentEvent::ToolEnd { id, is_error, .. } => {
+                    any_visible = true;
+                    if self.active_cells.remove(id) || *is_error || !self.is_active_cell_child(id) {
+                        urgent = true;
+                    }
+                }
+                _ => {
+                    any_visible = true;
+                    urgent = true;
+                }
+            }
+        }
+        if !any_visible {
+            if self.pending_at.is_some_and(|at| now >= at) {
+                self.pending_at = None;
+                self.last_wake = Some(now);
+                return true;
+            }
+            return false;
+        }
+        if let Some(last) = self.last_wake
+            && !urgent
+            && now.saturating_duration_since(last) < STEP_WAKE_COALESCE
+        {
+            self.pending_at.get_or_insert(last + STEP_WAKE_COALESCE);
+            return false;
+        }
+        self.pending_at = None;
+        self.last_wake = Some(now);
+        true
+    }
+}
+
 pub(super) fn coalesce_deltas(out: &mut Vec<AgentEvent>) {
     if out.len() < 2 {
         return;
@@ -925,6 +1157,29 @@ pub(super) fn coalesce_deltas(out: &mut Vec<AgentEvent>) {
             }
             (Some(AgentEvent::ThinkingDelta(prev)), AgentEvent::ThinkingDelta(next)) => {
                 prev.push_str(&next)
+            }
+            (Some(AgentEvent::Beat), AgentEvent::Beat) => {}
+            (
+                Some(AgentEvent::Context { used, window }),
+                AgentEvent::Context {
+                    used: nu,
+                    window: nw,
+                },
+            ) => {
+                *used = nu;
+                *window = nw;
+            }
+            (
+                Some(AgentEvent::ToolSource {
+                    id: prev_id,
+                    input: prev_in,
+                }),
+                AgentEvent::ToolSource {
+                    id: next_id,
+                    input: next_in,
+                },
+            ) if *prev_id == next_id => {
+                *prev_in = next_in;
             }
             (_, ev) => merged.push(ev),
         }
@@ -1182,8 +1437,25 @@ impl Host {
 
     fn handle_session_ui_event(&mut self, ev: UiEvent, notify_mcp: bool) -> Option<UiEvent> {
         if let Some(upd) = ContextUpdate::from_ui_event(&ev) {
+            let mut updates = vec![upd];
+            if let UiEvent::UsageBreakdown {
+                uncached_input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                output_tokens,
+                ..
+            } = &ev
+            {
+                let used = uncached_input_tokens
+                    .saturating_add(*cache_read_tokens)
+                    .saturating_add(*cache_write_tokens)
+                    .saturating_add(*output_tokens);
+                if used > 0 {
+                    updates.push(ContextUpdate::ContextTokens(used));
+                }
+            }
             let key = self.session.as_deref().or(self.pending_key.as_deref());
-            update_live_context(&self.cwd, key, vec![upd]);
+            update_live_context(&self.cwd, key, updates);
             return None;
         }
         match ev {
@@ -1249,6 +1521,10 @@ impl Host {
                 None
             }
             HostMsg::Prewarm => None,
+            HostMsg::PrewarmSwitch(target) => {
+                self.apply_prewarm_switch(*target);
+                None
+            }
             m => Some(m),
         }
     }
@@ -1431,7 +1707,10 @@ impl Host {
         match msg {
             HostMsg::Shutdown => None,
             // Atendidos antes de chegar aqui (ver `answer`); se chegarem, o motor segue parado.
-            m @ (HostMsg::Command { .. } | HostMsg::Mode(_) | HostMsg::Prewarm) => {
+            m @ (HostMsg::Command { .. }
+            | HostMsg::Mode(_)
+            | HostMsg::Prewarm
+            | HostMsg::PrewarmSwitch(_)) => {
                 let _ = self.answer(m);
                 self.idle()
             }
@@ -1800,6 +2079,52 @@ impl Host {
         self.entry(|e| e.key = updated);
     }
 
+    fn apply_prewarm_switch(&mut self, target: EngineKey) {
+        let commands = &self.engine.channels.commands;
+        if self.in_flight_model.is_none()
+            && (self.key.provider != target.provider
+                || self.key.model != target.model
+                || self.key.effort != target.effort)
+            && let Some(cmd) = live_model_command(&target.provider, &target.model, &target.effort)
+        {
+            let expect_effort = model_cmd_expects_effort(&cmd);
+            if commands.send(cmd).is_ok() {
+                self.in_flight_model = Some(PendingModel {
+                    provider: target.provider,
+                    model: target.model,
+                    effort: target.effort,
+                    need_model: true,
+                    need_effort: expect_effort,
+                    confirmed: false,
+                });
+            }
+        }
+        let mut opts_changed = false;
+        if self.key.thinking != target.thinking
+            && commands
+                .send(UiCommand::SetThinkingDisplay {
+                    show: target.thinking,
+                })
+                .is_ok()
+        {
+            self.key.thinking = target.thinking;
+            opts_changed = true;
+        }
+        if self.key.anthropic_fast != target.anthropic_fast
+            && commands
+                .send(UiCommand::SetAnthropicFast {
+                    fast: target.anthropic_fast,
+                })
+                .is_ok()
+        {
+            self.key.anthropic_fast = target.anthropic_fast;
+            opts_changed = true;
+        }
+        if opts_changed {
+            self.sync_entry_key();
+        }
+    }
+
     fn record_model_switch(
         in_flight_model: &mut Option<PendingModel>,
         st: &mut State,
@@ -2059,6 +2384,7 @@ impl Host {
 
     fn drive(&mut self, run: &mut Run) -> Next {
         let mut out = Vec::new();
+        let mut step_wake = StepWakeCoalescer::default();
         loop {
             loop {
                 match self.peek_msg.next(&self.msgs) {
@@ -2082,7 +2408,7 @@ impl Host {
                     // terminal); a troca de modo fica para quando o motor parar.
                     Ok(HostMsg::Command { command, .. }) => self.command(command),
                     Ok(HostMsg::Mode(mode)) => self.modes.want = Some(mode),
-                    Ok(HostMsg::Prewarm) => {}
+                    Ok(HostMsg::Prewarm | HostMsg::PrewarmSwitch(_)) => {}
                     Ok(HostMsg::Shutdown) | Err(TryRecvError::Disconnected) => {
                         self.abort(run);
                         return Next::Close;
@@ -2406,7 +2732,8 @@ impl Host {
             coalesce_deltas(&mut out);
             // Só sinal de vida não muda nada na tela: o vigia de agente parado lê na volta de
             // 1 s do app (`App::next_poll`), sem um quadro inteiro redesenhado por batida.
-            let any = out.iter().any(|e| *e != AgentEvent::Beat);
+            // Rajadas de passos internos de uma célula CodeMode são coalescidas em uma janela curta.
+            let should_wake = step_wake.observe_and_should_wake(&out, Instant::now());
             let mut lost = false;
             if let Some(sub) = &run.sub {
                 for ev in out.drain(..) {
@@ -2425,10 +2752,11 @@ impl Host {
                     return Next::Close;
                 }
             }
-            if any {
+            if should_wake {
                 crate::agent::wake();
             }
             if let Some(end) = ended {
+                step_wake.reset_cells();
                 if awaiting_in_flight_prompt {
                     if let Some(sub) = &run.sub {
                         for text in std::mem::take(&mut run.st.steers)
@@ -2583,6 +2911,7 @@ impl Host {
                 run.cancel_at
                     .map(|at| (at + STOP_GRACE).saturating_duration_since(now)),
                 run.close_at.map(|at| at.saturating_duration_since(now)),
+                step_wake.next_deadline(now),
             ]
             .into_iter()
             .flatten()

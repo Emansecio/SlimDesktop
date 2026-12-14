@@ -99,7 +99,7 @@ pub fn prewarm_connected_http_providers(providers: &[&str]) {
 /// quando a conversa já tem sessão do Slim, retoma o motor em segundo plano para
 /// eliminar latência fria ao enviar a próxima mensagem.
 pub fn prewarm(req: RunRequest) {
-    if req.kind != AgentKind::Slim {
+    if cfg!(test) || req.kind != AgentKind::Slim {
         return;
     }
     let provider = req.provider.trim().to_owned();

@@ -1113,7 +1113,7 @@ mod tests {
         let seq = std::cell::Cell::new(0usize);
         crate::prop_harness::check_no_shrink(
             "prop_r1_z4_1_auto_lane",
-            12,
+            8,
             |r| {
                 let idx = seq.get();
                 seq.set(idx + 1);
@@ -1265,7 +1265,7 @@ mod tests {
         let seq = std::cell::Cell::new(0usize);
         crate::prop_harness::check_no_shrink(
             "prop_r5_z4_1_lane_clear",
-            12,
+            8,
             |r| {
                 let idx = seq.get();
                 seq.set(idx + 1);

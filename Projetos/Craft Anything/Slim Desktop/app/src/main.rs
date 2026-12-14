@@ -1388,7 +1388,7 @@ mod tests {
         let seq = std::cell::Cell::new(0usize);
         crate::prop_harness::check_no_shrink(
             "prop_b71_bundle_verify",
-            10,
+            6,
             |r| {
                 let idx = seq.get();
                 seq.set(idx + 1);

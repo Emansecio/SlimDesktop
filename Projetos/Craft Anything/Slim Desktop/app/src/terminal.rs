@@ -74,19 +74,34 @@ struct GridKey {
 
 fn kill_and_reap_child(mut child: Box<dyn portable_pty::Child + Send + Sync>) {
     #[cfg(unix)]
-    if let Some(pid) = child.process_id()
-        && pid > 0
     {
-        // Encerra o grupo de processos do shell (netos como vite/cargo watch) para que o lado
-        // slave do PTY feche e a thread leitora encerre sem vazar.
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGHUP);
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        if let Some(pid) = child.process_id()
+            && pid > 0
+        {
+            // Encerra o grupo de processos do shell (netos como vite/cargo watch) para que o lado
+            // slave do PTY feche e a thread leitora encerre sem vazar.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGHUP);
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        // Evita o `child.kill()` do portable-pty: no Unix ele espera até 250 ms em passos de
+        // 50 ms entre `try_wait`s. Aqui o processo já recebeu SIGKILL; colhemos em milissegundos
+        // e, se ainda não terminou, a espera continua em segundo plano.
+        for _ in 0..20 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
-    let _ = child.kill();
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
     }
     let _ = std::thread::Builder::new()
         .name("slim-pty-reap".into())

@@ -210,6 +210,12 @@ pub enum AgentEvent {
         id: String,
         input: String,
     },
+    /// Código-fonte do programa de um passo (`codemode`/`batch_code`): atualiza a entrada do passo
+    /// sem sinalizar mutação no workspace.
+    ToolSource {
+        id: String,
+        input: String,
+    },
     /// O Slim recebeu a mensagem mandada com a execução em curso: entra na conversa agora.
     Steered(String),
     /// Mensagem em trânsito que o Slim não entregou: volta para a fila do app. `shown`: ela já

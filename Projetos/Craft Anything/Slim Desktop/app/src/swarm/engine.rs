@@ -565,7 +565,7 @@ impl Engine {
             m.spec.created_by,
             team.join(", "),
             brief.n,
-            super::tools::render(brief)
+            super::tools::render_deterministic(brief)
         )
     }
 

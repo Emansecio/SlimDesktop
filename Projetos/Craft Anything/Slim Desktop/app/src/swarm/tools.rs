@@ -570,6 +570,16 @@ fn age(at_ms: u64) -> String {
 
 /// Uma linha do quadro como o agente a lê.
 pub fn render(e: &Entry) -> String {
+    render_entry(e, true)
+}
+
+/// Renderização determinística (sem carimbo relativo "just now" / "12s ago"), usada no brief
+/// inicial (`intro`) para preservar o prefixo de KV-cache.
+pub fn render_deterministic(e: &Entry) -> String {
+    render_entry(e, false)
+}
+
+fn render_entry(e: &Entry, include_age: bool) -> String {
     match (&e.kind, &e.control) {
         (Kind::Control, Some(c)) => format!("#{} {}", e.n, describe(c)),
         _ => {
@@ -601,7 +611,11 @@ pub fn render(e: &Entry) -> String {
                 .channel
                 .as_ref()
                 .map_or(String::new(), |c| format!(" in #{c}"));
-            format!("#{} {who}{place}{to} · {}\n{}", e.n, age(e.at_ms), e.text)
+            if include_age {
+                format!("#{} {who}{place}{to} · {}\n{}", e.n, age(e.at_ms), e.text)
+            } else {
+                format!("#{} {who}{place}{to}\n{}", e.n, e.text)
+            }
         }
     }
 }
@@ -715,66 +729,145 @@ fn roster_table(r: &Roster) -> String {
     out
 }
 
-impl ToolHost for MemberTools {
-    fn tools(&self) -> Value {
-        json!([
-            {
-                "name": "board_post",
-                "description": "Post a message to the swarm board that every member reads. Mention members to call them: @name calls one member, @group calls every copy in a group (name-1, name-2…), @all calls everyone. A post that mentions nobody wakes nobody. Keep posts short and about results; put long details in a file and post its path.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "text": {"type": "string", "description": "The message, up to 4096 bytes."},
-                        "channel": {"type": "string", "description": "Optional. Post inside this channel: only its members (plus the coordinator) read it. Leave out to post in your home channel if you have one, else on the open board; `main` forces the open board."}
-                    },
-                    "required": ["text"]
-                }
-            },
-            {
-                "name": "board_read",
-                "description": "Read the swarm board, oldest first. With no arguments you get what you have not read yet. `since` reads after a post number, `only` reads exact posts, `roster` lists the members instead of posts.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "since": {"type": "integer", "description": "Read posts after this number."},
-                        "only": {"type": "array", "items": {"type": "integer"}, "description": "Read exactly these posts."},
-                        "limit": {"type": "integer", "description": "How many posts, 1 to 100 (default 20)."},
-                        "roster": {"type": "boolean", "description": "List the members instead of posts."}
-                    }
-                }
-            },
-            {
-                "name": "team",
-                "description": "Manage swarm members. `add` creates a member (or a group: `n` identical copies, one copy per item of `tasks`, or `n` copies sharing the `tasks` list) and posts its `brief` on the board; a new member remembers nothing else, so the brief must say what it owns, what it must not touch and what done looks like. Use `bootstrap` (coordinator only) to set title/channels and create several members in one call. A member normally works in the person's own folder; `workspace: \"copy\"` gives it its own copy of the project on its own branch, so members that edit the same files do not collide, `with` puts a member inside another member's copy, and `fork` clones a waiting member's settled conversation and prefix cache (`start: \"on_mention\"` registers a lazy verifier without burning turns until `@mentioned`). `land` asks the person to integrate the work of a member that has its own copy. `steer` sends a real-time course correction (`text`) to a working member mid-turn without killing it. `remove` ends a member for good and deletes its copy. `model` switches the model of a waiting member; `models` lists available models. `status` shows each member's state and folder.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "action": {"type": "string", "enum": ["add", "bootstrap", "remove", "land", "steer", "model", "models", "status", "title", "done", "channels", "channel_create", "channel_archive", "subscribe", "unsubscribe"]},
-                        "name": {"type": "string", "description": "Member name: lowercase letters, digits and '-', starting with a letter (for a group, the base name)."},
-                        "text": {"type": "string", "description": "For steer: concise mid-turn correction delivered to the working member (up to 4096 bytes)."},
-                        "force": {"type": "boolean", "description": "For land or done: explicitly override an unresolved verifier `fail` verdict."},
-                        "role": {"type": "string", "enum": ["worker", "verifier", "monitor", "narrator"], "description": "For add (default worker). A verifier reads, runs the usual test and check commands without asking, and cannot edit files. A monitor sleeps and is called only when everyone goes quiet before the work is done."},
-                        "role_line": {"type": "string", "description": "For add: one line about the member's job, shown to the person."},
-                        "brief": {"type": "string", "description": "For add: the assignment, posted on the board."},
-                        "model": {"type": "string", "description": "For add or model: one of the models listed by `models`; leave out for the default."},
-                        "n": {"type": "integer", "description": "For add: number of copies (name-1..name-n). With `tasks`, item j of the list goes to copy j mod n."},
-                        "tasks": {"type": "array", "items": {"type": "string"}, "description": "For add: slices of the work, appended to each copy's brief. Without `n`, one copy per item."},
-                        "workspace": {"type": "string", "enum": ["same", "copy", "clone"], "description": "For add: `same` (default) is the person's folder; `copy` is the member's own git worktree and branch; `clone` is a full separate clone."},
-                        "with": {"type": "string", "description": "For add: work inside this member's copy instead of the person's folder (to verify its work before it is integrated)."},
-                        "fork": {"type": "string", "description": "For add: copy the settled conversation and KV prefix from this waiting member (Slim engine only; leave `workspace` and `with` out)."},
-                        "start": {"type": "string", "enum": ["now", "on_mention"], "description": "For add: `now` (default) wakes the member immediately; `on_mention` keeps a lazy member sleeping until someone mentions it on the board."},
-                        "lazy": {"type": "boolean", "description": "Alias for `start: \"on_mention\"`."},
-                        "readonly": {"type": "boolean", "description": "For add: the member may read and run checks but not edit files."},
-                        "members": {"type": "array", "items": {"type": "object"}, "description": "For bootstrap: list of `add` specs created together (each with name, brief, and optional role/model/channels/start/fork/workspace)."},
-                        "discard": {"type": "boolean", "description": "For remove: delete the member's copy even if its work was not integrated."},
-                        "title": {"type": "string", "description": "For title or bootstrap. `done` (coordinator only, no other field) marks the whole work as finished once it is verified: the app stops calling anyone for silence; a new result from a worker or verifier reopens it."},
-                        "channel": {"type": "string", "description": "For channel_create, channel_archive, subscribe and unsubscribe: the channel name (lowercase letters, digits and '-'). A channel is a slice of the board that only its members read; `@#channel` in a post calls all of them. subscribe and unsubscribe act on `name` (default: yourself). `channels` lists them."},
-                        "channels": {"type": "array", "items": {"type": "string"}, "description": "For add or bootstrap: channels the new member joins (or created upfront in bootstrap). The first one is its home: its brief is posted there and its posts go there by default."}
-                    },
-                    "required": ["action"]
+impl MemberTools {
+    fn resolve_role(&self) -> Role {
+        if self.me == COORDINATOR {
+            return Role::Coordinator;
+        }
+        let mut cache = crate::util::lock_unpoisoned(&self.shared);
+        if let Some(m) = cache.roster.get(&self.me) {
+            return m.spec.role;
+        }
+        loop {
+            let before = cache.offset;
+            let Ok(batch) = self.board.read_from(cache.offset) else {
+                break;
+            };
+            if batch.restarted {
+                cache.entries.clear();
+                cache.roster = Roster::default();
+                cache.restarts = cache.restarts.wrapping_add(1);
+            }
+            for e in &batch.entries {
+                cache.roster.apply(e);
+            }
+            cache.entries.extend(batch.entries);
+            cache.offset = batch.offset;
+            if cache.offset == before {
+                break;
+            }
+        }
+        cache
+            .roster
+            .get(&self.me)
+            .map_or(Role::Worker, |m| m.spec.role)
+    }
+}
+
+fn board_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "board_post",
+            "description": "Post to the shared swarm board. Mention @name, @group, @#channel, or @all to wake members (no mention wakes nobody). Keep posts concise and result-focused.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Message body (<=4096 B)."},
+                    "channel": {"type": "string", "description": "Target channel; omit for home/open board, `main` for open board."}
+                },
+                "required": ["text"]
+            }
+        }),
+        json!({
+            "name": "board_read",
+            "description": "Read board posts oldest-first. No args reads unread posts; `since` reads after a number; `only` reads exact posts; `roster` lists members.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since": {"type": "integer", "description": "Read posts after this number."},
+                    "only": {"type": "array", "items": {"type": "integer"}, "description": "Exact post numbers."},
+                    "limit": {"type": "integer", "description": "Max posts (1..100, default 20)."},
+                    "roster": {"type": "boolean", "description": "List members instead of posts."}
                 }
             }
-        ])
+        }),
+    ]
+}
+
+fn worker_team_tool() -> Value {
+    json!({
+        "name": "team",
+        "description": "Manage your own helpers, model, channels, or integration (`land` for your copy). `add` creates helpers; `remove`/`steer`/`model` apply to helpers you added (or self for `model`/`land`/`subscribe`).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["add", "remove", "land", "steer", "model", "models", "status", "channels", "channel_create", "channel_archive", "subscribe", "unsubscribe"]},
+                "name": {"type": "string", "description": "Member/group name (a-z,0-9,'-')."},
+                "text": {"type": "string", "description": "Steer text (<=4096 B)."},
+                "role": {"type": "string", "enum": ["worker", "verifier", "monitor", "narrator"]},
+                "role_line": {"type": "string", "description": "One-line job (add)."},
+                "brief": {"type": "string", "description": "Assignment (add)."},
+                "model": {"type": "string", "description": "Model from `models`."},
+                "n": {"type": "integer", "description": "Group copies."},
+                "tasks": {"type": "array", "items": {"type": "string"}, "description": "Task slices (add)."},
+                "workspace": {"type": "string", "enum": ["same", "copy", "clone"]},
+                "with": {"type": "string", "description": "Member copy to share."},
+                "fork": {"type": "string", "description": "Member to fork."},
+                "start": {"type": "string", "enum": ["now", "on_mention"]},
+                "lazy": {"type": "boolean", "description": "start=on_mention alias."},
+                "readonly": {"type": "boolean", "description": "Read-only (add)."},
+                "discard": {"type": "boolean", "description": "Drop unlanded copy."},
+                "channel": {"type": "string", "description": "Channel name."},
+                "channels": {"type": "array", "items": {"type": "string"}, "description": "Channels; 1st is home."}
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+fn coordinator_team_tool() -> Value {
+    json!({
+        "name": "team",
+        "description": "Manage swarm members, channels, and lifecycle. Use `bootstrap` to set title/channels and spawn the initial team in one call; `add` for later members; `steer` to redirect mid-turn; `land` to integrate a copy; `done` when all work is verified.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["add", "bootstrap", "remove", "land", "steer", "model", "models", "status", "title", "done", "channels", "channel_create", "channel_archive", "subscribe", "unsubscribe"]},
+                "name": {"type": "string", "description": "Member/group name (a-z,0-9,'-')."},
+                "text": {"type": "string", "description": "Steer text (<=4096 B)."},
+                "force": {"type": "boolean", "description": "Override verifier fail."},
+                "role": {"type": "string", "enum": ["worker", "verifier", "monitor", "narrator"]},
+                "role_line": {"type": "string", "description": "One-line job (add)."},
+                "brief": {"type": "string", "description": "Assignment (add)."},
+                "model": {"type": "string", "description": "Model from `models`."},
+                "n": {"type": "integer", "description": "Group copies."},
+                "tasks": {"type": "array", "items": {"type": "string"}, "description": "Task slices (add)."},
+                "workspace": {"type": "string", "enum": ["same", "copy", "clone"]},
+                "with": {"type": "string", "description": "Member copy to share."},
+                "fork": {"type": "string", "description": "Member to fork."},
+                "start": {"type": "string", "enum": ["now", "on_mention"]},
+                "lazy": {"type": "boolean", "description": "start=on_mention alias."},
+                "readonly": {"type": "boolean", "description": "Read-only (add)."},
+                "members": {"type": "array", "items": {"type": "object"}, "description": "Batch specs (bootstrap)."},
+                "discard": {"type": "boolean", "description": "Drop unlanded copy."},
+                "title": {"type": "string", "description": "Swarm title."},
+                "channel": {"type": "string", "description": "Channel name."},
+                "channels": {"type": "array", "items": {"type": "string"}, "description": "Channels; 1st is home."}
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+impl ToolHost for MemberTools {
+    fn tools(&self) -> Value {
+        let mut list = board_tools();
+        match self.resolve_role() {
+            Role::Coordinator => list.push(coordinator_team_tool()),
+            Role::Worker => list.push(worker_team_tool()),
+            Role::Verifier | Role::Monitor | Role::Narrator => {}
+        }
+        Value::Array(list)
     }
 
     fn call(&mut self, name: &str, args: &Value) -> Result<String, String> {
@@ -787,9 +880,130 @@ impl ToolHost for MemberTools {
     }
 
     fn instructions(&self) -> String {
-        format!(
-            "You are @{} on a swarm board shared with other agents. Your brief and new messages calling you are delivered inline; use board_read when you need older context or truncated history, board_post to report results, and end your turn when you have nothing to do: you are called back when someone mentions you.",
-            self.me
-        )
+        // Keep MCP instructions member-name-free so parallel workers share an identical
+        // system prompt and KV-cache prefix.
+        "Shared swarm board. Your brief and posts calling you arrive inline; use board_read for older or truncated history, board_post to report results, and end your turn when idle (you wake on mention).".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swarm::roster::MemberSpec;
+
+    #[test]
+    fn tools_schemas_stay_below_slim_core_direct_limit_and_scope_by_role() {
+        let dir = crate::util::TestDir::new("swarm-tools-schema");
+        let board = Board::at(dir.path());
+        let add = |name: &str, role: Role| {
+            board
+                .append(Entry::control(
+                    APP,
+                    Control::Add {
+                        member: MemberSpec {
+                            name: name.into(),
+                            role,
+                            role_line: String::new(),
+                            session_id: 0,
+                            agent: crate::agent::AgentKind::Slim,
+                            model: String::new(),
+                            created_by: APP.into(),
+                            workspace: Workspace::Same,
+                            readonly: false,
+                            with: String::new(),
+                            channels: Vec::new(),
+                        },
+                    },
+                ))
+                .unwrap();
+        };
+        add(COORDINATOR, Role::Coordinator);
+        add("api", Role::Worker);
+        add("ui", Role::Worker);
+        add("check", Role::Verifier);
+        add("watch", Role::Monitor);
+        add("scribe", Role::Narrator);
+
+        for (member, expect_names) in [
+            (COORDINATOR, vec!["board_post", "board_read", "team"]),
+            ("api", vec!["board_post", "board_read", "team"]),
+            ("check", vec!["board_post", "board_read"]),
+            ("watch", vec!["board_post", "board_read"]),
+            ("scribe", vec!["board_post", "board_read"]),
+        ] {
+            let host = MemberTools::open(dir.path().to_path_buf(), member);
+            let tools = host.tools();
+            let arr = tools.as_array().expect("tools array");
+            let names: Vec<&str> = arr
+                .iter()
+                .map(|t| t["name"].as_str().expect("tool name"))
+                .collect();
+            assert_eq!(names, expect_names, "role tool scoping for @{member}");
+            for t in arr {
+                let schema_bytes = serde_json::to_string(&t["inputSchema"]).unwrap().len();
+                assert!(
+                    schema_bytes <= 1_700,
+                    "@{member} tool {} inputSchema is {schema_bytes} B (must stay <= 1700 B, below slim-core 2048 B direct cap)",
+                    t["name"]
+                );
+            }
+        }
+
+        // Parallel workers must receive byte-identical tool schemas and MCP instructions for KV cache sharing.
+        let w1 = MemberTools::open(dir.path().to_path_buf(), "api");
+        let w2 = MemberTools::open(dir.path().to_path_buf(), "ui");
+        assert_eq!(w1.instructions(), w2.instructions());
+        assert_eq!(w1.tools(), w2.tools());
+
+        // Worker `team` must omit coordinator-only actions (`bootstrap`, `title`, `done`).
+        let w1_tools = w1.tools();
+        let worker_team = &w1_tools.as_array().unwrap()[2];
+        let worker_actions: Vec<&str> = worker_team["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for forbidden in ["bootstrap", "title", "done"] {
+            assert!(
+                !worker_actions.contains(&forbidden),
+                "worker team schema must omit coordinator-only action {forbidden}"
+            );
+        }
+        assert!(
+            worker_team["inputSchema"]["properties"]
+                .get("members")
+                .is_none()
+        );
+        assert!(
+            worker_team["inputSchema"]["properties"]
+                .get("force")
+                .is_none()
+        );
+        assert!(
+            worker_team["inputSchema"]["properties"]
+                .get("title")
+                .is_none()
+        );
+
+        super::super::inprocess::evict_swarm(dir.path());
+    }
+
+    #[test]
+    fn render_deterministic_omits_relative_age_while_render_keeps_it() {
+        let mut e = Entry::post(COORDINATOR, "Check src/auth.rs", Vec::new());
+        e.n = 7;
+        e.at_ms = crate::store::now_ms();
+        let det = render_deterministic(&e);
+        let live = render(&e);
+        assert_eq!(det, "#7 @coordinator\nCheck src/auth.rs");
+        assert!(
+            !det.contains(" · ") && !det.contains("just now") && !det.contains("ago"),
+            "deterministic render must omit volatile relative age: {det}"
+        );
+        assert!(
+            live.contains(" · "),
+            "incremental render should keep relative age: {live}"
+        );
     }
 }

@@ -319,6 +319,24 @@ pub(super) fn image_refused(message: &str) -> bool {
         || message.ends_with("does not accept images")
 }
 
+/// Contexto real informado pelo provedor (input + output): atualiza o medidor e a telemetria
+/// viva sem depender da estimativa local do próximo pedido.
+fn note_provider_context(st: &mut State, out: &mut Vec<AgentEvent>, used: u64) {
+    if used == 0 {
+        return;
+    }
+    let window = st.usage.context.1;
+    let now = (used, window);
+    if st.usage.context == now {
+        return;
+    }
+    st.usage.context = now;
+    out.push(AgentEvent::Context { used, window });
+    st.usage
+        .context_updates
+        .push(ContextUpdate::ContextTokens(used));
+}
+
 /// Fim da linha "Concluído": os tokens da mensagem, no formato que `session_tokens` lê.
 pub(super) fn done_summary(st: &State) -> String {
     let i = st.usage.tokens.0.max(st.usage.breakdown_input);
@@ -1037,7 +1055,7 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             call_id, source, ..
         } => {
             if !source.is_empty() {
-                out.push(AgentEvent::ToolInput {
+                out.push(AgentEvent::ToolSource {
                     id: call_id.0.to_string(),
                     input: source,
                 });
@@ -1379,12 +1397,8 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             summary,
             ..
         } => ask(st, out, request_id, AskKind::Approval, summary, Vec::new()),
-        // Cada pedido ao provedor informa o que gastou (em partes e no fim): tudo soma.
+        // Pedaços de um pedido em andamento: o total vem no fim (`Usage`).
         UiEvent::UsagePartial {
-            input_tokens,
-            output_tokens,
-        }
-        | UiEvent::Usage {
             input_tokens,
             output_tokens,
         } => {
@@ -1393,6 +1407,20 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
                 st.usage.tokens.1.saturating_add(output_tokens),
             );
             out.push(AgentEvent::Beat);
+        }
+        // Um pedido concluído informa o total de entrada e saída: o contexto real do modelo
+        // naquele ponto. Fornecedores estaduais (ACP) só entregam esse total no fim do prompt;
+        // usar só a estimativa local deixava o medidor em 3% com 86% do contexto ocupado.
+        UiEvent::Usage {
+            input_tokens,
+            output_tokens,
+        } => {
+            st.usage.tokens = (
+                st.usage.tokens.0.saturating_add(input_tokens),
+                st.usage.tokens.1.saturating_add(output_tokens),
+            );
+            out.push(AgentEvent::Beat);
+            note_provider_context(st, out, input_tokens.saturating_add(output_tokens));
         }
         _ if let Some(upd) = ContextUpdate::from_ui_event(&ev) => {
             match &upd {
@@ -1411,6 +1439,11 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
                         .saturating_add(*cache_read_tokens);
                     st.usage.breakdown_output =
                         st.usage.breakdown_output.saturating_add(*output_tokens);
+                    let used = uncached_input_tokens
+                        .saturating_add(*cache_write_tokens)
+                        .saturating_add(*cache_read_tokens)
+                        .saturating_add(*output_tokens);
+                    note_provider_context(st, out, used);
                 }
                 ContextUpdate::SubagentUsage {
                     uncached_input_tokens,

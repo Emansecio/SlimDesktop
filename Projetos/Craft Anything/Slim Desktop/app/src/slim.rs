@@ -44,7 +44,7 @@ const IDLE_LIFE_LIGHT: Duration = Duration::from_secs(5 * 60);
 /// despertar (fechar antes perde o resultado).
 const WAKE_GRACE: Duration = Duration::from_secs(3);
 /// Motores parados ao mesmo tempo, no máximo: passou disto, fecha o mais antigo sem job.
-const MAX_IDLE: usize = 3;
+const MAX_IDLE: usize = 5;
 /// Quanto se espera o motor antigo de uma conversa fechar antes de abrir outro no mesmo arquivo.
 const HANDOFF_WAIT: Duration = Duration::from_secs(10);
 /// Quanto o fim da resposta espera a saída completa das ferramentas chegar.

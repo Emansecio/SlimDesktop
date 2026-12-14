@@ -276,6 +276,10 @@ fn devin_models_from_snap(
 /// Lista que vem com o app, para o provedor ter modelos à mostra mesmo sem consulta ao vivo:
 /// a da Anthropic (o Slim não tem catálogo dela) e as embutidas no Slim para Codex e xAI.
 fn bundled(p: LoginProvider) -> Option<Catalog> {
+    bundled_with_cache(p, true)
+}
+
+fn bundled_with_cache(p: LoginProvider, allow_disk_cache: bool) -> Option<Catalog> {
     use slim_core::provider as sp;
     macro_rules! map_builtin {
         ($list:expr) => {
@@ -303,7 +307,9 @@ fn bundled(p: LoginProvider) -> Option<Catalog> {
         LoginProvider::OpenAiCodex => map_builtin!(sp::codex_models()),
         LoginProvider::Xai => map_builtin!(sp::xai_models()),
         LoginProvider::AntigravityCli => {
-            if let Ok(cat) = slim_cli::antigravity_catalog::AntigravityCatalog::production() {
+            if allow_disk_cache
+                && let Ok(cat) = slim_cli::antigravity_catalog::AntigravityCatalog::production()
+            {
                 let (models, source) = antigravity_models_from_snap(cat.load_or_fallback());
                 return Some(Catalog { models, source });
             }
@@ -683,7 +689,8 @@ pub struct Accounts {
 
 impl Accounts {
     pub fn new(offline: bool) -> Self {
-        let mut catalogs = std::array::from_fn(|i| bundled(PROVIDERS[i].login));
+        let mut catalogs =
+            std::array::from_fn(|i| bundled_with_cache(PROVIDERS[i].login, !offline));
         let mut catalog_tried = [false; PROVIDER_COUNT];
         if !offline && let Some((models, fresh)) = load_anthropic_disk_cache() {
             let i = index(LoginProvider::Anthropic);
@@ -1176,16 +1183,6 @@ impl Accounts {
 
     /// Passa a usar um provedor já conectado nas conversas do Slim.
     pub fn use_provider(&mut self, p: LoginProvider) {
-        self.use_provider_inner(p, true);
-    }
-
-    /// Passa a usar um provedor já conectado sem disparar refresh síncrono de catálogo
-    /// nem abrir runtime extra na thread de UI durante o envio de uma mensagem.
-    pub fn use_provider_for_run(&mut self, p: LoginProvider) {
-        self.use_provider_inner(p, false);
-    }
-
-    fn use_provider_inner(&mut self, p: LoginProvider, refresh: bool) {
         let m = meta(p);
         self.error = None;
         if !self.offline {
@@ -1241,9 +1238,23 @@ impl Accounts {
         self.catalog_tried[index(p)] = false;
         self.default_model = None;
         self.notices.push((true, format!("Em uso: {}", m.name)));
-        if refresh {
-            self.refresh_models(p);
+        self.refresh_models(p);
+    }
+
+    /// Passa a usar um provedor já conectado para o próximo turno sem bloquear a thread de UI
+    /// com escrita em `auth.json`, `restart_runtime()` ou `refresh_status()` (o motor nativo
+    /// recebe `--provider` diretamente em `build_args` e `live_model_command`).
+    pub fn use_provider_for_run(&mut self, p: LoginProvider) {
+        self.error = None;
+        if !self.is_connected(p) {
+            self.error = Some((
+                p,
+                "Não consegui trocar de provedor: não há login guardado; conecte de novo".into(),
+            ));
+            return;
         }
+        self.active = Some(p);
+        self.default_model = None;
     }
 
     fn live_io_enabled(&self) -> bool {
@@ -3045,5 +3056,36 @@ mod tests {
         a.active = Some(LoginProvider::OpenAiCodex);
         assert_eq!(a.next_missing_catalog(), Some(LoginProvider::OpenAiCodex));
         assert!(a.catalog_tried[index(LoginProvider::OpenAiCodex)]);
+    }
+
+    #[test]
+    fn use_provider_for_run_switches_active_without_restarting_runtime_or_cancelling_flow() {
+        let mut a = Accounts::new(false);
+        a.skip_runtime_for_test = true;
+        let (_ctrl_tx, cmds_rx) = a.install_mock_runtime_for_test();
+        a.connected[index(LoginProvider::Anthropic)] = true;
+        a.connected[index(LoginProvider::OpenAiCodex)] = true;
+        a.active = Some(LoginProvider::Anthropic);
+        a.default_model = Some("claude-sonnet-4-6".into());
+        a.flow = Some(Flow {
+            provider: LoginProvider::Xai,
+            stage: Stage::Starting,
+            note: String::new(),
+        });
+
+        a.use_provider_for_run(LoginProvider::OpenAiCodex);
+
+        assert_eq!(a.active, Some(LoginProvider::OpenAiCodex));
+        assert_eq!(a.default_model, None);
+        assert!(
+            a.runtime.is_some(),
+            "use_provider_for_run must not tear down or restart accounts runtime on UI thread"
+        );
+        assert!(
+            a.flow.is_some(),
+            "use_provider_for_run must not cancel an unrelated active login flow"
+        );
+        assert!(cmds_rx.try_recv().is_err());
+        assert!(a.notices.is_empty());
     }
 }

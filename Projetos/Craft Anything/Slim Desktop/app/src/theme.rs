@@ -460,6 +460,7 @@ pub fn semibold(size: f32) -> egui::FontId {
 }
 
 /// Letras que a interface mostra (ASCII, português acentuado e símbolos de uso frequente).
+#[cfg(not(test))]
 const WARM_CHARS: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~áàâãéêíóôõúüçÁÀÂÃÉÊÍÓÔÕÚÇ…·—–•✓×→←↑↓⌘⇧⌥⌃°ºª";
 
 /// Os 14 tamanhos/pesos de texto mais usados na interface, distribuídos em 14 quadros para evitar
@@ -495,6 +496,7 @@ pub fn warm_glyphs(ctx: &egui::Context, step: usize) -> bool {
     let Some(font) = warm_font(step) else {
         return false;
     };
+    #[cfg(not(test))]
     ctx.fonts_mut(|f| {
         f.layout(
             WARM_CHARS.to_string(),
@@ -503,6 +505,8 @@ pub fn warm_glyphs(ctx: &egui::Context, step: usize) -> bool {
             f32::INFINITY,
         );
     });
+    #[cfg(test)]
+    let _ = (ctx, font);
     step + 1 < WARM_GLYPH_STEPS
 }
 

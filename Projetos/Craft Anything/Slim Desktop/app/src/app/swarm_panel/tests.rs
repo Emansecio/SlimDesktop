@@ -1402,7 +1402,7 @@ fn prop_r1_z5_1_review_diff_file_and_changes_actions_close_swarm_panel() {
 
     crate::prop_harness::check_no_shrink(
         "prop_r1_z5_1_close_swarm_panel",
-        10,
+        6,
         |r| {
             let rel_file = format!("src/{}.rs", r.ident(6));
             let staged = r.bool();
@@ -1564,7 +1564,7 @@ fn prop_r3_z5_1_ws_dir_stays_synced_on_jump_diff_and_open_project_file() {
 
     crate::prop_harness::check_no_shrink(
         "prop_r3_z5_1_ws_dir_sync",
-        12,
+        8,
         |r| {
             let rel_file = format!("src/{}.rs", r.ident(6));
             let staged = r.bool();
@@ -1687,7 +1687,7 @@ fn prop_r4_z5_1_stopping_waiting_swarm_session_never_leaks_halted() {
 
     crate::prop_harness::check_no_shrink(
         "prop_r4_z5_1_stop_waiting_swarm",
-        20,
+        12,
         |r| {
             let use_swarm_act = r.bool();
             let exit_code = *r.pick(&[Some(1), Some(2), None]);

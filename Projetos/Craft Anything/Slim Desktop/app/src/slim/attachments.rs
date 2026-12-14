@@ -49,18 +49,17 @@ pub fn prompt_text(req: &RunRequest) -> String {
 }
 
 /// O modo do Slim para a mensagem: só leitura, plano, código (acesso total por programas) ou
-/// automático (edita e roda comandos). No swarm, `ReadOnly`/`Plan` rodam nativamente com
-/// `slim_swarm` liberado na allowlist.
+/// automático (edita e roda comandos). No swarm, `ReadOnly`, `Plan` e `Code` rodam nativamente
+/// com `slim_swarm` liberado na allowlist.
 pub(super) fn mode_of(req: &RunRequest) -> OperatingMode {
     engine_mode(req.autonomy, req.swarm.is_some())
 }
 
 /// O modo do Slim para uma conversa com esta autonomia (`swarm`: é agente de um swarm).
-pub fn engine_mode(autonomy: Autonomy, swarm: bool) -> OperatingMode {
+pub fn engine_mode(autonomy: Autonomy, _swarm: bool) -> OperatingMode {
     match autonomy {
         Autonomy::ReadOnly => OperatingMode::ReadOnly,
         Autonomy::Plan => OperatingMode::Plan,
-        Autonomy::Code if swarm => OperatingMode::Auto,
         Autonomy::Code => OperatingMode::Code,
         Autonomy::Edit | Autonomy::Full => OperatingMode::Auto,
     }

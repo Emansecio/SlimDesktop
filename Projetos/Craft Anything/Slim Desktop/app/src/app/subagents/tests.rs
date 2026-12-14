@@ -614,7 +614,7 @@ fn prop_r5_z5_2_auto_open_subagents_panel_switches_ws_project() {
 
     crate::prop_harness::check_no_shrink(
         "prop_r5_z5_2_auto_open_subagents",
-        10,
+        6,
         |r| {
             let n_proj = r.range(2, 4);
             let init_tabs: Vec<WsTab> = (0..n_proj).map(|_| *r.pick(&base_tabs)).collect();

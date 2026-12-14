@@ -6,10 +6,84 @@ use super::*;
 use crate::swarm::engine::{
     BUDGET_WARN, DEFAULT_BUDGET_TOKENS, Engine, Host, RunState, State, Stop,
 };
+use crate::swarm::inprocess::PreparedSwarmRpc;
 use crate::swarm::mentions::COORDINATOR;
 use crate::swarm::roster::{MemberSpec, Role, Workspace};
 use crate::swarm::worktree::{self, Pending};
+use std::cell::RefCell;
 use swarm_panel::{alloc_dot_pulse, lbl, lbl_m, ltr, rtl, tabular};
+
+type StagedWorktreeMap = HashMap<String, Result<worktree::Work, String>>;
+
+std::thread_local! {
+    static STAGED_WORKTREES: RefCell<Option<(String, StagedWorktreeMap)>> = const { RefCell::new(None) };
+}
+
+struct StagedWorktreeGuard;
+
+impl StagedWorktreeGuard {
+    fn install(swarm_id: String, map: StagedWorktreeMap) -> Self {
+        STAGED_WORKTREES.with(|cell| {
+            *cell.borrow_mut() = Some((swarm_id, map));
+        });
+        Self
+    }
+
+    fn take_remaining(self) -> StagedWorktreeMap {
+        let remaining = STAGED_WORKTREES
+            .with(|cell| cell.borrow_mut().take().map(|(_, m)| m).unwrap_or_default());
+        std::mem::forget(self);
+        remaining
+    }
+}
+
+impl Drop for StagedWorktreeGuard {
+    fn drop(&mut self) {
+        STAGED_WORKTREES.with(|cell| {
+            cell.borrow_mut().take();
+        });
+    }
+}
+
+fn take_staged_worktree(swarm: &str, member: &str) -> Option<Result<worktree::Work, String>> {
+    STAGED_WORKTREES.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let (id, map) = slot.as_mut()?;
+        if id != swarm {
+            return None;
+        }
+        map.remove(member)
+    })
+}
+
+fn cleanup_unused_worktrees(project: PathBuf, swarm_dir: PathBuf, leftover: StagedWorktreeMap) {
+    let to_remove: Vec<worktree::Work> = leftover.into_values().filter_map(Result::ok).collect();
+    if to_remove.is_empty() {
+        return;
+    }
+    if cfg!(test) {
+        for w in &to_remove {
+            let _ = worktree::remove_with(&project, &swarm_dir, w, true);
+        }
+    } else {
+        std::thread::spawn(move || {
+            for w in &to_remove {
+                let _ = worktree::remove_with(&project, &swarm_dir, w, true);
+            }
+        });
+    }
+}
+
+fn check_rpc_actor(e: &Engine, actor: &str) -> Result<(), String> {
+    match e.roster.get(actor) {
+        None => Err(format!("@{actor} is not a member of this swarm")),
+        Some(m) if m.removed => Err(
+            "you were removed from this swarm and can no longer use its tools; end your turn"
+                .into(),
+        ),
+        Some(_) => Ok(()),
+    }
+}
 
 /// Comando que começa um swarm na sessão.
 pub(super) const SWARM_COMMAND: &str = "/swarm";
@@ -99,6 +173,31 @@ pub(super) fn swarm_run_for(exe: &Path, dir: &Path, member: &str, role: Role) ->
         ),
         include_system_prompt: false,
     }
+}
+
+/// Copia um arquivo usando APFS copy-on-write (`clonefile`, O(1) ~0.05 ms) no macOS,
+/// com fallback automático para `std::fs::copy` em volumes sem CoW ou outros SOs.
+fn copy_file_cow(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CString, c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+        }
+        if let (Ok(c_src), Ok(c_dst)) = (
+            CString::new(src.as_os_str().as_bytes()),
+            CString::new(dst.as_os_str().as_bytes()),
+        ) {
+            let _ = std::fs::remove_file(dst);
+            // SAFETY: Both `c_src` and `c_dst` are valid NUL-terminated C strings.
+            let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+    }
+    std::fs::copy(src, dst).map(|_| ())
 }
 
 impl App {
@@ -205,7 +304,7 @@ impl App {
         }
         let dst = settled_dir.join(format!("{}.jsonl", link.member));
         let tmp = settled_dir.join(format!("{}.jsonl.tmp", link.member));
-        if std::fs::copy(&src_path, &tmp).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
+        if copy_file_cow(&src_path, &tmp).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -398,14 +497,62 @@ impl App {
         self.swarm.polled = Some(Instant::now());
         let mut swarms = std::mem::take(&mut self.swarm.engines);
         let mut touched = HashSet::new();
-        for rpc in crate::swarm::inprocess::take_rpcs() {
-            let res = match swarms.values_mut().find(|e| e.dir == rpc.dir) {
-                Some(e) => {
-                    touched.insert(e.id().to_string());
-                    e.handle_inprocess(&rpc.actor, &rpc.args, self)
-                }
-                None => Err("swarm engine is not loaded".into()),
+        let test_dirs: Option<Vec<PathBuf>> =
+            cfg!(test).then(|| swarms.values().map(|e| e.dir.clone()).collect());
+        // 1. Conclui RPCs cujos worktrees já foram preparados em paralelo fora da thread da UI.
+        for prepared in crate::swarm::inprocess::take_ready_rpcs(test_dirs.as_deref()) {
+            let PreparedSwarmRpc {
+                rpc,
+                worktrees,
+                project,
+                swarm_dir,
+            } = prepared;
+            if rpc.reply.is_closed() {
+                cleanup_unused_worktrees(project, swarm_dir, worktrees);
+                continue;
+            }
+            let (res, leftover) = match swarms.values_mut().find(|e| e.dir == rpc.dir) {
+                Some(e) => match check_rpc_actor(e, &rpc.actor) {
+                    Ok(()) => {
+                        touched.insert(e.id().to_string());
+                        let guard = StagedWorktreeGuard::install(e.id().to_string(), worktrees);
+                        let res = e.handle_inprocess(&rpc.actor, &rpc.args, self);
+                        (res, guard.take_remaining())
+                    }
+                    Err(err) => (Err(err), worktrees),
+                },
+                None => (Err("swarm engine is not loaded".into()), worktrees),
             };
+            cleanup_unused_worktrees(project, swarm_dir, leftover);
+            let _ = rpc.reply.send(res);
+        }
+        // 2. Drena novos RPCs: os que criam worktrees (`add` / `bootstrap`) sobem para worker
+        // threads em background para nunca travar a UI com `git worktree add` ou clone APFS.
+        for rpc in crate::swarm::inprocess::take_rpcs(test_dirs.as_deref()) {
+            let Some(e) = swarms.values_mut().find(|e| e.dir == rpc.dir) else {
+                let _ = rpc.reply.send(Err("swarm engine is not loaded".into()));
+                continue;
+            };
+            if let Err(err) = check_rpc_actor(e, &rpc.actor) {
+                let _ = rpc.reply.send(Err(err));
+                continue;
+            }
+            if safe_id(e.id())
+                && let Ok(proj_path) = self.project_path(e.meta.project_id)
+            {
+                let swarm_dir = self.swarm.root.join(e.id());
+                let planned = crate::swarm::inprocess::plan_rpc_worktrees(
+                    &rpc.actor, &rpc.args, &e.roster, &e.meta, &swarm_dir,
+                );
+                if !planned.is_empty() {
+                    crate::swarm::inprocess::spawn_worktree_prep(
+                        rpc, proj_path, swarm_dir, planned,
+                    );
+                    continue;
+                }
+            }
+            touched.insert(e.id().to_string());
+            let res = e.handle_inprocess(&rpc.actor, &rpc.args, self);
             let _ = rpc.reply.send(res);
         }
         for &sid in ended {
@@ -507,10 +654,13 @@ impl App {
 
     /// Algum swarm com agente trabalhando (o app continua olhando o quadro sem eventos de tela).
     pub(super) fn swarm_busy(&self) -> bool {
-        self.swarm
-            .rings
-            .keys()
-            .any(|sid| !self.queue_held.contains(sid) && !self.waiting_held.contains_key(sid))
+        crate::swarm::inprocess::has_inflight_worktrees()
+            || crate::swarm::inprocess::has_pending_rpcs()
+            || self
+                .swarm
+                .rings
+                .keys()
+                .any(|sid| !self.queue_held.contains(sid) && !self.waiting_held.contains_key(sid))
             || self
                 .swarm
                 .engines
@@ -1062,12 +1212,15 @@ impl Host for App {
             if !safe_id(swarm) {
                 return Err("invalid swarm id".into());
             }
-            let w = worktree::create(
-                &proj_path,
-                &self.swarm.root.join(swarm).join("work").join(&spec.name),
-                &worktree::branch_name(swarm, &spec.name),
-                spec.workspace,
-            )?;
+            let w = match take_staged_worktree(swarm, &spec.name) {
+                Some(res) => res?,
+                None => worktree::create(
+                    &proj_path,
+                    &self.swarm.root.join(swarm).join("work").join(&spec.name),
+                    &worktree::branch_name(swarm, &spec.name),
+                    spec.workspace,
+                )?,
+            };
             let cwd = w.cwd.clone();
             (Some(w), Some(cwd))
         } else {
@@ -2242,6 +2395,248 @@ mod tests {
             crate::slim::session_path(&proj_dir, child.agent_session.as_deref().unwrap()).unwrap();
         assert!(child_path.exists());
 
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn snapshot_settled_session_for_fork_creates_independent_cow_copy_and_overwrites_cleanly() {
+        let base = std::env::temp_dir().join(format!(
+            "slim-app-cow-snap-{}-{}",
+            std::process::id(),
+            store::now_ms()
+        ));
+        let proj_dir = base.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let mut st = Store::default();
+        let pid = st.add_project("P", proj_dir.clone(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        let swarm_id = "cow-snap".to_string();
+        if let Some(s) = st.session_mut(sid) {
+            s.agent_session = Some("sess-cow".into());
+            s.agent_session_kind = Some(AgentKind::Slim);
+            s.swarm = Some(store::SwarmLink {
+                id: swarm_id.clone(),
+                member: COORDINATOR.into(),
+                role: Role::Coordinator,
+                tokens_baseline: 0,
+                role_prompt_pending: false,
+            });
+        }
+        let mut app = App::new(st, None, None);
+        app.swarm.root = base.join("swarms");
+
+        let src_path = crate::slim::session_path(&proj_dir, "sess-cow").unwrap();
+        std::fs::create_dir_all(src_path.parent().unwrap()).unwrap();
+        std::fs::write(&src_path, "{\"seq\":1,\"line\":\"v1\"}\n").unwrap();
+
+        app.snapshot_settled_session_for_fork(sid);
+        let dst = app
+            .swarm
+            .root
+            .join(&swarm_id)
+            .join("settled")
+            .join(format!("{COORDINATOR}.jsonl"));
+        assert_eq!(
+            std::fs::read_to_string(&dst).unwrap(),
+            "{\"seq\":1,\"line\":\"v1\"}\n"
+        );
+
+        // Mutating source must NOT affect the CoW snapshot.
+        std::fs::write(&src_path, "{\"seq\":1,\"line\":\"v1\"}\n{\"seq\":2}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&dst).unwrap(),
+            "{\"seq\":1,\"line\":\"v1\"}\n"
+        );
+
+        // Re-snapshotting must atomically overwrite without EEXIST failures.
+        app.snapshot_settled_session_for_fork(sid);
+        assert_eq!(
+            std::fs::read_to_string(&dst).unwrap(),
+            "{\"seq\":1,\"line\":\"v1\"}\n{\"seq\":2}\n"
+        );
+        assert!(!dst.with_extension("jsonl.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn swarm_pump_offloads_bootstrap_worktree_creation_off_ui_thread_and_cleans_unused() {
+        let git = |dir: &Path, args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(dir)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "git {args:?}"
+            )
+        };
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "slim-app-offload-wt-{}-{}",
+            std::process::id(),
+            store::now_ms()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        git(&proj, &["init", "-q", "-b", "main"]);
+        for (k, v) in [
+            ("user.name", "Pessoa"),
+            ("user.email", "pessoa@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&proj, &["config", k, v]);
+        }
+        std::fs::write(proj.join("main.rs"), "fn main() {}\n").unwrap();
+        git(&proj, &["add", "-A"]);
+        git(&proj, &["commit", "-q", "-m", "seed"]);
+
+        let mut st = Store::default();
+        let pid = st.add_project("p", proj.clone(), AgentKind::Mock, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        app.swarm.root = base.join("swarms");
+        assert!(app.swarm_on_send(sid, "/swarm implement feature").is_some());
+        let swarm_id = app.store.session(sid).unwrap().swarm.clone().unwrap().id;
+        let swarm_dir = app.swarm.engines[&swarm_id].dir.clone();
+
+        // 1. `bootstrap` com múltiplos worktrees (`copy` + `clone` + verificador `with: "api"`).
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        crate::swarm::inprocess::enqueue_rpc_for_test(crate::swarm::inprocess::SwarmRpc {
+            dir: swarm_dir.clone(),
+            actor: COORDINATOR.into(),
+            args: serde_json::json!({
+                "action": "bootstrap",
+                "title": "Offload Test",
+                "members": [
+                    {"name": "api", "workspace": "copy", "brief": "Build API"},
+                    {"name": "ui", "workspace": "clone", "brief": "Build UI"},
+                    {"name": "check", "role": "verifier", "with": "api", "brief": "Verify API"}
+                ]
+            }),
+            reply: tx,
+        });
+
+        // O primeiro `swarm_pump` despacha para worker threads e retorna sem bloquear a UI.
+        app.swarm_pump(&[], true);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "worktree creation must be offloaded off the UI thread, not completed inline"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reply = loop {
+            app.swarm_pump(&[], false);
+            match rx.try_recv() {
+                Ok(res) => break res,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for offloaded bootstrap RPC"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    panic!("bootstrap RPC channel closed unexpectedly")
+                }
+            }
+        }
+        .expect("bootstrap RPC should succeed");
+        assert!(
+            reply.contains("@api") && reply.contains("@ui") && reply.contains("@check"),
+            "{reply}"
+        );
+
+        let api_s = app
+            .store
+            .sessions
+            .iter()
+            .find(|s| s.swarm.as_ref().is_some_and(|l| l.member == "api"))
+            .expect("api session");
+        let ui_s = app
+            .store
+            .sessions
+            .iter()
+            .find(|s| s.swarm.as_ref().is_some_and(|l| l.member == "ui"))
+            .expect("ui session");
+        let check_s = app
+            .store
+            .sessions
+            .iter()
+            .find(|s| s.swarm.as_ref().is_some_and(|l| l.member == "check"))
+            .expect("check session");
+        assert!(
+            api_s
+                .work
+                .as_ref()
+                .is_some_and(|w| w.cwd.join("main.rs").exists())
+        );
+        assert!(
+            ui_s.work
+                .as_ref()
+                .is_some_and(|w| w.cwd.join("main.rs").exists())
+        );
+        assert_eq!(check_s.cwd, api_s.cwd);
+
+        // 2. Se o `Engine` rejeitar após pré-criação (ex.: modelo inválido), worktrees sobrando
+        // são removidos sem vazar pasta nem branch.
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        crate::swarm::inprocess::enqueue_rpc_for_test(crate::swarm::inprocess::SwarmRpc {
+            dir: swarm_dir.clone(),
+            actor: COORDINATOR.into(),
+            args: serde_json::json!({
+                "action": "add",
+                "name": "badmod",
+                "workspace": "copy",
+                "model": "nonexistent-model-xyz",
+                "brief": "Should fail model validation"
+            }),
+            reply: tx2,
+        });
+        app.swarm_pump(&[], true);
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let err = loop {
+            app.swarm_pump(&[], false);
+            match rx2.try_recv() {
+                Ok(res) => break res.unwrap_err(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "timed out waiting for add RPC");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    panic!("add RPC channel closed unexpectedly")
+                }
+            }
+        };
+        assert!(
+            err.contains("nonexistent-model-xyz") || err.contains("model"),
+            "{err}"
+        );
+        assert!(
+            !swarm_dir.join("work/badmod").exists(),
+            "unused pre-created worktree must be cleaned up on RPC failure"
+        );
+        let bad_branch = std::process::Command::new("git")
+            .current_dir(&proj)
+            .args(["branch", "--list", &format!("swarm/{swarm_id}/badmod")])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&bad_branch.stdout)
+                .trim()
+                .is_empty(),
+            "unused pre-created branch must be deleted on RPC failure"
+        );
+
+        crate::swarm::inprocess::evict_swarm(&swarm_dir);
         let _ = std::fs::remove_dir_all(base);
     }
 }

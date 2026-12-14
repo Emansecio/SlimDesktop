@@ -7,8 +7,11 @@
 
 use super::roster::Workspace;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// A pasta de trabalho de uma sessão de agente.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,16 +105,124 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn repo_root(dir: &Path) -> Result<PathBuf, String> {
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        let mut at = Some(canon.as_path());
+        while let Some(d) = at {
+            if d.join(".git").exists() {
+                return Ok(d.to_path_buf());
+            }
+            at = d.parent();
+        }
+    }
     git(dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
 }
 
 fn rev_head(dir: &Path) -> Result<String, String> {
+    if let Some(hash) = head_hash(dir) {
+        return Ok(hash);
+    }
     git(dir, &["rev-parse", "--verify", "HEAD"])
+}
+
+fn find_git_dir(start: &Path) -> Option<PathBuf> {
+    let mut at = Some(std::fs::canonicalize(start).ok()?);
+    while let Some(dir) = at {
+        let dot = dir.join(".git");
+        if dot.is_dir() {
+            return Some(dot);
+        }
+        if dot.is_file() {
+            let link = std::fs::read_to_string(&dot).ok()?;
+            let target = Path::new(link.trim().strip_prefix("gitdir:")?.trim());
+            return Some(if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                dir.join(target)
+            });
+        }
+        at = dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+fn head_hash(dir: &Path) -> Option<String> {
+    let git_dir = find_git_dir(dir)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(name) = head.strip_prefix("ref:") {
+        let name = name.trim();
+        let read_ref = |base: &Path| {
+            std::fs::read_to_string(base.join(name))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(hash) = read_ref(&git_dir) {
+            return Some(hash);
+        }
+        let common = std::fs::read_to_string(git_dir.join("commondir"))
+            .ok()
+            .map(|c| {
+                let p = PathBuf::from(c.trim());
+                if p.is_absolute() { p } else { git_dir.join(p) }
+            })
+            .unwrap_or_else(|| git_dir.clone());
+        if let Some(hash) = read_ref(&common) {
+            return Some(hash);
+        }
+        let packed = std::fs::read_to_string(common.join("packed-refs")).ok()?;
+        for line in packed.lines() {
+            let line = line.trim();
+            if line.starts_with('#') || line.starts_with('^') {
+                continue;
+            }
+            if let Some((hash, target)) = line.split_once(' ')
+                && target.trim() == name
+            {
+                return Some(hash.trim().to_string());
+            }
+        }
+        None
+    } else if head.len() >= 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(head.to_string())
+    } else {
+        None
+    }
+}
+
+fn config_has_user_email(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut in_user = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_user = t.eq_ignore_ascii_case("[user]");
+        } else if in_user
+            && t.split_once('=').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("email") && !v.trim().is_empty()
+            })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Quem assina os commits feitos pelo app quando o git da pessoa não tem nome configurado.
 fn identity(cwd: &Path) -> Vec<&'static str> {
-    if git(cwd, &["config", "user.email"]).is_ok_and(|e| !e.is_empty()) {
+    let local = find_git_dir(cwd).is_some_and(|d| config_has_user_email(&d.join("config")));
+    let global = crate::util::home_dir().is_some_and(|h| {
+        config_has_user_email(&h.join(".gitconfig"))
+            || config_has_user_email(&h.join(".config/git/config"))
+    });
+    let has_email = if local || global {
+        true
+    } else {
+        git(cwd, &["config", "user.email"]).is_ok_and(|e| !e.is_empty())
+    };
+    if has_email {
         Vec::new()
     } else {
         vec![
@@ -176,15 +287,85 @@ pub fn lane_branch(slug: &str, sid: u64) -> String {
     format!("slim/{slug}-{sid}")
 }
 
-/// Cria a cópia de `project` em `dest` (que ainda não existe), no branch `branch`, a partir do
-/// commit atual do checkout da pessoa. Mudanças sem commit no checkout dela não vão junto.
-pub fn create(project: &Path, dest: &Path, branch: &str, kind: Workspace) -> Result<Work, String> {
-    let top = repo_root(project).map(|p| p.to_string_lossy().into_owned()).map_err(|_| "the project folder is not a git repository, so members cannot get their own copy; use workspace \"same\"".to_string())?;
-    let base = rev_head(project).map_err(|_| {
-        "the repository has no commit yet, so there is nothing to copy; use workspace \"same\""
-            .to_string()
-    })?;
-    let prefix = git(project, &["rev-parse", "--show-prefix"])?;
+/// Especificação de uma pasta de trabalho a criar em lote (`create_batch`).
+#[derive(Clone, Debug)]
+pub struct CreateSpec {
+    pub dest: PathBuf,
+    pub branch: String,
+    pub kind: Workspace,
+}
+
+static WORKTREE_ADD_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Serializa apenas o registro de metadados `git worktree add` por repositório para evitar
+/// corridas internas do Git em `.git/worktrees/*/commondir`, mantendo checkouts e clones em paralelo.
+fn worktree_add_lock(repo_top: &Path) -> Arc<Mutex<()>> {
+    let mut map = crate::util::lock_unpoisoned(&WORKTREE_ADD_LOCKS);
+    Arc::clone(
+        map.entry(repo_top.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+/// Lê raiz do repositório, subpasta relativa (`--show-prefix`) e commit `HEAD` em uma única
+/// chamada `git rev-parse --show-toplevel --show-prefix --verify HEAD`.
+fn inspect_repo(project: &Path) -> Result<(PathBuf, String, String), String> {
+    let not_repo = || {
+        "the project folder is not a git repository, so members cannot get their own copy; use workspace \"same\"".to_string()
+    };
+    if let (Ok(top), Some(base), Ok(canon)) = (
+        repo_root(project),
+        head_hash(project),
+        std::fs::canonicalize(project),
+    ) && let Ok(rel) = canon.strip_prefix(&top)
+    {
+        let prefix = if rel.as_os_str().is_empty() {
+            String::new()
+        } else {
+            let mut prefix = String::new();
+            for comp in rel.components() {
+                prefix.push_str(&comp.as_os_str().to_string_lossy());
+                prefix.push('/');
+            }
+            prefix
+        };
+        return Ok((top, prefix, base));
+    }
+    let out = safe_git_cmd(project)
+        .args([
+            "rev-parse",
+            "--show-toplevel",
+            "--show-prefix",
+            "--verify",
+            "HEAD",
+        ])
+        .output()
+        .map_err(|_| not_repo())?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let top = lines.next().unwrap_or("").trim_end_matches('\r');
+    if !out.status.success() {
+        if top.is_empty() {
+            return Err(not_repo());
+        }
+        return Err(
+            "the repository has no commit yet, so there is nothing to copy; use workspace \"same\""
+                .to_string(),
+        );
+    }
+    let prefix = lines.next().unwrap_or("").trim_end_matches('\r');
+    let base = lines.next().unwrap_or("").trim();
+    if top.is_empty() || base.is_empty() {
+        return Err(not_repo());
+    }
+    Ok((PathBuf::from(top), prefix.to_string(), base.to_string()))
+}
+
+fn prepare_dest(dest: &Path, kind: Workspace) -> Result<(), String> {
+    if kind == Workspace::Same {
+        return Err("workspace \"same\" has no folder of its own".into());
+    }
     if dest.exists() {
         return Err(format!("the work folder {} already exists", dest.display()));
     }
@@ -192,77 +373,248 @@ pub fn create(project: &Path, dest: &Path, branch: &str, kind: Workspace) -> Res
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("could not create the work folder: {e}"))?;
     }
+    Ok(())
+}
+
+fn clone_worktree_copy(
+    top: &Path,
+    dest: &Path,
+    branch: &str,
+    base: &str,
+    prefix: &str,
+    ignored_caches: &[PathBuf],
+) -> Result<Work, String> {
+    let top_s = top.to_string_lossy().into_owned();
     let dest_s = dest.to_string_lossy().into_owned();
-    match kind {
-        Workspace::Same => return Err("workspace \"same\" has no folder of its own".into()),
-        Workspace::Copy => {
-            git(
-                Path::new(&top),
-                &["worktree", "add", "--quiet", "-b", branch, &dest_s, &base],
-            )?;
-        }
-        Workspace::Clone => {
-            git(
-                Path::new(&top),
-                &[
-                    "clone",
-                    "--quiet",
-                    "--local",
-                    "--no-checkout",
-                    &top,
-                    &dest_s,
-                ],
-            )?;
-            if let Err(e) = git(dest, &["checkout", "--quiet", "-b", branch, &base]) {
-                let _ = std::fs::remove_dir_all(dest);
-                return Err(e);
-            }
-        }
+    git(
+        top,
+        &[
+            "clone",
+            "--quiet",
+            "--local",
+            "--no-checkout",
+            &top_s,
+            &dest_s,
+        ],
+    )?;
+    if let Err(e) = git(dest, &["checkout", "--quiet", "-b", branch, base]) {
+        let _ = std::fs::remove_dir_all(dest);
+        return Err(e);
     }
-    clone_heavy_ignored_caches(Path::new(&top), dest);
+    clone_ignored_cache_list(top, dest, ignored_caches);
     Ok(Work {
-        kind,
+        kind: Workspace::Clone,
         root: dest.to_path_buf(),
         cwd: dest.join(prefix),
         branch: branch.to_string(),
-        base,
+        base: base.to_string(),
         landed: String::new(),
     })
 }
 
-/// Em macOS APFS, clona via Copy-on-Write (`clonefile(2)`) diretórios pesados e ignorados pelo Git
-/// (`target`, `node_modules`) para evitar recompilação do zero em worktrees/clones sem gastar blocos físicos.
-#[cfg(target_os = "macos")]
-fn clone_heavy_ignored_caches(repo_top: &Path, dest: &Path) {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+/// Cria a cópia de `project` em `dest` (que ainda não existe), no branch `branch`, a partir do
+/// commit atual do checkout da pessoa. Mudanças sem commit no checkout dela não vão junto.
+pub fn create(project: &Path, dest: &Path, branch: &str, kind: Workspace) -> Result<Work, String> {
+    let (top, prefix, base) = inspect_repo(project)?;
+    prepare_dest(dest, kind)?;
+    let ignored_caches = discover_ignored_caches_for_platform(&top);
+    let dest_s = dest.to_string_lossy().into_owned();
+    match kind {
+        Workspace::Same => Err("workspace \"same\" has no folder of its own".into()),
+        Workspace::Copy => {
+            let repo_lock = worktree_add_lock(&top);
+            let _guard = crate::util::lock_unpoisoned(&repo_lock);
+            git(
+                &top,
+                &["worktree", "add", "--quiet", "-b", branch, &dest_s, &base],
+            )?;
+            drop(_guard);
+            clone_ignored_cache_list(&top, dest, &ignored_caches);
+            Ok(Work {
+                kind,
+                root: dest.to_path_buf(),
+                cwd: dest.join(prefix),
+                branch: branch.to_string(),
+                base,
+                landed: String::new(),
+            })
+        }
+        Workspace::Clone => {
+            clone_worktree_copy(&top, dest, branch, &base, &prefix, &ignored_caches)
+        }
+    }
+}
 
-    let try_clone = |rel: &Path| {
-        let src = repo_top.join(rel);
-        let dst = dest.join(rel);
-        if !src.is_dir() || dst.exists() {
-            return;
-        }
-        let Some(rel_str) = rel.to_str() else {
-            return;
-        };
-        if git(repo_top, &["check-ignore", "-q", rel_str]).is_err() {
-            return;
-        }
-        let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
-            return;
-        };
-        let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) else {
-            return;
-        };
-        // SAFETY: ambos os ponteiros são CStrings NUL-terminados válidos durante toda a chamada.
-        unsafe {
-            let _ = libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0);
-        }
+/// Cria várias pastas de trabalho em lote compartilhando uma única inspeção do repositório,
+/// um único `git check-ignore --stdin -z` e executando checkouts/clones e cópias APFS em paralelo.
+pub fn create_batch(project: &Path, specs: &[CreateSpec]) -> Vec<Result<Work, String>> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    if specs.len() == 1 {
+        let s = &specs[0];
+        return vec![create(project, &s.dest, &s.branch, s.kind)];
+    }
+    let (top, prefix, base) = match inspect_repo(project) {
+        Ok(v) => v,
+        Err(e) => return vec![Err(e); specs.len()],
     };
+    let ignored_caches = discover_ignored_caches_for_platform(&top);
 
+    enum Stage {
+        Failed(String),
+        /// Copy já registrado via `worktree add --no-checkout`, pronto para `checkout` paralelo.
+        CopyCheckout,
+        /// Único Copy do lote: pode fazer `worktree add` direto em paralelo com `Clone`s.
+        CopyFull,
+        /// Clone independente: `git clone` + `checkout` inteiramente em paralelo.
+        CloneFull,
+    }
+
+    let mut stages: Vec<Stage> = Vec::with_capacity(specs.len());
+    let mut valid_copy_indices = Vec::new();
+    for (idx, spec) in specs.iter().enumerate() {
+        match prepare_dest(&spec.dest, spec.kind) {
+            Err(e) => stages.push(Stage::Failed(e)),
+            Ok(()) => match spec.kind {
+                Workspace::Same => stages.push(Stage::Failed(
+                    "workspace \"same\" has no folder of its own".into(),
+                )),
+                Workspace::Copy => {
+                    valid_copy_indices.push(idx);
+                    stages.push(Stage::CopyFull);
+                }
+                Workspace::Clone => stages.push(Stage::CloneFull),
+            },
+        }
+    }
+
+    // Quando há 2+ worktrees `Copy`, registra os metadados em série com `--no-checkout` (evita
+    // corrida do Git em `.git/worktrees/*/commondir`) e paraleliza checkout + clone de caches.
+    if valid_copy_indices.len() >= 2 {
+        let repo_lock = worktree_add_lock(&top);
+        let _guard = crate::util::lock_unpoisoned(&repo_lock);
+        for idx in valid_copy_indices {
+            let spec = &specs[idx];
+            if spec.dest.exists() {
+                stages[idx] = Stage::Failed(format!(
+                    "the work folder {} already exists",
+                    spec.dest.display()
+                ));
+                continue;
+            }
+            let dest_s = spec.dest.to_string_lossy().into_owned();
+            match git(
+                &top,
+                &[
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "--no-checkout",
+                    "-b",
+                    &spec.branch,
+                    &dest_s,
+                    &base,
+                ],
+            ) {
+                Ok(_) => stages[idx] = Stage::CopyCheckout,
+                Err(e) => stages[idx] = Stage::Failed(e),
+            }
+        }
+    }
+
+    let top_ref = &top;
+    let prefix_ref = prefix.as_str();
+    let base_ref = base.as_str();
+    let caches_ref = ignored_caches.as_slice();
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = specs
+            .iter()
+            .zip(stages)
+            .map(|(spec, stage)| {
+                scope.spawn(move || match stage {
+                    Stage::Failed(e) => Err(e),
+                    Stage::CopyCheckout => {
+                        if let Err(e) = git(&spec.dest, &["checkout", "--quiet", "--force", "HEAD"])
+                        {
+                            let repo_lock = worktree_add_lock(top_ref);
+                            let _guard = crate::util::lock_unpoisoned(&repo_lock);
+                            let dest_s = spec.dest.to_string_lossy().into_owned();
+                            let _ = git(top_ref, &["worktree", "remove", "--force", &dest_s]);
+                            let _ = git(top_ref, &["worktree", "prune"]);
+                            let _ = git(top_ref, &["branch", "-D", &spec.branch]);
+                            let _ = std::fs::remove_dir_all(&spec.dest);
+                            return Err(e);
+                        }
+                        clone_ignored_cache_list(top_ref, &spec.dest, caches_ref);
+                        Ok(Work {
+                            kind: Workspace::Copy,
+                            root: spec.dest.clone(),
+                            cwd: spec.dest.join(prefix_ref),
+                            branch: spec.branch.clone(),
+                            base: base_ref.to_string(),
+                            landed: String::new(),
+                        })
+                    }
+                    Stage::CopyFull => {
+                        let dest_s = spec.dest.to_string_lossy().into_owned();
+                        {
+                            let repo_lock = worktree_add_lock(top_ref);
+                            let _guard = crate::util::lock_unpoisoned(&repo_lock);
+                            git(
+                                top_ref,
+                                &[
+                                    "worktree",
+                                    "add",
+                                    "--quiet",
+                                    "-b",
+                                    &spec.branch,
+                                    &dest_s,
+                                    base_ref,
+                                ],
+                            )?;
+                        }
+                        clone_ignored_cache_list(top_ref, &spec.dest, caches_ref);
+                        Ok(Work {
+                            kind: Workspace::Copy,
+                            root: spec.dest.clone(),
+                            cwd: spec.dest.join(prefix_ref),
+                            branch: spec.branch.clone(),
+                            base: base_ref.to_string(),
+                            landed: String::new(),
+                        })
+                    }
+                    Stage::CloneFull => clone_worktree_copy(
+                        top_ref,
+                        &spec.dest,
+                        &spec.branch,
+                        base_ref,
+                        prefix_ref,
+                        caches_ref,
+                    ),
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("worktree creation worker panicked".to_string()))
+            })
+            .collect()
+    })
+}
+
+/// Coleta diretórios candidatos a cache pesado (`target`, `node_modules`) na raiz e no 1º nível.
+fn candidate_cache_dirs(repo_top: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
     for dir_name in ["target", "node_modules"] {
-        try_clone(Path::new(dir_name));
+        let rel = PathBuf::from(dir_name);
+        if repo_top.join(&rel).is_dir() {
+            candidates.push(rel);
+        }
     }
     // Também cobre sub-diretórios de 1º nível (ex.: `app/target`, `web/node_modules`).
     if let Ok(entries) = std::fs::read_dir(repo_top) {
@@ -274,32 +626,132 @@ fn clone_heavy_ignored_caches(repo_top: &Path, dest: &Path) {
             }
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 for dir_name in ["target", "node_modules"] {
-                    try_clone(&Path::new(&name).join(dir_name));
+                    let rel = Path::new(&name).join(dir_name);
+                    if repo_top.join(&rel).is_dir() {
+                        candidates.push(rel);
+                    }
                 }
             }
+        }
+    }
+    candidates
+}
+
+/// Filtra caminhos relativos ignorados pelo Git em uma única chamada `git check-ignore --stdin -z`.
+fn filter_ignored_paths(repo_top: &Path, candidates: &[PathBuf]) -> Vec<PathBuf> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut stdin_buf = Vec::new();
+    for rel in candidates {
+        if let Some(s) = rel.to_str() {
+            stdin_buf.extend_from_slice(s.as_bytes());
+            stdin_buf.push(0);
+        }
+    }
+    if stdin_buf.is_empty() {
+        return Vec::new();
+    }
+    let mut cmd = safe_git_cmd(repo_top);
+    cmd.args(["check-ignore", "--stdin", "-z"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return Vec::new();
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(&stdin_buf).is_err()
+    {
+        let _ = child.wait();
+        return Vec::new();
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    out.stdout
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok().map(PathBuf::from))
+        .collect()
+}
+
+fn discover_ignored_caches(repo_top: &Path) -> Vec<PathBuf> {
+    let candidates = candidate_cache_dirs(repo_top);
+    filter_ignored_paths(repo_top, &candidates)
+}
+
+#[cfg(target_os = "macos")]
+fn discover_ignored_caches_for_platform(repo_top: &Path) -> Vec<PathBuf> {
+    discover_ignored_caches(repo_top)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn discover_ignored_caches_for_platform(_repo_top: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Em macOS APFS, clona via Copy-on-Write (`clonefile(2)`) diretórios pesados e ignorados pelo Git
+/// (`target`, `node_modules`) para evitar recompilação do zero em worktrees/clones sem gastar blocos físicos.
+#[cfg(target_os = "macos")]
+fn clone_ignored_cache_list(repo_top: &Path, dest: &Path, ignored: &[PathBuf]) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    for rel in ignored {
+        let src = repo_top.join(rel);
+        let dst = dest.join(rel);
+        if !src.is_dir() || dst.exists() {
+            continue;
+        }
+        let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
+            continue;
+        };
+        let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) else {
+            continue;
+        };
+        // SAFETY: ambos os ponteiros são CStrings NUL-terminados válidos durante toda a chamada.
+        unsafe {
+            let _ = libc::clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0);
         }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn clone_heavy_ignored_caches(_repo_top: &Path, _dest: &Path) {}
+fn clone_ignored_cache_list(_repo_top: &Path, _dest: &Path, _ignored: &[PathBuf]) {}
 
 /// O que a cópia tem a mais que o que já entrou no checkout da pessoa.
 pub fn pending(w: &Work) -> Result<Pending, String> {
     let from = w.since();
-    let head = rev_head(&w.root)?;
-    let range = format!("{from}..HEAD");
-    let commits = git(&w.root, &["rev-list", "--count", &range])?
-        .parse()
-        .unwrap_or(0);
-    let dirty = git(&w.root, &["status", "--porcelain"])?
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .count();
-    let files = git(&w.root, &["diff", "--name-only", &range])?
-        .lines()
-        .map(str::to_string)
-        .collect();
+    let status = git(&w.root, &["status", "--porcelain=v2", "--branch"])?;
+    let mut head = String::new();
+    let mut dirty = 0usize;
+    for line in status.lines() {
+        if let Some(oid) = line.strip_prefix("# branch.oid ") {
+            head = oid.trim().to_string();
+        } else if !line.starts_with('#') && !line.trim().is_empty() {
+            dirty += 1;
+        }
+    }
+    if head.is_empty() || head == "(initial)" {
+        head = rev_head(&w.root)?;
+    }
+    let (commits, files) = if head == from {
+        (0, Vec::new())
+    } else {
+        let range = format!("{from}..HEAD");
+        let commits = git(&w.root, &["rev-list", "--count", &range])?
+            .parse()
+            .unwrap_or(0);
+        let files = git(&w.root, &["diff", "--name-only", &range])?
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (commits, files)
+    };
     Ok(Pending {
         commits,
         dirty,
@@ -384,7 +836,12 @@ fn is_unsafe_snapshot_untracked(root: &Path, rel: &str) -> bool {
 /// devolve o que há para integrar. Nunca commita arquivos untracked sensíveis (`.env*`, chaves)
 /// nem binários acima de 10 MiB.
 pub fn snapshot(w: &Work, message: &str) -> Result<Pending, String> {
-    if pending(w)?.dirty > 0 {
+    let status = git(&w.root, &["status", "--porcelain=v2", "--branch"])?;
+    let dirty = status
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .count();
+    if dirty > 0 {
         git(&w.root, &["add", "-u"])?;
         let untracked = git(
             &w.root,
@@ -412,6 +869,40 @@ pub fn snapshot(w: &Work, message: &str) -> Result<Pending, String> {
 /// O que impede juntar no checkout da pessoa agora: uma operação dela pela metade ou um checkout
 /// fora de branch (a junção ficaria num commit solto).
 fn busy(top: &Path) -> Option<&'static str> {
+    let dot = top.join(".git");
+    let git_dir = if dot.is_dir() {
+        Some(dot)
+    } else if dot.is_file() {
+        std::fs::read_to_string(&dot)
+            .ok()
+            .and_then(|link| {
+                link.trim()
+                    .strip_prefix("gitdir:")
+                    .map(str::trim)
+                    .map(PathBuf::from)
+            })
+            .map(|target| {
+                if target.is_absolute() {
+                    target
+                } else {
+                    top.join(target)
+                }
+            })
+    } else {
+        git(top, &["rev-parse", "--git-dir"]).ok().map(|dir| {
+            let dir = PathBuf::from(dir);
+            if dir.is_absolute() {
+                dir
+            } else {
+                top.join(dir)
+            }
+        })
+    };
+    let Some(dir) = git_dir else {
+        return git(top, &["symbolic-ref", "-q", "HEAD"])
+            .is_err()
+            .then_some("is not on a branch (detached HEAD)");
+    };
     const MARKS: [(&str, &str); 6] = [
         ("MERGE_HEAD", "has a merge in progress"),
         ("CHERRY_PICK_HEAD", "has a cherry-pick in progress"),
@@ -420,14 +911,13 @@ fn busy(top: &Path) -> Option<&'static str> {
         ("rebase-merge", "has a rebase in progress"),
         ("rebase-apply", "has a rebase in progress"),
     ];
-    if let Some((_, what)) = MARKS.iter().find(|(f, _)| {
-        git(top, &["rev-parse", "--git-path", f]).is_ok_and(|p| top.join(p).exists())
-    }) {
+    if let Some((_, what)) = MARKS.iter().find(|(f, _)| dir.join(f).exists()) {
         return Some(what);
     }
-    git(top, &["symbolic-ref", "-q", "HEAD"])
-        .is_err()
-        .then_some("is not on a branch (detached HEAD)")
+    match std::fs::read_to_string(dir.join("HEAD")) {
+        Ok(head) if head.trim_start().starts_with("ref: ") => None,
+        _ => Some("is not on a branch (detached HEAD)"),
+    }
 }
 
 /// Junta ao checkout da pessoa o commit em que a cópia do agente está (só depois da confirmação
@@ -627,8 +1117,9 @@ pub fn remove_under_with(
                     &top,
                     &["worktree", "remove", "--force", &w.root.to_string_lossy()],
                 )?;
+            } else {
+                let _ = git(&top, &["worktree", "prune"]);
             }
-            let _ = git(&top, &["worktree", "prune"]);
             let _ = git(&top, &["branch", del_flag, &w.branch]);
         }
         Workspace::Clone => {
@@ -1360,6 +1851,140 @@ mod tests {
             other => {
                 panic!("esperava MergeForecast::Conflict em Workspace::Clone, veio: {other:?}")
             }
+        }
+    }
+
+    #[test]
+    fn inspect_repo_batches_toplevel_prefix_and_head_in_one_call() {
+        let r = Repo::new("inspect-batch");
+        let proj = r.proj();
+        let expected_head = g(&proj, &["rev-parse", "--verify", "HEAD"]);
+        let expected_top = proj.canonicalize().unwrap();
+
+        let (top, prefix, head) = inspect_repo(&proj).unwrap();
+        assert_eq!(top.canonicalize().unwrap(), expected_top);
+        assert_eq!(prefix, "");
+        assert_eq!(head, expected_head);
+
+        let sub = proj.join("src");
+        let (sub_top, sub_prefix, sub_head) = inspect_repo(&sub).unwrap();
+        assert_eq!(sub_top.canonicalize().unwrap(), expected_top);
+        assert_eq!(sub_prefix, "src/");
+        assert_eq!(sub_head, expected_head);
+
+        // Repositório sem commit distingue claramente de pasta sem git.
+        let empty = r.0.join("empty-git");
+        std::fs::create_dir_all(&empty).unwrap();
+        let err_plain = inspect_repo(&empty).unwrap_err();
+        assert!(err_plain.contains("not a git repository"), "{err_plain}");
+        g(&empty, &["init", "-q", "-b", "main"]);
+        let err_empty = inspect_repo(&empty).unwrap_err();
+        assert!(err_empty.contains("no commit yet"), "{err_empty}");
+    }
+
+    #[test]
+    fn filter_ignored_paths_batches_check_ignore_over_stdin_with_spaces_and_nested_dirs() {
+        let r = Repo::new("check-ignore-batch");
+        let proj = r.proj();
+        std::fs::write(
+            proj.join(".gitignore"),
+            "target/\nweb/node_modules/\nmy app/target/\n",
+        )
+        .unwrap();
+        g(&proj, &["add", ".gitignore"]);
+        g(&proj, &["commit", "-q", "-m", "gitignore"]);
+
+        for dir in [
+            "target",
+            "node_modules",
+            "web/node_modules",
+            "my app/target",
+            "pkg/node_modules",
+        ] {
+            std::fs::create_dir_all(proj.join(dir)).unwrap();
+        }
+        // Sem candidatos -> lista vazia sem erro.
+        assert!(filter_ignored_paths(&proj, &[]).is_empty());
+
+        let mut ignored = discover_ignored_caches(&proj);
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            vec![
+                PathBuf::from("my app/target"),
+                PathBuf::from("target"),
+                PathBuf::from("web/node_modules"),
+            ]
+        );
+    }
+
+    #[test]
+    fn create_batch_creates_multiple_copy_and_clone_worktrees_in_parallel_without_races() {
+        let r = Repo::new("parallel-batch");
+        let proj = r.proj();
+        std::fs::write(proj.join(".gitignore"), "target/\napp/node_modules/\n").unwrap();
+        std::fs::create_dir_all(proj.join("app")).unwrap();
+        std::fs::write(proj.join("app/lib.rs"), "pub fn ok() {}\n").unwrap();
+        g(&proj, &["add", "-A"]);
+        g(&proj, &["commit", "-q", "-m", "add app and gitignore"]);
+        std::fs::create_dir_all(proj.join("target/debug")).unwrap();
+        std::fs::write(proj.join("target/debug/stamp"), "cached-rust").unwrap();
+        std::fs::create_dir_all(proj.join("app/node_modules/pkg")).unwrap();
+        std::fs::write(proj.join("app/node_modules/pkg/index.js"), "ok").unwrap();
+
+        let sub_proj = proj.join("app");
+        let specs = vec![
+            CreateSpec {
+                dest: r.dest("w1"),
+                branch: branch_name("s1", "w1"),
+                kind: Workspace::Copy,
+            },
+            CreateSpec {
+                dest: r.dest("w2"),
+                branch: branch_name("s1", "w2"),
+                kind: Workspace::Copy,
+            },
+            CreateSpec {
+                dest: r.dest("w3"),
+                branch: branch_name("s1", "w3"),
+                kind: Workspace::Copy,
+            },
+            CreateSpec {
+                dest: r.dest("w4"),
+                branch: branch_name("s1", "w4"),
+                kind: Workspace::Copy,
+            },
+            CreateSpec {
+                dest: r.dest("c1"),
+                branch: branch_name("s1", "c1"),
+                kind: Workspace::Clone,
+            },
+            CreateSpec {
+                dest: r.dest("c2"),
+                branch: branch_name("s1", "c2"),
+                kind: Workspace::Clone,
+            },
+        ];
+
+        let results = create_batch(&sub_proj, &specs);
+        assert_eq!(results.len(), specs.len());
+        for (spec, res) in specs.iter().zip(results) {
+            let w = res.unwrap_or_else(|e| panic!("{} failed: {e}", spec.branch));
+            assert_eq!(w.kind, spec.kind);
+            assert_eq!(w.root, spec.dest);
+            assert_eq!(w.cwd, spec.dest.join("app"));
+            assert_eq!(w.branch, spec.branch);
+            assert_eq!(
+                g(&w.root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+                spec.branch
+            );
+            assert_eq!(g(&w.root, &["status", "--porcelain"]), "");
+            assert_eq!(read(w.cwd.join("lib.rs")), "pub fn ok() {}\n");
+            if cfg!(target_os = "macos") {
+                assert_eq!(read(w.root.join("target/debug/stamp")), "cached-rust");
+                assert_eq!(read(w.root.join("app/node_modules/pkg/index.js")), "ok");
+            }
+            remove_with(&sub_proj, &r.swarm(), &w, true).unwrap();
         }
     }
 }

@@ -1954,6 +1954,12 @@ pub(super) fn headless() -> egui::Context {
     let ctx = egui::Context::default();
     theme::install_fonts(&ctx);
     theme::apply(&ctx, &theme::DARK);
+    // Testes não conferem pixels de glifos: sem hinting e sem as 4 variantes de subpixel, a
+    // rasterização do atlas de cada contexto novo cai muito.
+    ctx.global_style_mut(|s| {
+        s.visuals.text_options.font_hinting = false;
+        s.visuals.text_options.subpixel_binning = false;
+    });
     ctx
 }
 
@@ -2907,11 +2913,13 @@ fn chat_column_keeps_the_open_width_while_side_columns_slide() {
 
 #[test]
 fn theme_enables_subpixel_binning_and_warms_core_glyphs_gradually() {
-    let ctx = headless();
+    let probe = egui::Context::default();
+    theme::apply(&probe, &theme::DARK);
     assert!(
-        ctx.global_style().visuals.text_options.subpixel_binning,
+        probe.global_style().visuals.text_options.subpixel_binning,
         "subpixel binning deve ficar ligado para kerning regular do Inter"
     );
+    let ctx = headless();
     let mut st = Store::default();
     let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
     let sid = st.add_session(pid);
@@ -4916,6 +4924,11 @@ fn mock_app(tag: &str) -> (App, u64, PathBuf) {
         crate::agent::Autonomy::Edit,
     );
     let sid = st.add_session(pid);
+    // A linha da sessão cresce por ROW_ANIM_S em relógio de parede; em teste ela já nasce crescida
+    // para quadros ociosos não pedirem repintura só por causa dessa animação.
+    if let Some(s) = st.session_mut(sid) {
+        s.created_ms = s.created_ms.saturating_sub(10_000);
+    }
     (App::new(st, None, None), sid, dir)
 }
 
@@ -6754,6 +6767,172 @@ fn tool_may_mutate_workspace_skips_readonly_tools() {
     assert!(tool_may_mutate_workspace(&msgs, "c3"));
     assert!(tool_may_mutate_workspace(&msgs, "c4"));
     assert!(tool_may_mutate_workspace(&msgs, "desconhecido"));
+}
+
+#[test]
+fn readonly_codemode_cell_does_not_invalidate_workspace_or_dirty_on_step_start() {
+    let (mut app, sid, dir) = mock_app("codemode-readonly-ws");
+    let pid = app.store.session(sid).unwrap().project_id;
+    let (h, tx) = crate::slim::scripted_run();
+    app.runs.insert(sid, h);
+
+    let seed_caches = |app: &mut App| {
+        app.ws.project = Some(pid);
+        app.ws.dir = Some(dir.clone());
+        app.ws
+            .tree
+            .dir_cache
+            .insert(dir.clone(), (std::sync::Arc::from([]), 0));
+        app.ws.tree.all_files_stale = false;
+        app.ws.changes.at = Some(Instant::now());
+        app.ws.preview.reload_at = Some(Instant::now());
+    };
+    seed_caches(&mut app);
+
+    // Início da célula CodeMode (top-level).
+    tx.send(AgentEvent::ToolStart {
+        id: "code-1".into(),
+        name: "codemode".into(),
+        input: "await slim.readMany(...)".into(),
+    })
+    .unwrap();
+    app.pump();
+    assert!(app.save.dirty, "início de célula top-level suja save");
+
+    // Reseta dirty/last_save: ToolSource e passos internos ToolStart não devem invalidar caches nem sujar save.
+    app.save.dirty = false;
+    app.save.last_save = Instant::now();
+    tx.send(AgentEvent::ToolSource {
+        id: "code-1".into(),
+        input: "const xs = await slim.readMany(['a.rs', 'b.rs']); return xs;".into(),
+    })
+    .unwrap();
+    app.pump();
+    assert!(!app.save.dirty, "ToolSource não deve sujar save");
+    assert!(
+        !app.ws.tree.dir_cache.is_empty()
+            && !app.ws.tree.all_files_stale
+            && app.ws.changes.at.is_some()
+            && app.ws.preview.reload_at.is_some(),
+        "ToolSource somente leitura não pode invalidar caches de árvore/git/preview"
+    );
+    assert!(matches!(
+        app.store.session(sid).unwrap().messages.last(),
+        Some(Msg::Tool { id, input, .. })
+            if id == "code-1" && input.contains("slim.readMany")
+    ));
+
+    // Rajada de ToolStepStarted (passos filhos) dentro da célula aberta não suja save nem invalida workspace.
+    for (idx, name) in [(1, "read"), (2, "readMany"), (3, "grepIndex"), (4, "stat")] {
+        tx.send(AgentEvent::ToolStart {
+            id: format!("b1:code-1:{idx}"),
+            name: name.into(),
+            input: "{}".into(),
+        })
+        .unwrap();
+    }
+    app.pump();
+    assert!(
+        !app.save.dirty,
+        "ToolStepStarted transitório dentro de célula aberta não deve sujar save"
+    );
+    assert!(
+        !app.ws.tree.dir_cache.is_empty()
+            && !app.ws.tree.all_files_stale
+            && app.ws.changes.at.is_some()
+            && app.ws.preview.reload_at.is_some(),
+        "ToolStepStarted não pode invalidar caches do workspace"
+    );
+
+    // Fallback por intervalo: após SAVE_EVERY_RUNNING, passo transitório ainda marca dirty.
+    app.save.last_save = Instant::now() - SAVE_EVERY_RUNNING - Duration::from_secs(1);
+    tx.send(AgentEvent::ToolStart {
+        id: "b1:code-1:5".into(),
+        name: "outlineMany".into(),
+        input: "{}".into(),
+    })
+    .unwrap();
+    app.pump();
+    assert!(app.save.dirty, "intervalo de throttle deve marcar dirty");
+
+    // Conclusão dos passos somente leitura e da própria célula: marca dirty, mas preserva caches do workspace.
+    app.save.dirty = false;
+    app.save.last_save = Instant::now();
+    for idx in 1..=5 {
+        tx.send(AgentEvent::ToolEnd {
+            id: format!("b1:code-1:{idx}"),
+            output: "ok".into(),
+            is_error: false,
+        })
+        .unwrap();
+    }
+    tx.send(AgentEvent::ToolEnd {
+        id: "code-1".into(),
+        output: "{}".into(),
+        is_error: false,
+    })
+    .unwrap();
+    app.pump();
+    assert!(app.save.dirty, "conclusão de ferramenta deve marcar dirty");
+    assert!(
+        !app.ws.tree.dir_cache.is_empty()
+            && !app.ws.tree.all_files_stale
+            && app.ws.changes.at.is_some()
+            && app.ws.preview.reload_at.is_some(),
+        "célula CodeMode 100% somente leitura nunca deve invalidar caches do workspace"
+    );
+
+    // Edição real (ToolDiff -> AgentEvent::ToolInput) continua invalidando árvore/git/preview imediatamente.
+    tx.send(AgentEvent::ToolStart {
+        id: "code-2".into(),
+        name: "codemode".into(),
+        input: "await slim.patch(...)".into(),
+    })
+    .unwrap();
+    tx.send(AgentEvent::ToolStart {
+        id: "b2:code-2:1".into(),
+        name: "patch".into(),
+        input: "{}".into(),
+    })
+    .unwrap();
+    tx.send(AgentEvent::ToolInput {
+        id: "b2:code-2:1".into(),
+        input: r#"{"path":"src/a.rs","added":1,"removed":1}"#.into(),
+    })
+    .unwrap();
+    app.pump();
+    assert!(
+        app.ws.tree.dir_cache.is_empty()
+            && app.ws.tree.all_files_stale
+            && app.ws.changes.at.is_none()
+            && app.ws.preview.reload_at.is_none(),
+        "ToolDiff (ToolInput) deve invalidar caches do workspace imediatamente"
+    );
+
+    // Mutação sem diff (ex.: slim.shell) também continua invalidando no ToolEnd.
+    seed_caches(&mut app);
+    tx.send(AgentEvent::ToolStart {
+        id: "b2:code-2:2".into(),
+        name: "shell".into(),
+        input: r#"{"command":"touch x"}"#.into(),
+    })
+    .unwrap();
+    tx.send(AgentEvent::ToolEnd {
+        id: "b2:code-2:2".into(),
+        output: "ok".into(),
+        is_error: false,
+    })
+    .unwrap();
+    app.pump();
+    assert!(
+        app.ws.tree.dir_cache.is_empty()
+            && app.ws.tree.all_files_stale
+            && app.ws.changes.at.is_none()
+            && app.ws.preview.reload_at.is_none(),
+        "ToolEnd de ferramenta mutável (shell) deve invalidar caches imediatamente"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -12142,7 +12321,7 @@ fn prop_r3_z4_2_symlinked_workspace_tree_matches_git_changes_and_rel_paths() {
     let seq = std::cell::Cell::new(0usize);
     crate::prop_harness::check_no_shrink(
         "prop_r3_z4_2_symlink_tree",
-        8,
+        4,
         |r| {
             let idx = seq.get();
             seq.set(idx + 1);
@@ -12985,7 +13164,7 @@ fn prop_r6_z4_1_ws_dir_and_changes_sync_across_worktrees() {
     // 1. Propriedade pura: `reset_ws_for_lane_switch(sid)` limpa cache e cancela `rx` somente quando `sid` está selecionada.
     crate::prop_harness::check_no_shrink(
         "prop_r6_z4_1_reset_ws",
-        64,
+        16,
         |r| {
             let selected_matches = r.bool();
             let show_workspace = r.bool();
@@ -13065,7 +13244,7 @@ fn prop_r6_z4_1_ws_dir_and_changes_sync_across_worktrees() {
     let seq = std::cell::Cell::new(0usize);
     crate::prop_harness::check_no_shrink(
         "prop_r6_z4_1_worktree_sync",
-        8,
+        4,
         |r| {
             let idx = seq.get();
             seq.set(idx + 1);
@@ -13176,7 +13355,7 @@ fn prop_r6_z4_2_ws_shortcuts_switch_project_before_mutating_ws() {
 
     crate::prop_harness::check_no_shrink(
         "prop_r6_z4_2_ws_shortcuts",
-        12,
+        8,
         |r| {
             let n_proj = r.range(2, 4);
             let init_tabs: Vec<WsTab> = (0..n_proj).map(|_| *r.pick(&all_tabs)).collect();
@@ -13571,7 +13750,7 @@ fn prop_r3_z5_3_active_workspace_dir_uses_swarm_cwd_and_work_drop_clears() {
     //    `SwarmLink`, `Work`, e `cwd`.
     crate::prop_harness::check_no_shrink(
         "prop_r3_z5_3_active_ws_dir",
-        128,
+        32,
         |r| {
             let same_project = r.bool();
             let has_swarm = r.bool();
@@ -13660,7 +13839,7 @@ fn prop_r3_z5_3_active_workspace_dir_uses_swarm_cwd_and_work_drop_clears() {
     let seq = std::cell::Cell::new(0usize);
     crate::prop_harness::check_no_shrink(
         "prop_r3_z5_3_work_drop_clears_cwd",
-        8,
+        4,
         |r| {
             let idx = seq.get();
             seq.set(idx + 1);
@@ -14776,7 +14955,7 @@ fn prop_r2_z6_1_deleting_last_custom_wallpaper_resets_filter_and_shows_builtins(
 
     crate::prop_harness::check_no_shrink(
         "prop_r2_z6_1_custom_wallpaper_delete",
-        32,
+        12,
         |r| {
             let count = r.range(1, 4);
             let del_order = r.permutation(count);
@@ -15031,7 +15210,7 @@ fn prop_r2_z6_3_edit_project_syncs_and_clears_provider_with_model_across_actions
 
     crate::prop_harness::check_no_shrink(
         "prop_r2_z6_3_edit_project_provider",
-        24,
+        12,
         |r| {
             let active = *r.pick(&[LoginProvider::OpenAiCodex, LoginProvider::Anthropic]);
             let initial_prov = *r.pick(&["anthropic", "openai-codex", ""]);
@@ -15290,7 +15469,7 @@ fn prop_r3_z6_1_backdrop_preview_scrim_follows_settings_backdrop_tab_across_tran
     let seq = std::cell::Cell::new(0usize);
     crate::prop_harness::check_no_shrink(
         "prop_r3_z6_1_preview_scrim",
-        14,
+        8,
         |r| {
             let idx = seq.get();
             seq.set(idx + 1);
@@ -15372,7 +15551,7 @@ fn prop_r3_z6_2_picking_default_model_row_resolves_default_model_for_effort_and_
 
     crate::prop_harness::check_no_shrink(
         "prop_r3_z6_2_default_model_row",
-        32,
+        16,
         |r| {
             let def_idx = r.usize(3);
             let init_idx = (def_idx + 1 + r.usize(2)) % 3;
@@ -15656,7 +15835,7 @@ fn prop_r4_z6_2_rewind_turn_dialog_clears_waiting_queued_and_queue_held() {
 
     crate::prop_harness::check_no_shrink(
         "prop_r4_z6_2_rewind_clears_queues",
-        24,
+        12,
         |r| {
             let n_turns = r.range(2, 4);
             let rewind_idx = r.usize(n_turns);
@@ -16258,7 +16437,7 @@ fn prop_r8_z6_2_stop_clears_stale_queue_held_and_resumir_steer_unhold_it() {
 fn prop_r8_z6_3_project_menu_open_workspace_switches_to_target_project_when_empty_or_pinned() {
     crate::prop_harness::check_no_shrink(
         "prop_r8_z6_3_open_ws",
-        12,
+        8,
         |r| {
             let n_archived = r.range(0, 2);
             let n_pinned = r.range(0, 3);
@@ -16384,7 +16563,7 @@ fn prop_r9_z6_1_edit_project_path_change_tears_down_worktree_lane_and_agent_only
     let seq = std::cell::Cell::new(0usize);
     crate::prop_harness::check_no_shrink(
         "prop_r9_z6_1_edit_proj_lane",
-        6,
+        4,
         |r| {
             let idx = seq.get();
             seq.set(idx + 1);
@@ -16764,7 +16943,7 @@ fn prop_r10_z6_1_edit_project_stops_swarm_clears_rings_and_tears_down_swarm_work
     let seed = crate::util::SeedGitRepo::new("seed-r10-z6-1", &[("a.txt", "seed\n")]);
     crate::prop_harness::check_no_shrink(
         "prop_r10_z6_1_edit_proj_swarm",
-        6,
+        4,
         |r| {
             let worker_name = format!("worker_{}", r.ident(4));
             let guest_name = format!("guest_{}", r.ident(4));

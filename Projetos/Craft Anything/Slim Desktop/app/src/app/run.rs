@@ -945,8 +945,7 @@ impl App {
         }
     }
 
-    /// O modo do Slim desta conversa agora: a autonomia dela (ou a do projeto); agente de swarm
-    /// fica no automático (ver `slim::engine_mode`).
+    /// O modo do Slim desta conversa agora: a autonomia dela (ou a do projeto); ver `slim::engine_mode`.
     pub(in crate::app) fn session_mode(&self, sid: u64) -> slim_core::OperatingMode {
         let s = self.store.session(sid);
         let autonomy = s
@@ -2964,15 +2963,22 @@ impl App {
         let mut recovery = None;
         let mut no_login = false;
         let mut ws_mutated = false;
+        let mut mark_dirty = false;
         for ev in events.drain(..) {
             ws_mutated |= match &ev {
                 AgentEvent::ToolInput { .. } => true,
+                AgentEvent::ToolSource { .. } => false,
                 AgentEvent::ToolEnd {
                     id,
                     is_error: false,
                     ..
                 } => tool_may_mutate_workspace(&s.messages, id),
                 _ => false,
+            };
+            mark_dirty |= match &ev {
+                AgentEvent::Beat | AgentEvent::ToolSource { .. } => false,
+                AgentEvent::ToolStart { id, .. } => !is_open_codemode_step(&s.messages, id),
+                _ => true,
             };
             no_login |= matches!(&ev, AgentEvent::Error(t) if t == crate::slim::NO_PROVIDER_PT);
             let ev = match ev {
@@ -3121,7 +3127,14 @@ impl App {
         {
             self.queue_held.remove(&sid);
         }
-        self.save.dirty = true;
+        if mark_dirty
+            || ended_turn
+            || exited
+            || ws_mutated
+            || self.save.last_save.elapsed() >= SAVE_EVERY_RUNNING
+        {
+            self.save.dirty = true;
+        }
         ended_now
     }
 
@@ -4034,23 +4047,55 @@ pub(in crate::app) fn is_readonly_tool_name(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "read"
             | "notebookread"
+            | "readmany"
             | "list"
             | "ls"
             | "glob"
+            | "stat"
             | "grep"
+            | "grepindex"
             | "find"
             | "search"
             | "code_intel"
+            | "outlinemany"
+            | "graph"
+            | "readartifact"
+            | "artifact_read"
+            | "history_recall"
             | "webfetch"
             | "websearch"
             | "fetch"
             | "web_search"
+            | "todo"
             | "todowrite"
             | "todoread"
             | "update_plan"
             | "write_todos"
             | "todo_write"
+            | "codemode"
+            | "batch_code"
     )
+}
+
+/// Reconhece se `call_id` é um passo interno (`ToolStepStarted`) de uma célula
+/// `codemode`/`batch_code` ainda aberta nesta conversa.
+fn is_open_codemode_step(messages: &[Msg], call_id: &str) -> bool {
+    if !call_id.contains(':') {
+        return false;
+    }
+    messages.iter().rev().any(|m| match m {
+        Msg::Tool {
+            id,
+            name,
+            output: None,
+            ..
+        } if (name.eq_ignore_ascii_case("codemode") || name.eq_ignore_ascii_case("batch_code"))
+            && !id.is_empty() =>
+        {
+            is_codemode_child_id(id, call_id)
+        }
+        _ => false,
+    })
 }
 
 pub(in crate::app) fn tool_may_mutate_workspace(messages: &[Msg], call_id: &str) -> bool {
@@ -4156,7 +4201,7 @@ pub(in crate::app) fn apply_event(
                 ended_ms: 0,
             })
         }
-        AgentEvent::ToolInput { id, input } => {
+        AgentEvent::ToolInput { id, input } | AgentEvent::ToolSource { id, input } => {
             if let Some(idx) = s
                 .messages
                 .iter()
