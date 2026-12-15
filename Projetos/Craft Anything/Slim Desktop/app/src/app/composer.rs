@@ -1294,7 +1294,8 @@ impl App {
             "Descreva a tarefa para o agente…"
         };
         let font = FontId::proportional(theme::FS_READ);
-        let reserved_w = self.one_line_reserved_w(ui, sid, pid);
+        let context_pair = pid.and_then(|p| self.session_context_pair(sid, p));
+        let reserved_w = self.one_line_reserved_w(ui, sid, pid, context_pair);
         let text_w = (ui.available_width() - reserved_w).max(120.0);
         let swarm_tag =
             swarm::swarm_task(&self.composer).is_some() && self.swarm_offer(sid) == Some(true);
@@ -1391,7 +1392,7 @@ impl App {
                                 self.attach_button(ui, pid);
                                 text_edit(ui, &mut self.composer, 1, text_w, theme::CONTROL_H, smooth_inset);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    send |= self.composer_controls(ui, sid, running, pid);
+                                    send |= self.composer_controls(ui, sid, running, pid, context_pair);
                                 });
                             });
                         } else {
@@ -1473,7 +1474,7 @@ impl App {
                                 self.attach_button(ui, pid);
                                 if !in_session { self.project_switch(ui); }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    send |= self.composer_controls(ui, sid, running, pid);
+                                    send |= self.composer_controls(ui, sid, running, pid, context_pair);
                                     if !in_session && let Some(pid) = pid && let Some(b) = self.project_branch(pid) {
                                         branch_tag(ui, &p, ui.available_rect_before_wrap(), &b);
                                     }
@@ -1699,9 +1700,10 @@ impl App {
         self.comp.cmd_hidden = None;
         if let Some(q) = slash_query(&self.composer) {
             let swarm_ok = self.swarm_offer(sid) == Some(true);
+            let compact_ok = sid.is_some_and(|id| self.slim_session(id).is_some());
             let q = q.to_lowercase();
             let offered = |name: &str| {
-                (swarm_ok || name != SWARM_COMMAND) && (sid.is_some() || name != COMPACT_COMMAND)
+                (swarm_ok || name != SWARM_COMMAND) && (compact_ok || name != COMPACT_COMMAND)
             };
             let mut scored: Vec<(i32, String, String)> = Vec::new();
             for (name, desc) in SLASH_COMMANDS {
@@ -2139,26 +2141,35 @@ impl App {
     /// Contexto quase cheio: avisa acima do campo e oferece resumir aqui (`/compact`) ou continuar numa sessão nova.
     pub(in crate::app) fn context_notice(&mut self, ui: &mut Ui, sid: u64) {
         let urgent = self.asks.contains_key(&sid) || self.paused.contains_key(&sid);
-        let Some(s) = self.store.session(sid) else {
+        let Some(pid) = self.store.session(sid).map(|s| s.project_id) else {
             return;
         };
-        let (used, window) = s.context;
+        let (used, window) = self.session_context_pair(Some(sid), pid).unwrap_or((0, 0));
         let share = if window > 0 {
             used as f32 / window as f32
         } else {
             0.0
         };
         let pct = (share * 100.0).round().min(100.0) as u8;
+        let auto_pct = self.session_auto_compact_pct(Some(sid), pid, window);
+        let warn_pct = context_warn_pct_for(auto_pct);
+        // Após compactação ou rewind que reduz o uso abaixo do limiar de aviso, libera o dismiss antigo.
+        if u32::from(pct) < warn_pct
+            && let Some(u) = self.session_ui.get_mut(&sid)
+            && u.context_notice_dismissed.is_some()
+        {
+            u.context_notice_dismissed = None;
+        }
         let dismissed = self.ui_state(sid).and_then(|u| u.context_notice_dismissed);
         let shown = !urgent
-            && share >= CONTEXT_WARN
+            && window > 0
+            && u32::from(pct) >= warn_pct
             && dismissed.is_none_or(|d| pct >= d.saturating_add(10) || (pct >= 95 && d < 95));
         let speculative_ready = shown
             && self
                 .slim_session(sid)
                 .and_then(|(aid, cwd)| crate::slim::context_telemetry_snapshot(&cwd, &aid))
                 .is_some_and(|t| t.speculative_ready);
-        let auto_pct = if shown { auto_compact_pct(window) } else { 0 };
         let can_compact = self.slim_session(sid).is_some() && !self.waiting_held.contains_key(&sid);
         let running = self.runs.contains_key(&sid);
         let p = self.theme.palette;
@@ -2180,7 +2191,9 @@ impl App {
             p.warning,
             |ui| {
                 let fresh_btn = Btn::new("Continuar em sessão nova", Kind::Secondary).small();
-                let compact_btn = Btn::new("Resumir", Kind::Soft).small();
+                let compact_btn = Btn::new("Resumir", Kind::Soft)
+                    .small()
+                    .enabled(!self.compacting.contains(&sid));
                 let bw = fresh_btn.width(ui)
                     + if can_compact {
                         compact_btn.width(ui) + ui.spacing().item_spacing.x
@@ -2533,8 +2546,8 @@ impl App {
                 }
                 TrayPart::Queue => self.queue_body(ui, sid),
                 TrayPart::Subagents => {
-                    if let Some((_, visible)) = &subs {
-                        dock_body(ui, |ui| self.subagents_body(ui, sid, visible));
+                    if let Some((_, Some((captured_at, list)))) = &subs {
+                        dock_body(ui, |ui| self.subagents_body(ui, sid, *captured_at, list));
                     }
                 }
                 TrayPart::Jobs => {
@@ -2882,7 +2895,8 @@ impl App {
             .or_else(|| model_context_window(provider, model_id))
     }
 
-    /// Par `(usado, janela)` da alocação de contexto para exibição junto ao composer.
+    /// Par `(usado, janela)` da alocação de contexto para exibição junto ao composer, banner,
+    /// menu da conversa e aba Contexto (fonte única de verdade).
     pub(in crate::app) fn session_context_pair(
         &self,
         sid: Option<u64>,
@@ -2892,11 +2906,19 @@ impl App {
         if let Some(sid) = sid
             && let Some(s) = self.store.session(sid)
         {
-            if let Some((aid, cwd)) = self.slim_session(sid)
-                && let Some(live) = crate::slim::context_telemetry_snapshot(&cwd, &aid)
-                && live.context_window_tokens > 0
+            if proj.agent == AgentKind::Slim
+                && let Some(cwd) = self.run_cwd(s)
             {
-                return Some((live.estimated_tokens, live.context_window_tokens));
+                let key = s
+                    .agent_session
+                    .as_deref()
+                    .map(std::borrow::Cow::Borrowed)
+                    .unwrap_or_else(|| std::borrow::Cow::Owned(format!("__local_{sid}")));
+                if let Some(live) = crate::slim::context_telemetry_snapshot(&cwd, &key)
+                    && live.context_window_tokens > 0
+                {
+                    return Some((live.estimated_tokens, live.context_window_tokens));
+                }
             }
             if s.context.1 > 0 {
                 return Some(s.context);
@@ -2911,6 +2933,29 @@ impl App {
         Some((0, window))
     }
 
+    /// Limiar efetivo de compactação automática (em %) para uma sessão/projeto, lendo `[compaction]`
+    /// do `slim.toml` em cache e respeitando o teto suave da Anthropic oficial.
+    pub(in crate::app) fn session_auto_compact_pct(
+        &self,
+        sid: Option<u64>,
+        pid: u64,
+        window: u64,
+    ) -> u32 {
+        if window == 0 {
+            return 0;
+        }
+        let Some(proj) = self.store.project(pid) else {
+            return auto_compact_pct(window);
+        };
+        let cwd = sid
+            .and_then(|id| self.store.session(id))
+            .and_then(|s| self.run_cwd(s))
+            .unwrap_or_else(|| proj.path.clone());
+        let policy = crate::slim::compaction_policy_for(&cwd);
+        let provider = self.project_provider(proj);
+        effective_auto_compact_pct(window, &policy, provider)
+    }
+
     fn context_chip_width(&self, ui: &Ui, pair: (u64, u64)) -> f32 {
         let pct = context_pct(pair.0, pair.1);
         let text = format!("{pct}%");
@@ -2919,8 +2964,8 @@ impl App {
         7.0 + 10.0 + 5.0 + galley.size().x + 7.0
     }
 
-    fn context_chip(&mut self, ui: &mut Ui, sid: Option<u64>, pid: u64) {
-        let Some((used, window)) = self.session_context_pair(sid, pid) else {
+    fn context_chip(&mut self, ui: &mut Ui, sid: Option<u64>, pid: u64, pair: Option<(u64, u64)>) {
+        let Some((used, window)) = pair else {
             return;
         };
         let p = self.theme.palette;
@@ -2965,18 +3010,26 @@ impl App {
                 agent::int_br(window)
             ),
         );
-        let auto_pct = auto_compact_pct(window);
-        let tip = format!(
-            "Contexto: {} de {} tokens ({pct}%)\nCompactação automática em {auto_pct}% · clique para abrir o painel",
-            agent::int_br(used),
-            agent::int_br(window)
-        );
-        if hand(resp).on_hover_text(tip).clicked() {
+        let resp = hand(resp);
+        let clicked = if resp.hovered() {
+            let auto_pct = self.session_auto_compact_pct(sid, pid, window);
+            let tip = context_chip_tooltip(used, window, pct, auto_pct);
+            resp.on_hover_text(tip).clicked()
+        } else {
+            resp.clicked()
+        };
+        if clicked {
             self.open_ws_tab(Some(pid), WsTab::Context);
         }
     }
 
-    fn one_line_reserved_w(&self, ui: &Ui, sid: Option<u64>, pid: Option<u64>) -> f32 {
+    fn one_line_reserved_w(
+        &self,
+        ui: &Ui,
+        sid: Option<u64>,
+        pid: Option<u64>,
+        context_pair: Option<(u64, u64)>,
+    ) -> f32 {
         let p = self.theme.palette;
         let extra_queue = f32::from(sid.is_some_and(|s| self.busy(s)) && self.has_sendable_draft())
             * (theme::CONTROL_H + 6.0);
@@ -2992,7 +3045,7 @@ impl App {
         if let Some(pid) = pid
             && let Some(proj) = self.store.project(pid)
         {
-            if let Some(pair) = self.session_context_pair(sid, pid) {
+            if let Some(pair) = context_pair {
                 w += self.context_chip_width(ui, pair) + 6.0;
             }
             let (label, bars, _) = self.model_chip_spec(proj);
@@ -3018,11 +3071,12 @@ impl App {
         sid: Option<u64>,
         running: bool,
         pid: Option<u64>,
+        context_pair: Option<(u64, u64)>,
     ) -> bool {
         let send = self.send_or_stop(ui, sid, running);
         ui.add_space(theme::SPACE_S);
         if let Some(pid) = pid {
-            self.context_chip(ui, sid, pid);
+            self.context_chip(ui, sid, pid, context_pair);
             self.model_chip(ui, pid);
             let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
             ui.painter().vline(
@@ -4170,7 +4224,6 @@ pub(in crate::app) fn find_hits(msgs: &[Msg], query: &str) -> Vec<usize> {
 
 pub(in crate::app) const CONTEXT_WARN_PCT: u32 = 80;
 pub(in crate::app) const CONTEXT_DANGER_PCT: u32 = 95;
-pub(in crate::app) const CONTEXT_WARN: f32 = CONTEXT_WARN_PCT as f32 / 100.0;
 
 /// Cor do uso de contexto; `calm` é a cor de quem mostra, enquanto não há o que avisar.
 pub(in crate::app) fn context_color(pct: u32, calm: Color32, p: &Palette) -> Color32 {
@@ -4363,4 +4416,30 @@ pub(in crate::app) fn compose_handoff_prompt(h: &PendingHandoff, user_text: &str
         out.push_str(&format!("\n\n{ask}"));
     }
     out
+}
+
+pub(in crate::app) fn auto_compact_status_text(auto_pct: u32) -> String {
+    if auto_pct == 0 {
+        "Compactação automática desativada".to_string()
+    } else {
+        format!("Compactação automática em {auto_pct}%")
+    }
+}
+
+pub(in crate::app) fn auto_compact_tick_frac(auto_pct: u32) -> Option<f32> {
+    (auto_pct > 0).then(|| (auto_pct as f32 / 100.0).clamp(0.05, 0.98))
+}
+
+pub(in crate::app) fn context_chip_tooltip(
+    used: u64,
+    window: u64,
+    pct: u32,
+    auto_pct: u32,
+) -> String {
+    format!(
+        "Contexto: {} de {} tokens ({pct}%)\n{} · clique para abrir o painel",
+        agent::int_br(used),
+        agent::int_br(window),
+        auto_compact_status_text(auto_pct),
+    )
 }

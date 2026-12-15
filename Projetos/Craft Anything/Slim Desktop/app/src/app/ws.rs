@@ -2753,7 +2753,12 @@ impl App {
         };
         let cwd = self.run_cwd(&s);
         let tel = cwd.as_deref().and_then(|c| {
-            crate::slim::context_telemetry_snapshot(c, s.agent_session.as_deref().unwrap_or(""))
+            let key = s
+                .agent_session
+                .as_deref()
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| std::borrow::Cow::Owned(format!("__local_{sid}")));
+            crate::slim::context_telemetry_snapshot(c, &key)
         });
         let (used, window) = tel
             .as_ref()
@@ -2774,7 +2779,10 @@ impl App {
         ) = (None, None);
         let busy = self.busy(sid);
         let can_undo_rewind = !busy && cwd.as_deref().is_some_and(crate::slim::has_undo_rewind);
-        let mem_entries: Vec<slim_core::memory::MemoryEntry> =
+        if let Some((loaded_cwd, entries)) = self.ws.memory.rx.poll() {
+            self.ws.memory.cache = Some((loaded_cwd, Instant::now(), entries));
+        }
+        let mem_entries: std::sync::Arc<[slim_core::memory::MemoryEntry]> =
             if let Some(cwd_path) = cwd.as_deref() {
                 let fresh = self
                     .ws
@@ -2784,18 +2792,22 @@ impl App {
                     .is_some_and(|(cached_cwd, at, _)| {
                         cached_cwd == cwd_path && at.elapsed() < Duration::from_secs(2)
                     });
-                if !fresh {
-                    let loaded = slim_core::memory::load_project_memory(cwd_path);
-                    self.ws.memory.cache = Some((cwd_path.to_path_buf(), Instant::now(), loaded));
+                if !fresh && !self.ws.memory.rx.is_busy() {
+                    let dir = cwd_path.to_path_buf();
+                    self.ws.memory.rx.spawn(ui.ctx(), move || {
+                        let loaded = slim_core::memory::load_project_memory(&dir);
+                        (dir, std::sync::Arc::from(loaded.entries))
+                    });
                 }
                 self.ws
                     .memory
                     .cache
                     .as_ref()
-                    .map(|(_, _, mem)| mem.entries.clone())
-                    .unwrap_or_default()
+                    .filter(|(cached_cwd, _, _)| cached_cwd == cwd_path)
+                    .map(|(_, _, entries)| std::sync::Arc::clone(entries))
+                    .unwrap_or_else(|| std::sync::Arc::from([]))
             } else {
-                Vec::new()
+                std::sync::Arc::from([])
             };
 
         let ctx_header = |ui: &mut Ui, title: &str, right: Option<(String, Color32)>| {
@@ -2878,8 +2890,8 @@ impl App {
                             target_frac,
                             theme::MOTION_MOVE,
                         );
-                        let auto_pct = auto_compact_pct(window);
-                        let auto_frac = (auto_pct as f32 / 100.0).clamp(0.05, 0.98);
+                        let auto_pct =
+                            self.session_auto_compact_pct(Some(sid), s.project_id, window);
                         let (bar_r, bar_resp) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 9.0),
                             Sense::hover(),
@@ -2905,19 +2917,22 @@ impl App {
                                 bar_c,
                             );
                         }
-                        // Marcador visual da linha de auto-compact diretamente na trilha.
-                        let mark_x = bar_r.left() + bar_r.width() * auto_frac;
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(mark_x, bar_r.top() - 1.5),
-                                egui::pos2(mark_x, bar_r.bottom() + 1.5),
-                            ],
-                            Stroke::new(1.5, p.text3),
-                        );
+                        if let Some(auto_frac) = auto_compact_tick_frac(auto_pct) {
+                            // Marcador visual da linha de auto-compact diretamente na trilha.
+                            let mark_x = bar_r.left() + bar_r.width() * auto_frac;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(mark_x, bar_r.top() - 1.5),
+                                    egui::pos2(mark_x, bar_r.bottom() + 1.5),
+                                ],
+                                Stroke::new(1.5, p.text3),
+                            );
+                        }
                         let _ = bar_resp.on_hover_text(format!(
-                            "{} de {} tokens ({pct_f:.1}%)\nCompactação automática em {auto_pct}%",
+                            "{} de {} tokens ({pct_f:.1}%)\n{}",
                             agent::int_br(used),
                             agent::int_br(window),
+                            auto_compact_status_text(auto_pct),
                         ));
                         ui.horizontal(|ui| {
                             ui.label(
@@ -2930,8 +2945,13 @@ impl App {
                                 .color(p.text2),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let auto_label = if auto_pct == 0 {
+                                    "Compactação automática desativada".to_string()
+                                } else {
+                                    format!("Auto-compact em {auto_pct}%")
+                                };
                                 ui.label(
-                                    RichText::new(format!("Auto-compact em {auto_pct}%"))
+                                    RichText::new(auto_label)
                                         .size(theme::FS_CAPTION)
                                         .color(p.text3),
                                 );
@@ -2970,9 +2990,12 @@ impl App {
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        let can_compact_now = self.slim_session(sid).is_some()
+                            && !self.waiting_held.contains_key(&sid)
+                            && !self.compacting.contains(&sid);
                         if Btn::new("Compactar conversa (/compact)", Kind::Secondary)
                             .small()
-                            .enabled(!busy && !self.waiting_held.contains_key(&sid))
+                            .enabled(can_compact_now)
                             .show(ui, &p)
                             .clicked()
                         {
@@ -3173,7 +3196,7 @@ impl App {
                         );
                     }
 
-                    let det_id = Id::unique("ctx-detalhes");
+                    let det_id = Id::unique(("ctx-detalhes", sid));
                     let det_open = details_toggle(ui, &p, det_id, "Detalhes técnicos");
                     eased_collapse(ui, det_id.with("body"), det_open, |ui| {
                         ui.add_space(4.0);
@@ -3228,7 +3251,16 @@ impl App {
                                     });
                                 });
                             }
-                            let idx_stats = slim_core::project_index::aggregate_stats();
+                            let idx_stats = match &self.ws.idx_stats_cache {
+                                Some((at, cached)) if at.elapsed() < Duration::from_secs(1) => {
+                                    *cached
+                                }
+                                _ => {
+                                    let fresh = slim_core::project_index::aggregate_stats();
+                                    self.ws.idx_stats_cache = Some((Instant::now(), fresh));
+                                    fresh
+                                }
+                            };
                             let (mcp_hits, _) = slim_core::mcp::read_only_cache_stats();
                             let l4_stats = slim_core::cache_db::global_stats();
                             for (lbl, val) in [
@@ -3329,7 +3361,7 @@ impl App {
                         } else {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 6.0;
-                                for entry in &mem_entries {
+                                for entry in mem_entries.iter() {
                                     let kind_c = memory_kind_color(entry.kind, &p);
                                     let is_cmd =
                                         entry.kind == slim_core::memory::MemoryKind::Command;
@@ -3498,8 +3530,12 @@ impl App {
 
         drop(s);
 
-        if do_compact && self.send_inner(sid, "/compact".to_string()) {
-            self.queue_held.remove(&sid);
+        if do_compact {
+            if self.runs.contains_key(&sid) {
+                self.command_while_running(sid, COMPACT_COMMAND);
+            } else if self.compact(sid, COMPACT_COMMAND.to_string(), String::new()) {
+                self.queue_held.remove(&sid);
+            }
         }
         if do_undo_rewind && let Some(cwd_path) = cwd.as_deref() {
             match crate::slim::undo_last_rewind(cwd_path) {
@@ -3530,6 +3566,7 @@ impl App {
             ) {
                 Ok(_) => {
                     self.ws.memory.cache = None;
+                    self.ws.memory.rx.clear();
                     self.toast_with("Memória do projeto salva.", ToastIcon::Ok, None);
                 }
                 Err(err) => self.toast(err),
@@ -3539,7 +3576,10 @@ impl App {
             && let Some(cwd_path) = cwd.as_deref()
         {
             match slim_core::memory::remove_memory_entry(cwd_path, &id) {
-                Ok(_) => self.ws.memory.cache = None,
+                Ok(_) => {
+                    self.ws.memory.cache = None;
+                    self.ws.memory.rx.clear();
+                }
                 Err(err) => self.toast(err),
             }
         }

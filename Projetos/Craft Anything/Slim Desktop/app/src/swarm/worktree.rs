@@ -726,13 +726,31 @@ fn clone_ignored_cache_list(_repo_top: &Path, _dest: &Path, _ignored: &[PathBuf]
 /// O que a cópia tem a mais que o que já entrou no checkout da pessoa.
 pub fn pending(w: &Work) -> Result<Pending, String> {
     let from = w.since();
-    let status = git(&w.root, &["status", "--porcelain=v2", "--branch"])?;
+    let status = git(
+        &w.root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-uall",
+        ],
+    )?;
     let mut head = String::new();
     let mut dirty = 0usize;
     for line in status.lines() {
         if let Some(oid) = line.strip_prefix("# branch.oid ") {
             head = oid.trim().to_string();
         } else if !line.starts_with('#') && !line.trim().is_empty() {
+            // `snapshot` ignora intencionalmente arquivos untracked sensíveis/grandes
+            // (`.env*`, chaves, >10 MiB): não contá-los como `dirty` evita loop em `team land`.
+            if let Some(untracked) = line.strip_prefix("? ") {
+                let rel = untracked.trim().trim_matches('"');
+                if is_unsafe_snapshot_untracked(&w.root, rel) {
+                    continue;
+                }
+            }
             dirty += 1;
         }
     }
@@ -1081,12 +1099,9 @@ pub fn remove_under(project: &Path, allowed_root: &Path, w: &Work) -> Result<(),
     remove_under_with(project, allowed_root, w, false)
 }
 
-pub fn remove_under_with(
-    project: &Path,
-    allowed_root: &Path,
-    w: &Work,
-    force_branch: bool,
-) -> Result<(), String> {
+/// Valida se `w` está contido em `allowed_root` (e, para `Copy`, se o repositório pai é válido)
+/// antes de remover em background.
+pub fn check_removable_under(project: &Path, allowed_root: &Path, w: &Work) -> Result<(), String> {
     let has_parent = w
         .root
         .components()
@@ -1107,11 +1122,26 @@ pub fn remove_under_with(
             allowed_root.display()
         ));
     }
+    if w.kind == Workspace::Copy {
+        let _ = repo_root(project)?;
+    }
+    Ok(())
+}
+
+pub fn remove_under_with(
+    project: &Path,
+    allowed_root: &Path,
+    w: &Work,
+    force_branch: bool,
+) -> Result<(), String> {
+    check_removable_under(project, allowed_root, w)?;
     let del_flag = if force_branch { "-D" } else { "-d" };
     match w.kind {
         Workspace::Same => return Ok(()),
         Workspace::Copy => {
             let top = repo_root(project)?;
+            let repo_lock = worktree_add_lock(&top);
+            let _guard = crate::util::lock_unpoisoned(&repo_lock);
             if w.root.exists() {
                 git(
                     &top,
@@ -1128,6 +1158,8 @@ pub fn remove_under_with(
                     .map_err(|e| format!("could not delete the work folder: {e}"))?;
             }
             if let Ok(top) = repo_root(project) {
+                let repo_lock = worktree_add_lock(&top);
+                let _guard = crate::util::lock_unpoisoned(&repo_lock);
                 let _ = git(&top, &["branch", del_flag, &w.branch]);
             }
         }
@@ -1986,5 +2018,32 @@ mod tests {
             }
             remove_with(&sub_proj, &r.swarm(), &w, true).unwrap();
         }
+    }
+
+    #[test]
+    fn snapshot_and_pending_ignore_unsafe_untracked_files_in_untracked_subdirs() {
+        let r = Repo::new("unsafe-untracked-subdir");
+        let proj = r.proj();
+        let w = create(&proj, &r.dest("writer"), "swarm/s1/writer", Workspace::Copy).unwrap();
+
+        std::fs::create_dir_all(w.root.join("secrets")).unwrap();
+        std::fs::write(w.root.join("secrets/.env"), "API_KEY=do-not-commit\n").unwrap();
+
+        let p = snapshot(&w, "should skip unsafe untracked file in subdir").unwrap();
+        assert_eq!(p.commits, 0, "unsafe secrets/.env must not be committed");
+        assert_eq!(
+            p.dirty, 0,
+            "pending must report dirty == 0 for skipped secrets/.env in untracked subdir"
+        );
+        assert!(w.root.join("secrets/.env").exists());
+
+        // Safe sibling inside the same untracked subdir is still snapshotted cleanly,
+        // and `pending` continues to report `dirty == 0` afterward.
+        std::fs::write(w.root.join("secrets/public.txt"), "safe\n").unwrap();
+        let p2 = snapshot(&w, "commit safe sibling only").unwrap();
+        assert_eq!(p2.commits, 1);
+        assert_eq!(p2.dirty, 0);
+        assert_eq!(p2.files, vec!["secrets/public.txt".to_string()]);
+        assert_eq!(pending(&w).unwrap().dirty, 0);
     }
 }

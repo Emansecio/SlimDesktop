@@ -12736,3 +12736,379 @@ fn lote7_pool_host_oneshot_and_activity_fixes_hold() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hub_config_stamp_u64_detects_external_mcp_trust_edits() {
+    let _g = PoolTestGuard::new();
+    let ws = crate::util::TestDir::new("hub-trust-stamp");
+    let cfg = config_stamp(ws.path());
+    let trust_path = mcp_trust_path().expect("test mcp trust path");
+    if let Some(parent) = trust_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let prev = std::fs::read(&trust_path).ok();
+    let _ = std::fs::remove_file(&trust_path);
+
+    let stamp_absent = hub_config_stamp_u64(cfg);
+    std::fs::write(&trust_path, r#"{"trusted":["/proj"]}"#).unwrap();
+    let stamp_created = hub_config_stamp_u64(cfg);
+    assert_ne!(
+        stamp_absent, stamp_created,
+        "creating mcp-trust.json must change hub_config_stamp_u64"
+    );
+
+    std::fs::write(&trust_path, r#"{"trusted":["/proj","/other-project"]}"#).unwrap();
+    let stamp_edited = hub_config_stamp_u64(cfg);
+    assert_ne!(
+        stamp_created, stamp_edited,
+        "editing mcp-trust.json must change hub_config_stamp_u64"
+    );
+
+    match prev {
+        Some(bytes) => {
+            let _ = std::fs::write(&trust_path, bytes);
+        }
+        None => {
+            let _ = std::fs::remove_file(&trust_path);
+        }
+    }
+}
+
+#[test]
+fn concurrent_open_and_reserve_entry_share_one_pool_slot_without_duplicate_spawns() {
+    let mut g = PoolTestGuard::new();
+    let dir = crate::util::TestDir::new("slim-concurrent-reserve");
+    let cwd = dir.path().to_path_buf();
+    let canon = canonical_path(&cwd);
+    let cfg = config_stamp(&cwd);
+    let before_started = ENGINES_STARTED.load(Ordering::Relaxed);
+
+    // 1. Concurrent open() calls for the same `(cwd, Some(session))` share one reserved slot.
+    let mut r1 = req(Some("sess-shared"), Autonomy::Full, "", "p0");
+    r1.cwd = cwd.clone();
+    let key = EngineKey::of(&r1);
+    let reserved = {
+        let mut pool = lock(&POOL);
+        reserve_entry(&mut pool, &r1, &key, cfg, &None, canon.clone())
+    };
+    g.track_id(reserved.id);
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let threads: Vec<_> = (0..4)
+        .map(|i| {
+            let b = Arc::clone(&barrier);
+            let cwd = cwd.clone();
+            std::thread::spawn(move || {
+                let mut r = req(
+                    Some("sess-shared"),
+                    Autonomy::Full,
+                    "",
+                    &format!("prompt-{i}"),
+                );
+                r.cwd = cwd;
+                let (_handle, sub) = pair();
+                b.wait();
+                open(r.clone(), HostMsg::Prompt { req: r, sub });
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(
+        ENGINES_STARTED.load(Ordering::Relaxed),
+        before_started,
+        "concurrent open() on reserved (cwd, session) must not spawn duplicate engines"
+    );
+    {
+        let pool = lock(&POOL);
+        let matching: Vec<_> = pool
+            .iter()
+            .filter(|(_, e)| e.cwd == cwd && e.session.as_deref() == Some("sess-shared"))
+            .map(|(&id, _)| id)
+            .collect();
+        assert_eq!(matching, vec![reserved.id]);
+    }
+    let mut delivered = 0usize;
+    while reserved.msgs.try_recv().is_ok() {
+        delivered += 1;
+    }
+    assert_eq!(delivered, 4);
+    reserved.done.mark_done();
+
+    // 2. Concurrent prewarm open() calls for standby `(cwd, None)` share one reserved slot,
+    // and claiming it sets `standby_claimed` + `pending_key` on that slot.
+    let mut r_standby = req(None, Autonomy::Full, "", "");
+    r_standby.cwd = cwd.clone();
+    let standby_key = EngineKey::of(&r_standby);
+    let standby = {
+        let mut pool = lock(&POOL);
+        reserve_entry(&mut pool, &r_standby, &standby_key, cfg, &None, canon)
+    };
+    g.track_id(standby.id);
+
+    let standby_barrier = Arc::new(std::sync::Barrier::new(4));
+    let standby_threads: Vec<_> = (0..4)
+        .map(|_| {
+            let b = Arc::clone(&standby_barrier);
+            let mut r = req(None, Autonomy::Full, "", "");
+            r.cwd = cwd.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                open(r, HostMsg::Prewarm);
+            })
+        })
+        .collect();
+    for t in standby_threads {
+        t.join().unwrap();
+    }
+    assert_eq!(
+        ENGINES_STARTED.load(Ordering::Relaxed),
+        before_started,
+        "concurrent standby open() must not spawn duplicate standby engines"
+    );
+    {
+        let pool = lock(&POOL);
+        let matching: Vec<_> = pool
+            .iter()
+            .filter(|(_, e)| e.cwd == cwd && e.session.is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        assert_eq!(matching, vec![standby.id]);
+    }
+
+    let mut claim_req = req(None, Autonomy::Full, "", "first prompt");
+    claim_req.cwd = cwd.clone();
+    claim_req.local_session_key = Some("__local_standby".into());
+    let (_h_claim, sub_claim) = pair();
+    open(
+        claim_req.clone(),
+        HostMsg::Prompt {
+            req: claim_req,
+            sub: sub_claim,
+        },
+    );
+    assert_eq!(ENGINES_STARTED.load(Ordering::Relaxed), before_started);
+    assert!(matches!(
+        standby.msgs.try_recv(),
+        Ok(HostMsg::Prompt { .. })
+    ));
+    {
+        let pool = lock(&POOL);
+        let entry = &pool[&standby.id];
+        assert!(entry.standby_claimed);
+        assert_eq!(entry.pending_key.as_deref(), Some("__local_standby"));
+    }
+    standby.done.mark_done();
+}
+
+#[test]
+fn host_sync_pending_key_promotes_standby_live_context() {
+    let mut g = PoolTestGuard::new();
+    let dir = crate::util::TestDir::new("slim-sync-pending-key");
+    let cwd = dir.path().to_path_buf();
+    let id = u64::MAX - 9060;
+    g.track_id(id);
+    g.track_ctx(cwd.clone(), "__local_standby".into());
+    g.track_ctx(cwd.clone(), "sess-promoted".into());
+
+    {
+        let mut pool = lock(&POOL);
+        pool.insert(
+            id,
+            HostEntry {
+                tx: Some(channel::<HostMsg>().0),
+                cwd: cwd.clone(),
+                canonical_cwd: canonical_path(&cwd),
+                session: None,
+                pending_key: Some("__local_standby".into()),
+                standby_claimed: true,
+                ..HostEntry::default()
+            },
+        );
+    }
+
+    let mut rig = Host::fake_for_test(id, cwd.clone(), None);
+    rig.data_tx
+        .send(UiEvent::ContextTelemetry {
+            provider: "anthropic".into(),
+            model: "claude-opus-4-7".into(),
+            system_bytes: 1_000,
+            tool_schema_bytes: 2_000,
+            history_bytes: 3_000,
+            tool_result_bytes: 500,
+            estimated_tokens: 42_000,
+            context_window_tokens: 200_000,
+        })
+        .unwrap();
+    let (start, dead) = rig.host.idle_events_for_test();
+    assert!(start.is_none() && !dead);
+    assert_eq!(
+        context_telemetry_snapshot(&cwd, "__local_standby")
+            .expect("telemetry recorded under synced pending_key")
+            .estimated_tokens,
+        42_000
+    );
+
+    rig.ctrl_tx
+        .send(UiEvent::SessionSnapshot {
+            session_id: SessionId("sess-promoted".into()),
+            cwd: cwd.to_string_lossy().into_owned(),
+            skill_names: Vec::new(),
+        })
+        .unwrap();
+    let (start, dead) = rig.host.idle_events_for_test();
+    assert!(start.is_none() && !dead);
+    assert!(
+        context_telemetry_snapshot(&cwd, "__local_standby").is_none(),
+        "pending_key entry must be removed after promotion"
+    );
+    assert_eq!(
+        context_telemetry_snapshot(&cwd, "sess-promoted")
+            .expect("telemetry promoted to real session")
+            .estimated_tokens,
+        42_000
+    );
+    {
+        let pool = lock(&POOL);
+        let entry = &pool[&id];
+        assert_eq!(entry.session.as_deref(), Some("sess-promoted"));
+        assert!(entry.pending_key.is_none());
+        assert!(!entry.standby_claimed);
+    }
+    clear_live_context(&cwd, Some("sess-promoted"));
+}
+
+#[test]
+fn detached_cancelled_run_with_subagents_arms_close_at_once_subagents_finish() {
+    let mut g = PoolTestGuard::new();
+    let dir = crate::util::TestDir::new("slim-subagents-close-at");
+    let cwd = dir.path().to_path_buf();
+    let id = u64::MAX - 9061;
+    g.track_id(id);
+
+    {
+        let mut pool = lock(&POOL);
+        pool.insert(
+            id,
+            HostEntry {
+                tx: Some(channel::<HostMsg>().0),
+                cwd: cwd.clone(),
+                canonical_cwd: canonical_path(&cwd),
+                session: Some("s-sub-close".into()),
+                ..HostEntry::default()
+            },
+        );
+    }
+
+    let make_sub = |status: SubagentStatus| SubagentInfo {
+        id: "sa-1".into(),
+        role: "Worker".into(),
+        prompt_summary: String::new(),
+        mode: slim_core::OperatingMode::Auto,
+        status,
+        activity: String::new(),
+        steps: Vec::new(),
+        live_text: String::new(),
+        thinking: false,
+        live_thinking: String::new(),
+        result: None,
+        error: None,
+        elapsed_ms: 100,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        model: None,
+        model_tier: Default::default(),
+        worktree_path: None,
+        pending_steers: 0,
+        queued_messages: 0,
+        uncached_input_tokens: 0,
+        reasoning_tokens: 0,
+        turns_used: 1,
+        max_turns: 40,
+        total_steps: 0,
+        update_seq: 1,
+        tool_call_id: None,
+    };
+
+    let mut rig = Host::fake_for_test(id, cwd.clone(), Some("s-sub-close".into()));
+    // Mark 1 active subagent before STOP_GRACE expires.
+    rig.data_tx
+        .send(UiEvent::SubagentsChanged {
+            subagents: vec![make_sub(SubagentStatus::Running)],
+        })
+        .unwrap();
+    let _ = rig.host.idle_events_for_test();
+    assert_eq!(lock(&POOL)[&id].subagents, 1);
+
+    // 1. STOP_GRACE expires while `subagents > 0`: detaches run without arming `close_at`.
+    let (h1, sub1) = pair();
+    let mut run = Run::new(
+        sub1,
+        State {
+            running: true,
+            ..State::default()
+        },
+    );
+    run.cancel_at = Some(Instant::now() - STOP_GRACE - Duration::from_millis(50));
+
+    let data_tx = rig.data_tx.clone();
+    let wake = rig.wake.clone();
+    let step1 = std::thread::spawn(move || {
+        let mut saw_exit = false;
+        while let Ok(ev) = h1.rx.recv_timeout(Duration::from_secs(2)) {
+            if matches!(ev, AgentEvent::Exited { code: None, .. }) {
+                saw_exit = true;
+                break;
+            }
+        }
+        assert!(saw_exit, "STOP_GRACE must detach sub1");
+        std::thread::sleep(Duration::from_millis(15));
+        data_tx.send(UiEvent::RunCompleted { run_id: 1 }).unwrap();
+        wake.notify();
+    });
+    assert!(matches!(rig.host.drive_for_test(&mut run), Next::Idle));
+    step1.join().unwrap();
+    assert!(run.detached);
+    assert!(
+        run.close_at.is_none(),
+        "close_at must not be armed while subagents > 0"
+    );
+
+    // 2. While detached, subagents finish (`self.subagents` drops to 0) -> arms `close_at`.
+    run.st.end = None;
+    run.st.running = true;
+    let data_tx2 = rig.data_tx.clone();
+    let wake2 = rig.wake.clone();
+    let step2 = std::thread::spawn(move || {
+        data_tx2
+            .send(UiEvent::SubagentsChanged {
+                subagents: vec![make_sub(SubagentStatus::Completed)],
+            })
+            .unwrap();
+        wake2.notify();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&POOL)[&id].subagents > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(lock(&POOL)[&id].subagents, 0);
+        std::thread::sleep(Duration::from_millis(15));
+        data_tx2.send(UiEvent::RunCompleted { run_id: 2 }).unwrap();
+        wake2.notify();
+    });
+    assert!(matches!(rig.host.drive_for_test(&mut run), Next::Idle));
+    step2.join().unwrap();
+    assert!(
+        run.close_at.is_some(),
+        "close_at must be armed once subagents finish"
+    );
+
+    // 3. Once `close_at` expires, `drive` closes the host (`Next::Close`).
+    run.st.end = None;
+    run.close_at = Some(Instant::now() - Duration::from_millis(10));
+    assert!(matches!(rig.host.drive_for_test(&mut run), Next::Close));
+
+    clear_live_subagents(&cwd, Some("s-sub-close"), None);
+}

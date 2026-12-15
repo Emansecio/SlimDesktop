@@ -5842,11 +5842,16 @@ fn the_composer_menu_offers_swarm_only_where_it_does_something() {
         "nenhum comando com esse começo"
     );
     let sid = app.store.add_session(pid);
-    app.store.session_mut(sid).unwrap().swarm = Some(store::SwarmLink::new(
-        "s1",
-        "coordenador",
-        Default::default(),
-    ));
+    {
+        let s = app.store.session_mut(sid).unwrap();
+        s.agent_session = Some("sess-swarm".into());
+        s.agent_session_kind = Some(AgentKind::Slim);
+        s.swarm = Some(store::SwarmLink::new(
+            "s1",
+            "coordenador",
+            Default::default(),
+        ));
+    }
     app.composer = "/".into();
     // Os outros comandos continuam todos lá, na ordem da lista.
     let rest = SLASH_COMMANDS
@@ -17953,6 +17958,15 @@ fn fuzzy_slash_and_mode_stage_completion() {
         std::sync::Arc::new(Vec::new()),
     ));
     app.composer = "/cmp".into();
+    // U7: sem sessão do Slim aberta, /compact não é sugerido no autocomplete.
+    assert!(
+        app.composer_menu(&ctx, Some(sid), pid).is_none(),
+        "/compact só deve aparecer quando a sessão do Slim já existir"
+    );
+    if let Some(s) = app.store.session_mut(sid) {
+        s.agent_session = Some("sess-cmp".into());
+        s.agent_session_kind = Some(AgentKind::Slim);
+    }
     assert!(
         matches!(app.composer_menu(&ctx, Some(sid), pid), Some(ComposerMenu::Slash(c)) if c.iter().any(|(n, _)| n == COMPACT_COMMAND))
     );
@@ -19102,18 +19116,14 @@ fn context_tab_memory_remove_button_is_compact_and_never_overlaps_long_commands(
     app.ws.memory.cache = Some((
         cwd.clone(),
         Instant::now(),
-        slim_core::memory::ProjectMemory {
-            schema_version: 1,
-            project_root: cwd.display().to_string(),
-            entries: vec![slim_core::memory::MemoryEntry {
-                id: "mem-long".into(),
-                kind: slim_core::memory::MemoryKind::Command,
-                text: "/opt/homebrew/bin/psql -d artex_test_db -c \"SELECT count(*) AS exemption_log_rows FROM target_events_very_long_table_name\"".into(),
-                source: slim_core::memory::MemorySource::User,
-                updated_at_ms: 1,
-                hits: 1,
-            }],
-        },
+        std::sync::Arc::from(vec![slim_core::memory::MemoryEntry {
+            id: "mem-long".into(),
+            kind: slim_core::memory::MemoryKind::Command,
+            text: "/opt/homebrew/bin/psql -d artex_test_db -c \"SELECT count(*) AS exemption_log_rows FROM target_events_very_long_table_name\"".into(),
+            source: slim_core::memory::MemorySource::User,
+            updated_at_ms: 1,
+            hits: 1,
+        }]),
     ));
     let ctx = headless();
     ctx.enable_accesskit();
@@ -19809,4 +19819,340 @@ fn composer_rgb_halo_and_effort_gradient_stay_bounded_and_distinct() {
     assert_ne!(mid, high);
     assert_ne!(high, max);
     assert_eq!(spectral_color(0.0, true), spectral_color(1.0, true));
+}
+
+#[test]
+fn lote5_non_turn_command_bubbles_fork_context_spend_and_duplicate_compact_guard() {
+    // U5 + NEW-8: bolhas de comando local não contam como turnos de usuário.
+    assert!(is_non_turn_command_bubble("/compact"));
+    assert!(is_non_turn_command_bubble("/compact preserve tests"));
+    assert!(is_non_turn_command_bubble("!git status"));
+    assert!(is_non_turn_command_bubble("!& cargo test"));
+    assert!(is_non_turn_command_bubble("/mcp"));
+    assert!(is_non_turn_command_bubble("/jobs"));
+    assert!(is_non_turn_command_bubble("/prompt-audit"));
+    assert!(!is_non_turn_command_bubble("Explique a arquitetura"));
+    assert!(!is_non_turn_command_bubble("/prompt-audit deep"));
+
+    // U2 + U8 + U10: clique duplo em compact, non_turn_runs não limpa role_prompt_pending,
+    // e fork_session_at_turn preserva spend_msg_offset e s.context.
+    let mut st = Store::default();
+    let pid = st.add_project("p", PathBuf::from("/tmp"), AgentKind::Slim, Autonomy::Full);
+    let sid = st.add_session(pid);
+    if let Some(s) = st.session_mut(sid) {
+        s.agent_session = Some("sess-1".into());
+        s.agent_session_kind = Some(AgentKind::Slim);
+        s.context = (40_000, 200_000);
+        s.messages.push(Msg::User {
+            text: "primeiro turno".into(),
+            at_ms: 1,
+            model: String::new(),
+        });
+        s.messages.push(Msg::Assistant { text: "ok".into() });
+        s.messages.push(Msg::User {
+            text: "/compact".into(),
+            at_ms: 2,
+            model: String::new(),
+        });
+        s.messages.push(Msg::User {
+            text: "!ls".into(),
+            at_ms: 3,
+            model: String::new(),
+        });
+        let mut link = store::SwarmLink::new("sw1", "w1", crate::swarm::roster::Role::Worker);
+        link.role_prompt_pending = true;
+        s.swarm = Some(link);
+    }
+    let mut app = App::new(st, None, None);
+
+    // U2: com compacting ativo, nova chamada compact() é rejeitada sem duplicar bolha.
+    let msg_count_before = app.store.session(sid).unwrap().messages.len();
+    app.compacting.insert(sid);
+    assert!(!app.compact(sid, "/compact".into(), String::new()));
+    assert_eq!(
+        app.store.session(sid).unwrap().messages.len(),
+        msg_count_before
+    );
+    app.compacting.remove(&sid);
+
+    // U8: término de non_turn_run não limpa role_prompt_pending nem entra em ended.
+    let (h, tx) = crate::slim::scripted_run();
+    app.runs.insert(sid, h);
+    app.non_turn_runs.insert(sid);
+    tx.send(AgentEvent::Done {
+        summary: String::new(),
+        is_error: false,
+    })
+    .unwrap();
+    tx.send(AgentEvent::Exited {
+        code: Some(0),
+        stderr_tail: String::new(),
+    })
+    .unwrap();
+    let (ended, _) = app.drain_runs();
+    assert!(
+        ended.is_empty(),
+        "non-turn run must not trigger swarm turn_ended"
+    );
+    assert!(
+        app.store
+            .session(sid)
+            .unwrap()
+            .swarm
+            .as_ref()
+            .unwrap()
+            .role_prompt_pending,
+        "non-turn run must keep role_prompt_pending true"
+    );
+
+    // U10: fork_session_at_turn copia spend_msg_offset e s.context no fim da conversa.
+    let last_idx = app.store.session(sid).unwrap().messages.len() - 1;
+    app.fork_session_at_turn(sid, last_idx);
+    let new_sid = app.store.selected_session.unwrap();
+    assert_ne!(new_sid, sid);
+    let forked = app.store.session(new_sid).unwrap();
+    assert_eq!(forked.spend_msg_offset, forked.messages.len());
+    assert_eq!(forked.context, (40_000, 200_000));
+}
+
+#[test]
+fn lote6_anthropic_1m_soft_cap_warn_threshold_and_notice_dismiss_reset() {
+    let default_policy = slim_core::context::CompactionPolicy::default();
+    // NEW-6: Anthropic 1M respeita soft_compaction_window_cap() == 185_000 (~17% em janela de 1M).
+    let anth_1m = effective_auto_compact_pct(
+        1_000_000,
+        &default_policy,
+        Some(slim_tui::api::LoginProvider::Anthropic),
+    );
+    assert_eq!(anth_1m, 17);
+    assert_eq!(context_warn_pct_for(anth_1m), 12);
+
+    // U9: 1M não-Anthropic avisa em 75% (abaixo de auto-compact em 80%) e política customizada é respeitada.
+    assert_eq!(context_warn_pct_for(80), 75);
+    assert_eq!(context_warn_pct_for(92), CONTEXT_WARN_PCT);
+    let custom = slim_core::context::CompactionPolicy {
+        reserve_tokens: 80_000,
+        ..default_policy
+    };
+    assert_eq!(effective_auto_compact_pct(200_000, &custom, None), 60);
+    let disabled = slim_core::context::CompactionPolicy {
+        enabled: false,
+        ..slim_core::context::CompactionPolicy::default()
+    };
+    assert_eq!(effective_auto_compact_pct(200_000, &disabled, None), 0);
+
+    // U9: após compactação reduzir uso abaixo do limiar, context_notice_dismissed volta a None.
+    let mut st = Store::default();
+    let pid = st.add_project("p", PathBuf::from("/tmp"), AgentKind::Mock, Autonomy::Full);
+    let sid = st.add_session(pid);
+    if let Some(s) = st.session_mut(sid) {
+        s.context = (40_000, 200_000); // 20% < 80%
+    }
+    let mut app = App::new(st, None, None);
+    app.ui_state_mut(sid).context_notice_dismissed = Some(88);
+    let ctx = headless();
+    let mut out = ctx.run_ui(input(0.0, vec![]), |ui| {
+        app.context_notice(ui, sid);
+    });
+    out.textures_delta.clear();
+    assert_eq!(
+        app.ui_state(sid).and_then(|u| u.context_notice_dismissed),
+        None
+    );
+}
+
+#[test]
+fn clear_session_run_state_clears_compacting_and_non_turn_runs() {
+    let (mut app, _, sid) = app_with(AgentKind::Slim, Autonomy::Full);
+    app.compacting.insert(sid);
+    app.non_turn_runs.insert(sid);
+
+    app.clear_session_run_state(sid, false);
+
+    assert!(!app.compacting.contains(&sid));
+    assert!(!app.non_turn_runs.contains(&sid));
+}
+
+#[test]
+fn stopping_non_turn_run_in_swarm_does_not_halt_next_turn() {
+    let (mut app, _, sid) = app_with(AgentKind::Slim, Autonomy::Full);
+    app.store.session_mut(sid).unwrap().swarm = Some(store::SwarmLink::new(
+        "sw-stop",
+        "w1",
+        crate::swarm::roster::Role::Worker,
+    ));
+    let (h, tx) = crate::slim::scripted_run();
+    app.runs.insert(sid, h);
+    app.non_turn_runs.insert(sid);
+
+    app.stop(sid);
+    assert!(
+        !app.swarm.halted.contains(&sid),
+        "stopping a non-turn run must not set swarm.halted"
+    );
+
+    // Mesmo que `swarm.halted` estivesse marcado, o fim do non_turn_run deve limpá-lo.
+    app.swarm.halted.insert(sid);
+    tx.send(AgentEvent::Done {
+        summary: String::new(),
+        is_error: false,
+    })
+    .unwrap();
+    tx.send(AgentEvent::Exited {
+        code: Some(0),
+        stderr_tail: String::new(),
+    })
+    .unwrap();
+    let (ended, _) = app.drain_runs();
+    assert!(ended.is_empty());
+    assert!(!app.non_turn_runs.contains(&sid));
+    assert!(
+        !app.swarm.halted.contains(&sid),
+        "finishing a non-turn run must clear swarm.halted"
+    );
+}
+
+#[test]
+fn execute_rewind_turn_resets_context_and_ui_sync_flags() {
+    use slim_core::session::{
+        DurableRecord, DurableRepo, DurableSessionHeader, Effect, JsonlRepo, ManualExecutor,
+        ManualRunSpec, ProviderResponse, drive_manual, list_turns,
+    };
+
+    struct Answer;
+    impl ManualExecutor for Answer {
+        type Error = &'static str;
+        fn execute(&mut self, effect: &Effect) -> Result<ProviderResponse, Self::Error> {
+            let Effect::ProviderRequest { id, .. } = effect;
+            Ok(ProviderResponse::new(format!("answer {id:?}"), None))
+        }
+    }
+
+    let dir = crate::util::TestDir::new("rewind-ctx-reset");
+    let sessions_dir = dir.path().join(".slim").join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let sess_path = sessions_dir.join("sess-1.jsonl");
+    let hdr = DurableSessionHeader::new("sess-1", "1", dir.path().to_string_lossy(), None, None);
+    let mut repo = JsonlRepo::create(&sess_path, hdr).unwrap();
+    let mut exec = Answer;
+    for i in 0..2 {
+        let prompt = format!("turno {}", i + 1);
+        let first_seq = repo.next_seq().unwrap();
+        let op = format!("resume-sess-1-{first_seq}");
+        let mut spec = ManualRunSpec::new(
+            op.clone(),
+            format!("{op}-attempt"),
+            format!("{op}-input"),
+            format!("{op}-assistant"),
+            &prompt,
+            first_seq,
+        );
+        if let Some(parent) = repo.records().iter().rev().find_map(|r| match r {
+            DurableRecord::Entry { entry, .. } => Some(entry.entry_id.clone()),
+            _ => None,
+        }) {
+            spec = spec.with_parent_entry_id(parent);
+        }
+        let _ = drive_manual(&mut repo, &mut exec, spec);
+    }
+    let turns = list_turns(&sess_path).unwrap();
+    assert_eq!(turns.len(), 2);
+
+    let mut st = Store::default();
+    let pid = st.add_project(
+        "p",
+        dir.path().to_path_buf(),
+        AgentKind::Slim,
+        Autonomy::Edit,
+    );
+    let sid = st.add_session(pid);
+    st.selected_session = Some(sid);
+    {
+        let s = st.session_mut(sid).unwrap();
+        s.agent_session = Some("sess-1".into());
+        s.agent_session_kind = Some(AgentKind::Slim);
+        s.context = (150_000, 200_000);
+        for i in 0..2 {
+            s.messages.push(Msg::User {
+                text: format!("turno {}", i + 1),
+                at_ms: i as u64 + 1,
+                model: String::new(),
+            });
+            s.messages.push(Msg::Assistant {
+                text: format!("resp {}", i + 1),
+            });
+        }
+    }
+
+    let mut app = App::new(st, None, None);
+    app.ui_state_mut(sid).context_notice_dismissed = Some(75);
+    app.ui_state_mut(sid).live_weighted_synced = 12_345;
+
+    let mut err = String::new();
+    assert!(
+        app.execute_rewind_turn(sid, 2, turns[1].first_seq, false, &mut err),
+        "{err}"
+    );
+    assert_eq!(app.store.session(sid).unwrap().context, (0, 0));
+    let ui_state = app.ui_state(sid).unwrap();
+    assert_eq!(ui_state.context_notice_dismissed, None);
+    assert_eq!(ui_state.live_weighted_synced, 0);
+}
+
+#[test]
+fn auto_compact_disabled_hides_tick_and_shows_disabled_label() {
+    let dir = crate::util::TestDir::new("auto-compact-disabled-ui");
+    let cfg_path = slim_cli::project_config_path(dir.path());
+    if let Some(parent) = cfg_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&cfg_path, "[compaction]\nenabled = false\n").unwrap();
+
+    let mut st = Store::default();
+    let pid = st.add_project(
+        "p",
+        dir.path().to_path_buf(),
+        AgentKind::Slim,
+        Autonomy::Full,
+    );
+    let sid = st.add_session(pid);
+    st.selected_session = Some(sid);
+    st.session_mut(sid).unwrap().context = (40_000, 200_000);
+
+    let mut app = App::new(st, None, None);
+    assert_eq!(app.session_auto_compact_pct(Some(sid), pid, 200_000), 0);
+    assert_eq!(auto_compact_tick_frac(0), None);
+    assert!(auto_compact_tick_frac(80).is_some());
+
+    let tip = context_chip_tooltip(40_000, 200_000, 20, 0);
+    assert!(tip.contains("Compactação automática desativada"), "{tip}");
+    assert!(!tip.contains("em 0%"), "{tip}");
+
+    let ctx = headless();
+    let out = run_frame(&ctx, 0.0, |ui| app.context_tab(ui));
+    fn collect_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => texts.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_texts(s, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut labels = Vec::new();
+    for s in &out.shapes {
+        collect_texts(&s.shape, &mut labels);
+    }
+    assert!(
+        labels
+            .iter()
+            .any(|l| l == "Compactação automática desativada"),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains("Auto-compact em 0%")),
+        "{labels:?}"
+    );
 }

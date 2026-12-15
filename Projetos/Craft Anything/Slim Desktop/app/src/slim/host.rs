@@ -384,14 +384,15 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
     }
 }
 
-struct ReservedSlot {
-    id: u64,
-    done: Arc<DoneSignal>,
-    msgs: Receiver<HostMsg>,
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct ReservedSlot {
+    pub(super) id: u64,
+    pub(super) done: Arc<DoneSignal>,
+    pub(super) msgs: Receiver<HostMsg>,
     session: Option<String>,
 }
 
-fn reserve_entry(
+pub(super) fn reserve_entry(
     pool: &mut BTreeMap<u64, HostEntry>,
     req: &RunRequest,
     key: &EngineKey,
@@ -3113,6 +3114,10 @@ impl Host {
 
     pub(super) fn adopt_for_test(&mut self, st: State, out: Vec<AgentEvent>) -> Run {
         self.adopt(st, out)
+    }
+
+    pub(super) fn idle_events_for_test(&mut self) -> (Option<(State, Vec<AgentEvent>)>, bool) {
+        self.idle_events()
     }
 }
 

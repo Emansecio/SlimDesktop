@@ -66,6 +66,8 @@ impl App {
             close_confirmed: false,
             activity: HashMap::new(),
             stopping: HashSet::new(),
+            compacting: HashSet::new(),
+            non_turn_runs: HashSet::new(),
             live_tail: HashMap::new(),
             new_from: None,
             paused: HashMap::new(),
@@ -105,6 +107,7 @@ impl App {
             tcache: TranscriptCache::default(),
             fs_seen: Default::default(),
             spend: Default::default(),
+            job_notice_cache: Default::default(),
             backdrop: BackdropState::new(store::data_dir().join("wallpapers"), None),
             mcp_ui: mcp::McpUiState::default(),
             subagent_ui: subagents::SubagentUiState::default(),
@@ -1001,11 +1004,16 @@ impl App {
         }
         let jobs = crate::slim::running_jobs();
         let subagents = crate::slim::running_subagents();
-        if jobs == 0 && subagents == 0 {
+        let swarms = self.active_swarms_count();
+        if jobs == 0 && subagents == 0 && swarms == 0 {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.dlg.dialog = Some(Dialog::CloseApp { jobs, subagents });
+        self.dlg.dialog = Some(Dialog::CloseApp {
+            jobs,
+            subagents,
+            swarms,
+        });
         ctx.request_repaint();
     }
 
@@ -1215,6 +1223,10 @@ impl App {
         if self.block_if_waiting_held(sid) {
             return false;
         }
+        if self.compacting.contains(&sid) {
+            self.toast("Compactação já está em andamento.");
+            return false;
+        }
         if self.busy(sid) || self.closing.contains_key(&sid) {
             self.enqueue(sid, text);
             return true;
@@ -1229,6 +1241,8 @@ impl App {
         };
         let now = self.now_s();
         self.attach_run(sid, crate::slim::compact(req, instructions), now);
+        self.compacting.insert(sid);
+        self.non_turn_runs.insert(sid);
         true
     }
 
@@ -1289,6 +1303,7 @@ impl App {
         }
         let now = self.now_s();
         self.attach_run(sid, crate::slim::user_shell(req, command), now);
+        self.non_turn_runs.insert(sid);
         true
     }
 
@@ -1366,20 +1381,32 @@ impl App {
     }
 
     /// Mensagem do quadro para um agente (não é sua: não conta como mensagem enviada).
-    pub(in crate::app) fn send_from_swarm(&mut self, sid: u64, text: String) {
+    /// Devolve `false` se o turno não pôde iniciar (e desfaz a mensagem órfã do histórico).
+    pub(in crate::app) fn try_send_from_swarm(&mut self, sid: u64, text: String) -> bool {
         if self.waiting_held.contains_key(&sid) || self.has_held_queued(sid) {
-            return;
+            return false;
         }
         self.queue_held.remove(&sid);
         let model = self.turn_model(sid);
         let Some(s) = self.store.session_mut(sid) else {
-            return;
+            return false;
         };
+        let prev_len = s.messages.len();
         let now_ms = store::now_ms();
         push_user_to_session(s, text.clone(), model, now_ms);
         s.touch(now_ms);
         self.mark_dirty();
-        self.start_run(sid, text);
+        if !self.start_run(sid, text) {
+            if let Some(s) = self.store.session_mut(sid) {
+                s.messages.truncate(prev_len);
+            }
+            return false;
+        }
+        true
+    }
+
+    pub(in crate::app) fn send_from_swarm(&mut self, sid: u64, text: String) {
+        let _ = self.try_send_from_swarm(sid, text);
     }
 
     /// Começa o agente para a mensagem que já está na conversa.
@@ -1879,16 +1906,35 @@ impl App {
         if !done_all.is_empty()
             && let Some(sess) = self.store.session(sid)
         {
-            let timeline_ids: std::collections::HashSet<&str> = sess
-                .messages
-                .iter()
-                .filter_map(|m| match m {
-                    Msg::Status { text, .. } => job_notice(text).map(|j| j.id),
-                    _ => None,
-                })
-                .collect();
-            if !timeline_ids.is_empty() {
-                done_all.retain(|j| !timeline_ids.contains(j.id.as_str()));
+            let mut cache = self.job_notice_cache.borrow_mut();
+            if cache.len() >= SPEND_SESSIONS_MAX && !cache.contains_key(&sid) {
+                cache.clear();
+            }
+            let entry = cache.entry(sid).or_default();
+            if entry.0 != sess.rev || entry.1 != sess.messages.len() {
+                if sess.messages.len() > entry.1 {
+                    for m in &sess.messages[entry.1..] {
+                        if let Msg::Status { text, .. } = m
+                            && let Some(j) = job_notice(text)
+                        {
+                            entry.2.insert(j.id.to_string());
+                        }
+                    }
+                } else {
+                    entry.2.clear();
+                    for m in &sess.messages {
+                        if let Msg::Status { text, .. } = m
+                            && let Some(j) = job_notice(text)
+                        {
+                            entry.2.insert(j.id.to_string());
+                        }
+                    }
+                }
+                entry.0 = sess.rev;
+                entry.1 = sess.messages.len();
+            }
+            if !entry.2.is_empty() {
+                done_all.retain(|j| !entry.2.contains(j.id.as_str()));
             }
         }
         let part = JobsPart {
@@ -2059,9 +2105,13 @@ impl App {
         self.subagent_ui.dismissed.remove(&sid);
         self.spend.borrow_mut().remove(&sid);
         if let Some(s) = self.store.session(sid)
-            && let (Some(id), Some(cwd)) = (s.agent_session.clone(), self.run_cwd(s))
+            && let Some(cwd) = self.run_cwd(s)
         {
-            crate::slim::close_engine(&cwd, &id);
+            let key = s
+                .agent_session
+                .clone()
+                .unwrap_or_else(|| format!("__local_{sid}"));
+            crate::slim::close_engine(&cwd, &key);
         }
     }
 
@@ -2095,6 +2145,20 @@ impl App {
         }
         if let Some(done) = self.command_while_running(sid, &text) {
             return done;
+        }
+        // `/swarm`, `/subagents` e `/prompt-audit deep` exigem configuração de novo turno
+        // (`send()`): nunca vazam como texto cru via steer.
+        if swarm::swarm_task(&text).is_some()
+            || subagents::subagents_task(&text).is_some()
+            || matches!(
+                prompt_audit::parse_prompt_audit(&text),
+                Some(prompt_audit::PromptAuditMode::Deep(_))
+            )
+        {
+            self.queue_held.remove(&sid);
+            self.enqueue(sid, text);
+            self.toast("Este comando precisa iniciar em um novo turno: colocado na fila.");
+            return true;
         }
         self.queue_held.remove(&sid);
         // Imagem ou `@arquivo` só vão no começo de uma resposta (no meio, o modelo receberia só o
@@ -2138,6 +2202,10 @@ impl App {
             return Some(true);
         }
         if let Some(instructions) = compact_args(text) {
+            if self.compacting.contains(&sid) {
+                self.toast("Compactação já solicitada para esta execução.");
+                return Some(false);
+            }
             let Some((id, cwd)) = self.slim_session(sid) else {
                 self.toast("O /compact espera esta execução acabar: o Slim ainda não abriu a sessão desta conversa.");
                 return Some(false);
@@ -2146,6 +2214,7 @@ impl App {
                 self.toast("O /compact espera esta execução acabar.");
                 return Some(false);
             }
+            self.compacting.insert(sid);
             self.push_command(sid, text.to_string());
             return Some(true);
         }
@@ -2327,7 +2396,7 @@ impl App {
                 self.queue_held.insert(sid);
             }
             // Num agente de swarm: o turno parado por você não é reacordado na hora.
-            if is_swarm {
+            if is_swarm && !self.non_turn_runs.contains(&sid) {
                 self.swarm.halted.insert(sid);
             }
             self.mark_dirty();
@@ -2573,44 +2642,40 @@ impl App {
                     self.ws.memory.cache = Some((
                         cwd.clone(),
                         Instant::now(),
-                        slim_core::memory::ProjectMemory {
-                            schema_version: 1,
-                            project_root: cwd.display().to_string(),
-                            entries: vec![
-                                slim_core::memory::MemoryEntry {
-                                    id: "m1".into(),
-                                    kind: slim_core::memory::MemoryKind::Command,
-                                    text: "/opt/homebrew/bin/psql -d artex_test_db -c \"SELECT count(*) AS exemption_log_rows FROM target_audit_events\"".into(),
-                                    source: slim_core::memory::MemorySource::User,
-                                    updated_at_ms: 1,
-                                    hits: 3,
-                                },
-                                slim_core::memory::MemoryEntry {
-                                    id: "m2".into(),
-                                    kind: slim_core::memory::MemoryKind::Convention,
-                                    text: "Sempre rodar ./scripts/check.sh antes de finalizar alterações em Rust.".into(),
-                                    source: slim_core::memory::MemorySource::User,
-                                    updated_at_ms: 2,
-                                    hits: 1,
-                                },
-                                slim_core::memory::MemoryEntry {
-                                    id: "m3".into(),
-                                    kind: slim_core::memory::MemoryKind::Architecture,
-                                    text: "Manter tokens de cor e espaçamento centralizados em src/theme.rs.".into(),
-                                    source: slim_core::memory::MemorySource::Auto,
-                                    updated_at_ms: 3,
-                                    hits: 2,
-                                },
-                                slim_core::memory::MemoryEntry {
-                                    id: "m4".into(),
-                                    kind: slim_core::memory::MemoryKind::Gotcha,
-                                    text: "export PATH=\"/Users/thiagomacbookpro/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.27.4.darwin-arm64/bin:$PATH\"".into(),
-                                    source: slim_core::memory::MemorySource::User,
-                                    updated_at_ms: 4,
-                                    hits: 1,
-                                },
-                            ],
-                        },
+                        std::sync::Arc::from(vec![
+                            slim_core::memory::MemoryEntry {
+                                id: "m1".into(),
+                                kind: slim_core::memory::MemoryKind::Command,
+                                text: "/opt/homebrew/bin/psql -d artex_test_db -c \"SELECT count(*) AS exemption_log_rows FROM target_audit_events\"".into(),
+                                source: slim_core::memory::MemorySource::User,
+                                updated_at_ms: 1,
+                                hits: 3,
+                            },
+                            slim_core::memory::MemoryEntry {
+                                id: "m2".into(),
+                                kind: slim_core::memory::MemoryKind::Convention,
+                                text: "Sempre rodar ./scripts/check.sh antes de finalizar alterações em Rust.".into(),
+                                source: slim_core::memory::MemorySource::User,
+                                updated_at_ms: 2,
+                                hits: 1,
+                            },
+                            slim_core::memory::MemoryEntry {
+                                id: "m3".into(),
+                                kind: slim_core::memory::MemoryKind::Architecture,
+                                text: "Manter tokens de cor e espaçamento centralizados em src/theme.rs.".into(),
+                                source: slim_core::memory::MemorySource::Auto,
+                                updated_at_ms: 3,
+                                hits: 2,
+                            },
+                            slim_core::memory::MemoryEntry {
+                                id: "m4".into(),
+                                kind: slim_core::memory::MemoryKind::Gotcha,
+                                text: "export PATH=\"/Users/thiagomacbookpro/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.27.4.darwin-arm64/bin:$PATH\"".into(),
+                                source: slim_core::memory::MemorySource::User,
+                                updated_at_ms: 4,
+                                hits: 1,
+                            },
+                        ]),
                     ));
                 }
             }
@@ -2951,12 +3016,16 @@ impl App {
         let Some(s) = self.store.session_mut(sid) else {
             self.runs.remove(&sid);
             self.stopping.remove(&sid);
+            self.compacting.remove(&sid);
+            self.non_turn_runs.remove(&sid);
             self.closing.remove(&sid);
             return false;
         };
+        let is_non_turn = self.non_turn_runs.contains(&sid);
         // A tela libera a sessão no "Concluído"; o motor desliga logo depois, sem segurar ninguém.
         let done = open && events.iter().any(|e| matches!(e, AgentEvent::Done { .. }));
         let mut exited = false;
+        let mut compaction_done_mid_run = false;
         let mut asked = Vec::new();
         let mut requeued: Vec<String> = Vec::new();
         let mut requeue_cut: Option<usize> = None;
@@ -3020,10 +3089,18 @@ impl App {
                 }
                 ev => ev,
             };
+            if matches!(&ev, AgentEvent::Raw(r) if r.starts_with("O Slim resumiu a conversa")) {
+                compaction_done_mid_run = true;
+            }
             if !open && matches!(ev, AgentEvent::Exited { .. }) {
                 exited = true;
                 continue;
             }
+            let saved_role_pending = if is_non_turn && matches!(ev, AgentEvent::Done { .. }) {
+                s.swarm.as_ref().map(|l| l.role_prompt_pending)
+            } else {
+                None
+            };
             if let Some(idx) = apply_event(s, ev, kind, &mut exited)
                 && let Some(layout) = self.tcache.turn_layout.get_mut(&sid)
                 && layout
@@ -3032,6 +3109,9 @@ impl App {
                     .is_some_and(|last| idx < last.start as usize)
             {
                 layout.force_full = true;
+            }
+            if let (Some(prev), Some(link)) = (saved_role_pending, s.swarm.as_mut()) {
+                link.role_prompt_pending = prev;
             }
         }
         s.touch(store::now_ms());
@@ -3079,15 +3159,23 @@ impl App {
                 self.asks.insert(sid, a);
             }
         }
+        if compaction_done_mid_run {
+            self.compacting.remove(&sid);
+        }
         let mut ended_now = false;
         if ended_turn {
-            ended_now = true;
+            let was_non_turn = self.non_turn_runs.remove(&sid);
+            self.compacting.remove(&sid);
+            if was_non_turn {
+                self.swarm.halted.remove(&sid);
+            }
+            ended_now = !was_non_turn;
             self.asks.remove(&sid);
             self.activity.remove(&sid);
             self.stopping.remove(&sid);
             self.paused.remove(&sid);
             let failed = (exited && !done) || last_status_error;
-            if !failed && done {
+            if !failed && done && !was_non_turn {
                 title_candidates.push(sid);
             }
             if selected {
@@ -3181,17 +3269,35 @@ impl App {
         for &sid in &ended {
             self.sync_subagent_tokens(sid);
         }
+        let usage_rev = crate::slim::subagent_usage_revision();
+        if usage_rev != self.subagent_ui.usage_rev {
+            self.subagent_ui.usage_rev = usage_rev;
+            self.sync_all_subagent_tokens();
+        }
         (ended, swarm_immediate)
+    }
+
+    /// Consolida tokens de subagentes de todas as sessões com telemetria ativa (ex.: subagentes
+    /// em segundo plano que terminam depois do turno do pai ou antes de fechar o app).
+    pub(crate) fn sync_all_subagent_tokens(&mut self) {
+        let sids: Vec<u64> = self.store.sessions.iter().map(|s| s.id).collect();
+        for sid in sids {
+            self.sync_subagent_tokens(sid);
+        }
     }
 
     /// Consolida o delta de tokens de subagentes de `LIVE_CONTEXT` em `Session::subagent_tokens`
     /// para persistir em disco entre reinícios sem contagem dupla.
     pub(in crate::app) fn sync_subagent_tokens(&mut self, sid: u64) {
         let Some(live) = self.store.session(sid).and_then(|s| {
-            let aid = s.agent_session.as_deref()?;
             let cwd = self.run_cwd(s)?;
+            let key = s
+                .agent_session
+                .as_deref()
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| std::borrow::Cow::Owned(format!("__local_{sid}")));
             Some(
-                crate::slim::context_telemetry_snapshot(&cwd, aid)
+                crate::slim::context_telemetry_snapshot(&cwd, &key)
                     .map_or(0, |t| t.total_subagent_tokens()),
             )
         }) else {

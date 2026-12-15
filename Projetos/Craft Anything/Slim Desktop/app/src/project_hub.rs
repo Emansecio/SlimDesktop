@@ -46,6 +46,14 @@ impl InflightSlot {
     }
 }
 
+struct NotifyOnDrop(Arc<InflightSlot>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify();
+    }
+}
+
 struct LspHubEntry {
     config_stamp: u64,
     trust_epoch: u64,
@@ -178,6 +186,7 @@ impl ProjectServiceHub {
                         armed: true,
                     };
                     let built = slim_cli::build_shared_lsp_pool(DESKTOP_LSP_MAX_SERVERS_FLOOR);
+                    let _notify = NotifyOnDrop(Arc::clone(&slot));
                     let orphan = {
                         let mut state = lock(&self.lsp);
                         state.pool_building = None;
@@ -189,7 +198,6 @@ impl ProjectServiceHub {
                             None
                         }
                     };
-                    slot.notify();
                     if let Some(orphan) = orphan {
                         slim_cli::shutdown_handles_blocking(
                             Vec::new(),
@@ -372,11 +380,11 @@ impl ProjectServiceHub {
 
             if let Some(handle) = existing_to_reconcile {
                 let reconciled = reconcile_fn(&handle, &key);
+                let _notify = NotifyOnDrop(Arc::clone(&slot));
                 let (stale, shutting_down, drop_failed) = {
                     let mut state = lock(&self.mcp);
                     state.inflight.remove(&key);
                     guard.armed = false;
-                    slot.notify();
                     if state.shutting_down || state.mcp_gen != mcp_gen {
                         (true, state.shutting_down, false)
                     } else if reconciled.is_ok() {
@@ -404,12 +412,12 @@ impl ProjectServiceHub {
             }
 
             let built = build_fn(&key);
+            let _notify = NotifyOnDrop(Arc::clone(&slot));
             let mut orphan = None;
             let (shutting_down, retry, out) = {
                 let mut state = lock(&self.mcp);
                 state.inflight.remove(&key);
                 guard.armed = false;
-                slot.notify();
                 match built {
                     Ok(maybe_handle) => {
                         if state.shutting_down || state.mcp_gen != mcp_gen {
@@ -537,11 +545,11 @@ fn reconcile_one_dir(
     };
     let pre_stamp = stamp_for(&dir);
     let ok = slim_cli::reconcile_project_mcp_handle(&handle, &dir, false, None).is_ok();
+    let _notify = NotifyOnDrop(Arc::clone(&slot));
     let (stale, drop_failed) = {
         let mut state = lock(&hub.mcp);
         state.inflight.remove(&dir);
         guard.armed = false;
-        slot.notify();
         if state.shutting_down || state.mcp_gen != mcp_gen {
             (true, false)
         } else if ok {
@@ -774,15 +782,233 @@ mod tests {
             .expect("initial handle");
         {
             let mut state = lock(&hub.lsp);
-            state.build_seq = 100;
+            state.build_seq = 10;
             state.lsp_by_cwd.get_mut(&key).unwrap().build_gen = 100;
         }
-        // Even if build_seq wasn't surpassed, the next real call bumps above 100.
+        // `build_seq` advances to 11 (< 100), so `existing.build_gen > build_gen`
+        // rejects overwriting the newer entry and keeps `h_new`.
         let h_next = hub
             .shared_code_intelligence(&ws, 20, 1)
-            .expect("rebuilt handle");
-        assert_ne!(h_new, h_next);
-        assert!(lock(&hub.lsp).lsp_by_cwd[&key].build_gen > 100);
+            .expect("newer existing handle preserved");
+        assert_eq!(h_new, h_next);
+        {
+            let state = lock(&hub.lsp);
+            let entry = &state.lsp_by_cwd[&key];
+            assert_eq!(entry.build_gen, 100);
+            assert_eq!(entry.config_stamp, 10);
+        }
         hub.shutdown_all(Instant::now() + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn shutdown_all_waits_for_orphan_mcp_shutdown_to_complete() {
+        use std::collections::BTreeMap;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Poll, Waker};
+
+        struct BlockingEndConn {
+            end_started: Arc<(Mutex<bool>, Condvar)>,
+            allow_end: Arc<AtomicBool>,
+            waker: Arc<Mutex<Option<Waker>>>,
+            end_finished: Arc<AtomicBool>,
+        }
+
+        impl slim_core::mcp::McpConnection for BlockingEndConn {
+            fn request<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _method: &'life1 str,
+                _params: serde_json::Value,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<serde_json::Value, slim_core::mcp::McpError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(serde_json::json!({})) })
+            }
+
+            fn notify<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _method: &'life1 str,
+                _params: serde_json::Value,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {})
+            }
+
+            fn is_closed(&self) -> bool {
+                false
+            }
+
+            fn end_session<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                let end_started = Arc::clone(&self.end_started);
+                let allow_end = Arc::clone(&self.allow_end);
+                let waker_slot = Arc::clone(&self.waker);
+                let end_finished = Arc::clone(&self.end_finished);
+                Box::pin(async move {
+                    {
+                        let mut started = lock(&end_started.0);
+                        *started = true;
+                        end_started.1.notify_all();
+                    }
+                    std::future::poll_fn(move |cx| {
+                        if allow_end.load(Ordering::Acquire) {
+                            Poll::Ready(())
+                        } else {
+                            *lock(&waker_slot) = Some(cx.waker().clone());
+                            if allow_end.load(Ordering::Acquire) {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        }
+                    })
+                    .await;
+                    end_finished.store(true, Ordering::Release);
+                })
+            }
+        }
+
+        let hub = Arc::new(ProjectServiceHub::new());
+        let ws = crate::util::TestDir::new("hub-shutdown-orphan");
+        let build_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let allow_build = Arc::new((Mutex::new(false), Condvar::new()));
+        let end_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let allow_end = Arc::new(AtomicBool::new(false));
+        let end_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let end_finished = Arc::new(AtomicBool::new(false));
+
+        let build_thread = {
+            let hub = Arc::clone(&hub);
+            let p = ws.path().to_path_buf();
+            let build_entered = Arc::clone(&build_entered);
+            let allow_build = Arc::clone(&allow_build);
+            let end_started = Arc::clone(&end_started);
+            let allow_end = Arc::clone(&allow_end);
+            let end_waker = Arc::clone(&end_waker);
+            let end_finished = Arc::clone(&end_finished);
+            std::thread::spawn(move || {
+                hub.shared_mcp_with_ops(
+                    &p,
+                    1,
+                    1,
+                    move |dir| {
+                        {
+                            let mut entered = lock(&build_entered.0);
+                            *entered = true;
+                            build_entered.1.notify_all();
+                        }
+                        {
+                            let mut allow = lock(&allow_build.0);
+                            while !*allow {
+                                allow = allow_build.1.wait(allow).unwrap();
+                            }
+                        }
+                        let manager = Arc::new(slim_core::mcp::McpManager::new(
+                            BTreeMap::new(),
+                            dir.to_path_buf(),
+                            slim_core::process::ExecutableResolver::default(),
+                        ));
+                        let spec = slim_core::mcp::McpServerSpec::new(
+                            "orphan",
+                            slim_core::mcp::McpTransport::Stdio {
+                                command: "orphan-test".into(),
+                                args: Vec::new(),
+                                env: BTreeMap::new(),
+                            },
+                        );
+                        manager.insert_connection(
+                            spec,
+                            Arc::new(BlockingEndConn {
+                                end_started: Arc::clone(&end_started),
+                                allow_end: Arc::clone(&allow_end),
+                                waker: Arc::clone(&end_waker),
+                                end_finished: Arc::clone(&end_finished),
+                            }),
+                            Vec::new(),
+                        );
+                        Ok(Some(McpHandle::new(manager)))
+                    },
+                    |_, _| Ok(()),
+                )
+            })
+        };
+
+        {
+            let mut entered = lock(&build_entered.0);
+            while !*entered {
+                entered = build_entered.1.wait(entered).unwrap();
+            }
+        }
+
+        let shutdown_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let shutdown_thread = {
+            let hub = Arc::clone(&hub);
+            let shutdown_done = Arc::clone(&shutdown_done);
+            std::thread::spawn(move || {
+                hub.shutdown_all(Instant::now() + Duration::from_secs(2));
+                let mut done = lock(&shutdown_done.0);
+                *done = true;
+                shutdown_done.1.notify_all();
+            })
+        };
+
+        // Wait until `shutdown_all` has acquired both `mcp` and `lsp` shutdown flags
+        // and is waiting on the inflight slot before letting `build_fn` return.
+        while !lock(&hub.lsp).shutting_down {
+            std::thread::yield_now();
+        }
+        {
+            let mut allow = lock(&allow_build.0);
+            *allow = true;
+            allow_build.1.notify_all();
+        }
+
+        {
+            let mut started = lock(&end_started.0);
+            while !*started {
+                started = end_started.1.wait(started).unwrap();
+            }
+        }
+
+        // `shutdown_all` must remain blocked while orphan `end_session` is still running.
+        {
+            let done = lock(&shutdown_done.0);
+            let (done, _) = shutdown_done
+                .1
+                .wait_timeout(done, Duration::from_millis(25))
+                .unwrap();
+            assert!(
+                !*done,
+                "shutdown_all returned before orphan MCP shutdown finished"
+            );
+        }
+
+        allow_end.store(true, Ordering::Release);
+        if let Some(w) = lock(&end_waker).take() {
+            w.wake();
+        }
+
+        assert!(build_thread.join().unwrap().is_none());
+        shutdown_thread.join().unwrap();
+        assert!(end_finished.load(Ordering::Acquire));
     }
 }

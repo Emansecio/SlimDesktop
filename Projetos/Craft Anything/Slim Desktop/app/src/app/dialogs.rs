@@ -361,15 +361,35 @@ impl App {
                             *first_focus = field_id;
                             keep = !close;
                         }
-                        Dialog::CloseApp { jobs, subagents } => {
+                        Dialog::CloseApp {
+                            jobs,
+                            subagents,
+                            swarms,
+                        } => {
                             let keep_txt = "As conversas ficam salvas e continuam quando o app abrir.";
-                            let body_txt = match (*jobs, *subagents) {
-                                (j, 0) => jobs_stop_text(j),
-                                (0, 1) => "Há 1 subagente ativo que será encerrado ao fechar.".to_string(),
-                                (0, s) => format!("Há {s} subagentes ativos que serão encerrados ao fechar."),
-                                (j, 1) => format!("{} Além disso, 1 subagente ativo será encerrado.", jobs_stop_text(j)),
-                                (j, s) => format!("{} Além disso, {s} subagentes ativos serão encerrados.", jobs_stop_text(j)),
-                            };
+                            let mut parts = Vec::new();
+                            if *jobs > 0 {
+                                parts.push(jobs_stop_text(*jobs));
+                            }
+                            if *subagents > 0 {
+                                parts.push(if *subagents == 1 {
+                                    "Há 1 subagente ativo que será encerrado ao fechar.".to_string()
+                                } else {
+                                    format!(
+                                        "Há {subagents} subagentes ativos que serão encerrados ao fechar."
+                                    )
+                                });
+                            }
+                            if *swarms > 0 {
+                                parts.push(if *swarms == 1 {
+                                    "Há 1 swarm ativo (ou worktree em andamento) que será encerrado ao fechar.".to_string()
+                                } else {
+                                    format!(
+                                        "Há {swarms} swarms ativos que serão encerrados ao fechar."
+                                    )
+                                });
+                            }
+                            let body_txt = parts.join(" ");
                             let (decision, cancel_id) = confirm_dlg(ui, &p, "Fechar o Slim Desktop?", None, &body_txt, keep_txt, "Fechar mesmo assim");
                             *first_focus = Some(cancel_id);
                             if let Some(ok) = decision {
@@ -563,6 +583,8 @@ impl App {
         }
         self.activity.remove(&sid);
         self.stopping.remove(&sid);
+        self.compacting.remove(&sid);
+        self.non_turn_runs.remove(&sid);
         self.paused.remove(&sid);
         self.asks.remove(&sid);
         self.recover.remove(&sid);
@@ -631,14 +653,16 @@ impl App {
                 .filter(|s| s.project_id == pid)
             {
                 let s = std::sync::Arc::make_mut(s);
-                if let Some(sess) = s.agent_session.take() {
-                    let cwd = s
-                        .cwd
-                        .clone()
-                        .filter(|_| s.swarm.is_some() || s.work.is_some())
-                        .unwrap_or_else(|| old.clone());
-                    crate::slim::close_engine(&cwd, &sess);
-                }
+                let sess = s
+                    .agent_session
+                    .take()
+                    .unwrap_or_else(|| format!("__local_{}", s.id));
+                let cwd = s
+                    .cwd
+                    .clone()
+                    .filter(|_| s.swarm.is_some() || s.work.is_some())
+                    .unwrap_or_else(|| old.clone());
+                crate::slim::close_engine(&cwd, &sess);
                 s.agent_session_kind = None;
                 s.rev = s.rev.wrapping_add(1);
                 if path_changed && (s.work.is_some() || s.cwd.is_some()) {
@@ -677,7 +701,24 @@ impl App {
         self.sync_engine_modes(id);
     }
 
-    fn remove_project_confirmed(&mut self, id: u64) {
+    pub(in crate::app) fn remove_project_confirmed(&mut self, id: u64) {
+        // Para, remove e desaloja primeiro todos os swarms do projeto para não acordar
+        // `@coordinator` nem vazar `SharedBoardCache`/`engines` durante a remoção em lote.
+        let proj_swarms: Vec<String> = self
+            .swarm
+            .engines
+            .iter()
+            .filter(|(_, e)| e.meta.project_id == id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for sw_id in proj_swarms {
+            if let Some(mut e) = self.swarm.engines.remove(&sw_id) {
+                if !e.meta.stopped {
+                    e.stop(self, crate::swarm::engine::Stop::Person);
+                }
+                crate::swarm::inprocess::evict_swarm(&e.dir);
+            }
+        }
         let sids: Vec<u64> = self
             .store
             .sessions
@@ -709,7 +750,7 @@ impl App {
         self.mark_dirty();
     }
 
-    fn execute_rewind_turn(
+    pub(super) fn execute_rewind_turn(
         &mut self,
         sid: u64,
         msg_idx: usize,
@@ -747,9 +788,15 @@ impl App {
             };
         self.clear_session_run_state(sid, false);
         self.clear_session_subagent_ui(sid);
+        if let Some(u) = self.session_ui.get_mut(&sid) {
+            u.live_subagent_synced = 0;
+            u.live_weighted_synced = 0;
+            u.context_notice_dismissed = None;
+        }
         let mut cut = msg_idx;
         if let Some(s) = self.store.session_mut(sid) {
             s.agent_session = Some(child_id);
+            s.context = (0, 0);
             cut = msg_idx.min(s.messages.len());
             s.messages.truncate(cut);
             s.spend_msg_offset = s.spend_msg_offset.min(cut);

@@ -994,9 +994,10 @@ impl Accounts {
 
     /// Depois de mexer no arquivo de login por fora do motor: ele relê tudo ao reabrir.
     fn restart_runtime(&mut self) {
-        self.runtime_spawning = None;
         self.pending_commands.clear();
-        if let Some(old) = self.runtime.take() {
+        let old = self.runtime.take();
+        let had_runtime = self.runtime_spawning.take().is_some() | old.is_some();
+        if had_runtime {
             if self
                 .flow
                 .as_ref()
@@ -1004,8 +1005,9 @@ impl Accounts {
             {
                 if let Some(flow) = self.flow.take()
                     && matches!(flow.stage, Stage::Starting | Stage::Browser { .. })
+                    && let Some(old_rt) = old.as_ref()
                 {
-                    let _ = old.channels.commands.send(UiCommand::CancelLogin);
+                    let _ = old_rt.channels.commands.send(UiCommand::CancelLogin);
                 }
                 self.key_form = None;
             }
@@ -1017,9 +1019,11 @@ impl Accounts {
                     self.catalog_tried[index(p)] = false;
                 }
             }
-            let _ = std::thread::Builder::new()
-                .name("slim-accounts-drop".into())
-                .spawn(move || drop(old));
+            if let Some(old) = old {
+                let _ = std::thread::Builder::new()
+                    .name("slim-accounts-drop".into())
+                    .spawn(move || drop(old));
+            }
         }
         self.refresh_status();
     }
@@ -1447,6 +1451,21 @@ impl Accounts {
         Some(p)
     }
 
+    fn clear_runtime_backed_startup_state(&mut self) {
+        if self
+            .flow
+            .as_ref()
+            .is_some_and(|f| f.provider != LoginProvider::AntigravityCli)
+        {
+            self.flow = None;
+        }
+        if self.loading.is_some_and(|(p, _)| {
+            !matches!(p, LoginProvider::Anthropic | LoginProvider::AntigravityCli)
+        }) {
+            self.loading = None;
+        }
+    }
+
     /// Recebe o que o motor do Slim produziu desde o último quadro.
     pub fn pump(&mut self) {
         if let Some(rx) = self.runtime_spawning.take() {
@@ -1460,22 +1479,12 @@ impl Accounts {
                 Ok(Err(e)) => {
                     self.pending_commands.clear();
                     self.trouble = Some(format!("O motor do Slim não iniciou: {e}"));
-                    if self
-                        .flow
-                        .as_ref()
-                        .is_some_and(|f| f.provider != LoginProvider::AntigravityCli)
-                    {
-                        self.flow = None;
-                    }
-                    if self.loading.is_some_and(|(p, _)| {
-                        !matches!(p, LoginProvider::Anthropic | LoginProvider::AntigravityCli)
-                    }) {
-                        self.loading = None;
-                    }
+                    self.clear_runtime_backed_startup_state();
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.pending_commands.clear();
                     self.trouble = Some("O motor do Slim não iniciou.".into());
+                    self.clear_runtime_backed_startup_state();
                 }
                 Err(TryRecvError::Empty) => {
                     self.runtime_spawning = Some(rx);
@@ -3280,6 +3289,210 @@ mod tests {
         assert!(
             !a.catalog(LoginProvider::Anthropic)
                 .is_some_and(|c| c.models.iter().any(|m| m.id == "stale"))
+        );
+    }
+
+    #[test]
+    fn restart_runtime_clears_inflight_flow_and_loading_while_runtime_spawning() {
+        let mut a = Accounts::new(true);
+        let (_tx, rx) = channel();
+        a.runtime_spawning = Some(rx);
+        a.pending_commands.push(UiCommand::CancelLogin);
+        a.flow = Some(Flow {
+            provider: LoginProvider::OpenAiCodex,
+            stage: Stage::Starting,
+            note: String::new(),
+        });
+        a.key_form = Some((LoginProvider::OpenAiCodex, "sk-pending".into()));
+        a.loading = Some((LoginProvider::OpenCodeGo, Instant::now()));
+        a.catalog_tried[index(LoginProvider::OpenCodeGo)] = true;
+
+        a.restart_runtime();
+
+        assert!(a.runtime_spawning.is_none());
+        assert!(a.pending_commands.is_empty());
+        assert!(a.flow.is_none());
+        assert!(a.key_form.is_none());
+        assert!(a.loading.is_none());
+        assert!(!a.catalog_tried[index(LoginProvider::OpenCodeGo)]);
+
+        // Standalone AntigravityCli flow and Anthropic loading remain intact when spawning restarts.
+        let (_tx2, rx2) = channel();
+        a.runtime_spawning = Some(rx2);
+        a.flow = Some(Flow {
+            provider: LoginProvider::AntigravityCli,
+            stage: Stage::Starting,
+            note: String::new(),
+        });
+        a.loading = Some((LoginProvider::Anthropic, Instant::now()));
+        a.restart_runtime();
+        assert!(
+            a.flow
+                .as_ref()
+                .is_some_and(|f| f.provider == LoginProvider::AntigravityCli)
+        );
+        assert!(
+            a.loading
+                .is_some_and(|(p, _)| p == LoginProvider::Anthropic)
+        );
+    }
+
+    #[test]
+    fn pump_clears_runtime_backed_flow_and_loading_when_spawn_channel_disconnects() {
+        let mut a = Accounts::new(true);
+        let (tx, rx) = channel::<Result<RuntimeSlot, String>>();
+        drop(tx);
+        a.runtime_spawning = Some(rx);
+        a.pending_commands.push(UiCommand::CancelLogin);
+        a.flow = Some(Flow {
+            provider: LoginProvider::OpenAiCodex,
+            stage: Stage::Starting,
+            note: String::new(),
+        });
+        a.loading = Some((LoginProvider::OpenCodeGo, Instant::now()));
+
+        a.pump();
+
+        assert!(a.runtime_spawning.is_none());
+        assert!(a.pending_commands.is_empty());
+        assert!(a.trouble.is_some());
+        assert!(a.flow.is_none());
+        assert!(a.loading.is_none());
+
+        // Standalone AntigravityCli flow and Anthropic loading remain intact on spawn disconnect.
+        let (tx2, rx2) = channel::<Result<RuntimeSlot, String>>();
+        drop(tx2);
+        a.runtime_spawning = Some(rx2);
+        a.flow = Some(Flow {
+            provider: LoginProvider::AntigravityCli,
+            stage: Stage::Starting,
+            note: String::new(),
+        });
+        a.loading = Some((LoginProvider::Anthropic, Instant::now()));
+
+        a.pump();
+
+        assert!(
+            a.flow
+                .as_ref()
+                .is_some_and(|f| f.provider == LoginProvider::AntigravityCli)
+        );
+        assert!(
+            a.loading
+                .is_some_and(|(p, _)| p == LoginProvider::Anthropic)
+        );
+    }
+
+    #[test]
+    fn runtime_slot_drop_order_terminates_without_deadlock_when_lanes_saturated() {
+        let dir = crate::util::TestDir::new("runtime-slot-drop");
+        let auth_file = dir.path().join("auth.json");
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "accounts::tests::runtime_slot_drop_order_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HOME", dir.path())
+        .env("SLIM_AUTH_FILE", &auth_file);
+        for key in [
+            "SLIM_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENCODE_API_KEY",
+            "CLINEPASS_API_KEY",
+            "COMMANDCODE_API_KEY",
+            "CMD_API_KEY",
+            "XAI_API_KEY",
+            "OPEN_DESIGN_API_KEY",
+            "DEVIN_API_KEY",
+            "ANTIGRAVITY_CLI_TOKEN",
+        ] {
+            cmd.env_remove(key);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn runtime_slot_drop_order_child() {
+        let dir = crate::util::TestDir::new("runtime-slot-drop-child");
+        let extras = || slim_cli::EmbeddedRuntimeExtras {
+            external_code_intelligence_managed: true,
+            disable_subagents: true,
+            disable_mcp: true,
+            ..Default::default()
+        };
+        let drop_promptly = |slot: RuntimeSlot, label: &str| {
+            let (done_tx, done_rx) = channel();
+            let jh = std::thread::spawn(move || {
+                drop(slot);
+                let _ = done_tx.send(());
+            });
+            assert!(
+                done_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+                "RuntimeSlot drop deadlocked with saturated {label} lane"
+            );
+            jh.join().unwrap();
+        };
+
+        // 1. Saturate bounded `events` control lane (256 capacity).
+        let (handle, channels, _) =
+            slim_cli::spawn_embedded_runtime_deferred_with_extras(Vec::new(), dir.path(), extras())
+                .unwrap();
+        channels
+            .commands
+            .send(UiCommand::SetMode(slim_core::OperatingMode::Auto))
+            .unwrap();
+        let _ = channels
+            .events
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker processed initial SetMode");
+        while channels.events.try_recv().is_ok() {}
+        while channels.events_data.try_recv().is_ok() {}
+        for _ in 0..300 {
+            channels
+                .commands
+                .send(UiCommand::SetMode(slim_core::OperatingMode::Auto))
+                .unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        drop_promptly(
+            RuntimeSlot {
+                channels,
+                _handle: Some(handle),
+            },
+            "events",
+        );
+
+        // 2. Saturate bounded `events_data` stream lane (1024 capacity).
+        let (handle, channels, _) =
+            slim_cli::spawn_embedded_runtime_deferred_with_extras(Vec::new(), dir.path(), extras())
+                .unwrap();
+        channels.commands.send(UiCommand::NewSession).unwrap();
+        let _ = channels
+            .events_data
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker processed initial NewSession");
+        while channels.events.try_recv().is_ok() {}
+        while channels.events_data.try_recv().is_ok() {}
+        for _ in 0..500 {
+            channels.commands.send(UiCommand::NewSession).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        drop_promptly(
+            RuntimeSlot {
+                channels,
+                _handle: Some(handle),
+            },
+            "events_data",
         );
     }
 }

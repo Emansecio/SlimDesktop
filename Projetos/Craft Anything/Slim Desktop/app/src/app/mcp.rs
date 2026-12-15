@@ -135,6 +135,7 @@ pub(super) struct McpUiState {
     poll_rx: Option<mpsc::Receiver<McpPollResult>>,
     poll_inflight: bool,
     poll_gen: u64,
+    poll_ws: Option<PathBuf>,
     /// Worker em background para gravações em `slim.toml` / `TrustStore` sem travar a UI.
     action_rx: Option<mpsc::Receiver<McpActionOutcome>>,
     action_inflight: bool,
@@ -262,6 +263,7 @@ impl McpUiState {
                 Ok(res) => {
                     self.poll_inflight = false;
                     self.poll_rx = None;
+                    self.poll_ws = None;
                     if res.poll_gen == self.poll_gen && res.ws.as_deref() == workspace {
                         self.last_poll = Some(Instant::now());
                         self.live_rev = res.rev;
@@ -287,14 +289,16 @@ impl McpUiState {
                 Err(TryRecvError::Disconnected) => {
                     self.poll_inflight = false;
                     self.poll_rx = None;
+                    self.poll_ws = None;
                 }
             }
         }
 
         let ws_changed = self.snapshot_ws.as_deref() != workspace;
-        if ws_changed {
+        if self.poll_inflight && self.poll_ws.as_deref() != workspace {
             self.poll_inflight = false;
             self.poll_rx = None;
+            self.poll_ws = None;
         }
         let rev_now = crate::slim::live_mcp_revision();
         let due_poll = self.last_poll.is_none_or(|t| t.elapsed() >= POLL_EVERY);
@@ -315,6 +319,7 @@ impl McpUiState {
             let (tx, rx) = mpsc::channel();
             self.poll_rx = Some(rx);
             self.poll_inflight = true;
+            self.poll_ws = ws_buf.clone();
             self.last_poll = Some(Instant::now());
             let ctx = ctx.clone();
             std::thread::spawn(move || {
@@ -763,6 +768,10 @@ impl App {
             Ok(outcome) => {
                 self.mcp_ui.action_inflight = false;
                 self.mcp_ui.action_rx = None;
+                self.mcp_ui.poll_gen = self.mcp_ui.poll_gen.wrapping_add(1);
+                self.mcp_ui.poll_inflight = false;
+                self.mcp_ui.poll_rx = None;
+                self.mcp_ui.poll_ws = None;
                 if outcome.ws.as_deref() == current_ws
                     && let Some((snap, stamp, rev)) = outcome.snapshot
                 {
@@ -1473,6 +1482,130 @@ mod tests {
         assert_eq!(ui.sync_realtime_async(&ctx, Some(&ws_a)), DiskChange::None);
         assert_eq!(ui.live_rev, 0);
         assert!(!ui.engine_alive);
+    }
+
+    #[test]
+    fn sync_realtime_async_does_not_cancel_inflight_poll_on_same_workspace() {
+        let mut ui = McpUiState::default();
+        let ws_a = PathBuf::from("/tmp/ws-reg-a4-1-a");
+        let ws_b = PathBuf::from("/tmp/ws-reg-a4-1-b");
+        let ctx = egui::Context::default();
+
+        assert_eq!(ui.sync_realtime_async(&ctx, Some(&ws_a)), DiskChange::None);
+        assert_eq!(ui.poll_gen, 1);
+        assert!(ui.poll_inflight);
+        assert_eq!(ui.poll_ws.as_deref(), Some(ws_a.as_path()));
+
+        // Mantém a sondagem pendente de forma determinística entre repaints consecutivos.
+        let (_hold_tx, pending_rx) = mpsc::channel();
+        ui.poll_rx = Some(pending_rx);
+
+        for _ in 0..4 {
+            assert_eq!(ui.sync_realtime_async(&ctx, Some(&ws_a)), DiskChange::None);
+            assert_eq!(ui.poll_gen, 1);
+            assert!(ui.poll_inflight);
+            assert_eq!(ui.poll_ws.as_deref(), Some(ws_a.as_path()));
+        }
+
+        // Trocar para outro projeto cancela a sondagem anterior e inicia nova geração.
+        assert_eq!(ui.sync_realtime_async(&ctx, Some(&ws_b)), DiskChange::None);
+        assert_eq!(ui.poll_gen, 2);
+        assert!(ui.poll_inflight);
+        assert_eq!(ui.poll_ws.as_deref(), Some(ws_b.as_path()));
+    }
+
+    #[test]
+    fn drain_mcp_action_invalidates_inflight_poll_and_discards_stale_snapshot() {
+        let dir = crate::util::TestDir::new("mcp-drain-poll");
+        let ws = dir.path().to_path_buf();
+        let stale_snap = mcp_snapshot(Some(&ws));
+
+        mcp_add_server(
+            Some(&ws),
+            "fresh-server",
+            Some("uvx".into()),
+            vec!["mcp-server".into()],
+            None,
+            false,
+        )
+        .unwrap();
+        let fresh_snap = mcp_snapshot(Some(&ws));
+        let fresh_stamp = current_stamp(&fresh_snap, Some(&ws));
+
+        let mut app = App::new(Store::default(), None, None);
+        let (poll_tx, poll_rx) = mpsc::channel();
+        app.mcp_ui.poll_gen = 1;
+        app.mcp_ui.poll_inflight = true;
+        app.mcp_ui.poll_rx = Some(poll_rx);
+        app.mcp_ui.poll_ws = Some(ws.clone());
+        app.mcp_ui.live_views_ws = Some(ws.clone());
+
+        poll_tx
+            .send(McpPollResult {
+                poll_gen: 1,
+                ws: Some(ws.clone()),
+                rev: 1,
+                detect_diff: true,
+                snapshot: Some((stale_snap.clone(), [None; 3], DiskChange::LocalOnly)),
+                live_update: None,
+            })
+            .unwrap();
+
+        let (act_tx, act_rx) = mpsc::channel();
+        app.mcp_ui.action_inflight = true;
+        app.mcp_ui.action_rx = Some(act_rx);
+        act_tx
+            .send(McpActionOutcome {
+                ws: Some(ws.clone()),
+                target_ws: Some(ws.clone()),
+                trust_changed: None,
+                pulse_name: Some("fresh-server".into()),
+                toast: None,
+                error: None,
+                clear_add_form: false,
+                add_error: None,
+                snapshot: Some((fresh_snap, fresh_stamp, 1)),
+            })
+            .unwrap();
+
+        app.drain_mcp_action(Some(&ws));
+        assert_eq!(app.mcp_ui.poll_gen, 2);
+        assert!(!app.mcp_ui.poll_inflight);
+        assert!(app.mcp_ui.poll_rx.is_none());
+        assert!(app.mcp_ui.poll_ws.is_none());
+        assert!(
+            app.mcp_ui
+                .snapshot
+                .entries
+                .iter()
+                .any(|e| e.name == "fresh-server")
+        );
+
+        // Mesmo que um resultado tardio com a geração antiga chegue, ele é descartado.
+        let (late_tx, late_rx) = mpsc::channel();
+        app.mcp_ui.poll_rx = Some(late_rx);
+        late_tx
+            .send(McpPollResult {
+                poll_gen: 1,
+                ws: Some(ws.clone()),
+                rev: 1,
+                detect_diff: true,
+                snapshot: Some((stale_snap, [None; 3], DiskChange::LocalOnly)),
+                live_update: None,
+            })
+            .unwrap();
+        let ctx = egui::Context::default();
+        assert_eq!(
+            app.mcp_ui.sync_realtime_async(&ctx, Some(&ws)),
+            DiskChange::None
+        );
+        assert!(
+            app.mcp_ui
+                .snapshot
+                .entries
+                .iter()
+                .any(|e| e.name == "fresh-server")
+        );
     }
 
     #[test]
