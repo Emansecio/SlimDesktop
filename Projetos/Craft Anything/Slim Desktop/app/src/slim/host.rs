@@ -862,8 +862,8 @@ pub fn undo_last_rewind(cwd: &Path) -> Result<slim_core::checkpoint::RestoreSumm
 }
 
 pub(super) fn start_engine(req: &RunRequest, config: ConfigStamp) -> Result<Engine, String> {
-    let stamp = config_stamp_u64(config);
-    let trust_epoch = HUB_TRUST_EPOCH.load(Ordering::Relaxed);
+    let stamp = hub_config_stamp_u64(config);
+    let trust_epoch = HUB_TRUST_EPOCH.load(Ordering::Acquire);
     let mut extras = slim_cli::EmbeddedRuntimeExtras {
         // Pure ReadOnly sessions rarely mutate; avoid carrying write/patch/shell
         // tool schemas on every turn while keeping Plan/Auto/Code cache-stable.
@@ -871,7 +871,7 @@ pub(super) fn start_engine(req: &RunRequest, config: ConfigStamp) -> Result<Engi
         cache_keep_alive: Some(true),
         // A conversa é desenhada pelo app a partir do próprio histórico.
         skip_restored_transcript: true,
-        shared_mcp: crate::project_hub::shared_mcp(&req.cwd, stamp),
+        shared_mcp: crate::project_hub::shared_mcp(&req.cwd, stamp, trust_epoch),
         shared_code_intelligence: crate::project_hub::shared_code_intelligence(
             &req.cwd,
             stamp,

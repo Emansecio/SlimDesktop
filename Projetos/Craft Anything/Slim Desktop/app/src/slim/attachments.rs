@@ -334,6 +334,28 @@ pub(super) fn config_stamp(cwd: &Path) -> ConfigStamp {
     ])
 }
 
+pub(super) fn mcp_trust_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SLIM_MCP_TRUST_FILE").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    #[cfg(test)]
+    {
+        Some(std::env::temp_dir().join(format!("slim-test-mcp-trust-{}.json", std::process::id())))
+    }
+    #[cfg(not(test))]
+    {
+        slim_cli::global_config_path()
+            .and_then(|config| config.parent().map(|dir| dir.join("mcp-trust.json")))
+    }
+}
+
+pub(super) fn hub_config_stamp_u64(config: ConfigStamp) -> u64 {
+    let trust_meta = mcp_trust_path()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
+    crate::util::hash_of(&(config.0, trust_meta))
+}
+
 /// O servidor do quadro no formato do `--mcp-config` do Slim. Os valores são TOML: uma string
 /// JSON é uma string TOML válida (aspas, barras e controles escapados do mesmo jeito).
 #[cfg(test)]

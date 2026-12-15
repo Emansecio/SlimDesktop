@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use slim_cli::{CodeIntelligenceHandle, LspPoolHandle, McpHandle};
@@ -19,35 +19,105 @@ use slim_cli::{CodeIntelligenceHandle, LspPoolHandle, McpHandle};
 const DESKTOP_LSP_MAX_SERVERS_FLOOR: usize = 8;
 const MIN_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
+struct InflightSlot {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl InflightSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn notify(&self) {
+        let mut done = lock(&self.done);
+        *done = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut done = lock(&self.done);
+        while !*done {
+            done = self.cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 struct LspHubEntry {
     config_stamp: u64,
     trust_epoch: u64,
+    build_gen: u64,
     handle: Option<CodeIntelligenceHandle>,
 }
 
 struct McpHubEntry {
     stamp: u64,
-    handle: McpHandle,
+    trust_epoch: u64,
+    build_gen: u64,
+    handle: Option<McpHandle>,
 }
 
 #[derive(Default)]
 struct LspHubState {
     pool_gen: u64,
+    build_seq: u64,
+    shutting_down: bool,
     lsp_pool: Option<LspPoolHandle>,
+    pool_building: Option<Arc<InflightSlot>>,
     lsp_by_cwd: HashMap<PathBuf, LspHubEntry>,
+    inflight: HashMap<PathBuf, Arc<InflightSlot>>,
 }
 
 #[derive(Default)]
 struct McpHubState {
     mcp_gen: u64,
+    build_seq: u64,
+    shutting_down: bool,
     by_cwd: HashMap<PathBuf, McpHubEntry>,
-    inflight: HashSet<PathBuf>,
+    inflight: HashMap<PathBuf, Arc<InflightSlot>>,
 }
 
 struct ProjectServiceHub {
     lsp: Mutex<LspHubState>,
     mcp: Mutex<McpHubState>,
-    mcp_cv: Condvar,
+}
+
+struct PoolBuildGuard<'a> {
+    hub: &'a ProjectServiceHub,
+    slot: Arc<InflightSlot>,
+    armed: bool,
+}
+
+impl Drop for PoolBuildGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = lock(&self.hub.lsp);
+            state.pool_building = None;
+            drop(state);
+            self.slot.notify();
+        }
+    }
+}
+
+struct LspInflightGuard<'a> {
+    hub: &'a ProjectServiceHub,
+    key: PathBuf,
+    slot: Arc<InflightSlot>,
+    armed: bool,
+}
+
+impl Drop for LspInflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = lock(&self.hub.lsp);
+            state.inflight.remove(&self.key);
+            drop(state);
+            self.slot.notify();
+        }
+    }
 }
 
 impl ProjectServiceHub {
@@ -55,7 +125,83 @@ impl ProjectServiceHub {
         Self {
             lsp: Mutex::new(LspHubState::default()),
             mcp: Mutex::new(McpHubState::default()),
-            mcp_cv: Condvar::new(),
+        }
+    }
+
+    fn ensure_lsp_pool_and_claim(
+        &self,
+        key: &Path,
+        config_stamp: u64,
+        trust_epoch: u64,
+    ) -> Result<(u64, u64, LspPoolHandle, Arc<InflightSlot>), Option<CodeIntelligenceHandle>> {
+        loop {
+            enum Action {
+                Wait(Arc<InflightSlot>),
+                BuildPool(Arc<InflightSlot>),
+                Ready(u64, u64, LspPoolHandle, Arc<InflightSlot>),
+            }
+
+            let action = {
+                let mut state = lock(&self.lsp);
+                if state.shutting_down {
+                    return Err(None);
+                }
+                if let Some(entry) = state.lsp_by_cwd.get(key)
+                    && entry.config_stamp == config_stamp
+                    && entry.trust_epoch == trust_epoch
+                {
+                    return Err(entry.handle.clone());
+                }
+                if let Some(wait_slot) = state.inflight.get(key).cloned() {
+                    Action::Wait(wait_slot)
+                } else if let Some(pool) = state.lsp_pool.clone() {
+                    state.build_seq = state.build_seq.wrapping_add(1);
+                    let build_gen = state.build_seq;
+                    let slot = InflightSlot::new();
+                    state.inflight.insert(key.to_path_buf(), Arc::clone(&slot));
+                    Action::Ready(state.pool_gen, build_gen, pool, slot)
+                } else if let Some(pool_wait) = state.pool_building.clone() {
+                    Action::Wait(pool_wait)
+                } else {
+                    let slot = InflightSlot::new();
+                    state.pool_building = Some(Arc::clone(&slot));
+                    Action::BuildPool(slot)
+                }
+            };
+
+            match action {
+                Action::Wait(slot) => slot.wait(),
+                Action::BuildPool(slot) => {
+                    let mut guard = PoolBuildGuard {
+                        hub: self,
+                        slot: Arc::clone(&slot),
+                        armed: true,
+                    };
+                    let built = slim_cli::build_shared_lsp_pool(DESKTOP_LSP_MAX_SERVERS_FLOOR);
+                    let orphan = {
+                        let mut state = lock(&self.lsp);
+                        state.pool_building = None;
+                        guard.armed = false;
+                        if state.shutting_down || state.lsp_pool.is_some() {
+                            Some(built)
+                        } else {
+                            state.lsp_pool = Some(built);
+                            None
+                        }
+                    };
+                    slot.notify();
+                    if let Some(orphan) = orphan {
+                        slim_cli::shutdown_handles_blocking(
+                            Vec::new(),
+                            Some(orphan),
+                            MIN_SHUTDOWN_GRACE,
+                        );
+                    }
+                }
+                Action::Ready(pool_gen, build_gen, pool, slot) => {
+                    return Ok((pool_gen, build_gen, pool, slot));
+                }
+            }
         }
     }
 
@@ -67,39 +213,38 @@ impl ProjectServiceHub {
     ) -> Option<CodeIntelligenceHandle> {
         let key = canonical_path_or_self(cwd);
         loop {
-            let (pool_gen, pool) = {
-                let mut state = lock(&self.lsp);
-                if let Some(entry) = state.lsp_by_cwd.get(&key)
-                    && entry.config_stamp == config_stamp
-                    && entry.trust_epoch == trust_epoch
-                {
-                    return entry.handle.clone();
-                }
-                let pool = state
-                    .lsp_pool
-                    .get_or_insert_with(|| {
-                        slim_cli::build_shared_lsp_pool(DESKTOP_LSP_MAX_SERVERS_FLOOR)
-                    })
-                    .clone();
-                (state.pool_gen, pool)
+            let (pool_gen, build_gen, pool, slot) =
+                match self.ensure_lsp_pool_and_claim(&key, config_stamp, trust_epoch) {
+                    Ok(claimed) => claimed,
+                    Err(cached_or_shutdown) => return cached_or_shutdown,
+                };
+            let mut guard = LspInflightGuard {
+                hub: self,
+                key: key.clone(),
+                slot: Arc::clone(&slot),
+                armed: true,
             };
             let fresh = slim_cli::build_project_code_intelligence_with_pool(&key, false, &pool);
             let mut state = lock(&self.lsp);
+            state.inflight.remove(&key);
+            guard.armed = false;
+            drop(pool);
+            slot.notify();
             // Se `shutdown_all` rodou enquanto construíamos fora do lock,
-            // `pool` já foi fechado: descarte `fresh` e tente com o novo pool.
+            // descarte `fresh`; se estiver encerrando no momento, não recrie.
+            if state.shutting_down {
+                return None;
+            }
             if state.pool_gen != pool_gen {
                 continue;
             }
-            if let Some(existing) = state.lsp_by_cwd.get(&key) {
-                // Outra thread já construiu para a mesma `(config_stamp, trust_epoch)`
-                // ou para uma `trust_epoch` mais recente: devolve o handle existente
-                // sem duplicar instâncias nem sobrescrever/apagar uma entrada mais nova.
-                if existing.trust_epoch > trust_epoch
+            if let Some(existing) = state.lsp_by_cwd.get(&key)
+                && (existing.build_gen > build_gen
+                    || existing.trust_epoch > trust_epoch
                     || (existing.trust_epoch == trust_epoch
-                        && existing.config_stamp == config_stamp)
-                {
-                    return existing.handle.clone();
-                }
+                        && existing.config_stamp == config_stamp))
+            {
+                return existing.handle.clone();
             }
             // Substituir o manager leve não derruba nem vaza processos: todos
             // compartilham `pool`, que reaproveita servidores com mesma PoolKey
@@ -109,6 +254,7 @@ impl ProjectServiceHub {
                 LspHubEntry {
                     config_stamp,
                     trust_epoch,
+                    build_gen,
                     handle: fresh.clone(),
                 },
             );
@@ -117,103 +263,197 @@ impl ProjectServiceHub {
     }
 
     fn shutdown_all(&self, deadline: Instant) {
-        let mcps: Vec<McpHandle> = {
+        let (mcp_waits, mcps): (Vec<Arc<InflightSlot>>, Vec<McpHandle>) = {
             let mut state = lock(&self.mcp);
+            state.shutting_down = true;
             state.mcp_gen = state.mcp_gen.wrapping_add(1);
-            let drained = state.by_cwd.drain().map(|(_, e)| e.handle).collect();
-            self.mcp_cv.notify_all();
-            drained
+            let waits = state.inflight.values().cloned().collect();
+            let drained = state.by_cwd.drain().filter_map(|(_, e)| e.handle).collect();
+            (waits, drained)
         };
-        let lsp_pool = {
+        let (pool_wait, lsp_waits, lsp_pool): (
+            Option<Arc<InflightSlot>>,
+            Vec<Arc<InflightSlot>>,
+            Option<LspPoolHandle>,
+        ) = {
             let mut state = lock(&self.lsp);
+            state.shutting_down = true;
             state.pool_gen = state.pool_gen.wrapping_add(1);
             state.lsp_by_cwd.clear();
-            state.lsp_pool.take()
+            let pool_wait = state.pool_building.clone();
+            let waits = state.inflight.values().cloned().collect();
+            (pool_wait, waits, state.lsp_pool.take())
         };
         let left = deadline
             .saturating_duration_since(Instant::now())
             .max(MIN_SHUTDOWN_GRACE);
         slim_cli::shutdown_handles_blocking(mcps, lsp_pool, left);
+        if let Some(slot) = pool_wait {
+            slot.wait();
+        }
+        for slot in lsp_waits {
+            slot.wait();
+        }
+        for slot in mcp_waits {
+            slot.wait();
+        }
+        let extra_mcps: Vec<McpHandle> = {
+            let mut state = lock(&self.mcp);
+            let drained = state.by_cwd.drain().filter_map(|(_, e)| e.handle).collect();
+            state.shutting_down = false;
+            drained
+        };
+        let extra_pool = {
+            let mut state = lock(&self.lsp);
+            state.lsp_by_cwd.clear();
+            let pool = state.lsp_pool.take();
+            state.shutting_down = false;
+            pool
+        };
+        if !extra_mcps.is_empty() || extra_pool.is_some() {
+            slim_cli::shutdown_handles_blocking(extra_mcps, extra_pool, MIN_SHUTDOWN_GRACE);
+        }
     }
 
-    fn shared_mcp(&self, cwd: &Path, config_stamp: u64) -> Option<McpHandle> {
+    fn shared_mcp(&self, cwd: &Path, config_stamp: u64, trust_epoch: u64) -> Option<McpHandle> {
+        self.shared_mcp_with_ops(
+            cwd,
+            config_stamp,
+            trust_epoch,
+            |key| slim_cli::build_project_mcp_handle(key, false, None),
+            |handle, key| slim_cli::reconcile_project_mcp_handle(handle, key, false, None),
+        )
+    }
+
+    fn shared_mcp_with_ops(
+        &self,
+        cwd: &Path,
+        config_stamp: u64,
+        trust_epoch: u64,
+        build_fn: impl Fn(&Path) -> Result<Option<McpHandle>, String>,
+        reconcile_fn: impl Fn(&McpHandle, &Path) -> Result<(), String>,
+    ) -> Option<McpHandle> {
         let key = canonical_path_or_self(cwd);
         loop {
-            let (mcp_gen, existing_to_reconcile) = {
+            let (mcp_gen, build_gen, existing_to_reconcile, slot) = {
                 let mut state = lock(&self.mcp);
-                while state.inflight.contains(&key) {
-                    state = self.mcp_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                if state.shutting_down {
+                    return None;
+                }
+                if let Some(wait_slot) = state.inflight.get(&key).cloned() {
+                    drop(state);
+                    wait_slot.wait();
+                    continue;
                 }
                 if let Some(entry) = state.by_cwd.get(&key) {
-                    if entry.stamp == config_stamp {
-                        return Some(entry.handle.clone());
+                    if entry.stamp == config_stamp && entry.trust_epoch == trust_epoch {
+                        return entry.handle.clone();
                     }
-                    let handle = entry.handle.clone();
-                    state.inflight.insert(key.clone());
-                    (state.mcp_gen, Some(handle))
+                    let existing_handle = entry.handle.clone();
+                    state.build_seq = state.build_seq.wrapping_add(1);
+                    let build_gen = state.build_seq;
+                    let slot = InflightSlot::new();
+                    state.inflight.insert(key.clone(), Arc::clone(&slot));
+                    (state.mcp_gen, build_gen, existing_handle, slot)
                 } else {
-                    state.inflight.insert(key.clone());
-                    (state.mcp_gen, None)
+                    state.build_seq = state.build_seq.wrapping_add(1);
+                    let build_gen = state.build_seq;
+                    let slot = InflightSlot::new();
+                    state.inflight.insert(key.clone(), Arc::clone(&slot));
+                    (state.mcp_gen, build_gen, None, slot)
                 }
             };
             let mut guard = McpInflightGuard {
                 hub: self,
                 key: key.clone(),
+                slot: Arc::clone(&slot),
                 armed: true,
             };
 
             if let Some(handle) = existing_to_reconcile {
-                let reconciled =
-                    slim_cli::reconcile_project_mcp_handle(&handle, &key, false, None).is_ok();
-                let stale = {
+                let reconciled = reconcile_fn(&handle, &key);
+                let (stale, shutting_down, drop_failed) = {
                     let mut state = lock(&self.mcp);
                     state.inflight.remove(&key);
                     guard.armed = false;
-                    self.mcp_cv.notify_all();
-                    if state.mcp_gen != mcp_gen {
-                        true
-                    } else {
-                        if reconciled && let Some(entry) = state.by_cwd.get_mut(&key) {
+                    slot.notify();
+                    if state.shutting_down || state.mcp_gen != mcp_gen {
+                        (true, state.shutting_down, false)
+                    } else if reconciled.is_ok() {
+                        if let Some(entry) = state.by_cwd.get_mut(&key)
+                            && entry.build_gen <= build_gen
+                        {
                             entry.stamp = config_stamp;
+                            entry.trust_epoch = trust_epoch;
+                            entry.build_gen = build_gen;
                         }
-                        false
+                        (false, false, false)
+                    } else {
+                        state.by_cwd.remove(&key);
+                        (false, false, true)
                     }
                 };
-                if stale {
+                if stale || drop_failed {
                     slim_cli::shutdown_handles_blocking(vec![handle], None, MIN_SHUTDOWN_GRACE);
+                    if shutting_down {
+                        return None;
+                    }
                     continue;
                 }
                 return Some(handle);
             }
 
-            let built = slim_cli::build_project_mcp_handle(&key, false, None)
-                .ok()
-                .flatten();
-            let mut stale_built = None;
-            let result = {
+            let built = build_fn(&key);
+            let mut orphan = None;
+            let (shutting_down, retry, out) = {
                 let mut state = lock(&self.mcp);
                 state.inflight.remove(&key);
                 guard.armed = false;
-                self.mcp_cv.notify_all();
-                if state.mcp_gen != mcp_gen {
-                    stale_built = built;
-                    Err(())
-                } else if let Some(built) = built {
-                    let entry = state.by_cwd.entry(key.clone()).or_insert(McpHubEntry {
-                        stamp: config_stamp,
-                        handle: built,
-                    });
-                    Ok(Some(entry.handle.clone()))
-                } else {
-                    Ok(None)
+                slot.notify();
+                match built {
+                    Ok(maybe_handle) => {
+                        if state.shutting_down || state.mcp_gen != mcp_gen {
+                            orphan = maybe_handle;
+                            (state.shutting_down, !state.shutting_down, None)
+                        } else {
+                            let existing_newer = state
+                                .by_cwd
+                                .get(&key)
+                                .is_some_and(|e| e.build_gen > build_gen);
+                            if existing_newer {
+                                orphan = maybe_handle;
+                                (
+                                    false,
+                                    false,
+                                    state.by_cwd.get(&key).and_then(|e| e.handle.clone()),
+                                )
+                            } else {
+                                state.by_cwd.insert(
+                                    key.clone(),
+                                    McpHubEntry {
+                                        stamp: config_stamp,
+                                        trust_epoch,
+                                        build_gen,
+                                        handle: maybe_handle.clone(),
+                                    },
+                                );
+                                (false, false, maybe_handle)
+                            }
+                        }
+                    }
+                    Err(_) => (state.shutting_down, false, None),
                 }
             };
-            if let Some(orphan) = stale_built {
+            if let Some(orphan) = orphan {
                 slim_cli::shutdown_handles_blocking(vec![orphan], None, MIN_SHUTDOWN_GRACE);
             }
-            if let Ok(out) = result {
-                return out;
+            if shutting_down {
+                return None;
             }
+            if retry {
+                continue;
+            }
+            return out;
         }
     }
 }
@@ -229,6 +469,7 @@ use crate::util::{canonical_path_or_self, lock_unpoisoned as lock};
 struct McpInflightGuard<'a> {
     hub: &'a ProjectServiceHub,
     key: PathBuf,
+    slot: Arc<InflightSlot>,
     armed: bool,
 }
 
@@ -237,7 +478,8 @@ impl Drop for McpInflightGuard<'_> {
         if self.armed {
             let mut state = lock(&self.hub.mcp);
             state.inflight.remove(&self.key);
-            self.hub.mcp_cv.notify_all();
+            drop(state);
+            self.slot.notify();
         }
     }
 }
@@ -254,19 +496,91 @@ pub fn shared_code_intelligence(
 }
 
 /// Retorna o `McpHandle` compartilhado para o checkout `cwd`, reconciliando
-/// uma única vez quando `config_stamp` muda.
-pub fn shared_mcp(cwd: &Path, config_stamp: u64) -> Option<McpHandle> {
-    hub().shared_mcp(cwd, config_stamp)
+/// uma única vez quando `config_stamp` ou `trust_epoch` mudam.
+pub fn shared_mcp(cwd: &Path, config_stamp: u64, trust_epoch: u64) -> Option<McpHandle> {
+    hub().shared_mcp(cwd, config_stamp, trust_epoch)
+}
+
+fn reconcile_one_dir(
+    hub: &ProjectServiceHub,
+    dir: PathBuf,
+    stamp_for: &(dyn Fn(&Path) -> u64 + Sync),
+    trust_epoch: u64,
+) -> Option<PathBuf> {
+    let (mcp_gen, build_gen, handle, slot) = loop {
+        let mut state = lock(&hub.mcp);
+        if state.shutting_down {
+            return None;
+        }
+        if let Some(wait_slot) = state.inflight.get(&dir).cloned() {
+            drop(state);
+            wait_slot.wait();
+            continue;
+        }
+        let entry = state.by_cwd.get(&dir)?;
+        let Some(handle) = entry.handle.clone() else {
+            // Limpa cache negativo para que o próximo `shared_mcp` reavalie.
+            state.by_cwd.remove(&dir);
+            return Some(dir);
+        };
+        state.build_seq = state.build_seq.wrapping_add(1);
+        let build_gen = state.build_seq;
+        let slot = InflightSlot::new();
+        state.inflight.insert(dir.clone(), Arc::clone(&slot));
+        break (state.mcp_gen, build_gen, handle, slot);
+    };
+    let mut guard = McpInflightGuard {
+        hub,
+        key: dir.clone(),
+        slot: Arc::clone(&slot),
+        armed: true,
+    };
+    let pre_stamp = stamp_for(&dir);
+    let ok = slim_cli::reconcile_project_mcp_handle(&handle, &dir, false, None).is_ok();
+    let (stale, drop_failed) = {
+        let mut state = lock(&hub.mcp);
+        state.inflight.remove(&dir);
+        guard.armed = false;
+        slot.notify();
+        if state.shutting_down || state.mcp_gen != mcp_gen {
+            (true, false)
+        } else if ok {
+            if let Some(entry) = state.by_cwd.get_mut(&dir)
+                && entry.build_gen <= build_gen
+            {
+                entry.stamp = pre_stamp;
+                entry.trust_epoch = trust_epoch;
+                entry.build_gen = build_gen;
+            }
+            (false, false)
+        } else {
+            state.by_cwd.remove(&dir);
+            (false, true)
+        }
+    };
+    if stale || drop_failed {
+        slim_cli::shutdown_handles_blocking(vec![handle], None, MIN_SHUTDOWN_GRACE);
+        None
+    } else {
+        Some(dir)
+    }
 }
 
 /// Reconcilia o(s) `McpHandle`(s) compartilhado(s) uma única vez após alteração
 /// em `slim.toml` ou confiança do projeto, evitando N reconciliações paralelas.
 /// Devolve o conjunto de diretórios canônicos realmente reconciliados no hub.
-pub fn reconcile_mcp(cwd: Option<&Path>, stamp_for: impl Fn(&Path) -> u64) -> HashSet<PathBuf> {
+pub fn reconcile_mcp(
+    cwd: Option<&Path>,
+    stamp_for: impl Fn(&Path) -> u64 + Sync,
+    trust_epoch: u64,
+) -> HashSet<PathBuf> {
     let hub = hub();
     let filter = cwd.map(canonical_path_or_self);
     let dirs: Vec<PathBuf> = {
         let state = lock(&hub.mcp);
+        if state.shutting_down {
+            return HashSet::new();
+        }
         state
             .by_cwd
             .keys()
@@ -274,49 +588,23 @@ pub fn reconcile_mcp(cwd: Option<&Path>, stamp_for: impl Fn(&Path) -> u64) -> Ha
             .cloned()
             .collect()
     };
-    let mut reconciled = HashSet::new();
-    for dir in dirs {
-        let Some((mcp_gen, handle)) = ({
-            let mut state = lock(&hub.mcp);
-            while state.inflight.contains(&dir) {
-                state = hub.mcp_cv.wait(state).unwrap_or_else(|e| e.into_inner());
-            }
-            let Some(handle) = state.by_cwd.get(&dir).map(|e| e.handle.clone()) else {
-                continue;
-            };
-            state.inflight.insert(dir.clone());
-            Some((state.mcp_gen, handle))
-        }) else {
-            continue;
-        };
-        let mut guard = McpInflightGuard {
-            hub,
-            key: dir.clone(),
-            armed: true,
-        };
-        let pre_stamp = stamp_for(&dir);
-        let ok = slim_cli::reconcile_project_mcp_handle(&handle, &dir, false, None).is_ok();
-        let stale = {
-            let mut state = lock(&hub.mcp);
-            state.inflight.remove(&dir);
-            guard.armed = false;
-            hub.mcp_cv.notify_all();
-            if state.mcp_gen != mcp_gen {
-                true
-            } else {
-                if ok && let Some(entry) = state.by_cwd.get_mut(&dir) {
-                    entry.stamp = pre_stamp;
-                }
-                false
-            }
-        };
-        if stale {
-            slim_cli::shutdown_handles_blocking(vec![handle], None, MIN_SHUTDOWN_GRACE);
-        } else if ok {
-            reconciled.insert(dir);
-        }
+    if dirs.len() <= 1 {
+        return dirs
+            .into_iter()
+            .filter_map(|dir| reconcile_one_dir(hub, dir, &stamp_for, trust_epoch))
+            .collect();
     }
-    reconciled
+    let stamp_ref: &(dyn Fn(&Path) -> u64 + Sync) = &stamp_for;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = dirs
+            .into_iter()
+            .map(|dir| scope.spawn(move || reconcile_one_dir(hub, dir, stamp_ref, trust_epoch)))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    })
 }
 
 /// Encerra todos os servidores MCP e LSP gerenciados pelo hub no fechamento do
@@ -380,6 +668,121 @@ mod tests {
             after_shutdown.is_some(),
             "pool must reinitialize cleanly after shutdown_all"
         );
+        hub.shutdown_all(Instant::now() + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn shared_mcp_caches_negative_results_tracks_trust_epoch_and_respects_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hub = Arc::new(ProjectServiceHub::new());
+        let ws = crate::util::TestDir::new("hub-mcp");
+        let builds = AtomicUsize::new(0);
+
+        // `Ok(None)` is cached cleanly across repeated calls with same `(stamp, trust_epoch)`.
+        for _ in 0..3 {
+            assert!(
+                hub.shared_mcp_with_ops(
+                    &ws,
+                    1,
+                    1,
+                    |_| {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                        Ok(None)
+                    },
+                    |_, _| Ok(()),
+                )
+                .is_none()
+            );
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), 1, "Ok(None) must be cached");
+        {
+            let state = lock(&hub.mcp);
+            let key = canonical_path_or_self(&ws);
+            let entry = state.by_cwd.get(&key).expect("negative entry cached");
+            assert!(entry.handle.is_none());
+            assert_eq!(entry.stamp, 1);
+            assert_eq!(entry.trust_epoch, 1);
+        }
+
+        // Bumping trust_epoch invalidates and updates the entry even with identical `config_stamp`.
+        assert!(
+            hub.shared_mcp_with_ops(
+                &ws,
+                1,
+                2,
+                |_| {
+                    builds.fetch_add(1, Ordering::Relaxed);
+                    Ok(None)
+                },
+                |_, _| Ok(()),
+            )
+            .is_none()
+        );
+        assert_eq!(builds.load(Ordering::Relaxed), 2);
+        {
+            let state = lock(&hub.mcp);
+            let key = canonical_path_or_self(&ws);
+            let entry = state.by_cwd.get(&key).unwrap();
+            assert_eq!(entry.trust_epoch, 2);
+            assert!(entry.build_gen >= 2);
+        }
+
+        // Transient build error must not poison cache.
+        assert!(
+            hub.shared_mcp_with_ops(
+                &ws,
+                1,
+                3,
+                |_| Err("transient error".to_owned()),
+                |_, _| Ok(()),
+            )
+            .is_none()
+        );
+        assert_eq!(
+            lock(&hub.mcp).by_cwd[&canonical_path_or_self(&ws)].trust_epoch,
+            2
+        );
+
+        // Setting shutting_down rejects new builds immediately without inserting entries.
+        lock(&hub.mcp).shutting_down = true;
+        assert!(
+            hub.shared_mcp_with_ops(&ws, 999, 9, |_| Ok(None), |_, _| Ok(()))
+                .is_none()
+        );
+        assert_eq!(
+            lock(&hub.mcp).by_cwd[&canonical_path_or_self(&ws)].trust_epoch,
+            2
+        );
+        lock(&hub.mcp).shutting_down = false;
+
+        lock(&hub.lsp).shutting_down = true;
+        assert!(hub.shared_code_intelligence(&ws, 999, 9).is_none());
+        lock(&hub.lsp).shutting_down = false;
+
+        hub.shutdown_all(Instant::now() + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn lsp_build_gen_rejects_older_stale_entry_overwrite() {
+        let hub = ProjectServiceHub::new();
+        let ws = crate::util::TestDir::new("hub-build-gen");
+        let key = canonical_path_or_self(&ws);
+
+        let h_new = hub
+            .shared_code_intelligence(&ws, 10, 1)
+            .expect("initial handle");
+        {
+            let mut state = lock(&hub.lsp);
+            state.build_seq = 100;
+            state.lsp_by_cwd.get_mut(&key).unwrap().build_gen = 100;
+        }
+        // Even if build_seq wasn't surpassed, the next real call bumps above 100.
+        let h_next = hub
+            .shared_code_intelligence(&ws, 20, 1)
+            .expect("rebuilt handle");
+        assert_ne!(h_new, h_next);
+        assert!(lock(&hub.lsp).lsp_by_cwd[&key].build_gen > 100);
         hub.shutdown_all(Instant::now() + Duration::from_secs(2));
     }
 }

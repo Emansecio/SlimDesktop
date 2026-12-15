@@ -1198,9 +1198,14 @@ pub fn reload_live_mcp_async(cwd: Option<PathBuf>) {
 /// se `cwd` for `None`, como em mudanças globais). Motores que não estavam rodando jobs recebem
 /// o `McpRefresh` na hora para que os agentes passem a enxergar a alteração em tempo real.
 pub fn reload_live_mcp(cwd: Option<&Path>) -> usize {
-    HUB_TRUST_EPOCH.fetch_add(1, Ordering::AcqRel);
-    let hub_reconciled =
-        crate::project_hub::reconcile_mcp(cwd, |dir| config_stamp_u64(config_stamp(dir)));
+    let trust_epoch = HUB_TRUST_EPOCH
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let hub_reconciled = crate::project_hub::reconcile_mcp(
+        cwd,
+        |dir| hub_config_stamp_u64(config_stamp(dir)),
+        trust_epoch,
+    );
     let filter = cwd.map(canonical_path);
     struct MatchedEngine {
         id: u64,
@@ -1277,10 +1282,6 @@ pub fn reload_live_mcp(cwd: Option<&Path>) -> usize {
         }
     }
     sent
-}
-
-pub(super) fn config_stamp_u64(stamp: ConfigStamp) -> u64 {
-    crate::util::hash_of(&stamp.0)
 }
 
 /// Envia uma ação direta de MCP (`McpReconnect`, `McpTest`, `McpLogin`, `McpLogout`…) ao motor vivo

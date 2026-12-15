@@ -471,7 +471,11 @@ fn fetch_anthropic_models() -> Result<Vec<Model>, String> {
     let runtime = slim_cli::shared_runtime()?;
     let cached = slim_core::cache_db::CacheDb::default_shared()
         .and_then(|db| db.get_catalog(ANTHROPIC_MODELS_URL, ANTHROPIC_CATALOG_SCOPE));
-    runtime.block_on(async move {
+    enum FetchOutcome {
+        NotModified(Vec<Model>, Option<String>),
+        Fresh(Vec<Model>, Vec<u8>, Option<String>),
+    }
+    let outcome = runtime.block_on(async move {
         tokio::time::timeout(Duration::from_secs(25), async move {
             // O token da assinatura vence em horas: renova como o Slim faz antes de cada uso (e
             // guarda o novo no mesmo arquivo de login).
@@ -509,16 +513,8 @@ fn fetch_anthropic_models() -> Result<Vec<Model>, String> {
                 && let Some(prev) = cached
                 && let Ok(models) = parse_anthropic_models(&prev.body)
             {
-                let new_etag = response_etag(&response);
-                if let Some(db) = slim_core::cache_db::CacheDb::default_shared() {
-                    db.touch_catalog(
-                        ANTHROPIC_MODELS_URL,
-                        ANTHROPIC_CATALOG_SCOPE,
-                        new_etag.as_deref().or(prev.etag.as_deref()),
-                    );
-                }
-                slim_core::cache_db::record_catalog_304_hit();
-                return Ok(models);
+                let new_etag = response_etag(&response).or(prev.etag);
+                return Ok(FetchOutcome::NotModified(models, new_etag));
             }
             if !response.status().is_success() {
                 return Err(format!(
@@ -537,12 +533,29 @@ fn fetch_anthropic_models() -> Result<Vec<Model>, String> {
                 bytes.extend_from_slice(&chunk);
             }
             let models = parse_anthropic_models(&bytes)?;
-            save_anthropic_disk_cache(&bytes, etag.as_deref());
-            Ok(models)
+            Ok(FetchOutcome::Fresh(models, bytes, etag))
         })
         .await
         .map_err(|_| "tempo esgotado ao consultar os modelos da Anthropic".to_string())?
-    })
+    })?;
+    // Persist SQLite & atomic disk writes outside `runtime.block_on` (`CP-B1`).
+    match outcome {
+        FetchOutcome::NotModified(models, etag) => {
+            if let Some(db) = slim_core::cache_db::CacheDb::default_shared() {
+                db.touch_catalog(
+                    ANTHROPIC_MODELS_URL,
+                    ANTHROPIC_CATALOG_SCOPE,
+                    etag.as_deref(),
+                );
+            }
+            slim_core::cache_db::record_catalog_304_hit();
+            Ok(models)
+        }
+        FetchOutcome::Fresh(models, bytes, etag) => {
+            save_anthropic_disk_cache(&bytes, etag.as_deref());
+            Ok(models)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

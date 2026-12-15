@@ -42,8 +42,8 @@ fn prewarm_project_services(cwd: &Path) -> (bool, bool) {
     if !cwd.is_dir() {
         return (true, false);
     }
-    let stamp = config_stamp_u64(config_stamp(cwd));
-    let trust_epoch = HUB_TRUST_EPOCH.load(Ordering::Relaxed);
+    let stamp = hub_config_stamp_u64(config_stamp(cwd));
+    let trust_epoch = HUB_TRUST_EPOCH.load(Ordering::Acquire);
     let key = canonical_path(cwd);
     let now = Instant::now();
     let should_warm = {
@@ -63,7 +63,7 @@ fn prewarm_project_services(cwd: &Path) -> (bool, bool) {
             true
         }
     };
-    let mcp = crate::project_hub::shared_mcp(cwd, stamp);
+    let mcp = crate::project_hub::shared_mcp(cwd, stamp, trust_epoch);
     let code_intel = crate::project_hub::shared_code_intelligence(cwd, stamp, trust_epoch);
     if should_warm {
         let _ = slim_core::project_index::for_workspace(cwd);
