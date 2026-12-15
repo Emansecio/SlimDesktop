@@ -7,7 +7,7 @@ use slim_cli::oauth::{OAuthProvider, OAuthService};
 use slim_core::provider::ProviderKind;
 use slim_tui::api::{LoginProvider, OpenCodeModelView, UiChannels, UiCommand, UiEvent};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 /// Quanto se espera pelo catálogo ao vivo antes de desistir.
@@ -472,73 +472,76 @@ fn fetch_anthropic_models() -> Result<Vec<Model>, String> {
     let cached = slim_core::cache_db::CacheDb::default_shared()
         .and_then(|db| db.get_catalog(ANTHROPIC_MODELS_URL, ANTHROPIC_CATALOG_SCOPE));
     runtime.block_on(async move {
-        // O token da assinatura vence em horas: renova como o Slim faz antes de cada uso (e
-        // guarda o novo no mesmo arquivo de login).
-        let access = if credential.oauth {
-            fresh_oauth_credential(
-                OAuthProvider::Anthropic,
-                "não há login da Anthropic guardado",
-                "não consegui renovar o login",
-            )
-            .await?
-            .0
-        } else {
-            credential.access
-        };
-        let mut request = client
-            .get(ANTHROPIC_MODELS_URL)
-            .header("anthropic-version", "2023-06-01");
-        if let Some(etag) = cached.as_ref().and_then(|c| c.etag.as_deref()) {
-            request = request.header("if-none-match", etag);
-        }
-        // Login da assinatura (OAuth) vai como Bearer com o beta do OAuth; chave de API, no cabeçalho dela.
-        let request = if credential.oauth {
-            request
-                .bearer_auth(&access)
-                .header("anthropic-beta", "oauth-2025-04-20")
-        } else {
-            request.header("x-api-key", &access)
-        };
-        let mut response = request
-            .send()
-            .await
-            .map_err(|e| format!("sem resposta da Anthropic: {}", e.without_url()))?;
-        if response.status() == reqwest::StatusCode::NOT_MODIFIED
-            && let Some(prev) = cached
-            && let Ok(models) = parse_anthropic_models(&prev.body)
-        {
-            let new_etag = response_etag(&response);
-            if let Some(db) = slim_core::cache_db::CacheDb::default_shared() {
-                db.touch_catalog(
-                    ANTHROPIC_MODELS_URL,
-                    ANTHROPIC_CATALOG_SCOPE,
-                    new_etag.as_deref().or(prev.etag.as_deref()),
-                );
+        tokio::time::timeout(Duration::from_secs(25), async move {
+            // O token da assinatura vence em horas: renova como o Slim faz antes de cada uso (e
+            // guarda o novo no mesmo arquivo de login).
+            let access = if credential.oauth {
+                fresh_oauth_credential(
+                    OAuthProvider::Anthropic,
+                    "não há login da Anthropic guardado",
+                    "não consegui renovar o login",
+                )
+                .await?
+                .0
+            } else {
+                credential.access
+            };
+            let mut request = client
+                .get(ANTHROPIC_MODELS_URL)
+                .header("anthropic-version", "2023-06-01")
+                .timeout(Duration::from_secs(20));
+            if let Some(etag) = cached.as_ref().and_then(|c| c.etag.as_deref()) {
+                request = request.header("if-none-match", etag);
             }
-            slim_core::cache_db::record_catalog_304_hit();
-            return Ok(models);
-        }
-        if !response.status().is_success() {
-            return Err(format!(
-                "a Anthropic recusou a consulta ({})",
-                response.status().as_u16()
-            ));
-        }
-        let etag = response_etag(&response);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| format!("a resposta da Anthropic parou no meio: {}", e.without_url()))?
-        {
-            if (bytes.len() + chunk.len()) as u64 > MAX_ANTHROPIC_CATALOG {
-                return Err("a lista da Anthropic passou do tamanho aceito".into());
+            // Login da assinatura (OAuth) vai como Bearer com o beta do OAuth; chave de API, no cabeçalho dela.
+            let request = if credential.oauth {
+                request
+                    .bearer_auth(&access)
+                    .header("anthropic-beta", "oauth-2025-04-20")
+            } else {
+                request.header("x-api-key", &access)
+            };
+            let mut response = request
+                .send()
+                .await
+                .map_err(|e| format!("sem resposta da Anthropic: {}", e.without_url()))?;
+            if response.status() == reqwest::StatusCode::NOT_MODIFIED
+                && let Some(prev) = cached
+                && let Ok(models) = parse_anthropic_models(&prev.body)
+            {
+                let new_etag = response_etag(&response);
+                if let Some(db) = slim_core::cache_db::CacheDb::default_shared() {
+                    db.touch_catalog(
+                        ANTHROPIC_MODELS_URL,
+                        ANTHROPIC_CATALOG_SCOPE,
+                        new_etag.as_deref().or(prev.etag.as_deref()),
+                    );
+                }
+                slim_core::cache_db::record_catalog_304_hit();
+                return Ok(models);
             }
-            bytes.extend_from_slice(&chunk);
-        }
-        let models = parse_anthropic_models(&bytes)?;
-        save_anthropic_disk_cache(&bytes, etag.as_deref());
-        Ok(models)
+            if !response.status().is_success() {
+                return Err(format!(
+                    "a Anthropic recusou a consulta ({})",
+                    response.status().as_u16()
+                ));
+            }
+            let etag = response_etag(&response);
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|e| {
+                format!("a resposta da Anthropic parou no meio: {}", e.without_url())
+            })? {
+                if (bytes.len() + chunk.len()) as u64 > MAX_ANTHROPIC_CATALOG {
+                    return Err("a lista da Anthropic passou do tamanho aceito".into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let models = parse_anthropic_models(&bytes)?;
+            save_anthropic_disk_cache(&bytes, etag.as_deref());
+            Ok(models)
+        })
+        .await
+        .map_err(|_| "tempo esgotado ao consultar os modelos da Anthropic".to_string())?
     })
 }
 
@@ -593,7 +596,7 @@ pub struct Catalog {
     pub source: Source,
 }
 
-type CatalogFetchMsg = (LoginProvider, Result<Vec<Model>, String>);
+type CatalogFetchMsg = (LoginProvider, u64, Result<Vec<Model>, String>);
 type FetchedPair = (Sender<CatalogFetchMsg>, Receiver<CatalogFetchMsg>);
 
 enum AgyLoginEvent {
@@ -643,8 +646,9 @@ fn fetch_antigravity_models() -> Result<Vec<Model>, String> {
 }
 
 struct RuntimeSlot {
-    _handle: Option<TuiRuntimeHandle>,
+    // Field order matters: drop `channels` (closing `UiCommand` sender) BEFORE joining `_handle`.
     channels: UiChannels,
+    _handle: Option<TuiRuntimeHandle>,
 }
 
 const PROVIDER_COUNT: usize = PROVIDERS.len();
@@ -676,11 +680,17 @@ pub struct Accounts {
     catalog_tried: [bool; PROVIDER_COUNT],
     /// Provedor em uso autenticado só por variável de ambiente (sem entrada ativa em `auth.json`).
     env_active: Option<LoginProvider>,
+    /// Provedor selecionado em memória via `use_provider_for_run` (`PL-3`).
+    run_override: Option<LoginProvider>,
+    /// Geração por provedor para descartar respostas obsoletas de consultas ao vivo (`PL-6`).
+    fetch_gen: [u64; PROVIDER_COUNT],
     /// Sem tocar no login de verdade nem iniciar o motor (testes e fotos de conferência).
     pub offline: bool,
     #[cfg(test)]
     skip_runtime_for_test: bool,
     runtime: Option<RuntimeSlot>,
+    runtime_spawning: Option<Receiver<Result<RuntimeSlot, String>>>,
+    pending_commands: Vec<UiCommand>,
     service: Option<OAuthService>,
     /// Respostas das consultas feitas pelo próprio app (Anthropic e Antigravity CLI).
     fetched: FetchedPair,
@@ -728,10 +738,14 @@ impl Accounts {
             status_loaded: false,
             catalog_tried,
             env_active: None,
+            run_override: None,
+            fetch_gen: [0; PROVIDER_COUNT],
             offline,
             #[cfg(test)]
             skip_runtime_for_test: false,
             runtime: None,
+            runtime_spawning: None,
+            pending_commands: Vec::new(),
             service: None,
             fetched: channel(),
             agy_login: None,
@@ -801,6 +815,7 @@ impl Accounts {
     pub fn busy(&self) -> bool {
         self.flow.is_some()
             || self.loading.is_some()
+            || self.runtime_spawning.is_some()
             || self.pulse.is_some_and(|(_, t)| t.elapsed() < PULSE)
     }
 
@@ -811,42 +826,47 @@ impl Accounts {
         Ok(self.service.as_ref().expect("criado acima"))
     }
 
-    /// Lê do arquivo de login do Slim quem está conectado e qual provedor está em uso.
+    /// Lê do arquivo de login do Slim quem está conectado e qual provedor está em uso em uma única leitura (`PL-B4`).
     pub fn refresh_status(&mut self) {
         self.status_loaded = true;
         if self.offline {
             return;
         }
         self.trouble = None;
-        for (i, m) in PROVIDERS.iter().enumerate() {
-            match slim_cli::resolve_provider_credential(m.kind) {
-                Ok(found) => self.connected[i] = found.is_some(),
-                Err(e) => {
-                    self.connected[i] = false;
-                    self.trouble = Some(format!("Não consegui ler o login do Slim: {e}"));
+        match slim_cli::load_auth_snapshot() {
+            Ok(snapshot) => {
+                for (i, m) in PROVIDERS.iter().enumerate() {
+                    match snapshot.resolve_provider_credential(m.kind) {
+                        Ok(found) => self.connected[i] = found.is_some(),
+                        Err(e) => {
+                            self.connected[i] = false;
+                            self.trouble = Some(format!("Não consegui ler o login do Slim: {e}"));
+                        }
+                    }
                 }
-            }
-        }
-        if let Some(p) = self.env_active
-            && !self.connected[index(p)]
-        {
-            self.env_active = None;
-        }
-        match self
-            .service()
-            .and_then(|s| s.active_provider_key().map_err(|e| e.to_string()))
-        {
-            Ok(key) => {
-                self.active = self.env_active.or_else(|| {
-                    key.and_then(|k| PROVIDERS.iter().find(|m| m.store_key == k))
+                if let Some(p) = self.env_active
+                    && !self.connected[index(p)]
+                {
+                    self.env_active = None;
+                }
+                if let Some(p) = self.run_override
+                    && !self.connected[index(p)]
+                {
+                    self.run_override = None;
+                }
+                self.active = self.env_active.or(self.run_override).or_else(|| {
+                    snapshot
+                        .active_provider_key()
+                        .and_then(|k| PROVIDERS.iter().find(|m| m.store_key == k))
                         .map(|m| m.login)
                         .filter(|p| self.connected[index(*p)])
                 });
             }
             Err(e) => {
-                if let Some(p) = self.env_active {
-                    self.active = Some(p);
-                }
+                self.connected = [false; PROVIDER_COUNT];
+                self.env_active = None;
+                self.run_override = None;
+                self.active = None;
                 self.trouble = Some(format!("Não consegui ler o login do Slim: {e}"));
             }
         }
@@ -904,23 +924,41 @@ impl Accounts {
         if self.skip_runtime_for_test {
             return false;
         }
-        if self.runtime.is_some() {
+        if self.runtime.is_some() || self.runtime_spawning.is_some() {
             return true;
         }
-        // O motor precisa de uma pasta de trabalho; nada é escrito nela sem uma conversa.
+        // O motor precisa de uma pasta de trabalho; roda em background sem MCP ou LSP (`PL-B1`).
         let workspace: PathBuf = std::env::temp_dir().join("slim-desktop-contas");
         let args = self.runtime_args();
-        let started = std::fs::create_dir_all(&workspace)
-            .map_err(|e| e.to_string())
-            .and_then(|()| {
-                slim_cli::spawn_embedded_runtime(args, workspace).map_err(|e| e.to_string())
+        let (tx, rx) = channel();
+        let started = std::thread::Builder::new()
+            .name("slim-accounts-runtime".into())
+            .spawn(move || {
+                let res = std::fs::create_dir_all(&workspace)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| {
+                        let extras = slim_cli::EmbeddedRuntimeExtras {
+                            external_code_intelligence_managed: true,
+                            shared_code_intelligence: None,
+                            disable_subagents: true,
+                            disable_mcp: true,
+                            ..Default::default()
+                        };
+                        slim_cli::spawn_embedded_runtime_deferred_with_extras(
+                            args, workspace, extras,
+                        )
+                        .map_err(|e| e.to_string())
+                    })
+                    .map(|rt| RuntimeSlot {
+                        channels: rt.1,
+                        _handle: Some(rt.0),
+                    });
+                let _ = tx.send(res);
+                crate::agent::wake();
             });
         match started {
-            Ok(rt) => {
-                self.runtime = Some(RuntimeSlot {
-                    _handle: Some(rt.0),
-                    channels: rt.1,
-                });
+            Ok(_) => {
+                self.runtime_spawning = Some(rx);
                 true
             }
             Err(e) => {
@@ -931,15 +969,20 @@ impl Accounts {
     }
 
     fn send(&mut self, command: UiCommand) -> bool {
-        self.ensure_runtime()
-            && self
-                .runtime
-                .as_ref()
-                .is_some_and(|rt| rt.channels.commands.send(command).is_ok())
+        if let Some(rt) = &self.runtime {
+            return rt.channels.commands.send(command).is_ok();
+        }
+        if self.ensure_runtime() {
+            self.pending_commands.push(command);
+            return true;
+        }
+        false
     }
 
     /// Depois de mexer no arquivo de login por fora do motor: ele relê tudo ao reabrir.
     fn restart_runtime(&mut self) {
+        self.runtime_spawning = None;
+        self.pending_commands.clear();
         if let Some(old) = self.runtime.take() {
             if self
                 .flow
@@ -1112,9 +1155,14 @@ impl Accounts {
         }
         if let Some(flow) = self.flow.take()
             && matches!(flow.stage, Stage::Starting | Stage::Browser { .. })
-            && let Some(rt) = &self.runtime
         {
-            let _ = rt.channels.commands.send(UiCommand::CancelLogin);
+            if let Some(rt) = &self.runtime {
+                let _ = rt.channels.commands.send(UiCommand::CancelLogin);
+            } else {
+                self.pending_commands.retain(|c| {
+                    !matches!(c, UiCommand::StartLogin(_) | UiCommand::SaveApiKey { .. })
+                });
+            }
         }
         self.key_form = None;
     }
@@ -1128,6 +1176,7 @@ impl Accounts {
     pub fn disconnect(&mut self, p: LoginProvider) {
         let m = meta(p);
         self.error = None;
+        self.fetch_gen[index(p)] = self.fetch_gen[index(p)].wrapping_add(1);
         if self.flow.as_ref().is_some_and(|f| f.provider == p)
             || self.key_form.as_ref().is_some_and(|(k, _)| *k == p)
         {
@@ -1135,6 +1184,9 @@ impl Accounts {
         }
         if self.offline {
             self.connected[index(p)] = false;
+            if self.run_override == Some(p) {
+                self.run_override = None;
+            }
             if self.active == Some(p) {
                 self.active = None;
             }
@@ -1155,6 +1207,9 @@ impl Accounts {
             }
             if self.env_active == Some(p) {
                 self.env_active = None;
+            }
+            if self.run_override == Some(p) {
+                self.run_override = None;
             }
             self.restart_runtime();
             // Os motores parados das conversas deste provedor leram o login antigo: fecham e
@@ -1234,6 +1289,7 @@ impl Accounts {
             self.cancel();
             self.env_active = None;
         }
+        self.run_override = None;
         self.active = Some(p);
         self.catalog_tried[index(p)] = false;
         self.default_model = None;
@@ -1253,6 +1309,7 @@ impl Accounts {
             ));
             return;
         }
+        self.run_override = Some(p);
         self.active = Some(p);
         self.default_model = None;
     }
@@ -1271,13 +1328,16 @@ impl Accounts {
         thread_name: &str,
         fetch: fn() -> Result<Vec<Model>, String>,
     ) {
+        let idx = index(p);
+        self.fetch_gen[idx] = self.fetch_gen[idx].wrapping_add(1);
+        let generation = self.fetch_gen[idx];
         self.loading = Some((p, Instant::now()));
         if self.live_io_enabled() {
             let tx = self.fetched.0.clone();
             let started = std::thread::Builder::new()
                 .name(thread_name.into())
                 .spawn(move || {
-                    let _ = tx.send((p, fetch()));
+                    let _ = tx.send((p, generation, fetch()));
                     crate::agent::wake();
                 });
             if started.is_err() {
@@ -1376,6 +1436,39 @@ impl Accounts {
 
     /// Recebe o que o motor do Slim produziu desde o último quadro.
     pub fn pump(&mut self) {
+        if let Some(rx) = self.runtime_spawning.take() {
+            match rx.try_recv() {
+                Ok(Ok(slot)) => {
+                    for cmd in self.pending_commands.drain(..) {
+                        let _ = slot.channels.commands.send(cmd);
+                    }
+                    self.runtime = Some(slot);
+                }
+                Ok(Err(e)) => {
+                    self.pending_commands.clear();
+                    self.trouble = Some(format!("O motor do Slim não iniciou: {e}"));
+                    if self
+                        .flow
+                        .as_ref()
+                        .is_some_and(|f| f.provider != LoginProvider::AntigravityCli)
+                    {
+                        self.flow = None;
+                    }
+                    if self.loading.is_some_and(|(p, _)| {
+                        !matches!(p, LoginProvider::Anthropic | LoginProvider::AntigravityCli)
+                    }) {
+                        self.loading = None;
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_commands.clear();
+                    self.trouble = Some("O motor do Slim não iniciou.".into());
+                }
+                Err(TryRecvError::Empty) => {
+                    self.runtime_spawning = Some(rx);
+                }
+            }
+        }
         let mut events = Vec::new();
         let mut gone = false;
         if let Some(rt) = &self.runtime {
@@ -1433,7 +1526,10 @@ impl Accounts {
                 }
             }
         }
-        while let Ok((p, result)) = self.fetched.1.try_recv() {
+        while let Ok((p, generation, result)) = self.fetched.1.try_recv() {
+            if generation != self.fetch_gen[index(p)] {
+                continue;
+            }
             if self.loading.is_some_and(|(l, _)| l == p) {
                 self.loading = None;
             }
@@ -1456,13 +1552,22 @@ impl Accounts {
         }
         if gone {
             self.runtime = None;
-            if let Some(flow) = self.flow.take() {
+            if self
+                .flow
+                .as_ref()
+                .is_some_and(|f| f.provider != LoginProvider::AntigravityCli)
+                && let Some(flow) = self.flow.take()
+            {
                 self.error = Some((
                     flow.provider,
                     "O motor do Slim encerrou no meio do login.".into(),
                 ));
             }
-            self.loading = None;
+            if self.loading.is_some_and(|(p, _)| {
+                !matches!(p, LoginProvider::Anthropic | LoginProvider::AntigravityCli)
+            }) {
+                self.loading = None;
+            }
         }
         if let Some((p, since)) = self.loading
             && since.elapsed() > CATALOG_TIMEOUT
@@ -1481,6 +1586,7 @@ impl Accounts {
     fn complete_login(&mut self, p: LoginProvider, call_back: bool, restart_runtime: bool) {
         self.connected[index(p)] = true;
         self.env_active = None;
+        self.run_override = None;
         self.active = Some(p);
         self.call_back = call_back;
         self.flow = None;
@@ -1576,14 +1682,14 @@ impl Accounts {
                 if from_flow {
                     self.complete_login(p, meta(p).method == Method::Browser, false);
                 } else {
-                    if self.env_active.is_none() {
+                    if self.env_active.is_none() && self.run_override.is_none() {
                         self.active = Some(p);
                     }
                     self.connected[index(p)] = true;
                 }
             }
             UiEvent::AuthStateChanged { .. } => {
-                if self.flow.is_none() && self.env_active.is_none() {
+                if self.flow.is_none() && self.env_active.is_none() && self.run_override.is_none() {
                     self.active = None;
                 }
             }
@@ -1593,14 +1699,23 @@ impl Accounts {
                 }
             }
             UiEvent::Notification { message } => {
-                // O Slim avisa assim quando a consulta ao vivo falha; a lista anterior continua valendo.
-                if message.contains("live catalog unavailable")
-                    && let Some((p, _)) = self.loading.take()
-                {
-                    self.error = Some((
-                        p,
-                        "Não consegui atualizar a lista agora; mostrando a anterior.".into(),
-                    ));
+                // O Slim avisa assim quando a consulta ao vivo falha; atribui apenas ao provedor afetado (`PL-6`).
+                if message.contains("live catalog unavailable") {
+                    if let Some(p) = PROVIDERS
+                        .iter()
+                        .find(|m| {
+                            message.starts_with(&format!("{} live catalog unavailable", m.name))
+                        })
+                        .map(|m| m.login)
+                    {
+                        if self.loading.is_some_and(|(l, _)| l == p) {
+                            self.loading = None;
+                        }
+                        self.error = Some((
+                            p,
+                            "Não consegui atualizar a lista agora; mostrando a anterior.".into(),
+                        ));
+                    }
                 } else if let Some(flow) = &mut self.flow {
                     flow.note = message;
                 }
@@ -1958,7 +2073,10 @@ mod tests {
             context_tokens: 0,
             efforts: Vec::new(),
         }];
-        a.fetched.0.send((p, Ok(live.clone()))).unwrap();
+        a.fetched
+            .0
+            .send((p, a.fetch_gen[index(p)], Ok(live.clone())))
+            .unwrap();
         a.pump();
         assert!(a.loading.is_none() && a.error.is_none());
         assert_eq!(
@@ -1971,7 +2089,11 @@ mod tests {
         a.refresh_models(p);
         a.fetched
             .0
-            .send((p, Err("a Anthropic recusou a consulta (401)".into())))
+            .send((
+                p,
+                a.fetch_gen[index(p)],
+                Err("a Anthropic recusou a consulta (401)".into()),
+            ))
             .unwrap();
         a.pump();
         assert!(a.loading.is_none());
@@ -3087,5 +3209,64 @@ mod tests {
         );
         assert!(cmds_rx.try_recv().is_err());
         assert!(a.notices.is_empty());
+
+        // PL-3: AuthStateChanged must not clobber run_override set by use_provider_for_run.
+        a.apply(UiEvent::AuthStateChanged {
+            provider: Some(LoginProvider::Anthropic),
+            authenticated: true,
+        });
+        assert_eq!(a.active, Some(LoginProvider::OpenAiCodex));
+
+        // PL-6: scoped live catalog unavailable, stale fetch_gen ignored after disconnect,
+        // and runtime gone preserves standalone AntigravityCli flow + Anthropic fetch.
+        a.refresh_models(LoginProvider::Anthropic);
+        let stale_gen = a.fetch_gen[index(LoginProvider::Anthropic)];
+        a.apply(UiEvent::Notification {
+            message: "OpenCode Go live catalog unavailable; using cache/fallback: 503".into(),
+        });
+        assert!(
+            a.loading
+                .is_some_and(|(l, _)| l == LoginProvider::Anthropic),
+            "unrelated provider failure must not clear Anthropic loading"
+        );
+        assert!(matches!(&a.error, Some((LoginProvider::OpenCodeGo, _))));
+
+        // Runtime disconnect leaves standalone Anthropic loading and Xai/Agy scoping intact.
+        let (ctrl_tx, _cmds2) = a.install_mock_runtime_for_test();
+        drop(ctrl_tx);
+        a.flow = Some(Flow {
+            provider: LoginProvider::AntigravityCli,
+            stage: Stage::Starting,
+            note: String::new(),
+        });
+        a.pump();
+        assert!(
+            a.flow.is_some()
+                && a.loading
+                    .is_some_and(|(l, _)| l == LoginProvider::Anthropic),
+            "runtime disconnect must not wipe standalone Antigravity flow or Anthropic loading"
+        );
+
+        // Stale Anthropic generation (or post-disconnect fetch) is discarded.
+        a.offline = true;
+        a.disconnect(LoginProvider::Anthropic);
+        a.fetched
+            .0
+            .send((
+                LoginProvider::Anthropic,
+                stale_gen,
+                Ok(vec![Model {
+                    id: "stale".into(),
+                    name: "Stale".into(),
+                    context_tokens: 0,
+                    efforts: Vec::new(),
+                }]),
+            ))
+            .unwrap();
+        a.pump();
+        assert!(
+            !a.catalog(LoginProvider::Anthropic)
+                .is_some_and(|c| c.models.iter().any(|m| m.id == "stale"))
+        );
     }
 }

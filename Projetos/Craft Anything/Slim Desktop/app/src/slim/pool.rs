@@ -114,14 +114,14 @@ impl HostMsg {
                 base: Some(base), ..
             } => {
                 if let Some(id) = base.resume {
-                    lock(&NOTICES).push((
+                    push_notice(
                         base.cwd,
                         id,
                         Notice::Text {
                             text: why.into(),
                             is_error: true,
                         },
-                    ));
+                    );
                     crate::agent::wake();
                 }
             }
@@ -299,6 +299,18 @@ pub(super) fn note_jobs(e: &mut HostEntry, jobs: &[ShellJobInfo]) {
 /// Os motores abertos, pelo número de cada um.
 pub(super) static POOL: Mutex<BTreeMap<u64, HostEntry>> = Mutex::new(BTreeMap::new());
 /// Execuções que um motor começou sozinho, esperando o app: (pasta, sessão do Slim, execução).
+/// Limite de segurança para `NOTICES` caso eventos cheguem sem UI drenando (evita crescimento sem teto).
+pub(super) const MAX_QUEUED_NOTICES: usize = 256;
+
+pub(super) fn push_notice(cwd: PathBuf, session: String, notice: Notice) {
+    let mut q = lock(&NOTICES);
+    if q.len() >= MAX_QUEUED_NOTICES {
+        let drop_n = q.len() + 1 - MAX_QUEUED_NOTICES;
+        q.drain(..drop_n);
+    }
+    q.push((cwd, session, notice));
+}
+
 pub(super) static ADOPTED: Mutex<Vec<(PathBuf, String, RunHandle)>> = Mutex::new(Vec::new());
 /// O que os motores têm a dizer fora de uma resposta: (pasta, sessão do Slim, aviso).
 pub(super) static NOTICES: Mutex<Vec<(PathBuf, String, Notice)>> = Mutex::new(Vec::new());
@@ -497,6 +509,12 @@ pub(super) enum ContextUpdate {
     /// Contexto real reportado pelo provedor (input + output). Atualiza o medidor sem mexer
     /// nos totais usados pelo keep-alive de cache.
     ContextTokens(u64),
+    /// Estimativa de contexto (`UsageEstimate` / `UsageEstimateForRun`), mantendo `LIVE_CONTEXT`
+    /// sincronizado com `s.context`.
+    Estimate {
+        used: u64,
+        window: u64,
+    },
 }
 
 pub(super) static LIVE_CONTEXT: LazyLock<Mutex<HashMap<(PathBuf, String), ContextTelemetry>>> =
@@ -583,6 +601,12 @@ pub(super) fn apply_context_update(t: &mut ContextTelemetry, upd: ContextUpdate)
                 t.estimated_tokens = tokens;
             }
         }
+        ContextUpdate::Estimate { used, window } => {
+            t.estimated_tokens = used;
+            if window > 0 {
+                t.context_window_tokens = window;
+            }
+        }
     }
 }
 
@@ -657,6 +681,11 @@ pub(super) fn session_lookup<'a, V>(
     cwd: &Path,
     session_id: &str,
 ) -> Option<&'a V> {
+    if map.len() <= 32
+        && let Some((_, v)) = map.iter().find(|((p, s), _)| s == session_id && p == cwd)
+    {
+        return Some(v);
+    }
     map.get(&session_key(cwd, session_id))
 }
 
@@ -676,16 +705,27 @@ pub(super) fn promote_session_entry_from<V>(
     false
 }
 
+static SUBAGENT_USAGE_REV: AtomicU64 = AtomicU64::new(0);
+
+pub fn subagent_usage_revision() -> u64 {
+    SUBAGENT_USAGE_REV.load(Ordering::Relaxed)
+}
+
 pub(super) fn update_live_context(cwd: &Path, session: Option<&str>, updates: Vec<ContextUpdate>) {
     if updates.is_empty() {
         return;
     }
-    let session_str = session.unwrap_or("");
+    let Some(session_str) = session.filter(|s| !s.is_empty()) else {
+        return;
+    };
     let key = session_key(cwd, session_str);
     let evicted = updates.iter().any(|u| {
         matches!(u, ContextUpdate::Drift(info) if info.cause == "provider_eviction_or_ttl_expired")
     });
-    if evicted && !session_str.is_empty() {
+    let has_subagent_usage = updates
+        .iter()
+        .any(|u| matches!(u, ContextUpdate::SubagentUsage { .. }));
+    if evicted {
         lock(&KEEP_ALIVE_PROMOTED).insert(key.clone());
     }
     let mut map = lock(&LIVE_CONTEXT);
@@ -695,7 +735,10 @@ pub(super) fn update_live_context(cwd: &Path, session: Option<&str>, updates: Ve
     }
     let prefix_tokens = entry.prefix_tokens();
     drop(map);
-    if !session_str.is_empty() {
+    if has_subagent_usage {
+        SUBAGENT_USAGE_REV.fetch_add(1, Ordering::Relaxed);
+    }
+    {
         let mut pool = lock(&POOL);
         for host in pool.values_mut() {
             if host.matches(cwd, session_str) {
@@ -930,20 +973,6 @@ pub fn subagents_snapshot(cwd: &Path, session_id: &str) -> Vec<SubagentInfo> {
     out
 }
 
-/// Busca um subagente específico por `id` com `elapsed_ms` atualizado ao vivo.
-pub fn subagent_snapshot_by_id(cwd: &Path, session_id: &str, sub_id: &str) -> Option<SubagentInfo> {
-    if SUBAGENTS_PRESENT.load(Ordering::Relaxed) == 0 {
-        return None;
-    }
-    let (captured_at, mut sub) = {
-        let map = lock(&LIVE_SUBAGENTS);
-        let (captured_at, list) = session_lookup(&map, cwd, session_id)?;
-        (*captured_at, list.iter().find(|s| s.id == sub_id)?.clone())
-    };
-    advance_live_elapsed(&mut sub, captured_at);
-    Some(sub)
-}
-
 /// Pulso dos subagentes de uma conversa: quantos trabalham, quantos esperam a pessoa e uma marca
 /// que muda sempre que algum deles avança.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1148,6 +1177,14 @@ pub fn notify_project_trust_changed(cwd: &Path) -> usize {
     count
 }
 
+/// Executa `notify_project_trust_changed` em background para não bloquear a thread da UI (`PL-B2`).
+pub fn notify_project_trust_changed_async(cwd: PathBuf) {
+    route(move || {
+        let _ = notify_project_trust_changed(&cwd);
+        crate::agent::wake();
+    });
+}
+
 /// Dispara `reload_live_mcp` em background para não bloquear a thread da UI com
 /// reconciliação de servidores MCP e `stat` de disco.
 pub fn reload_live_mcp_async(cwd: Option<PathBuf>) {
@@ -1336,7 +1373,17 @@ pub(super) fn eviction_rank(e: &HostEntry, now: Instant) -> (u8, u8, u8, u8, u64
 /// (`MAX_IDLE + swarm_idle`, teto 20), fecha o motor ocioso de menor valor de cache.
 /// Devolve `false` se `has_msg()` indicar que já há mensagem na fila (evita marcar ocioso ou
 /// auto-evictar um motor que acabou de receber trabalho).
+#[cfg(test)]
 pub(super) fn try_mark_idle(id: u64, since: Instant, has_msg: impl FnOnce() -> bool) -> bool {
+    try_mark_idle_with_activity(id, since, true, has_msg)
+}
+
+pub(super) fn try_mark_idle_with_activity(
+    id: u64,
+    since: Instant,
+    update_provider_activity: bool,
+    has_msg: impl FnOnce() -> bool,
+) -> bool {
     const MAX_DYNAMIC_IDLE: usize = 20;
     let now = Instant::now();
     let mut pool = lock(&POOL);
@@ -1348,7 +1395,9 @@ pub(super) fn try_mark_idle(id: u64, since: Instant, has_msg: impl FnOnce() -> b
             return false;
         }
         e.idle_since = Some(since);
-        e.last_provider_activity = Some(since);
+        if update_provider_activity {
+            e.last_provider_activity = Some(since);
+        }
     }
     loop {
         let idle_total = pool
@@ -1719,6 +1768,57 @@ pub fn compact_live(cwd: &Path, session_id: &str, instructions: String) -> bool 
 /// `false`: sem motor aberto (a próxima mensagem abre um no modo dela).
 pub fn set_mode(cwd: &Path, session_id: &str, mode: OperatingMode) -> bool {
     to_live_engine(cwd, session_id, HostMsg::Mode(mode))
+}
+
+/// Política de compactação efetiva (`global + projeto slim.toml`) em cache por `(cwd, ConfigStamp)`.
+pub fn compaction_policy_for(cwd: &Path) -> slim_core::context::CompactionPolicy {
+    struct CachedPolicy {
+        checked_at: Instant,
+        key: PathBuf,
+        stamp: ConfigStamp,
+        policy: slim_core::context::CompactionPolicy,
+    }
+    const POLICY_TTL: Duration = Duration::from_secs(2);
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedPolicy>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    {
+        let cache = lock(&CACHE);
+        if let Some(cached) = cache.get(cwd)
+            && now.saturating_duration_since(cached.checked_at) < POLICY_TTL
+        {
+            return cached.policy.clone();
+        }
+    }
+    let key = canonical_path(cwd);
+    let stamp = config_stamp(&key);
+    {
+        let mut cache = lock(&CACHE);
+        if let Some(cached) = cache.get_mut(cwd)
+            && cached.key == key
+            && cached.stamp == stamp
+        {
+            cached.checked_at = Instant::now();
+            return cached.policy.clone();
+        }
+    }
+    let policy = slim_cli::load_layered_for(&key)
+        .and_then(|layered| layered.compaction_policy())
+        .unwrap_or_default();
+    let mut cache = lock(&CACHE);
+    if cache.len() > 64 {
+        cache.clear();
+    }
+    cache.insert(
+        cwd.to_path_buf(),
+        CachedPolicy {
+            checked_at: Instant::now(),
+            key,
+            stamp,
+            policy: policy.clone(),
+        },
+    );
+    policy
 }
 
 /// `!& comando`: um comando da pessoa em segundo plano no motor da conversa, no modo dela; sem

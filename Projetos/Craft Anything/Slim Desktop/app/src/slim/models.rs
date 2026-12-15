@@ -143,8 +143,9 @@ pub fn prewarm(req: RunRequest) {
         if !inserted {
             return;
         }
+        let guard = PrewarmGuard(cwd, id);
         route(move || {
-            let _guard = PrewarmGuard(cwd, id);
+            let _guard = guard;
             let (code_intel, mcp) = prewarm_project_services(&cwd_for_project);
             trigger_provider_prewarm(code_intel, mcp);
             open(req, HostMsg::Prewarm);

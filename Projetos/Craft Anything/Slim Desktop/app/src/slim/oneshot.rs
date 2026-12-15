@@ -45,6 +45,33 @@ pub(super) fn format_provider_error(e: slim_core::ProviderError) -> String {
     }
 }
 
+pub(super) fn resolve_oneshot_endpoint(
+    kind: slim_core::provider::ProviderKind,
+    cwd: &Path,
+) -> String {
+    let env = std::env::var("SLIM_ENDPOINT").ok();
+    resolve_oneshot_endpoint_with_env(kind, cwd, env.as_deref())
+}
+
+pub(super) fn resolve_oneshot_endpoint_with_env(
+    kind: slim_core::provider::ProviderKind,
+    cwd: &Path,
+    env_endpoint: Option<&str>,
+) -> String {
+    if let Some(endpoint) = env_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        return endpoint.to_owned();
+    }
+    if let Some(endpoint) = slim_cli::load_layered_for(cwd)
+        .ok()
+        .and_then(|cfg| cfg.endpoint)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return endpoint;
+    }
+    default_provider_endpoint(kind).into()
+}
+
 /// Executa um pedido único sem sessão persistida, usando a credencial do provedor escolhido sem
 /// tocar no provedor ativo global.
 pub fn run_oneshot(
@@ -52,7 +79,7 @@ pub fn run_oneshot(
     cancel: slim_core::runtime::CancellationToken,
 ) -> Result<String, String> {
     let auth = slim_cli::resolve_fast_provider_auth(req.provider)?;
-    let endpoint = default_provider_endpoint(req.provider).into();
+    let endpoint = resolve_oneshot_endpoint(req.provider, &req.cwd);
 
     if req.max_turns == Some(1) && req.max_tool_calls == Some(0) {
         return slim_cli::run_fast_micro_completion(
@@ -88,9 +115,22 @@ pub fn run_oneshot(
         timeout: req.timeout,
     };
 
+    static ONESHOT_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = ONESHOT_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let artifact_dir = std::env::temp_dir()
+        .join("slim-desktop-oneshot-artifacts")
+        .join(format!("run-{}-{seq}", std::process::id()));
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = CleanupDir(artifact_dir.clone());
+
     let mut options = slim_cli::ProviderRunOptions::default()
         .with_workspace_root(req.cwd)
-        .with_artifact_root(std::env::temp_dir().join("slim-desktop-oneshot-artifacts"))
+        .with_artifact_root(artifact_dir)
         .with_thinking_display(slim_core::provider::ThinkingDisplay::Omitted)
         .with_adaptive_reasoning(true);
     options.cancellation = Some(cancel);

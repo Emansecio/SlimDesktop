@@ -25,6 +25,7 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
     let key = EngineKey::of(&base);
     let config = config_stamp(&base.cwd);
     let prompt = matches!(msg, HostMsg::Prompt { .. });
+    let needs_current_engine = matches!(msg, HostMsg::Prompt { .. } | HostMsg::Compact { .. });
     let prewarm = matches!(msg, HostMsg::Prewarm);
     // Um comando sem execução não tira o motor da conta dos parados.
     let runs = !matches!(
@@ -124,8 +125,10 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
                 if closed {
                     recount_jobs(&pool);
                 }
+                let reserved = reserve_entry(&mut pool, &base, &key, config, &None, canonical_cwd);
+                drop(pool);
+                spawn_reserved_host(reserved, base, HostMsg::Prewarm, key, config, None);
             }
-            reserve_and_spawn(base, HostMsg::Prewarm, key, config, None, canonical_cwd);
             return;
         }
         if prompt {
@@ -275,7 +278,7 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
                 } else {
                     false
                 };
-                if (!prompt && !stale_cmd) || serves || live_model {
+                if (!needs_current_engine && !stale_cmd) || serves || live_model {
                     if prompt && changed && e.refreshed != Some(config) {
                         // O motor fica: o MCP relê a configuração já; o resto, quando ele reabrir.
                         e.refreshed = Some(config);
@@ -361,10 +364,11 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
                     return;
                 }
                 // Reserva o slot atomicamente sob `POOL` para impedir que duas threads abram
-                // motores simultâneos sobre o mesmo arquivo de sessão.
+                // motores simultâneos sobre o mesmo arquivo de sessão (`PL-2`).
                 let cold = if prompt { None } else { base.resume.take() };
+                let reserved = reserve_entry(&mut pool, &base, &key, config, &cold, canonical_cwd);
                 drop(pool);
-                reserve_and_spawn(base, msg, key, config, cold, canonical_cwd);
+                spawn_reserved_host(reserved, base, msg, key, config, cold);
                 return;
             }
             waits
@@ -380,19 +384,26 @@ pub(super) fn open(mut base: RunRequest, mut msg: HostMsg) {
     }
 }
 
-fn reserve_and_spawn(
-    req: RunRequest,
-    first: HostMsg,
-    key: EngineKey,
+struct ReservedSlot {
+    id: u64,
+    done: Arc<DoneSignal>,
+    msgs: Receiver<HostMsg>,
+    session: Option<String>,
+}
+
+fn reserve_entry(
+    pool: &mut BTreeMap<u64, HostEntry>,
+    req: &RunRequest,
+    key: &EngineKey,
     config: ConfigStamp,
-    cold: Option<String>,
+    cold: &Option<String>,
     canonical_cwd: PathBuf,
-) {
+) -> ReservedSlot {
     let id = NEXT_HOST.fetch_add(1, Ordering::Relaxed);
     let done = DoneSignal::new();
     let (tx, msgs) = channel();
     let session = cold.clone().or_else(|| req.resume.clone());
-    lock(&POOL).insert(
+    pool.insert(
         id,
         HostEntry {
             tx: Some(tx),
@@ -406,6 +417,28 @@ fn reserve_and_spawn(
             ..HostEntry::default()
         },
     );
+    ReservedSlot {
+        id,
+        done,
+        msgs,
+        session,
+    }
+}
+
+fn spawn_reserved_host(
+    slot: ReservedSlot,
+    req: RunRequest,
+    first: HostMsg,
+    key: EngineKey,
+    config: ConfigStamp,
+    cold: Option<String>,
+) {
+    let ReservedSlot {
+        id,
+        done,
+        msgs,
+        session,
+    } = slot;
     let done_on_fail = done.clone();
     if !route(move || {
         run_reserved_host(id, done, msgs, req, first, key, config, cold, session);
@@ -413,6 +446,21 @@ fn reserve_and_spawn(
         lock(&POOL).remove(&id);
         done_on_fail.mark_done();
     }
+}
+
+fn reserve_and_spawn(
+    req: RunRequest,
+    first: HostMsg,
+    key: EngineKey,
+    config: ConfigStamp,
+    cold: Option<String>,
+    canonical_cwd: PathBuf,
+) {
+    let slot = {
+        let mut pool = lock(&POOL);
+        reserve_entry(&mut pool, &req, &key, config, &cold, canonical_cwd)
+    };
+    spawn_reserved_host(slot, req, first, key, config, cold);
 }
 
 /// Abre um motor para o que chegou primeiro e passa a ser o dono dele até ele fechar. `cold`: a
@@ -496,6 +544,7 @@ fn run_reserved_host(
                 memory: Memory::default(),
                 mcp_asked: false,
                 in_flight_model: None,
+                provider_ran: false,
             };
             h.serve(first, cold);
             h.close();
@@ -945,6 +994,8 @@ pub(super) struct Host {
     /// Troca ao vivo de modelo/esforço/provedor já enviada ao Slim e ainda sem resposta final
     /// (sobrevive a cancelamento no portão ou timeout até `ModelChanged`/`EffortChanged`/recusa).
     in_flight_model: Option<PendingModel>,
+    /// Houve solicitação ao provedor desde a última vez que o motor entrou em repouso (`PL-8`).
+    provider_ran: bool,
 }
 
 enum InFlightOutcome {
@@ -1167,7 +1218,9 @@ pub(super) fn coalesce_deltas(out: &mut Vec<AgentEvent>) {
                 },
             ) => {
                 *used = nu;
-                *window = nw;
+                if nw > 0 {
+                    *window = nw;
+                }
             }
             (
                 Some(AgentEvent::ToolSource {
@@ -1387,6 +1440,15 @@ impl Host {
     }
 
     /// Guarda os subagentes da conversa e quantos ainda trabalham: com algum vivo o motor não fecha.
+    fn sync_pending_key(&mut self) {
+        if self.session.is_none()
+            && self.pending_key.is_none()
+            && let Some(Some(key)) = self.entry(|e| e.pending_key.clone())
+        {
+            self.pending_key = Some(key);
+        }
+    }
+
     fn set_subagents(&mut self, list: Vec<SubagentInfo>) {
         let live = list.iter().filter(|s| s.status.is_active()).count();
         self.subagents = live;
@@ -1454,6 +1516,7 @@ impl Host {
                     updates.push(ContextUpdate::ContextTokens(used));
                 }
             }
+            self.sync_pending_key();
             let key = self.session.as_deref().or(self.pending_key.as_deref());
             update_live_context(&self.cwd, key, updates);
             return None;
@@ -1540,7 +1603,7 @@ impl Host {
     /// Aviso para a conversa deste motor fora de uma resposta (ver `take_notices`).
     fn notice(&self, n: Notice) {
         if let Some(s) = &self.session {
-            lock(&NOTICES).push((self.cwd.clone(), s.clone(), n));
+            push_notice(self.cwd.clone(), s.clone(), n);
             crate::agent::wake();
         }
     }
@@ -1715,6 +1778,12 @@ impl Host {
                 self.idle()
             }
             HostMsg::Prompt { req, sub } => {
+                if self.session.is_none()
+                    && self.pending_key.is_none()
+                    && let Some(key) = req.local_session_key.clone()
+                {
+                    self.pending_key = Some(key);
+                }
                 sub.attach_wake(&self.engine.channels.wake);
                 self.mark_busy();
                 let mut run = Run::new(sub, self.state());
@@ -1732,6 +1801,7 @@ impl Host {
                     }
                 }
                 run.sent = Some(req);
+                self.provider_ran = true;
                 Some(run)
             }
             HostMsg::Compact {
@@ -1761,6 +1831,7 @@ impl Host {
                 self.greet(&sub);
                 let mut st = self.state();
                 st.compact = true;
+                self.provider_ran = true;
                 Some(Run::new(sub, st))
             }
             HostMsg::Shell { base, command, sub } => {
@@ -1847,7 +1918,11 @@ impl Host {
             // continuar vazio (evita auto-evicção quando `open()` acabou de entregar uma mensagem).
             if !marked_idle {
                 since = Instant::now();
-                if !try_mark_idle(self.id, since, || self.peek_msg.probe(&self.msgs)) {
+                let record_provider = std::mem::take(&mut self.provider_ran);
+                if !try_mark_idle_with_activity(self.id, since, record_provider, || {
+                    self.peek_msg.probe(&self.msgs)
+                }) {
+                    self.provider_ran = record_provider;
                     continue;
                 }
                 marked_idle = true;
@@ -2016,6 +2091,7 @@ impl Host {
     /// Execução que o motor começou sozinho: vai para a conversa dela pelo `take_adopted`.
     fn adopt(&mut self, st: State, out: Vec<AgentEvent>) -> Run {
         self.mark_busy();
+        self.provider_ran = true;
         let (handle, mut sub) = pair();
         sub.adopted = true;
         sub.attach_wake(&self.engine.channels.wake);
@@ -2687,6 +2763,7 @@ impl Host {
                 self.set_subagents(subagents);
             }
             if !run.st.usage.context_updates.is_empty() {
+                self.sync_pending_key();
                 let key = self.session.as_deref().or(self.pending_key.as_deref());
                 update_live_context(
                     &self.cwd,
@@ -2804,6 +2881,7 @@ impl Host {
                     run.early_cancel = false;
                     if self.send_prompt(&req, &mut run.st, &mut out) {
                         run.sent = Some(req);
+                        self.provider_ran = true;
                         continue;
                     }
                     // O motor caiu antes de receber a mensagem: ela volta para a fila do app e
@@ -2836,7 +2914,7 @@ impl Host {
                     flush_pages(st, &mut out);
                     continue;
                 }
-                if !st.running && st.shell.pending.is_none() {
+                if !st.running && st.shell.pending.is_none() && !st.compact {
                     if st.gate.take().is_some() {
                         // A mensagem nem foi ao Slim (esperava o modo e as imagens): para aqui.
                         st.pending_thinking = None;
@@ -2884,6 +2962,9 @@ impl Host {
                     }
                     continue;
                 }
+            }
+            if run.detached && self.jobs == 0 && self.subagents == 0 {
+                run.close_at.get_or_insert(Instant::now() + STOP_GRACE * 2);
             }
             if run.close_at.is_some_and(|at| Instant::now() >= at) {
                 // Nem o fim forçado veio: a mensagem que esperava volta para a fila do app.
@@ -2987,6 +3068,7 @@ impl Host {
             memory: Memory::default(),
             mcp_asked: false,
             in_flight_model: None,
+            provider_ran: false,
         };
         FakeHostRig {
             host,
@@ -3205,8 +3287,29 @@ pub(super) fn reset_for_prompt(st: &mut State) {
     st.shell.pending = None;
     st.shell.ran = false;
     st.shell.note = None;
+    // Clear per-run token totals, tool state, and pending questions across `run.after` transitions (`PL-5`).
+    st.usage.tokens = (0, 0);
+    st.usage.breakdown_input = 0;
+    st.usage.breakdown_output = 0;
+    st.usage.subagent_tokens = 0;
     st.usage.cache_read = 0;
     st.usage.last_compaction = None;
+    st.usage.context_updates.clear();
+    st.tools.outputs.clear();
+    st.tools.todo_calls.clear();
+    st.tools.pages.clear();
+    st.tools.held.clear();
+    st.tools.deferred = None;
+    st.tools.edit_stats.clear();
+    st.tools.live_tools.clear();
+    st.asks.clear();
+    st.answered.clear();
+    st.activity = None;
+    st.paused = false;
+    st.shown.clear();
+    st.text_ended = false;
+    st.thinking_ended = false;
+    st.jobs = None;
 }
 
 /// A lista do `/mcp` em português, um servidor por linha.

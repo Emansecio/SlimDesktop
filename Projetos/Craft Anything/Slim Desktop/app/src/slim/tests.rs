@@ -4729,10 +4729,16 @@ fn done_summary_and_compaction_notice_surface_cache_and_token_deltas() {
     project(UiEvent::CompactionCompleted, &mut st, &mut out);
     assert_eq!(
         out,
-        vec![AgentEvent::Raw(
-            "O Slim resumiu a conversa para caber no contexto (184.000 → 22.000 tokens · 1.8s)."
-                .into()
-        )]
+        vec![
+            AgentEvent::Context {
+                used: 22_000,
+                window: 0,
+            },
+            AgentEvent::Raw(
+                "O Slim resumiu a conversa para caber no contexto (184.000 → 22.000 tokens · 1.8s)."
+                    .into()
+            )
+        ]
     );
     let mut filtered_out = Vec::new();
     project(
@@ -4768,9 +4774,15 @@ fn fast_speculative_compaction_reports_instant_notice() {
     project(UiEvent::CompactionCompleted, &mut st, &mut out);
     assert_eq!(
         out,
-        vec![AgentEvent::Raw(
-            "O Slim resumiu a conversa instantaneamente (184.000 → 22.000 tokens).".into()
-        )]
+        vec![
+            AgentEvent::Context {
+                used: 22_000,
+                window: 0,
+            },
+            AgentEvent::Raw(
+                "O Slim resumiu a conversa instantaneamente (184.000 → 22.000 tokens).".into()
+            )
+        ]
     );
 }
 
@@ -12087,6 +12099,43 @@ fn subagent_usage_delta_updates_weighted_tokens_without_corrupting_parent_prefix
     assert_eq!(ct.total_subagent_tokens(), 27_000);
     // weighted delta = 4_000 + 20_000/10 + 1_000*5/4 + 2_000*4 = 15_250
     assert_eq!(ct.weighted_tokens(), weighted_before + 15_250);
+
+    // D2 + D8a: empty/None session key must never leak `(canon_cwd, "")` into LIVE_CONTEXT,
+    // while a valid local pending key records subagent usage and bumps SUBAGENT_USAGE_REV.
+    let dir = PathBuf::from("/teste-no-empty-live-context-leak");
+    let rev_before = subagent_usage_revision();
+    update_live_context(
+        &dir,
+        None,
+        vec![ContextUpdate::SubagentUsage {
+            uncached_input_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 100,
+        }],
+    );
+    assert!(
+        context_telemetry_snapshot(&dir, "").is_none(),
+        "update_live_context(None) must not leak empty-key entry"
+    );
+    update_live_context(
+        &dir,
+        Some("__local_99"),
+        vec![ContextUpdate::SubagentUsage {
+            uncached_input_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 100,
+        }],
+    );
+    assert!(subagent_usage_revision() > rev_before);
+    assert_eq!(
+        context_telemetry_snapshot(&dir, "__local_99")
+            .unwrap()
+            .total_subagent_tokens(),
+        600
+    );
+    clear_live_context(&dir, Some("__local_99"));
 }
 
 #[test]
@@ -12417,4 +12466,273 @@ fn parallel_workers_share_identical_prompt_prefix_through_role_instructions() {
     assert!(p1.starts_with(role));
     assert!(p2.starts_with(role));
     assert_eq!(&p1[..role.len()], &p2[..role.len()]);
+}
+
+#[test]
+fn lote5_idle_compact_ignores_routine_and_oauth_notices_before_run_started() {
+    let mut st = State {
+        compact: true,
+        running: false,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    // NEW-7: aviso rotineiro (MODEL_APPLIED_PREFIX / JOB_WAKE / prune) não encerra /compact ocioso.
+    project(
+        UiEvent::Notification {
+            message: format!("{MODEL_APPLIED_PREFIX}claude-opus-4-7"),
+        },
+        &mut st,
+        &mut out,
+    );
+    assert!(st.compact, "routine model notice must not end idle compact");
+    assert!(
+        !out.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+        "must not emit Done on routine notice: {out:?}"
+    );
+    // U1: aviso de OAuth/credencial antes de RunStarted mostra aviso sem encerrar /compact.
+    out.clear();
+    project(
+        UiEvent::Notification {
+            message: "Aviso OAuth: falha ao salvar refresh token".into(),
+        },
+        &mut st,
+        &mut out,
+    );
+    assert!(
+        st.compact,
+        "unrelated OAuth notice must not end idle compact"
+    );
+    assert!(
+        !out.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+        "must not emit Done on OAuth warning: {out:?}"
+    );
+    // Recusa explícita de /compact ("Already compacted") encerra o run ocioso.
+    out.clear();
+    project(
+        UiEvent::Notification {
+            message: "Already compacted".into(),
+        },
+        &mut st,
+        &mut out,
+    );
+    assert!(
+        out.iter().any(|e| matches!(e, AgentEvent::Done { .. })),
+        "explicit compact refusal should finish idle compact: {out:?}"
+    );
+}
+
+#[test]
+fn lote6_compaction_emits_context_without_window_coalesce_preserves_window_and_syncs_live_context()
+{
+    // U4a: CompactionState emite AgentEvent::Context mesmo quando st.usage.context.1 == 0 (motor reaberto).
+    let mut st = State::default();
+    let mut out = Vec::new();
+    project(
+        UiEvent::CompactionState {
+            state: slim_core::context::CompactionStatus::Applied,
+            reason: slim_core::context::CompactionReason::Threshold,
+            tokens_before: 120_000,
+            tokens_after: 18_000,
+            duration_ms: 400,
+        },
+        &mut st,
+        &mut out,
+    );
+    assert!(
+        out.iter().any(|e| matches!(
+            e,
+            AgentEvent::Context {
+                used: 18_000,
+                window: 0
+            }
+        )),
+        "expected Context event after auto-compaction on reopened engine: {out:?}"
+    );
+
+    // U4b: coalesce_deltas preserva janela não-zero ao mesclar Context com window == 0.
+    let mut batch = vec![
+        AgentEvent::Context {
+            used: 120_000,
+            window: 200_000,
+        },
+        AgentEvent::Context {
+            used: 18_000,
+            window: 0,
+        },
+    ];
+    coalesce_deltas(&mut batch);
+    assert_eq!(batch.len(), 1);
+    assert!(matches!(
+        batch[0],
+        AgentEvent::Context {
+            used: 18_000,
+            window: 200_000
+        }
+    ));
+
+    // U4c: ContextTelemetry emite AgentEvent::Context e UsageEstimate produz ContextUpdate::Estimate.
+    let mut st2 = State::default();
+    let mut out2 = Vec::new();
+    project(
+        UiEvent::ContextTelemetry {
+            provider: "anthropic".into(),
+            model: "claude-opus-4-7".into(),
+            system_bytes: 1_000,
+            tool_schema_bytes: 2_000,
+            history_bytes: 3_000,
+            tool_result_bytes: 500,
+            estimated_tokens: 45_000,
+            context_window_tokens: 200_000,
+        },
+        &mut st2,
+        &mut out2,
+    );
+    assert!(out2.iter().any(|e| matches!(
+        e,
+        AgentEvent::Context {
+            used: 45_000,
+            window: 200_000
+        }
+    )));
+    project(
+        UiEvent::UsageEstimate {
+            request_id: 1,
+            context_tokens: 52_000,
+            context_window_tokens: 200_000,
+        },
+        &mut st2,
+        &mut out2,
+    );
+    let mut tel = ContextTelemetry::default();
+    for upd in st2.usage.context_updates.drain(..) {
+        apply_context_update(&mut tel, upd);
+    }
+    assert_eq!(tel.estimated_tokens, 52_000);
+    assert_eq!(tel.context_window_tokens, 200_000);
+}
+
+#[test]
+fn lote7_pool_host_oneshot_and_activity_fixes_hold() {
+    // PL-5: reset_for_prompt clears per-run token totals, tools, and asks across run.after transitions.
+    let mut st = State::default();
+    st.usage.tokens = (500, 200);
+    st.usage.breakdown_input = 500;
+    st.usage.breakdown_output = 200;
+    st.usage.subagent_tokens = 99;
+    st.tools.outputs.insert("t1".into(), "out".into());
+    st.tools.held.insert("t1".into(), ("read".into(), true));
+    st.tools.live_tools.insert("t1".into());
+    st.asks.insert(
+        "q1".into(),
+        Asked {
+            request_id: InteractionRequestId("q1".into()),
+            kind: AskKind::Question,
+            text: "Confirm?".into(),
+            options: Vec::new(),
+        },
+    );
+    st.activity = Some("Running".into());
+    st.paused = true;
+    reset_for_prompt(&mut st);
+    assert_eq!(st.usage.tokens, (0, 0));
+    assert_eq!(st.usage.breakdown_input, 0);
+    assert_eq!(st.usage.breakdown_output, 0);
+    assert_eq!(st.usage.subagent_tokens, 0);
+    assert!(st.tools.outputs.is_empty());
+    assert!(st.tools.held.is_empty());
+    assert!(st.tools.live_tools.is_empty());
+    assert!(st.asks.is_empty());
+    assert!(st.activity.is_none());
+    assert!(!st.paused);
+
+    // PL-4: cancelling while st.compact == true before RunStarted sends UiCommand::CancelRun.
+    let _g = PoolTestGuard::new();
+    let mut rig = Host::fake_for_test(
+        u64::MAX - 9054,
+        PathBuf::from("/tmp/pl4-compact"),
+        Some("s-pl4".into()),
+    );
+    let (handle, sub) = pair();
+    let mut run = rig
+        .host
+        .begin_for_test(HostMsg::Compact {
+            base: req(Some("s-pl4"), Autonomy::Full, "", ""),
+            instructions: String::new(),
+            sub,
+        })
+        .expect("compact begins run");
+    assert!(matches!(
+        rig.cmds_rx.try_recv(),
+        Ok(UiCommand::Compact { .. })
+    ));
+    assert!(run.st.compact);
+    assert!(!run.st.running);
+    handle.stop();
+    let ctrl_tx = rig.ctrl_tx.clone();
+    let wake = rig.wake.clone();
+    let cmds_rx = rig.cmds_rx;
+    let verifier = std::thread::spawn(move || {
+        let cmd = cmds_rx.recv_timeout(Duration::from_secs(2));
+        let _ = ctrl_tx.send(UiEvent::RunCancelled { run_id: 1 });
+        wake.notify();
+        assert!(matches!(cmd, Ok(UiCommand::CancelRun)), "got {cmd:?}");
+    });
+    assert!(matches!(rig.host.drive_for_test(&mut run), Next::Idle));
+    verifier.join().unwrap();
+
+    // PL-8: try_mark_idle_with_activity(false) preserves earlier last_provider_activity.
+    let id = u64::MAX - 9055;
+    let old_prov = Instant::now() - Duration::from_secs(240);
+    let (tx, _rx) = channel();
+    lock(&POOL).insert(
+        id,
+        HostEntry {
+            tx: Some(tx),
+            last_provider_activity: Some(old_prov),
+            ..HostEntry::default()
+        },
+    );
+    assert!(try_mark_idle_with_activity(
+        id,
+        Instant::now(),
+        false,
+        || false
+    ));
+    assert_eq!(
+        lock(&POOL).get(&id).unwrap().last_provider_activity,
+        Some(old_prov)
+    );
+    lock(&POOL).remove(&id);
+
+    // PL-10: resolve_oneshot_endpoint_with_env respects SLIM_ENDPOINT and project slim.toml.
+    let dir =
+        std::env::temp_dir().join(format!("slim-desktop-oneshot-pl10-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg_path = slim_cli::project_config_path(&dir);
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(&cfg_path, "endpoint = \"https://custom-toml.example/v1\"\n").unwrap();
+    assert_eq!(
+        oneshot::resolve_oneshot_endpoint_with_env(
+            slim_core::provider::ProviderKind::OpenAiCompatible,
+            &dir,
+            Some("https://env-override.example/v1"),
+        ),
+        "https://env-override.example/v1"
+    );
+    assert_eq!(
+        oneshot::resolve_oneshot_endpoint_with_env(
+            slim_core::provider::ProviderKind::OpenAiCompatible,
+            &dir,
+            None,
+        ),
+        "https://custom-toml.example/v1"
+    );
+    // PL-B3 & PL-B5: compaction_policy_for and carries_attachments memoize cleanly across calls.
+    let _p1 = compaction_policy_for(&dir);
+    let _p2 = compaction_policy_for(&dir);
+    assert!(!carries_attachments(
+        &dir,
+        "plain message without attachments"
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
 }

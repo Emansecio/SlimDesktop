@@ -199,9 +199,33 @@ pub(super) fn split_attachments(cwd: &Path, prompt: &str) -> Attachments {
 /// que existe) ou um `@arquivo` do projeto. Mandada no meio de uma execução, o modelo receberia
 /// só o caminho. Lê o disco.
 pub fn carries_attachments(cwd: &Path, text: &str) -> bool {
-    text.contains('@')
-        && (!split_attachments(cwd, text).images.is_empty()
-            || !slim_core::mention_specs_in_prompt(cwd, text).is_empty())
+    const CACHE_TTL: Duration = Duration::from_secs(2);
+    const MAX_TEXT_BYTES: usize = 16 * 1024;
+    if !text.contains('@') {
+        return false;
+    }
+    if text.len() <= MAX_TEXT_BYTES {
+        type AttachmentMemo = HashMap<(PathBuf, String), (Instant, bool)>;
+        static CACHE: LazyLock<Mutex<AttachmentMemo>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        let key = (cwd.to_path_buf(), text.to_owned());
+        let now = Instant::now();
+        if let Some(&(checked_at, value)) = lock(&CACHE).get(&key)
+            && now.saturating_duration_since(checked_at) < CACHE_TTL
+        {
+            return value;
+        }
+        let value = !split_attachments(cwd, text).images.is_empty()
+            || !slim_core::mention_specs_in_prompt(cwd, text).is_empty();
+        let mut cache = lock(&CACHE);
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, (Instant::now(), value));
+        return value;
+    }
+    !split_attachments(cwd, text).images.is_empty()
+        || !slim_core::mention_specs_in_prompt(cwd, text).is_empty()
 }
 
 /// Resumo estruturado recuperado de um checkpoint `SpeculativeCompaction` ou

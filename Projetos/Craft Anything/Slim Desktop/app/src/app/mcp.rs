@@ -982,7 +982,7 @@ impl App {
                         match mcp_set_project_trust(ws, trusted) {
                             Ok(()) => {
                                 self.mcp_ui.reload(Some(ws), true);
-                                crate::slim::notify_project_trust_changed(ws);
+                                crate::slim::notify_project_trust_changed_async(ws.to_path_buf());
                                 self.toast("Projeto marcado como confiável para MCP.");
                             }
                             Err(err) => self.mcp_ui.action_error = Some(err),
