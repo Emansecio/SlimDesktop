@@ -16,7 +16,7 @@ use super::roster::{Act, Roster, RosterError, Workspace};
 use super::tools::MemberTools;
 use super::worktree::{self, CreateSpec, Work};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -52,6 +52,12 @@ static PENDING_RPCS: LazyLock<Mutex<Vec<SwarmRpc>>> = LazyLock::new(|| Mutex::ne
 static READY_RPCS: LazyLock<Mutex<Vec<PreparedSwarmRpc>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 static INFLIGHT_WORKTREE_JOBS: AtomicUsize = AtomicUsize::new(0);
+/// Swarms com um RPC de criação de worktree em andamento: RPCs seguintes do mesmo swarm esperam
+/// em FIFO até este terminar e aplicar no `Roster` (evita TOCTOU e reordenação).
+static INFLIGHT_SWARM_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static WORKTREE_DROP_ERRORS: LazyLock<Mutex<Vec<String>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 static SYNCED_CURSORS: LazyLock<Mutex<HashMap<(PathBuf, String), u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Indica se há pelo menos um `App` vivo drenando `PENDING_RPCS`.
@@ -71,16 +77,67 @@ pub fn has_inflight_worktrees() -> bool {
     INFLIGHT_WORKTREE_JOBS.load(Ordering::Acquire) > 0
 }
 
+pub fn is_swarm_prep_inflight(dir: &Path) -> bool {
+    lock(&INFLIGHT_SWARM_DIRS).contains(dir)
+}
+
+pub fn finish_worktree_prep(dir: &Path) {
+    lock(&INFLIGHT_SWARM_DIRS).remove(dir);
+}
+
+pub fn requeue_rpcs_front(mut deferred: Vec<SwarmRpc>) {
+    if deferred.is_empty() {
+        return;
+    }
+    let mut guard = lock(&PENDING_RPCS);
+    deferred.append(&mut *guard);
+    *guard = deferred;
+}
+
+pub fn take_worktree_drop_errors() -> Vec<String> {
+    std::mem::take(&mut *lock(&WORKTREE_DROP_ERRORS))
+}
+
+pub fn spawn_worktree_snapshot(w: Work, message: String) {
+    INFLIGHT_WORKTREE_JOBS.fetch_add(1, Ordering::AcqRel);
+    std::thread::spawn(move || {
+        struct SnapJobGuard;
+        impl Drop for SnapJobGuard {
+            fn drop(&mut self) {
+                INFLIGHT_WORKTREE_JOBS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _guard = SnapJobGuard;
+        let _ = worktree::snapshot(&w, &message);
+    });
+}
+
+pub fn spawn_worktree_removal(project: PathBuf, swarm_dir: PathBuf, w: Work, force_branch: bool) {
+    INFLIGHT_WORKTREE_JOBS.fetch_add(1, Ordering::AcqRel);
+    std::thread::spawn(move || {
+        struct DropJobGuard;
+        impl Drop for DropJobGuard {
+            fn drop(&mut self) {
+                INFLIGHT_WORKTREE_JOBS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _guard = DropJobGuard;
+        if let Err(err) = worktree::remove_with(&project, &swarm_dir, &w, force_branch) {
+            lock(&WORKTREE_DROP_ERRORS).push(err);
+            crate::agent::wake();
+        }
+    });
+}
+
 pub fn take_rpcs(only_dirs: Option<&[PathBuf]>) -> Vec<SwarmRpc> {
     mark_hub_active();
+    let inflight = lock(&INFLIGHT_SWARM_DIRS).clone();
     let mut guard = lock(&PENDING_RPCS);
     let all = still_wanted(std::mem::take(&mut *guard));
-    let Some(dirs) = only_dirs else {
-        return all;
-    };
     let mut matched = Vec::new();
     for rpc in all {
-        if dirs.iter().any(|d| d == &rpc.dir) {
+        let dir_ok = only_dirs.is_none_or(|dirs| dirs.iter().any(|d| d == &rpc.dir));
+        if dir_ok && !inflight.contains(&rpc.dir) {
             matched.push(rpc);
         } else {
             guard.push(rpc);
@@ -242,10 +299,15 @@ pub fn plan_rpc_worktrees(
     }
 }
 
-struct InflightGuard;
+struct InflightGuard {
+    swarm_dir: Option<PathBuf>,
+}
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
+        if let Some(dir) = self.swarm_dir.take() {
+            lock(&INFLIGHT_SWARM_DIRS).remove(&dir);
+        }
         INFLIGHT_WORKTREE_JOBS.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -258,9 +320,13 @@ pub fn spawn_worktree_prep(
     swarm_dir: PathBuf,
     planned: Vec<PlannedWorktree>,
 ) {
+    lock(&INFLIGHT_SWARM_DIRS).insert(rpc.dir.clone());
     INFLIGHT_WORKTREE_JOBS.fetch_add(1, Ordering::AcqRel);
+    let tracked_dir = rpc.dir.clone();
     std::thread::spawn(move || {
-        let _guard = InflightGuard;
+        let mut _guard = InflightGuard {
+            swarm_dir: Some(tracked_dir),
+        };
         let specs: Vec<CreateSpec> = planned.iter().map(|p| p.spec.clone()).collect();
         let results = worktree::create_batch(&project, &specs);
         let mut worktrees = HashMap::with_capacity(planned.len());
@@ -281,6 +347,9 @@ pub fn spawn_worktree_prep(
                 project,
                 swarm_dir,
             });
+            // `finish_worktree_prep` na thread da UI libera `INFLIGHT_SWARM_DIRS` só depois
+            // de `Engine::handle_inprocess` atualizar o `Roster`.
+            _guard.swarm_dir = None;
         }
         drop(_guard);
         crate::agent::wake();
@@ -305,6 +374,11 @@ pub fn sync_member_cursor(dir: &Path, member: &str, cursor: u64) {
     }
 }
 
+/// Define exatamente o cursor em memória (usado por `cursors::save`, incluindo reset para 0).
+pub fn set_member_cursor(dir: &Path, member: &str, cursor: u64) {
+    lock(&SYNCED_CURSORS).insert((dir.to_path_buf(), member.to_string()), cursor);
+}
+
 pub fn synced_member_cursor(dir: &Path, member: &str) -> Option<u64> {
     lock(&SYNCED_CURSORS)
         .get(&(dir.to_path_buf(), member.to_string()))
@@ -326,25 +400,70 @@ struct RestartState {
     hashes: Vec<u64>,
 }
 
-struct HashWriter(std::collections::hash_map::DefaultHasher);
-
-impl std::io::Write for HashWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        use std::hash::Hasher;
-        self.0.write(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+fn hash_json_value<H: std::hash::Hasher>(h: &mut H, v: &serde_json::Value) {
+    use std::hash::Hash;
+    match v {
+        serde_json::Value::Null => 0u8.hash(h),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(h);
+            if let Some(u) = n.as_u64() {
+                0u8.hash(h);
+                u.hash(h);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(h);
+                i.hash(h);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(h);
+                f.to_bits().hash(h);
+            }
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        serde_json::Value::Array(a) => {
+            4u8.hash(h);
+            a.len().hash(h);
+            for item in a {
+                hash_json_value(h, item);
+            }
+        }
+        serde_json::Value::Object(m) => {
+            5u8.hash(h);
+            m.len().hash(h);
+            for (k, val) in m {
+                k.hash(h);
+                hash_json_value(h, val);
+            }
+        }
     }
 }
 
 fn entry_hash(e: &super::board::Entry) -> u64 {
-    use std::hash::Hasher;
-    let mut w = HashWriter(std::collections::hash_map::DefaultHasher::new());
-    let _ = serde_json::to_writer(&mut w, e);
-    w.0.finish()
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    e.n.hash(&mut h);
+    e.from.hash(&mut h);
+    e.at_ms.hash(&mut h);
+    e.kind.hash(&mut h);
+    e.text.hash(&mut h);
+    e.mentions.hash(&mut h);
+    e.channel.hash(&mut h);
+    e.control.hash(&mut h);
+    e.request_id.hash(&mut h);
+    e.brief_for.hash(&mut h);
+    match &e.data {
+        None => 0u8.hash(&mut h),
+        Some(v) => {
+            1u8.hash(&mut h);
+            hash_json_value(&mut h, v);
+        }
+    }
+    h.finish()
 }
 
 static RESTART_EPOCHS: LazyLock<Mutex<HashMap<PathBuf, RestartState>>> =
@@ -383,6 +502,27 @@ pub fn evict_swarm(dir: &Path) {
     clear_swarm_cursors(dir);
     lock(&RESTART_EPOCHS).remove(dir);
     lock(&SHARED_BOARDS).remove(dir);
+    lock(&INFLIGHT_SWARM_DIRS).remove(dir);
+    lock(&PENDING_RPCS).retain(|r| r.dir != dir);
+    let mut abandoned = Vec::new();
+    {
+        let mut ready = lock(&READY_RPCS);
+        let all = std::mem::take(&mut *ready);
+        for prep in all {
+            if prep.rpc.dir == dir {
+                abandoned.push(prep);
+            } else {
+                ready.push(prep);
+            }
+        }
+    }
+    for prep in abandoned {
+        for (_, res) in prep.worktrees {
+            if let Ok(w) = res {
+                spawn_worktree_removal(prep.project.clone(), prep.swarm_dir.clone(), w, true);
+            }
+        }
+    }
 }
 
 pub fn swarm_epoch(dir: &Path) -> u64 {
@@ -397,7 +537,12 @@ pub fn bump_swarm_epoch(dir: &Path) {
         slot.hashes.clear();
     }
     let shared = shared_board(dir);
-    lock(&shared).live_roster = Roster::default();
+    let mut cache = lock(&shared);
+    cache.live_roster = Roster::default();
+    cache.roster = Roster::default();
+    cache.entries.clear();
+    cache.offset = 0;
+    cache.restarts = cache.restarts.wrapping_add(1);
 }
 
 pub fn record_swarm_entries(dir: &Path, start: usize, entries: &[super::board::Entry]) {
@@ -511,6 +656,12 @@ fn validate_team_against_roster(roster: &Roster, actor: &str, args: &Value) -> R
                 "you were removed from this swarm and can no longer use its tools; end your turn"
                     .into(),
             );
+        }
+        Some(m) if !m.spec.role.can_use_team() => {
+            return Err(format!(
+                "@{actor} ({}) does not have access to the `team` tool",
+                m.spec.role.word()
+            ));
         }
         Some(_) => {}
     }
@@ -925,5 +1076,71 @@ mod tests {
         assert!(
             plan_rpc_worktrees(COORDINATOR, &boot, &roster, &stopped_meta, swarm_dir).is_empty()
         );
+    }
+
+    #[test]
+    fn bump_swarm_epoch_clears_cached_roster_entries_and_offset() {
+        let dir = crate::util::TestDir::new("swarm-bump-epoch");
+        let shared = shared_board(dir.path());
+        {
+            let mut cache = lock(&shared);
+            let mut e = super::super::board::Entry::post(COORDINATOR, "hi", Vec::new());
+            e.n = 1;
+            cache.roster.apply(&e);
+            cache.live_roster.apply(&e);
+            cache.entries.push(e);
+            cache.offset = 42;
+        }
+        bump_swarm_epoch(dir.path());
+        {
+            let cache = lock(&shared);
+            assert_eq!(cache.live_roster.head, 0);
+            assert_eq!(cache.roster.head, 0);
+            assert!(cache.entries.is_empty());
+            assert_eq!(cache.offset, 0);
+        }
+        evict_swarm(dir.path());
+    }
+
+    #[test]
+    fn evict_swarm_drains_pending_ready_and_inflight_for_target_dir_only() {
+        let a = crate::util::TestDir::new("swarm-evict-a");
+        let b = crate::util::TestDir::new("swarm-evict-b");
+        let make_rpc = |dir: &Path| {
+            let (reply, _rx) = tokio::sync::oneshot::channel();
+            SwarmRpc {
+                dir: dir.to_path_buf(),
+                actor: COORDINATOR.to_string(),
+                args: serde_json::json!({"action": "status"}),
+                reply,
+            }
+        };
+        lock(&PENDING_RPCS).push(make_rpc(a.path()));
+        lock(&PENDING_RPCS).push(make_rpc(b.path()));
+        lock(&READY_RPCS).push(PreparedSwarmRpc {
+            rpc: make_rpc(a.path()),
+            worktrees: HashMap::new(),
+            project: a.path().to_path_buf(),
+            swarm_dir: a.path().to_path_buf(),
+        });
+        lock(&READY_RPCS).push(PreparedSwarmRpc {
+            rpc: make_rpc(b.path()),
+            worktrees: HashMap::new(),
+            project: b.path().to_path_buf(),
+            swarm_dir: b.path().to_path_buf(),
+        });
+        lock(&INFLIGHT_SWARM_DIRS).insert(a.path().to_path_buf());
+        lock(&INFLIGHT_SWARM_DIRS).insert(b.path().to_path_buf());
+
+        evict_swarm(a.path());
+
+        assert!(lock(&PENDING_RPCS).iter().all(|r| r.dir != a.path()));
+        assert!(lock(&PENDING_RPCS).iter().any(|r| r.dir == b.path()));
+        assert!(lock(&READY_RPCS).iter().all(|p| p.rpc.dir != a.path()));
+        assert!(lock(&READY_RPCS).iter().any(|p| p.rpc.dir == b.path()));
+        assert!(!lock(&INFLIGHT_SWARM_DIRS).contains(a.path()));
+        assert!(lock(&INFLIGHT_SWARM_DIRS).contains(b.path()));
+
+        evict_swarm(b.path());
     }
 }

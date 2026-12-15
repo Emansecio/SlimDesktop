@@ -422,10 +422,68 @@ pub fn child_path_env() -> std::ffi::OsString {
     )
 }
 
-/// Há um programa com esse nome no `PATH` do app?
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn in_path_with_env(
+    bin: &str,
+    paths: Option<&std::ffi::OsStr>,
+    pathext: Option<&std::ffi::OsStr>,
+) -> bool {
+    let Some(paths) = paths else {
+        return false;
+    };
+    std::env::split_paths(paths).any(|dir| {
+        if is_executable_file(&dir.join(bin)) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if Path::new(bin).extension().is_none() {
+                let raw = pathext
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(".COM;.EXE;.BAT;.CMD");
+                return raw
+                    .split(';')
+                    .filter(|ext| !ext.trim().is_empty())
+                    .any(|ext| {
+                        let ext = ext.trim();
+                        let name = if ext.starts_with('.') {
+                            format!("{bin}{ext}")
+                        } else {
+                            format!("{bin}.{ext}")
+                        };
+                        is_executable_file(&dir.join(name))
+                    });
+            }
+        }
+        let _ = pathext;
+        false
+    })
+}
+
+/// Há um programa executável com esse nome no `PATH` do app?
 pub fn in_path(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
+    in_path_with_env(
+        bin,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("PATHEXT").as_deref(),
+    )
 }
 
 /// O PATH dos comandos: o do shell de login da pessoa na frente (a ordem dela: Homebrew, nvm e
@@ -978,5 +1036,20 @@ mod tests {
     #[test]
     fn spawn_refuses_missing_folder() {
         assert!(spawn(req(PathBuf::from("/caminho/que/nao/existe"), "")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_path_requires_executable_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::util::TestDir::new("agent-in-path");
+        let bin_path = dir.join("my-cli");
+        std::fs::write(&bin_path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path_env = std::ffi::OsString::from(dir.path());
+        assert!(!in_path_with_env("my-cli", Some(&path_env), None));
+
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(in_path_with_env("my-cli", Some(&path_env), None));
     }
 }

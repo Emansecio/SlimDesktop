@@ -74,43 +74,39 @@ impl MemberTools {
         self
     }
 
-    fn refresh_into(&mut self, cache: &mut SharedBoardCache) -> Result<(), String> {
-        loop {
-            let before = cache.offset;
-            let batch = self
-                .board
-                .read_from(cache.offset)
-                .map_err(|e| format!("could not read the board: {e}"))?;
-            if batch.restarted {
-                cache.entries.clear();
-                cache.roster = Roster::default();
-                cache.restarts = cache.restarts.wrapping_add(1);
-            }
-            for e in &batch.entries {
-                cache.roster.apply(e);
-            }
-            cache.entries.extend(batch.entries);
-            cache.offset = batch.offset;
-            if cache.offset == before {
-                break;
-            }
-        }
-        if cache.restarts != self.seen_restarts {
-            self.seen_restarts = cache.restarts;
+    fn sync_local_cursor(&mut self, cache_restarts: u64, head: u64, board_matched: bool) {
+        if cache_restarts != self.seen_restarts {
+            self.seen_restarts = cache_restarts;
             self.cursor = 0;
-            if !super::inprocess::matches_swarm_board(&self.dir, self.restart_epoch, &cache.entries)
-            {
+            if !board_matched {
                 super::inprocess::clear_member_cursor(&self.dir, &self.me);
                 let _ = cursors::save(&self.dir, &self.me, 0);
             }
         }
         self.restart_epoch = super::inprocess::swarm_epoch(&self.dir);
         self.cursor = self.cursor.max(cursors::effective(&self.dir, &self.me));
-        if self.cursor > cache.roster.head {
+        if self.cursor > head {
             self.cursor = 0;
             super::inprocess::clear_member_cursor(&self.dir, &self.me);
             let _ = cursors::save(&self.dir, &self.me, 0);
         }
+    }
+
+    /// Lê novas linhas do quadro fora do `Mutex<SharedBoardCache>`, adquirindo a trava apenas para
+    /// mesclar em RAM e sincronizar o cursor local.
+    fn refresh_shared(&mut self) -> Result<(), String> {
+        merge_shared_from_disk(&self.board, &self.shared)?;
+        let (restarts, head, matched) = {
+            let cache = crate::util::lock_unpoisoned(&self.shared);
+            let matched = cache.restarts == self.seen_restarts
+                || super::inprocess::matches_swarm_board(
+                    &self.dir,
+                    self.restart_epoch,
+                    &cache.entries,
+                );
+            (cache.restarts, cache.roster.head, matched)
+        };
+        self.sync_local_cursor(restarts, head, matched);
         Ok(())
     }
 
@@ -142,10 +138,10 @@ impl MemberTools {
             .get("text")
             .and_then(Value::as_str)
             .ok_or("board_post needs `text`")?;
+        self.refresh_shared()?;
         let (channel, resolved, narrator) = {
             let shared = Arc::clone(&self.shared);
-            let mut cache = crate::util::lock_unpoisoned(&shared);
-            self.refresh_into(&mut cache)?;
+            let cache = crate::util::lock_unpoisoned(&shared);
             self.check_me(&cache.roster)?;
             // Sem `channel`, o post vai para a casa do agente (se ele tem uma); `main` é o quadro aberto.
             let channel = match args
@@ -188,12 +184,16 @@ impl MemberTools {
             let mut resolved =
                 mentions::resolve(text, &self.me, &cache.roster).map_err(|e| e.to_string())?;
             // O resumo do narrador cita agentes como `@nome` sem chamá-los: ninguém acorda por ele.
-            let narrator = cache
-                .roster
-                .get(&self.me)
-                .is_some_and(|m| m.spec.role == Role::Narrator);
+            // O monitor só pode mencionar `@coordinator` (evita acordar ou despausar workers).
+            let sender_role = cache.roster.get(&self.me).map(|m| m.spec.role);
+            let narrator = sender_role == Some(Role::Narrator);
             if narrator {
                 resolved.mentions.clear();
+                resolved.unknown.clear();
+            } else if sender_role == Some(Role::Monitor) {
+                resolved
+                    .mentions
+                    .retain(|m| m.to == COORDINATOR && m.via == Via::Name);
                 resolved.unknown.clear();
             }
             // `@all` dentro de um canal chama quem está nele (e o coordenador), não o swarm inteiro.
@@ -222,12 +222,7 @@ impl MemberTools {
                 ..Entry::post(&self.me, text, resolved.mentions.clone())
             })
             .map_err(|e| e.to_string())?;
-        let footer = {
-            let shared = Arc::clone(&self.shared);
-            let mut cache = crate::util::lock_unpoisoned(&shared);
-            self.refresh_into(&mut cache)?;
-            self.footer(&cache.roster)
-        };
+        let footer = mentions::board_footer(e.n, self.cursor);
         let calls = if narrator {
             " A narrator's post calls nobody: `@name` in it is only a citation.".to_string()
         } else if resolved.mentions.is_empty() {
@@ -251,10 +246,10 @@ impl MemberTools {
     }
 
     fn read(&mut self, args: &Value) -> Result<String, String> {
+        self.refresh_shared()?;
         let (body, advance_cursor, head) = {
             let shared = Arc::clone(&self.shared);
-            let mut cache = crate::util::lock_unpoisoned(&shared);
-            self.refresh_into(&mut cache)?;
+            let cache = crate::util::lock_unpoisoned(&shared);
             self.check_me(&cache.roster)?;
             let head = cache.roster.head;
             if args.get("roster").and_then(Value::as_bool).unwrap_or(false) {
@@ -265,9 +260,15 @@ impl MemberTools {
                 if wanted.is_empty() {
                     return Err("`only` needs post numbers, like [12]".into());
                 }
-                let mut out = Vec::new();
-                for n in &wanted {
-                    match cache.entries.iter().find(|e| e.n == *n && shown(e)) {
+                let mut out = Vec::with_capacity(wanted.len());
+                for &n in &wanted {
+                    let found = cache
+                        .entries
+                        .binary_search_by_key(&n, |e| e.n)
+                        .ok()
+                        .map(|i| &cache.entries[i])
+                        .filter(|e| shown(e));
+                    match found {
                         Some(e) if !cache.roster.sees(&self.me, e) => {
                             out.push(format!("#{n}: posted in a channel you are not in."))
                         }
@@ -276,10 +277,14 @@ impl MemberTools {
                     }
                 }
                 // Os pedidos logo depois do cursor contam como lidos (sem pular nada que ele não leu).
+                let wanted_set: std::collections::HashSet<u64> = wanted.iter().copied().collect();
                 let mut to = self.cursor;
-                for e in cache.entries.iter().filter(|e| e.n > self.cursor) {
+                let start_idx = cache.entries.partition_point(|e| e.n <= self.cursor);
+                for e in &cache.entries[start_idx..] {
                     if e.n != to + 1
-                        || (shown(e) && cache.roster.sees(&self.me, e) && !wanted.contains(&e.n))
+                        || (shown(e)
+                            && cache.roster.sees(&self.me, e)
+                            && !wanted_set.contains(&e.n))
                     {
                         break;
                     }
@@ -298,10 +303,10 @@ impl MemberTools {
                 // Ler a partir de depois do cursor pularia o que ele não leu: aí o cursor não anda.
                 let moves = start <= self.cursor;
                 // O que foi postado num canal em que ele não está não aparece (nem segura o cursor).
-                let visible: Vec<&Entry> = cache
-                    .entries
+                let start_idx = cache.entries.partition_point(|e| e.n <= start);
+                let visible: Vec<&Entry> = cache.entries[start_idx..]
                     .iter()
-                    .filter(|e| e.n > start && shown(e) && cache.roster.sees(&self.me, e))
+                    .filter(|e| shown(e) && cache.roster.sees(&self.me, e))
                     .collect();
                 if visible.is_empty() {
                     (
@@ -345,10 +350,10 @@ impl MemberTools {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| format!("team needs `action`: {TEAM_ACTIONS}"))?;
+        self.refresh_shared()?;
         {
             let shared = Arc::clone(&self.shared);
-            let mut cache = crate::util::lock_unpoisoned(&shared);
-            self.refresh_into(&mut cache)?;
+            let cache = crate::util::lock_unpoisoned(&shared);
             self.check_me(&cache.roster)?;
             let target = args.get("name").and_then(Value::as_str).unwrap_or(&self.me);
             let check = |act, who| {
@@ -416,9 +421,7 @@ impl MemberTools {
     }
 
     pub(crate) fn sync_after_rpc(&mut self) -> Result<(), String> {
-        let shared = Arc::clone(&self.shared);
-        let mut cache = crate::util::lock_unpoisoned(&shared);
-        self.refresh_into(&mut cache)
+        self.refresh_shared()
     }
 
     fn team(&mut self, args: &Value) -> Result<String, String> {
@@ -513,10 +516,10 @@ impl MemberTools {
         self.board.append(req).map_err(|e| e.to_string())?;
         let until = Instant::now() + self.timeout;
         loop {
+            self.refresh_shared()?;
             let found = {
                 let shared = Arc::clone(&self.shared);
-                let mut cache = crate::util::lock_unpoisoned(&shared);
-                self.refresh_into(&mut cache)?;
+                let cache = crate::util::lock_unpoisoned(&shared);
                 cache
                     .entries
                     .iter()
@@ -729,37 +732,73 @@ fn roster_table(r: &Roster) -> String {
     out
 }
 
+fn merge_shared_from_disk(
+    board: &Board,
+    shared: &std::sync::Arc<std::sync::Mutex<SharedBoardCache>>,
+) -> Result<(), String> {
+    loop {
+        let (start_offset, start_restarts) = {
+            let cache = crate::util::lock_unpoisoned(shared);
+            (cache.offset, cache.restarts)
+        };
+        let mut cur_offset = start_offset;
+        let mut any_restarted = false;
+        let mut new_entries = Vec::new();
+        loop {
+            let batch = board
+                .read_from(cur_offset)
+                .map_err(|e| format!("could not read the board: {e}"))?;
+            if batch.restarted {
+                any_restarted = true;
+                new_entries.clear();
+            }
+            new_entries.extend(batch.entries);
+            let advanced = batch.offset != cur_offset;
+            cur_offset = batch.offset;
+            if !advanced {
+                break;
+            }
+        }
+        let mut cache = crate::util::lock_unpoisoned(shared);
+        if cache.offset == start_offset && cache.restarts == start_restarts {
+            if any_restarted {
+                cache.entries.clear();
+                cache.roster = Roster::default();
+                cache.restarts = cache.restarts.wrapping_add(1);
+            }
+            for e in &new_entries {
+                cache.roster.apply(e);
+            }
+            cache.entries.extend(new_entries);
+            cache.offset = cur_offset;
+            return Ok(());
+        } else if !any_restarted && new_entries.is_empty() && cache.restarts == start_restarts {
+            return Ok(());
+        }
+    }
+}
+
 impl MemberTools {
     fn resolve_role(&self) -> Role {
         if self.me == COORDINATOR {
             return Role::Coordinator;
         }
-        let mut cache = crate::util::lock_unpoisoned(&self.shared);
-        if let Some(m) = cache.roster.get(&self.me) {
-            return m.spec.role;
-        }
-        loop {
-            let before = cache.offset;
-            let Ok(batch) = self.board.read_from(cache.offset) else {
-                break;
-            };
-            if batch.restarted {
-                cache.entries.clear();
-                cache.roster = Roster::default();
-                cache.restarts = cache.restarts.wrapping_add(1);
-            }
-            for e in &batch.entries {
-                cache.roster.apply(e);
-            }
-            cache.entries.extend(batch.entries);
-            cache.offset = batch.offset;
-            if cache.offset == before {
-                break;
+        {
+            let cache = crate::util::lock_unpoisoned(&self.shared);
+            if let Some(m) = cache
+                .live_roster
+                .get(&self.me)
+                .or_else(|| cache.roster.get(&self.me))
+            {
+                return m.spec.role;
             }
         }
+        let _ = merge_shared_from_disk(&self.board, &self.shared);
+        let cache = crate::util::lock_unpoisoned(&self.shared);
         cache
-            .roster
+            .live_roster
             .get(&self.me)
+            .or_else(|| cache.roster.get(&self.me))
             .map_or(Role::Worker, |m| m.spec.role)
     }
 }
@@ -874,7 +913,16 @@ impl ToolHost for MemberTools {
         match name {
             "board_post" => self.post(args),
             "board_read" => self.read(args),
-            "team" => self.team(args),
+            "team" => {
+                let role = self.resolve_role();
+                if !role.can_use_team() {
+                    return Err(format!(
+                        "{} role does not have access to the `team` tool",
+                        role.word()
+                    ));
+                }
+                self.team(args)
+            }
             other => Err(format!("unknown tool {other:?}")),
         }
     }
@@ -1005,5 +1053,66 @@ mod tests {
             live.contains(" · "),
             "incremental render should keep relative age: {live}"
         );
+    }
+
+    #[test]
+    fn board_read_since_binary_search_and_resolve_role_and_restart_cas() {
+        let dir = crate::util::TestDir::new("swarm-tools-lote9");
+        let board = Board::at(dir.path());
+        let add_member = |name: &str, role: Role| {
+            board
+                .append(Entry::control(
+                    APP,
+                    Control::Add {
+                        member: MemberSpec {
+                            name: name.into(),
+                            role,
+                            role_line: String::new(),
+                            session_id: 0,
+                            agent: crate::agent::AgentKind::Slim,
+                            model: String::new(),
+                            created_by: APP.into(),
+                            workspace: Workspace::Same,
+                            readonly: false,
+                            with: String::new(),
+                            channels: Vec::new(),
+                        },
+                    },
+                ))
+                .unwrap();
+        };
+        add_member(COORDINATOR, Role::Coordinator);
+        add_member("check", Role::Verifier);
+        board
+            .append(Entry::post(COORDINATOR, "post one", Vec::new()))
+            .unwrap();
+        board
+            .append(Entry::post(COORDINATOR, "post two", Vec::new()))
+            .unwrap();
+
+        let mut host = MemberTools::open(dir.path().to_path_buf(), "check");
+        assert_eq!(host.resolve_role(), Role::Verifier);
+
+        let after_reg = host.call("board_read", &json!({"since": 2})).unwrap();
+        assert!(after_reg.contains("post one") && after_reg.contains("post two"));
+        assert!(!after_reg.contains("control"));
+
+        let past_end = host.call("board_read", &json!({"since": 99})).unwrap();
+        assert!(past_end.contains("Nothing new after #99"));
+
+        // Simula truncamento + reinício e valida CAS com `restarts` + reset de estado em RAM.
+        std::fs::write(board.path(), "").unwrap();
+        add_member(COORDINATOR, Role::Coordinator);
+        add_member("check", Role::Verifier);
+        board
+            .append(Entry::post(COORDINATOR, "after restart", Vec::new()))
+            .unwrap();
+
+        host.refresh_shared().unwrap();
+        let after_restart = host.call("board_read", &json!({"since": 0})).unwrap();
+        assert!(after_restart.contains("after restart"));
+        assert!(!after_restart.contains("post one"));
+
+        super::super::inprocess::evict_swarm(dir.path());
     }
 }

@@ -49,20 +49,46 @@ pub fn ensure_agent_browser(settings: &mut crate::store::Settings) -> bool {
     true
 }
 
-/// Grava `agent-browser/SKILL.md` em `root`. Uma skill que já esteja lá fica como está.
+/// Grava `agent-browser/SKILL.md` em `root` de forma atômica. Uma skill existente fica intacta.
 fn write_agent_browser_skill(root: &Path) -> std::io::Result<()> {
+    use std::io::Write;
     let dir = root.join(AGENT_BROWSER);
-    std::fs::create_dir_all(&dir)?;
-    // `create_new` não passa por cima do arquivo de ninguém, nem numa corrida entre duas janelas.
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dir.join("SKILL.md"))
-    {
-        Ok(mut file) => std::io::Write::write_all(&mut file, AGENT_BROWSER_SKILL.as_bytes()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
+    let skill_md = dir.join("SKILL.md");
+    if skill_md.exists() {
+        return Ok(());
     }
+    std::fs::create_dir_all(&dir)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = dir.join(format!(".SKILL.md.tmp-{}-{nanos}", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(AGENT_BROWSER_SKILL.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            match std::fs::hard_link(&tmp, &skill_md) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(_) if skill_md.exists() => Ok(()),
+                Err(_) => std::fs::rename(&tmp, &skill_md),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if skill_md.exists() {
+                Ok(())
+            } else {
+                std::fs::rename(&tmp, &skill_md)
+            }
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    res
 }
 
 #[cfg(test)]
@@ -109,5 +135,17 @@ mod tests {
             !ensure_agent_browser(&mut settings),
             "já feito: não grava nem pede para salvar"
         );
+    }
+
+    #[test]
+    fn write_leaves_no_temp_files_on_disk() {
+        let root = crate::util::TestDir::new("skills-atomic");
+        write_agent_browser_skill(&root).expect("grava a skill");
+        let dir = root.join(AGENT_BROWSER);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["SKILL.md"]);
     }
 }
