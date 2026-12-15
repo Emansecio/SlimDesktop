@@ -33,6 +33,8 @@ pub(super) struct LaneUiState {
     latest_seq: HashMap<u64, u64>,
     /// Confirmação em 2 cliques para descartar a sessão isolada.
     discard_confirm: Option<u64>,
+    /// Cache curto de `git_status` por diretório do projeto (evita `git` repetido na thread de UI).
+    dirty_cache: Option<(PathBuf, Instant, bool)>,
     #[cfg(test)]
     pub(super) root: Option<PathBuf>,
 }
@@ -265,8 +267,15 @@ impl App {
                 .changes
                 .as_ref()
                 .is_some_and(|c| !c.is_empty())
+        } else if let Some((dir, at, dirty)) = &self.lanes.dirty_cache
+            && dir == &proj_path
+            && at.elapsed() < Duration::from_secs(3)
+        {
+            *dirty
         } else {
-            workspace::git_status(&proj_path).is_some_and(|c| !c.is_empty())
+            let dirty = workspace::git_status(&proj_path).is_some_and(|c| !c.is_empty());
+            self.lanes.dirty_cache = Some((proj_path.clone(), Instant::now(), dirty));
+            dirty
         };
         if !other_busy && !has_uncommitted {
             return;
@@ -519,19 +528,41 @@ impl App {
     }
 
     fn close_lane_engine(&self, sid: u64, cwd: &Path) {
-        if let Some(id) = self
+        let key = self
             .store
             .session(sid)
-            .and_then(|s| s.agent_session.as_deref())
-        {
-            crate::slim::close_engine(cwd, id);
+            .and_then(|s| s.agent_session.clone())
+            .unwrap_or_else(|| format!("__local_{sid}"));
+        crate::slim::close_engine(cwd, &key);
+    }
+
+    fn lane_has_active_work(&self, sid: u64, cwd: &Path) -> bool {
+        if self.busy(sid) {
+            return true;
         }
+        let pulse = self.subagent_pulse(sid);
+        if pulse.live > 0 || pulse.paused > 0 {
+            return true;
+        }
+        let key = self
+            .store
+            .session(sid)
+            .and_then(|s| s.agent_session.clone())
+            .unwrap_or_else(|| format!("__local_{sid}"));
+        let p = crate::slim::subagents_pulse(cwd, &key);
+        p.live > 0 || p.paused > 0
     }
 
     fn integrate_lane(&mut self, sid: u64, proj: &Project) {
         let Some(mut w) = self.session_lane_work(sid) else {
             return;
         };
+        if self.lane_has_active_work(sid, &w.cwd) {
+            self.toast(
+                "Há execução ou subagentes ativos nesta sessão isolada. Aguarde ou cancele antes de integrar.",
+            );
+            return;
+        }
         self.lanes.discard_confirm = None;
         self.close_lane_engine(sid, &w.cwd);
         let snap = match worktree::snapshot(&w, &format!("Slim: integrar {}", w.branch)) {
@@ -570,6 +601,12 @@ impl App {
         let Some(w) = self.session_lane_work(sid) else {
             return;
         };
+        if self.lane_has_active_work(sid, &w.cwd) {
+            self.toast(
+                "Há execução ou subagentes ativos nesta sessão isolada. Aguarde ou cancele antes de descartar.",
+            );
+            return;
+        }
         self.close_lane_engine(sid, &w.cwd);
         match self.finish_lane_removal(sid, proj, &w) {
             None => self.toast_with(
@@ -1005,6 +1042,48 @@ mod tests {
         let mut app = App::new(st, None, None);
         app.lanes.root = Some(dir.path().join("lanes"));
         app.attach_lane_worktree(sid, "stale").unwrap();
+        let lane_cwd = app.store.session(sid).unwrap().cwd.clone().unwrap();
+        // D5: active background subagent in lane blocks integrate/discard until stopped.
+        let local_key = format!("__local_{sid}");
+        let active_sub = crate::slim::SubagentInfo {
+            id: "sub-lane-1".into(),
+            role: "Worker".into(),
+            prompt_summary: String::new(),
+            mode: slim_core::OperatingMode::Auto,
+            status: crate::slim::SubagentStatus::Running,
+            activity: "editing".into(),
+            steps: Vec::new(),
+            live_text: String::new(),
+            thinking: false,
+            live_thinking: String::new(),
+            result: None,
+            error: None,
+            elapsed_ms: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            uncached_input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            model: None,
+            model_tier: Default::default(),
+            worktree_path: None,
+            turns_used: 0,
+            max_turns: 10,
+            total_steps: 0,
+            update_seq: 1,
+            tool_call_id: None,
+            pending_steers: 0,
+            queued_messages: 0,
+        };
+        crate::slim::demo_live_subagents(&lane_cwd, &local_key, vec![active_sub]);
+        let proj = app.store.project(pid).unwrap().clone();
+        app.discard_lane(sid, &proj);
+        assert!(
+            app.store.session(sid).unwrap().work.is_some(),
+            "discard_lane must refuse while a background subagent is active in the lane"
+        );
+        crate::slim::demo_live_subagents(&lane_cwd, &local_key, Vec::new());
 
         // Simula pasta do projeto trocada para um diretório sem repositório git.
         app.store.project_mut(pid).unwrap().path = other_dir.clone();

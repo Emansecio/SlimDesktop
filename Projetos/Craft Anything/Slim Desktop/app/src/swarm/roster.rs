@@ -19,7 +19,7 @@ pub const CHANNEL_MAX: usize = 16;
 /// cortadas somem); um número absurdo é lixo e não pode travar o registro.
 const MAX_GAP: u64 = 1000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Coordinator,
@@ -35,6 +35,11 @@ impl Role {
     /// mencionado ou até o motor chamá-lo porque todos ficaram quietos (`Engine::idle_tick`).
     pub fn hears_everything(self) -> bool {
         matches!(self, Role::Narrator)
+    }
+
+    /// Apenas coordenador e workers podem invocar a ferramenta `team`.
+    pub fn can_use_team(self) -> bool {
+        matches!(self, Role::Coordinator | Role::Worker)
     }
 
     /// Como o papel aparece nos textos lidos pelos modelos.
@@ -63,7 +68,7 @@ impl Role {
 }
 
 /// Onde o agente trabalha: a pasta do coordenador, uma cópia própria (worktree) ou um clone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Workspace {
     #[default]
@@ -85,7 +90,7 @@ impl Workspace {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MemberSpec {
     pub name: String,
     #[serde(default, deserialize_with = "lenient")]
@@ -125,7 +130,7 @@ fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + De
 }
 
 /// Mudanças no registro, gravadas no quadro como linhas `control` (só o app as escreve).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Control {
     Add {
@@ -186,7 +191,7 @@ pub enum Control {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ChannelState {
     Created,
@@ -204,7 +209,7 @@ pub struct Channel {
 }
 
 /// Em que pé está a integração do trabalho de um agente.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum LandState {
     /// Pedida; espera a confirmação da pessoa.
@@ -643,11 +648,14 @@ impl Roster {
             if self.is_taken(n) || names[..i].contains(n) {
                 return Err(RosterError::NameTaken(n.clone()));
             }
-            // `fix` com `fix-1` e `fix-2` existindo passaria a responder pelo grupo.
+            // `fix` com `fix-1` (ou vice-versa) colidiria na resolução de grupo `@fix`.
             if self
                 .members
                 .iter()
-                .any(|m| mentions::in_group(&m.spec.name, n))
+                .any(|m| mentions::in_group(&m.spec.name, n) || mentions::in_group(n, &m.spec.name))
+                || names[..i]
+                    .iter()
+                    .any(|prev| mentions::in_group(prev, n) || mentions::in_group(n, prev))
             {
                 return Err(RosterError::GroupName(n.clone()));
             }

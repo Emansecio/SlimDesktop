@@ -409,5 +409,5 @@ pub fn save_view(dir: &Path, v: &View) -> Result<(), String> {
             bytes.len()
         ));
     }
-    crate::store::write_atomic(&dir.join("view.json"), &bytes).map_err(|e| e.to_string())
+    crate::store::write_atomic_nosync(&dir.join("view.json"), &bytes).map_err(|e| e.to_string())
 }

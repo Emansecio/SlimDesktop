@@ -595,17 +595,23 @@ impl App {
         let p = self.theme.palette;
         let roster = self.swarm.ui.data_roster;
         let lines: Rc<[String]> = if roster {
-            let sig = e
-                .roster
-                .members
-                .iter()
-                .map(|m| {
-                    m.last_post_n
-                        .wrapping_add(u64::from(m.posts))
-                        .wrapping_add(u64::from(m.removed))
-                        .wrapping_add(u64::from(m.paused))
-                })
-                .fold(e.title().len() as u64, u64::wrapping_add);
+            let sig = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                e.title().hash(&mut h);
+                e.meta.budget_tokens.hash(&mut h);
+                e.meta.max_members.hash(&mut h);
+                for m in &e.roster.members {
+                    m.spec.name.hash(&mut h);
+                    m.spec.model.hash(&mut h);
+                    m.spec.role_line.hash(&mut h);
+                    m.last_post_n.hash(&mut h);
+                    m.posts.hash(&mut h);
+                    m.removed.hash(&mut h);
+                    m.paused.hash(&mut h);
+                }
+                h.finish()
+            };
             let key = (
                 e.id().to_string(),
                 e.roster.members.len(),
@@ -761,18 +767,21 @@ fn paint_graph_edges(
     pulse: Option<(&Line, f32)>,
     p: &Palette,
 ) -> Option<(f32, usize)> {
-    let pill_of = |name: &str| {
-        shown
-            .iter()
-            .position(|n| n.name == name)
-            .map(|i| pills[i].0)
-    };
+    let pill_by_name: HashMap<&str, Rect> = shown
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.name.as_str(), pills[i].0))
+        .collect();
+    let mut pts: Vec<Pos2> = Vec::with_capacity(33);
     let mut near: Option<(f32, usize)> = None;
     for (k, edge) in edges.iter().enumerate() {
         if edge.broadcast && !draw_all {
             continue;
         }
-        let (Some(ra), Some(rb)) = (pill_of(&edge.from), pill_of(&edge.to)) else {
+        let (Some(&ra), Some(&rb)) = (
+            pill_by_name.get(edge.from.as_str()),
+            pill_by_name.get(edge.to.as_str()),
+        ) else {
             continue;
         };
         let (a, b) = (ra.center(), rb.center());
@@ -782,14 +791,18 @@ fn paint_graph_edges(
             continue;
         }
         let ctrl = a + d * 0.5 + Vec2::new(-d.y, d.x) / dist * (dist * 0.18).min(54.0);
-        let pts: Vec<_> = (0..=32)
-            .map(|step| {
-                let (t, u) = (step as f32 / 32.0, 1.0 - step as f32 / 32.0);
+        pts.clear();
+        let ra_exp = ra.expand(2.0);
+        let rb_exp = rb.expand(5.0);
+        for step in 0..=32 {
+            let (t, u) = (step as f32 / 32.0, 1.0 - step as f32 / 32.0);
+            let q =
                 (a.to_vec2() * (u * u) + ctrl.to_vec2() * (2.0 * u * t) + b.to_vec2() * (t * t))
-                    .to_pos2()
-            })
-            .filter(|q| !ra.expand(2.0).contains(*q) && !rb.expand(5.0).contains(*q))
-            .collect();
+                    .to_pos2();
+            if !ra_exp.contains(q) && !rb_exp.contains(q) {
+                pts.push(q);
+            }
+        }
         if pts.len() < 2 {
             continue;
         }

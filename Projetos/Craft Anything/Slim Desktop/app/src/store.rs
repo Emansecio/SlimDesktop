@@ -1705,6 +1705,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_mode(path, bytes, true)
 }
 
+/// Escrita atômica (arquivo temporário + `rename`) sem `fsync`/`F_FULLFSYNC`, para caches ou
+/// cursores efêmeros gravados na thread de UI.
+pub fn write_atomic_nosync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_mode(path, bytes, false)
+}
+
 fn write_atomic_mode(path: &Path, bytes: &[u8], sync_disk: bool) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};

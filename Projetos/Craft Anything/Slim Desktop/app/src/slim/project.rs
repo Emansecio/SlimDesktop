@@ -605,16 +605,6 @@ fn handle_notification(st: &mut State, out: &mut Vec<AgentEvent>, message: Strin
         // O `/compact` (ou a mensagem) sem login do provedor.
         st.admission = None;
         fail_no_provider(st, out);
-    } else if st.refused.is_some() && !is_trust_changed(&message) {
-        st.admission = None;
-        fail(st, out, message);
-    } else if st.compact && !st.running && !opening_notice(&message) {
-        // `/compact` que não chegou a rodar ("Already compacted", "Nothing to compact"). O aviso
-        // do MCP que chega sozinho depois de abrir não é a resposta dele.
-        out.push(AgentEvent::Raw(message));
-        complete(st, out, String::new());
-    } else if st.shell.pending.is_some() && !st.shell.ran && !opening_notice(&message) {
-        st.shell.note = Some(message);
     } else if message == "No prompt preparation is active"
         || message == "No matching prompt preparation is active"
         || message.starts_with(JOB_WAKE)
@@ -623,12 +613,34 @@ fn handle_notification(st: &mut State, out: &mut Vec<AgentEvent>, message: Strin
         || is_routine_context_prune_notice(&message)
     {
         // Respostas a parada fora de hora, despertar de job já visível ou confirmação de modelo do CLI.
+        // Avaliado antes de `st.compact && !st.running` para nunca encerrar `/compact` ocioso antes de `RunStarted`.
+    } else if st.refused.is_some() && !is_trust_changed(&message) {
+        st.admission = None;
+        fail(st, out, message);
+    } else if st.compact && !st.running && is_compact_refusal_notice(&message) {
+        // `/compact` que não chegou a rodar ("Already compacted", "Nothing to compact", limites, etc.).
+        // Avisos não relacionados (MCP, OAuth, confiança de workspace) não encerram a compactação.
+        out.push(AgentEvent::Raw(message));
+        complete(st, out, String::new());
+    } else if st.shell.pending.is_some() && !st.shell.ran && !opening_notice(&message) {
+        st.shell.note = Some(message);
     } else {
         if is_trust_changed(&message) {
             st.trust_changed = true;
         }
         out.push(AgentEvent::Raw(message));
     }
+}
+
+/// Avisos explícitos do CLI indicando que `/compact` ocioso foi recusado/ignorado antes de `RunStarted`.
+fn is_compact_refusal_notice(message: &str) -> bool {
+    let m = message.trim();
+    m == "Already compacted"
+        || m.starts_with("Nothing to compact")
+        || m == "A compaction is already running"
+        || m == "compaction is unavailable"
+        || m.starts_with("manual compaction instructions exceed ")
+        || m == "Compaction queued for the next safe boundary"
 }
 
 /// Fins que esperam a saída completa das ferramentas (o cancelamento não espera).
@@ -722,7 +734,7 @@ pub(super) fn activity(st: &mut State, out: &mut Vec<AgentEvent>, label: String)
 /// O resumo de entrada que o Slim manda ("path=src/a.rs · +3 -1", "command=ls · limit 600s")
 /// no formato que a conversa lê (`{"path":…,"added":3,"removed":1}`); o que não se reconhece fica
 /// como texto. Devolve também as linhas da edição, quando vêm.
-pub(super) fn tool_input(name: &str, summary: &str) -> (String, Option<(usize, usize)>) {
+pub(crate) fn tool_input(name: &str, summary: &str) -> (String, Option<(usize, usize)>) {
     let parsed = summary.rsplit_once(" · +").and_then(|(body, rest)| {
         let (a, r) = rest.split_once(" -")?;
         Some((body, (a.parse().ok()?, r.parse().ok()?)))
@@ -741,6 +753,22 @@ pub(super) fn tool_input(name: &str, summary: &str) -> (String, Option<(usize, u
     {
         return (serde_json::json!({ "command": command }).to_string(), stats);
     }
+    if matches!(name, "subagent" | "subagent_control" | "task" | "agent") {
+        let mut v = serde_json::Map::new();
+        for part in body.split(" · ") {
+            let Some((k, val)) = part.split_once('=') else {
+                continue;
+            };
+            let k = k.trim();
+            let val = val.trim();
+            if !val.is_empty() && matches!(k, "role" | "action" | "id" | "description") {
+                v.insert(k.into(), val.into());
+            }
+        }
+        if !v.is_empty() {
+            return (serde_json::Value::Object(v).to_string(), stats);
+        }
+    }
     let Some((key, value)) = body.split_once('=') else {
         return (summary.to_string(), stats);
     };
@@ -750,6 +778,9 @@ pub(super) fn tool_input(name: &str, summary: &str) -> (String, Option<(usize, u
         "pattern" | "glob" => "pattern",
         "query" => "query",
         "url" => "url",
+        "role" => "role",
+        "action" => "action",
+        "id" => "id",
         _ => return (summary.to_string(), stats),
     };
     let mut v = serde_json::Map::new();
@@ -1333,12 +1364,10 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
         } => {
             st.usage.last_compaction = Some((tokens_before, tokens_after, duration_ms));
             st.usage.context.0 = tokens_after;
-            if st.usage.context.1 > 0 || st.compact {
-                out.push(AgentEvent::Context {
-                    used: tokens_after,
-                    window: st.usage.context.1,
-                });
-            }
+            out.push(AgentEvent::Context {
+                used: tokens_after,
+                window: st.usage.context.1,
+            });
             st.usage.context_updates.push(ContextUpdate::Compacted(
                 tokens_before,
                 tokens_after,
@@ -1424,6 +1453,18 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
         }
         _ if let Some(upd) = ContextUpdate::from_ui_event(&ev) => {
             match &upd {
+                ContextUpdate::Snapshot { sizes, .. } => {
+                    if sizes.context_window_tokens > 0 {
+                        let now = (sizes.estimated_tokens, sizes.context_window_tokens);
+                        if now != st.usage.context {
+                            st.usage.context = now;
+                            out.push(AgentEvent::Context {
+                                used: sizes.estimated_tokens,
+                                window: sizes.context_window_tokens,
+                            });
+                        }
+                    }
+                }
                 ContextUpdate::Usage {
                     uncached_input_tokens,
                     cache_read_tokens,
@@ -1477,6 +1518,10 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             if context_window_tokens > 0 && now != st.usage.context {
                 st.usage.context = now;
                 out.push(AgentEvent::Context {
+                    used: context_tokens,
+                    window: context_window_tokens,
+                });
+                st.usage.context_updates.push(ContextUpdate::Estimate {
                     used: context_tokens,
                     window: context_window_tokens,
                 });

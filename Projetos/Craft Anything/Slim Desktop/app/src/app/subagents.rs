@@ -50,8 +50,10 @@ pub(super) enum SubagentFilter {
 pub(super) struct SubagentStreamMd {
     pub stable_bytes: usize,
     pub stable_blocks: Vec<MdBlock>,
+    pub tail_blocks: Vec<MdBlock>,
     pub prefix_hash: u64,
     pub last_len: usize,
+    pub last_seq: u64,
 }
 
 /// Estado efêmero de UI dos subagentes por conversa.
@@ -74,12 +76,24 @@ pub(super) struct SubagentUiState {
     pub filter: SubagentFilter,
     /// Confirmação em dois passos para "Cancelar todos": `(session_id, instante_do_primeiro_clique)`.
     pub cancel_all_confirm: Option<(u64, Instant)>,
+    /// Última revisão de `SUBAGENT_USAGE_REV` já sincronizada para `Session::subagent_tokens`.
+    pub usage_rev: u64,
 }
 
 impl SubagentUiState {
     pub(super) fn draft_mut(&mut self, sid: u64, sub_id: &str) -> &mut String {
-        if self.drafts.len() > 24 && !self.drafts.contains_key(&(sid, sub_id.to_string())) {
+        if self.drafts.len() >= 24 && !self.drafts.contains_key(&(sid, sub_id.to_string())) {
             self.drafts.retain(|(s, _), v| *s == sid && !v.is_empty());
+            if self.drafts.len() >= 24
+                && let Some(evict) = self
+                    .drafts
+                    .iter()
+                    .find(|(_, v)| v.is_empty())
+                    .or_else(|| self.drafts.iter().next())
+                    .map(|(k, _)| k.clone())
+            {
+                self.drafts.remove(&evict);
+            }
         }
         self.drafts.entry((sid, sub_id.to_string())).or_default()
     }
@@ -162,8 +176,21 @@ fn extract_subagent_id_from_output(output: Option<&str>) -> Option<String> {
         .map(|id| id.trim_end_matches(['.', ',', ':']).to_owned())
 }
 
+/// Remove prefixo de escopo de turno adicionado por `slim-cli` (ex.: `run-1:call_abc` -> `call_abc`).
+fn strip_run_scope(call_id: &str) -> &str {
+    match call_id.split_once(':') {
+        Some((prefix, raw))
+            if !raw.is_empty() && (prefix.starts_with("run-") || prefix.starts_with("turn-")) =>
+        {
+            raw
+        }
+        _ => call_id,
+    }
+}
+
 /// Associa um passo `subagent` / `subagent_control` usando metadados cacheados em `ToolFacts`,
-/// priorizando `tool_call_id` (exato, sem colisão de `role`), depois `id`, depois `role`.
+/// priorizando `tool_call_id` (exato ou sem prefixo `run-N:`, sem colisão de `role`), depois `id`,
+/// depois `role`.
 pub(in crate::app) fn match_tool_subagent_cached<'a>(
     call_id: &str,
     meta: Option<&SubagentToolMeta>,
@@ -173,12 +200,15 @@ pub(in crate::app) fn match_tool_subagent_cached<'a>(
     if live.is_empty() {
         return None;
     }
-    if !call_id.is_empty()
-        && let Some(found) = live
-            .iter()
-            .find(|s| s.tool_call_id.as_deref() == Some(call_id))
-    {
-        return Some(found);
+    if !call_id.is_empty() {
+        let raw_call_id = strip_run_scope(call_id);
+        if let Some(found) = live.iter().find(|s| {
+            s.tool_call_id
+                .as_deref()
+                .is_some_and(|cid| cid == call_id || cid == raw_call_id)
+        }) {
+            return Some(found);
+        }
     }
     if let Some(id) = meta
         .and_then(|m| m.id.as_deref())

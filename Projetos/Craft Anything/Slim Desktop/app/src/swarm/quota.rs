@@ -24,7 +24,19 @@ const PHRASES: [&str; 14] = [
 pub fn is_quota_error(text: &str) -> bool {
     // "Disk quota exceeded" é o disco cheio, não a API.
     let t = text.to_ascii_lowercase().replace("disk quota", "");
-    PHRASES.iter().any(|p| t.contains(p)) || has_word(&t, "quota") || has_status_429(&t)
+    PHRASES.iter().any(|p| t.contains(p)) || has_quota_exhaustion(&t) || has_status_429(&t)
+}
+
+/// "quota" acompanhado de sinal de esgotamento/limite/cobrança (evita falso positivo em
+/// mensagens como "failed to parse quota.rs" ou "missing field quota").
+fn has_quota_exhaustion(t: &str) -> bool {
+    has_word(t, "quota")
+        && [
+            "429", "exceed", "exhaust", "limit", "reach", "deplet", "insuff", "out of", "hit",
+            "over", "billing", "credit", "cota", "esgot", "ating", "exced",
+        ]
+        .iter()
+        .any(|k| t.contains(k))
 }
 
 /// A palavra solta ("quota", não "quotation").

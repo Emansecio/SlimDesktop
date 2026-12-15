@@ -59,24 +59,17 @@ impl App {
         let mut waiting = rest(&|s| matches!(s, State::Waiting | State::Paused | State::Failed));
         waiting.sort_by_key(|m| state(&m.spec.name) != State::Failed);
         let removed = rest(&|s| s == State::Removed);
-        let models = Host::models(self, e.meta.project_id);
         let queued = &pending[..pending.len().min(QUEUE_SHOWN)];
         scroll_v(ui, ("swarm-agents", e.id()), p.sidebar, |ui| {
             for m in &coordinator {
-                self.swarm_agent_row(ui, e, (m, state(&m.spec.name)), (&models, queued), acts);
+                self.swarm_agent_row(ui, e, (m, state(&m.spec.name)), queued, acts);
             }
             for (label, list) in [("Trabalhando", &working), ("Esperando", &waiting)] {
                 if !list.is_empty() {
                     ui.add_space(theme::SPACE_S);
                     group_label(ui, &p, label, list.len(), None);
                     for m in list {
-                        self.swarm_agent_row(
-                            ui,
-                            e,
-                            (m, state(&m.spec.name)),
-                            (&models, queued),
-                            acts,
-                        );
+                        self.swarm_agent_row(ui, e, (m, state(&m.spec.name)), queued, acts);
                     }
                 }
             }
@@ -88,7 +81,7 @@ impl App {
                 }
                 if open {
                     for m in &removed {
-                        self.swarm_agent_row(ui, e, (m, State::Removed), (&models, queued), acts);
+                        self.swarm_agent_row(ui, e, (m, State::Removed), queued, acts);
                     }
                 }
             }
@@ -101,7 +94,7 @@ impl App {
         ui: &mut Ui,
         e: &Engine,
         (m, state): (&crate::swarm::roster::Member, State),
-        (models, queued): (&[String], &[String]),
+        queued: &[String],
         acts: &mut Vec<Act>,
     ) {
         let p = self.theme.palette;
@@ -175,9 +168,10 @@ impl App {
                                     if removed {
                                         return;
                                     }
+                                    let models = Host::models(self, e.meta.project_id);
                                     if !models.is_empty() {
                                         menu_rule(ui, &p);
-                                        for x in models {
+                                        for x in &models {
                                             if (MenuRow { lead: Some(("cpu", p.text2)), title: &format!("Usar {x}"), selected: *x == model, ..MenuRow::default() }).show(ui, &p).clicked() && *x != model {
                                                 acts.push(Act::Model(name.clone(), x.clone()));
                                             }

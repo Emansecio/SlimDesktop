@@ -124,6 +124,7 @@ impl App {
                 (!alive).then(|| e.dir.clone())
             });
             if let Some(Some(dir)) = empty_after {
+                self.swarm.engines.remove(&id);
                 crate::swarm::inprocess::evict_swarm(&dir);
             }
         }
@@ -138,15 +139,27 @@ impl App {
         };
         let mut acts = Vec::new();
         self.swarm_panel_body(ui, &e, &mut acts);
+        let mut archived = false;
         for a in acts {
+            if matches!(a, Act::Archive) {
+                archived = true;
+            }
             self.swarm_act(&mut e, a);
         }
-        self.swarm.engines.insert(id, e);
+        if !archived {
+            self.swarm.engines.insert(id, e);
+        }
     }
 
-    pub(super) fn swarm_act(&mut self, e: &mut Engine, act: Act) {
+    pub(in crate::app) fn swarm_act(&mut self, e: &mut Engine, act: Act) {
         match act {
-            Act::Open(s) => self.select_session(s),
+            Act::Open(s) => {
+                if self.store.session(s).is_some() {
+                    self.select_session(s);
+                } else {
+                    self.toast("A sessão deste agente já foi removida.");
+                }
+            }
             Act::Stop(s) => {
                 let waited = !self.runs.contains_key(&s) && self.waiting.contains_key(&s);
                 App::stop(self, s);
@@ -220,6 +233,9 @@ impl App {
                 }
             }
             Act::Archive => {
+                if !e.meta.stopped {
+                    e.stop(self, crate::swarm::engine::Stop::Person);
+                }
                 let mut n = 0usize;
                 for m in &e.roster.members {
                     if let Some(s) = self
@@ -650,7 +666,21 @@ impl App {
             notes_open: &st.notes_open,
             p: &p,
         };
+        let job_key: BoardJobKey = (
+            id.clone(),
+            wrap.round() as i32,
+            p.ink,
+            p.accent,
+            p.hover,
+            searching,
+            (d.line * 10.0).round() as i32,
+        );
+        if st.post_jobs.key.as_ref() != Some(&job_key) {
+            st.post_jobs.key = Some(job_key);
+            st.post_jobs.entries.clear();
+        }
         let rows = &st.rows;
+        let post_jobs = &mut st.post_jobs;
         let mut out_state = BoardDrawOut::default();
         let out = area.show_viewport(ui, |ui, vp| {
             let (rect, _) = ui.allocate_exact_size(
@@ -677,7 +707,7 @@ impl App {
                         out_state.drawn_first = x.n;
                     }
                 }
-                paint_board_row(ui, &env, x, row, rect, &mut out_state, acts);
+                paint_board_row(ui, &env, x, row, rect, post_jobs, &mut out_state, acts);
             }
         });
         scroll_fades(ui, &out, p.sidebar);
@@ -756,7 +786,11 @@ impl App {
             return;
         };
         let p = self.theme.palette;
-        let coord_sid = e.roster.get(COORDINATOR).map(|m| m.spec.session_id);
+        let coord_sid = e
+            .roster
+            .get(COORDINATOR)
+            .map(|m| m.spec.session_id)
+            .filter(|&csid| self.store.session(csid).is_some());
         let state = e.state(&l.member, self);
         let member = e.roster.get(&l.member);
         let role = member.map_or(role_label(l.role), |m| role_label(m.spec.role));
@@ -1133,11 +1167,9 @@ fn swarm_board_chips(
     news: u64,
     p: &Palette,
 ) {
-    let head_n = entries
-        .iter()
-        .rev()
-        .find(|x| view::shown(x))
-        .map_or(0, |x| x.n);
+    // Usa o último número do quadro (inclui Control::Channel/ArchiveChannel) para invalidar
+    // quando canais são criados ou arquivados sem posts novos.
+    let head_n = entries.last().map_or(0, |x| x.n);
     if st
         .chan_counts
         .as_ref()
@@ -1223,12 +1255,14 @@ fn swarm_board_empty(ui: &mut Ui, st: &mut SwarmUi, e: &Engine, p: &Palette, act
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_board_row(
     ui: &mut Ui,
     cx: &BoardEnv<'_>,
     x: &Line,
     row: &Row,
     rect: Rect,
+    post_jobs: &mut BoardJobCache,
     out: &mut BoardDrawOut,
     acts: &mut Vec<Act>,
 ) {
@@ -1395,15 +1429,25 @@ fn paint_board_row(
     } else {
         p.ink
     };
-    let shown_text = board_display_text_from_view(x, parsed_narrator, cx.searching);
-    let (job, refs) = post_job(
-        &shown_text,
-        p,
-        body_color,
-        cx.width - GUTTER_L - GUTTER_R,
-        cx.d.line,
-    );
-    let g = pt.layout_job(job);
+    let cached_job = if let Some(entry) = post_jobs.entries.get(&(x.n, body_color)) {
+        entry.clone()
+    } else {
+        if post_jobs.entries.len() >= 256 {
+            post_jobs.entries.clear();
+        }
+        let shown_text = board_display_text_from_view(x, parsed_narrator, cx.searching);
+        let entry = Rc::new(post_job(
+            &shown_text,
+            p,
+            body_color,
+            cx.width - GUTTER_L - GUTTER_R,
+            cx.d.line,
+        ));
+        post_jobs.entries.insert((x.n, body_color), entry.clone());
+        entry
+    };
+    let g = pt.layout_job(cached_job.0.clone());
+    let refs = &cached_job.1;
     let at = pos2(origin.x + GUTTER_L, y);
     let body = Rect::from_min_size(at, Vec2::new(cx.width - GUTTER_L - GUTTER_R, g.size().y));
     if let Some((n, since)) = cx.flash

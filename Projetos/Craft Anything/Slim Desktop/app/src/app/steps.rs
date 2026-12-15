@@ -175,6 +175,7 @@ struct ToolStepCtx<'a> {
     durs: &'a [u64],
     tail: &'a [String],
     live_subagents: &'a [crate::slim::SubagentInfo],
+    live_subagents_captured_at: Option<Instant>,
     last_tool: Option<usize>,
     den: theme::ChatDensity,
     p: Palette,
@@ -943,6 +944,7 @@ impl App {
                             sid,
                             Id::unique(("sub-inline", sid, start + k)),
                             matched_sub,
+                            ctx.live_subagents_captured_at,
                             facts.subagent.as_ref(),
                             name,
                             input,
@@ -1772,12 +1774,15 @@ impl App {
                                         if ToolKind::from_name(name) == ToolKind::Subagent
                                 )
                             });
-                            let live_subagents_arc = has_subagent_step
+                            let live_subagents_pair = has_subagent_step
                                 .then(|| self.session_subagents_arc(sid))
-                                .flatten()
-                                .map(|(_, arc)| arc);
-                            let live_subagents: &[crate::slim::SubagentInfo] =
-                                live_subagents_arc.as_deref().unwrap_or(&[]);
+                                .flatten();
+                            let live_subagents_captured_at =
+                                live_subagents_pair.as_ref().map(|(at, _)| *at);
+                            let live_subagents: &[crate::slim::SubagentInfo] = live_subagents_pair
+                                .as_ref()
+                                .map(|(_, arc)| arc.as_ref())
+                                .unwrap_or(&[]);
                             if live_subagents
                                 .iter()
                                 .any(|s| s.status == crate::slim::SubagentStatus::Running)
@@ -1803,6 +1808,7 @@ impl App {
                                 durs: &durs,
                                 tail: &tail,
                                 live_subagents,
+                                live_subagents_captured_at,
                                 last_tool,
                                 den,
                                 p,
@@ -2899,15 +2905,43 @@ pub(in crate::app) fn context_pct(used: u64, window: u64) -> u32 {
         .round() as u32
 }
 
-/// Porcentagem da janela em que a compactação automática do Slim dispara.
+/// Porcentagem da janela em que a compactação automática do Slim dispara (padrão sem overrides).
 pub(in crate::app) fn auto_compact_pct(window: u64) -> u32 {
-    if window == 0 {
+    effective_auto_compact_pct(
+        window,
+        &slim_core::context::CompactionPolicy::default(),
+        None,
+    )
+}
+
+/// Porcentagem efetiva da janela em que a compactação automática dispara, respeitando `[compaction]`
+/// do `slim.toml` e o teto de janela suave (`soft_compaction_window_cap() == 185_000`) da Anthropic oficial.
+pub(in crate::app) fn effective_auto_compact_pct(
+    window: u64,
+    policy: &slim_core::context::CompactionPolicy,
+    provider: Option<slim_tui::api::LoginProvider>,
+) -> u32 {
+    if window == 0 || !policy.enabled {
         return 0;
     }
-    let settings =
-        slim_core::context::CompactionPolicy::default().effective_settings_for_window(window);
-    let trigger = window.saturating_sub(settings.reserve_tokens);
+    let soft_window = if provider == Some(slim_tui::api::LoginProvider::Anthropic) {
+        window.min(185_000)
+    } else {
+        window
+    };
+    let settings = policy.effective_settings_for_window(soft_window);
+    let trigger = soft_window.saturating_sub(settings.reserve_tokens);
     context_pct(trigger, window)
+}
+
+/// Limiar de aviso (em %) ajustado abaixo de `auto_compact_pct` quando a compactação automática
+/// dispara em ou abaixo de `CONTEXT_WARN_PCT` (ex.: Anthropic 1M ou `[compaction]` reduzido).
+pub(in crate::app) fn context_warn_pct_for(auto_pct: u32) -> u32 {
+    if auto_pct > 0 && auto_pct <= CONTEXT_WARN_PCT {
+        auto_pct.saturating_sub(5).max(10)
+    } else {
+        CONTEXT_WARN_PCT
+    }
 }
 
 pub(in crate::app) fn spend_label(tokens: u64, cost: f64) -> String {

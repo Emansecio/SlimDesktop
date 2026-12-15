@@ -748,12 +748,22 @@ impl eframe::App for Shell {
         if let Some(gl) = gl {
             self.app.destroy_gl(gl);
         }
+        self.app.cancel_all_assist();
+        self.app.stop_all_swarms_for_exit();
+        self.app.sync_all_subagent_tokens();
         agent::stop_all_blocking(
             self.app
                 .runs
                 .values()
                 .chain(self.app.closing.values().map(|(h, _)| h)),
         );
+        // Aguarda brevemente threads de `git worktree` em voo antes de encerrar o processo.
+        let wt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::swarm::inprocess::has_inflight_worktrees()
+            && std::time::Instant::now() < wt_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         // Os motores vivos das conversas (jobs em segundo plano, servidores MCP, LSP) fecham junto.
         // Algum não fechou a tempo: os processos das ferramentas dele não ficam rodando sem o app.
         if !slim::shutdown_engines(std::time::Instant::now() + agent::STOP_GRACE) {

@@ -92,7 +92,7 @@ pub(super) struct BoardRows {
 }
 
 /// O que a pessoa pediu num quadro, aplicado depois do desenho.
-pub(super) enum Act {
+pub(in crate::app) enum Act {
     Open(u64),
     Stop(u64),
     Ask(u64, bool),

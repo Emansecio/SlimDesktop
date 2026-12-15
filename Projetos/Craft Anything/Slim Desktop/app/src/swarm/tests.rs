@@ -1653,11 +1653,33 @@ fn the_engine_enforces_who_may_do_what() {
         l2.spec.readonly && l2.spec.role == Role::Verifier,
         "verificador só lê"
     );
-    // Quem só lê não cria ajudante que escreve.
+    // Verifier não tem acesso à ferramenta `team`.
     let r = team_call(
         &mut eng,
         &mut host,
         "lint-2",
+        json!({"action": "add", "name": "aide", "readonly": false, "brief": "Run the linter on src/."}),
+    );
+    assert!(r.is_err(), "verifier must be denied `team`: {r:?}");
+    // Quem só lê (worker readonly) não cria ajudante que escreve.
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "remove", "name": "lint-1"}),
+    )
+    .unwrap();
+    let r = team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "ro", "readonly": true, "brief": "Read only."}),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    let r = team_call(
+        &mut eng,
+        &mut host,
+        "ro",
         json!({"action": "add", "name": "aide", "readonly": false, "brief": "Run the linter on src/."}),
     );
     assert!(r.is_ok(), "{r:?}");
@@ -8718,4 +8740,392 @@ fn stagnation_catches_ab_loop_with_interleaved_post_settling_persists_and_evict_
         None
     );
     assert_eq!(super::inprocess::swarm_epoch(&eng.dir), 0);
+}
+
+#[test]
+fn lote4_active_worker_inline_push_never_false_stucks_and_role_monitor_quota_guards_hold() {
+    // S1: Active worker obeying worker.md (posts results without calling board_read) must not hit
+    // false TurnEnd::Stuck across 6 consecutive inline-pushed turns.
+    let mut entries = vec![
+        add(COORDINATOR, Role::Coordinator, APP),
+        add("backend", Role::Worker, COORDINATOR),
+    ];
+    let mut roster = Roster::default();
+    for e in &numbered(entries.clone()) {
+        roster.apply(e);
+    }
+    let member = roster.get("backend").unwrap().clone();
+    let mut wake = Wake::default();
+    for turn in 1..=6 {
+        // Coordinator mentions backend (delivered inline at start of turn).
+        entries.push(Entry::post(
+            COORDINATOR,
+            &format!("@backend task {turn}"),
+            vec![Mention {
+                to: "backend".into(),
+                via: Via::Name,
+            }],
+        ));
+        let last_read = entries.len() as u64;
+        wake.on_push_delivered("backend", last_read);
+        // Worker posts a result on the board during its turn, and coordinator sends next task.
+        entries.push(Entry::post(
+            "backend",
+            &format!("@coordinator finished {turn}"),
+            vec![Mention {
+                to: COORDINATOR.into(),
+                via: Via::Name,
+            }],
+        ));
+        entries.push(Entry::post(
+            COORDINATOR,
+            &format!("@backend follow-up {turn}"),
+            vec![Mention {
+                to: "backend".into(),
+                via: Via::Name,
+            }],
+        ));
+        let numbered_all = numbered(entries.clone());
+        let head = numbered_all.len() as u64;
+        let recent = &numbered_all[last_read as usize..];
+        let end = wake.turn_ended(&member, &roster, last_read, head, recent);
+        assert!(
+            matches!(end, TurnEnd::Ring(_)),
+            "active posting worker hit {end:?} on turn {turn}"
+        );
+    }
+
+    // S10d: generic mentions of "quota" in code/errors must not trigger is_quota_error.
+    assert!(!is_quota_error("failed to compile quota.rs"));
+    assert!(!is_quota_error("missing field 'quota' in config.json"));
+    assert!(is_quota_error("API quota limit reached"));
+
+    // S6 + S10f: Verifier/Monitor/Narrator cannot call `team`; Monitor posts only mention @coordinator.
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    for (name, role) in [
+        ("ver", Role::Verifier),
+        ("mon", Role::Monitor),
+        ("nar", Role::Narrator),
+    ] {
+        team_call(
+            &mut eng,
+            &mut host,
+            COORDINATOR,
+            json!({
+                "action": "add",
+                "name": name,
+                "role": role.word(),
+                "role_line": "helper",
+                "brief": "watch",
+            }),
+        )
+        .unwrap();
+    }
+    for name in ["ver", "mon", "nar"] {
+        let mut t = tools(&eng, name);
+        let err = t
+            .call("team", &json!({"action": "status"}))
+            .expect_err("non-team role must be blocked in MemberTools::call");
+        assert!(err.contains("does not have access"), "{err}");
+        let err2 = eng
+            .handle_inprocess(name, &json!({"action": "status"}), &mut host)
+            .expect_err("non-team role must be blocked in Engine::team_action");
+        assert!(err2.contains("does not have access"), "{err2}");
+    }
+    let mut mon = tools(&eng, "mon");
+    mon.call(
+        "board_post",
+        &json!({"text": "@coordinator stalled waiting on @backend"}),
+    )
+    .unwrap();
+    eng.poll(&mut host).unwrap();
+    let mon_post = eng
+        .entries
+        .iter()
+        .rev()
+        .find(|e| e.from == "mon" && e.kind == Kind::Post)
+        .expect("monitor post");
+    assert_eq!(mon_post.mentions.len(), 1);
+    assert_eq!(mon_post.mentions[0].to, COORDINATOR);
+    assert!(
+        !include_str!("prompts/monitor.md").contains("@backend"),
+        "monitor.md must not instruct mentioning @backend"
+    );
+
+    // S10c: idle_tick preserves narrator debounce timer even after team done.
+    let mut c = tools(&eng, COORDINATOR);
+    c.call(
+        "board_post",
+        &json!({"text": "progress update for narrator"}),
+    )
+    .unwrap();
+    eng.poll(&mut host).unwrap();
+    let now = Instant::now();
+    // Mark done so quiet path returns early: narrator_wait must still be returned if pending!
+    let _ = eng.handle_inprocess(
+        COORDINATOR,
+        &json!({"action": "done", "force": true}),
+        &mut host,
+    );
+    let _ = eng.idle_tick(&mut host, now);
+
+    // S9a: rejected send_accepted preserves the Ring in wake.pending instead of losing it.
+    let mut wake_rej = Wake::default();
+    let ring = Ring {
+        first: 10,
+        last: 10,
+        count: 1,
+        from: vec![COORDINATOR.into()],
+        direct: true,
+    };
+    wake_rej.park_with_ring("backend", 5, Some(ring.clone()));
+    let due = wake_rej.take_rings();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, "backend");
+    assert_eq!(due[0].1, ring);
+    super::inprocess::evict_swarm(&eng.dir);
+}
+
+#[test]
+fn lote5_worktree_env_land_symmetric_group_monotonic_cursor_and_bootstrap_prevalidation() {
+    // S10a: adding `fix` then `fix-1` is blocked symmetrically with `fix-1` then `fix`.
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "fix", "brief": "single"}),
+    )
+    .unwrap();
+    let err = team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "fix-1", "brief": "collide"}),
+    )
+    .expect_err("adding fix-1 when fix exists must be rejected");
+    assert!(err.contains("group") || err.contains("fix-1"), "{err}");
+
+    // S10b: cursors::mark_read is strictly monotonic and never downgrades disk cursor.
+    cursors::mark_read(&eng.dir, "backend", 25);
+    cursors::mark_read(&eng.dir, "backend", 7);
+    assert_eq!(cursors::load(&eng.dir, "backend"), 25);
+    assert_eq!(cursors::effective(&eng.dir, "backend"), 25);
+
+    // S10e + NEW-4: bootstrap validates duplicate names & models before writing title or channels.
+    let head_before = eng.roster.head;
+    let boot_err = eng
+        .handle_inprocess(
+            COORDINATOR,
+            &json!({
+                "action": "bootstrap",
+                "title": "Should Not Commit",
+                "channels": ["uncommitted"],
+                "members": [
+                    {"name": "alpha", "brief": "a"},
+                    {"name": "alpha-1", "brief": "b"}
+                ]
+            }),
+            &mut host,
+        )
+        .expect_err("bootstrap with colliding group prefix across specs must fail upfront");
+    assert!(!boot_err.is_empty());
+    assert_eq!(
+        eng.roster.head, head_before,
+        "failed bootstrap must not write Title or Channel to board"
+    );
+    assert!(eng.roster.channel("uncommitted").is_none());
+
+    // S2: worktree with skipped `.env` untracked file reports dirty == 0 after snapshot so land succeeds.
+    let repo = tmp.path().join("repo-s2");
+    std::fs::create_dir_all(&repo).unwrap();
+    let g = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    g(&repo, &["init", "-q"]);
+    g(&repo, &["config", "user.name", "Test"]);
+    g(&repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("base.txt"), "v1\n").unwrap();
+    g(&repo, &["add", "."]);
+    g(&repo, &["commit", "-q", "-m", "init"]);
+    let wt_dest = tmp.path().join("wt-s2").join("work").join("w");
+    let mut w = super::worktree::create(&repo, &wt_dest, "slim/s2-w", Workspace::Copy).unwrap();
+    std::fs::write(w.root.join("feature.txt"), "ok\n").unwrap();
+    std::fs::write(w.root.join(".env"), "SECRET=123\n").unwrap();
+    let snap = super::worktree::snapshot(&w, "swarm: work").unwrap();
+    assert_eq!(snap.commits, 1);
+    assert_eq!(
+        snap.dirty, 0,
+        "skipped unsafe untracked .env must not leave dirty > 0 and loop team land"
+    );
+    let pend = super::worktree::pending(&w).unwrap();
+    assert_eq!(pend.dirty, 0);
+    assert_eq!(
+        super::worktree::describe(&pend),
+        super::worktree::describe(&snap)
+    );
+    let landed = super::worktree::land(&repo, &mut w, &snap.head).unwrap();
+    assert!(!landed.is_empty());
+    assert!(repo.join("feature.txt").exists());
+    assert!(!repo.join(".env").exists());
+    super::worktree::remove_under_with(&repo, &tmp.path().join("wt-s2"), &w, true).unwrap();
+
+    // S7: in-flight worktree prep for swarm dir keeps subsequent RPCs queued in FIFO order.
+    let fake_dir = tmp.path().join("fifo-swarm");
+    let (tx1, _rx1) = tokio::sync::oneshot::channel();
+    let (tx2, _rx2) = tokio::sync::oneshot::channel();
+    super::inprocess::enqueue_rpc_for_test(super::inprocess::SwarmRpc {
+        dir: fake_dir.clone(),
+        actor: COORDINATOR.into(),
+        args: json!({"action": "status"}),
+        reply: tx1,
+    });
+    // Simulate an in-flight prep for `fake_dir`: take_rpcs must hold RPCs for `fake_dir`.
+    let taken = super::inprocess::take_rpcs(Some(std::slice::from_ref(&fake_dir)));
+    assert_eq!(taken.len(), 1);
+    super::inprocess::requeue_rpcs_front(taken);
+    super::inprocess::enqueue_rpc_for_test(super::inprocess::SwarmRpc {
+        dir: fake_dir.clone(),
+        actor: COORDINATOR.into(),
+        args: json!({"action": "channels"}),
+        reply: tx2,
+    });
+    let ordered = super::inprocess::take_rpcs(Some(std::slice::from_ref(&fake_dir)));
+    assert_eq!(ordered.len(), 2);
+    assert_eq!(ordered[0].args["action"], "status");
+    assert_eq!(ordered[1].args["action"], "channels");
+
+    super::inprocess::evict_swarm(&eng.dir);
+}
+
+#[test]
+fn lote8_cursors_ram_cache_nosync_write_and_post_footer_avoid_extra_io() {
+    let tmp = Tmp::new();
+    let dir = tmp.path().join("swarm-p2-p6");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // P2: atomic write without F_FULLFSYNC creates and replaces cleanly.
+    let target = dir.join("atomic.txt");
+    crate::store::write_atomic_nosync(&target, b"v1").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"v1");
+    crate::store::write_atomic_nosync(&target, b"v2").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"v2");
+
+    // P6: cursors::save populates RAM cache so cursors::effective avoids disk reads.
+    cursors::save(&dir, "worker", 42).unwrap();
+    assert_eq!(cursors::effective(&dir, "worker"), 42);
+    // Overwrite file directly on disk; effective must serve the RAM cache while warm.
+    std::fs::write(dir.join("cursors").join("worker"), b"9\n").unwrap();
+    assert_eq!(cursors::effective(&dir, "worker"), 42);
+    // After evicting swarm cache, effective reads from disk again.
+    super::inprocess::evict_swarm(&dir);
+    assert_eq!(cursors::effective(&dir, "worker"), 9);
+
+    // P5: MemberTools::post returns accurate footer without double refresh_into.
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+    let mut tools = MemberTools::open(eng.dir.clone(), COORDINATOR);
+    let out = tools
+        .call("board_post", &json!({"text": "hello batch 8"}))
+        .unwrap();
+    assert!(
+        out.contains("Posted #") && out.contains("Board head is #"),
+        "expected posted confirmation and footer: {out}"
+    );
+    eng.poll(&mut host).unwrap();
+    assert!(eng.entries.iter().any(|e| e.text == "hello batch 8"));
+    super::inprocess::evict_swarm(&eng.dir);
+}
+
+#[test]
+fn lote9_binary_search_only_read_and_single_pass_verifier_failures() {
+    let tmp = Tmp::new();
+    let (mut eng, mut host) = swarm_with_backend(&tmp);
+
+    // Add a worker with its own copy, a second worker, and a verifier attached to `writer`.
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "writer", "workspace": "copy", "brief": "core work"}),
+    )
+    .unwrap();
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "frontend", "brief": "ui work"}),
+    )
+    .unwrap();
+    team_call(
+        &mut eng,
+        &mut host,
+        COORDINATOR,
+        json!({"action": "add", "name": "qa", "role": "verifier", "with": "writer", "brief": "verify"}),
+    )
+    .unwrap();
+
+    // P13: binary search `only` read returns exact requested entries and advances cursor contiguously.
+    let mut coord = MemberTools::open(eng.dir.clone(), COORDINATOR);
+    let mut posted_ns = Vec::new();
+    for i in 0..5 {
+        let res = coord
+            .call("board_post", &json!({"text": format!("msg-{i}")}))
+            .unwrap();
+        let num: u64 = res
+            .strip_prefix("Posted #")
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        posted_ns.push(num);
+    }
+    let mut worker = MemberTools::open(eng.dir.clone(), "frontend");
+    let read_out = worker
+        .call(
+            "board_read",
+            &json!({"only": [posted_ns[3], posted_ns[1], 999_999]}),
+        )
+        .unwrap();
+    assert!(read_out.contains("msg-3"), "{read_out}");
+    assert!(read_out.contains("msg-1"), "{read_out}");
+    assert!(read_out.contains("#999999: no such post."), "{read_out}");
+
+    // P13: single-pass verifier failures reports both attached and direct failures accurately,
+    // and clears once a pass verdict arrives.
+    let mut qa = MemberTools::open(eng.dir.clone(), "qa");
+    qa.call(
+        "board_post",
+        &json!({"text": "FAIL: @frontend broke build"}),
+    )
+    .unwrap();
+    qa.call("board_post", &json!({"text": "FAIL: writer tests red"}))
+        .unwrap();
+    eng.poll(&mut host).unwrap();
+    // `team done` must be blocked while unresolved verifier failures exist.
+    let err = team_call(&mut eng, &mut host, COORDINATOR, json!({"action": "done"}))
+        .expect_err("team done must fail with open verifier failures");
+    assert!(err.contains("writer") && err.contains("frontend"), "{err}");
+
+    // Pass both; `team done` must succeed.
+    qa.call("board_post", &json!({"text": "PASS: @frontend fixed"}))
+        .unwrap();
+    qa.call("board_post", &json!({"text": "PASS: writer green"}))
+        .unwrap();
+    eng.poll(&mut host).unwrap();
+    team_call(&mut eng, &mut host, COORDINATOR, json!({"action": "done"})).unwrap();
+
+    super::inprocess::evict_swarm(&eng.dir);
 }

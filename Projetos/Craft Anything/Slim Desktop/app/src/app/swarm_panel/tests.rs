@@ -1866,3 +1866,74 @@ fn board_rows_uses_lazy_measurement_and_measure_range_updates_exact_heights() {
     .textures_delta
     .clear();
 }
+
+#[test]
+fn lote9_board_galley_and_strip_tokens_caches_reuse_across_frames() {
+    let (mut app, id, root) = demo("lote9-cache", "board");
+    let ctx = headless();
+
+    // Frame 1 populates both `post_jobs` (P10) and `strip_tokens` (P11).
+    let mut out1 = ctx.run_ui(input(0.05, Vec::new()), |ui| app.frame(ui));
+    out1.textures_delta.clear();
+    assert!(
+        !app.swarm.ui.post_jobs.entries.is_empty(),
+        "board frame must populate post_jobs cache"
+    );
+    let first_job_ptrs: HashMap<(u64, Color32), usize> = app
+        .swarm
+        .ui
+        .post_jobs
+        .entries
+        .iter()
+        .map(|(&k, entry)| (k, Rc::as_ptr(entry) as usize))
+        .collect();
+    assert!(
+        app.swarm
+            .ui
+            .strip_tokens
+            .as_ref()
+            .is_some_and(|c| c.swarm == id),
+        "swarm_strip must populate strip_tokens cache"
+    );
+    let first_strip_at = app.swarm.ui.strip_tokens.as_ref().unwrap().at;
+
+    // Frame 2 with unchanged state reuses the exact same Rc<LayoutJob> pointers and strip_tokens cache.
+    let mut out2 = ctx.run_ui(input(0.10, Vec::new()), |ui| app.frame(ui));
+    out2.textures_delta.clear();
+    for (k, ptr) in &first_job_ptrs {
+        let cur_ptr = app
+            .swarm
+            .ui
+            .post_jobs
+            .entries
+            .get(k)
+            .map(|entry| Rc::as_ptr(entry) as usize);
+        assert_eq!(
+            cur_ptr,
+            Some(*ptr),
+            "unchanged row {:?} must reuse cached LayoutJob across frames",
+            k
+        );
+    }
+    assert_eq!(
+        app.swarm.ui.strip_tokens.as_ref().unwrap().at,
+        first_strip_at,
+        "unchanged swarm_strip must hit strip_tokens cache"
+    );
+
+    // Switching theme invalidates `post_jobs`.
+    app.store.settings.theme = ThemePref::Dark;
+    let mut out3 = ctx.run_ui(input(0.15, Vec::new()), |ui| app.frame(ui));
+    out3.textures_delta.clear();
+    assert!(
+        app.swarm
+            .ui
+            .post_jobs
+            .entries
+            .iter()
+            .any(|(k, entry)| first_job_ptrs.get(k) != Some(&(Rc::as_ptr(entry) as usize))),
+        "theme change must invalidate post_jobs cache"
+    );
+
+    close(app, root);
+}

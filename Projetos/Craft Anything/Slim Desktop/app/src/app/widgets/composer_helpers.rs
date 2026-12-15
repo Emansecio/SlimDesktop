@@ -346,6 +346,23 @@ pub(in crate::app) fn model_context_window(
     }
 }
 
+/// Bolhas inseridas localmente via `push_command` (`/compact`, `!cmd`, `/mcp`, `/jobs`, `/mode`,
+/// `/prompt-audit` local): aparecem na conversa mas NÃO criam turno em `slim_core::session::list_turns()`.
+pub(in crate::app) fn is_non_turn_command_bubble(text: &str) -> bool {
+    compact_args(text).is_some()
+        || bang_command(text).is_some()
+        || native_slash(text).is_some()
+        || matches!(
+            crate::app::prompt_audit::parse_prompt_audit(text),
+            Some(crate::app::prompt_audit::PromptAuditMode::Local)
+        )
+}
+
+/// Verdadeiro apenas para mensagens de usuário que correspondem a um turno real do Slim.
+pub(in crate::app) fn is_turn_user_msg(msg: &crate::store::Msg) -> bool {
+    matches!(msg, crate::store::Msg::User { text, .. } if !is_non_turn_command_bubble(text))
+}
+
 /// Um texto que é comando (`/…` do app, do Slim ou uma skill; `!…` do shell): na fila ele é um
 /// item próprio, porque o comando leva o texto inteiro (um "!ls" junto de uma mensagem rodaria a
 /// mensagem no shell).

@@ -826,6 +826,54 @@ fn match_tool_subagent_prefers_tool_call_id_and_detail_handles_esc_and_file_requ
     };
     let hit = match_tool_subagent_cached("call-2", Some(&meta), None, &live).unwrap();
     assert_eq!(hit.id, "sa-2");
+    // Namespaced call_id from `slim-cli` (`run-N:<raw_call_id>`) must still correlate cleanly.
+    let scoped_hit = match_tool_subagent_cached("run-7:call-2", Some(&meta), None, &live).unwrap();
+    assert_eq!(scoped_hit.id, "sa-2");
+    let scoped_first =
+        match_tool_subagent_cached("run-7:call-1", Some(&meta), None, &live).unwrap();
+    assert_eq!(scoped_first.id, "sa-1");
+
+    // End-to-end `slim-core` summary -> `project::tool_input` -> `ToolFacts` -> PT-BR label while running.
+    let sub_summary = slim_core::tools::summarize_tool_arguments_for(
+        "subagent",
+        r#"{"role":"Auditar auth","prompt":"ler src/auth.rs"}"#,
+    );
+    let (sub_json, _) = crate::slim::test_tool_input("subagent", &sub_summary);
+    let sub_facts = crate::app::widgets::ToolFacts::read("subagent", &sub_json);
+    let sub_meta = sub_facts
+        .subagent
+        .expect("subagent meta parsed while running");
+    assert_eq!(sub_meta.role.as_deref(), Some("Auditar auth"));
+    assert_eq!(
+        subagent_tool_label_from_meta("subagent", &sub_meta, true),
+        Some(("Subagente", "Auditar auth".into()))
+    );
+
+    let ctrl_summary = slim_core::tools::summarize_tool_arguments_for(
+        "subagent_control",
+        r#"{"action":"pause","id":"sub-2"}"#,
+    );
+    let (ctrl_json, _) = crate::slim::test_tool_input("subagent_control", &ctrl_summary);
+    let ctrl_facts = crate::app::widgets::ToolFacts::read("subagent_control", &ctrl_json);
+    let ctrl_meta = ctrl_facts
+        .subagent
+        .expect("subagent_control meta parsed while running");
+    assert_eq!(ctrl_meta.action.as_deref(), Some("pause"));
+    assert_eq!(ctrl_meta.id.as_deref(), Some("sub-2"));
+    assert_eq!(
+        subagent_tool_label_from_meta("subagent_control", &ctrl_meta, true),
+        Some(("Pausou subagente", "sub-2".into()))
+    );
+
+    // Live elapsed advances smoothly using captured_at even without intermediate events (D8b).
+    let mut ticking = info(SubagentStatus::Running);
+    ticking.elapsed_ms = 2_000;
+    let three_secs_ago = Instant::now() - Duration::from_secs(3);
+    let live_ms = crate::slim::live_elapsed_ms(&ticking, three_secs_ago);
+    assert!(
+        live_ms >= 4_900,
+        "live_elapsed_ms should advance from captured_at, got {live_ms}"
+    );
 
     // `subagent_detail_view` drena `file_request_id()` e fecha com `Esc`.
     let dir = crate::util::TestDir::new("subagents-detail-esc-file");
@@ -917,4 +965,99 @@ fn render_subagent_md_handles_multibyte_utf8_prefix_reset_without_panicking() {
         assert!(app.subagent_detail_view(ui, sid));
     });
     crate::slim::demo_live_subagents(dir.path(), "utf8-md-test", Vec::new());
+}
+
+#[test]
+fn awaits_subagents_survives_interleaved_status_messages() {
+    let msgs = vec![
+        Msg::User {
+            text: "audite".into(),
+            at_ms: 1,
+            model: String::new(),
+        },
+        Msg::Tool {
+            id: "run-1:c1".into(),
+            name: "subagent".into(),
+            input: r#"{"role":"Audit"}"#.into(),
+            output: None,
+            is_error: false,
+            started_ms: 10,
+            ended_ms: 0,
+        },
+        Msg::Status {
+            text: "Tentando novamente após limite de taxa…".into(),
+            is_error: false,
+            at_ms: 20,
+        },
+    ];
+    assert!(
+        awaits_subagents(&msgs),
+        "Msg::Status arriving mid-wait must not break awaits_subagents"
+    );
+}
+
+#[test]
+fn drop_runs_closes_local_pending_key_and_resets_subagent_sync() {
+    let dir = crate::util::TestDir::new("subagents-drop-local-key");
+    let mut st = Store::default();
+    let pid = st.add_project(
+        "p",
+        dir.path().to_path_buf(),
+        AgentKind::Slim,
+        Autonomy::Edit,
+    );
+    let sid = st.add_session(pid);
+    let mut app = App::new(st, None, None);
+    let local_key = format!("__local_{sid}");
+    crate::slim::demo_live_subagents(dir.path(), &local_key, vec![info(SubagentStatus::Running)]);
+    assert_eq!(crate::slim::subagents_pulse(dir.path(), &local_key).live, 1);
+
+    app.ui_state_mut(sid).live_subagent_synced = 1234;
+    app.drop_runs(sid);
+    assert_eq!(
+        crate::slim::subagents_pulse(dir.path(), &local_key).live,
+        0,
+        "drop_runs must clear __local_{{sid}} when agent_session is None"
+    );
+    assert_eq!(app.ui_state(sid).map_or(0, |u| u.live_subagent_synced), 0);
+}
+
+#[test]
+fn subagent_detail_view_surfaces_parent_ask_card() {
+    let dir = crate::util::TestDir::new("subagents-detail-ask-card");
+    let mut st = Store::default();
+    let pid = st.add_project(
+        "p",
+        dir.path().to_path_buf(),
+        AgentKind::Slim,
+        Autonomy::Edit,
+    );
+    let sid = st.add_session(pid);
+    st.selected_session = Some(sid);
+    let mut app = App::new(st, None, None);
+    app.store.session_mut(sid).unwrap().agent_session = Some("detail-ask-test".into());
+    let mut sub = info(SubagentStatus::Running);
+    sub.id = "sa-ask".into();
+    crate::slim::demo_live_subagents(dir.path(), "detail-ask-test", vec![sub]);
+    app.subagent_ui.focus = Some((sid, "sa-ask".into()));
+    app.asks.insert(
+        sid,
+        crate::app::PendingAsk {
+            id: "req-1".into(),
+            kind: crate::agent::AskKind::Approval,
+            text: "Executar cargo test?".into(),
+            options: Vec::new(),
+            draft: String::new(),
+        },
+    );
+    let ctx = crate::app::tests::headless();
+    let _ = crate::app::tests::run_frame(&ctx, 0.05, |ui| {
+        assert!(app.subagent_detail_view(ui, sid));
+    });
+    // `ask_card` registers its animation/announcement state when rendered.
+    assert!(
+        ctx.animate_bool_with_time(Id::unique(("pedido", sid)), true, 0.0) > 0.0,
+        "parent ask_card must be rendered while subagent_detail_view is open"
+    );
+    crate::slim::demo_live_subagents(dir.path(), "detail-ask-test", Vec::new());
 }

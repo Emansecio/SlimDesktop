@@ -7,6 +7,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+
+/// Serializa escritas em disco de cursores dentro do processo para evitar inversão concorrente
+/// entre a thread de UI (`Engine`) e `spawn_blocking` (`MemberTools`).
+static CURSOR_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 fn file(dir: &Path, member: &str) -> io::Result<PathBuf> {
     // O nome vira nome de arquivo: só os formatos válidos de agente, nada de `..` ou `/`.
@@ -19,10 +24,13 @@ fn file(dir: &Path, member: &str) -> io::Result<PathBuf> {
     Ok(dir.join("cursors").join(member))
 }
 
-/// Grava de forma atômica (arquivo temporário e troca de nome).
+/// Grava de forma atômica (arquivo temporário e troca de nome, sem `fsync` bloqueante na UI).
 pub fn save(dir: &Path, member: &str, n: u64) -> io::Result<()> {
+    let _guard = crate::util::lock_unpoisoned(&CURSOR_IO_LOCK);
     let path = file(dir, member)?;
-    crate::store::write_atomic(&path, n.to_string().as_bytes())
+    crate::store::write_atomic_nosync(&path, n.to_string().as_bytes())?;
+    super::inprocess::set_member_cursor(dir, member, n);
+    Ok(())
 }
 
 /// 0 quando o agente ainda não leu nada (ou o arquivo sumiu ou não é número).
@@ -50,12 +58,28 @@ pub fn load_all(dir: &Path) -> HashMap<String, u64> {
 }
 
 pub(super) fn effective(dir: &Path, member: &str) -> u64 {
-    load(dir, member).max(super::inprocess::synced_member_cursor(dir, member).unwrap_or(0))
+    if let Some(cached) = super::inprocess::synced_member_cursor(dir, member) {
+        return cached;
+    }
+    let disk = load(dir, member);
+    super::inprocess::sync_member_cursor(dir, member, disk);
+    disk
 }
 
 pub(super) fn mark_read(dir: &Path, member: &str, n: u64) {
-    super::inprocess::sync_member_cursor(dir, member, n);
-    let _ = save(dir, member, n);
+    let _guard = crate::util::lock_unpoisoned(&CURSOR_IO_LOCK);
+    let cached = super::inprocess::synced_member_cursor(dir, member);
+    let current = match cached {
+        Some(c) => c,
+        None => load(dir, member),
+    };
+    let target = current.max(n);
+    super::inprocess::sync_member_cursor(dir, member, target);
+    if (cached.is_none() || target > current)
+        && let Ok(path) = file(dir, member)
+    {
+        let _ = crate::store::write_atomic_nosync(&path, target.to_string().as_bytes());
+    }
 }
 
 /// Remove todos os cursores gravados em disco (usado quando o quadro recomeça do zero).

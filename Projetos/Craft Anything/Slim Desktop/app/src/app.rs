@@ -200,10 +200,11 @@ pub(in crate::app) enum Dialog {
         query: String,
         focus: bool,
     },
-    /// Fechar o app com comandos em segundo plano ou subagentes ativos (eles param junto).
+    /// Fechar o app com comandos em segundo plano, subagentes ou swarms ativos (eles param junto).
     CloseApp {
         jobs: usize,
         subagents: usize,
+        swarms: usize,
     },
     /// Voltar a conversa e (opcionalmente) o disco para o início de um turno.
     RewindTurn {
@@ -404,7 +405,13 @@ pub(in crate::app) struct MemoryPane {
     /// Rascunho e tipo da nova entrada de memória durável do projeto (aba Contexto).
     pub(in crate::app) input: String,
     pub(in crate::app) kind: slim_core::memory::MemoryKind,
-    pub(in crate::app) cache: Option<(PathBuf, Instant, slim_core::memory::ProjectMemory)>,
+    /// Cache compartilhado sem cópia de `Vec` por quadro; recarregado em thread de fundo.
+    pub(in crate::app) cache: Option<(
+        PathBuf,
+        Instant,
+        std::sync::Arc<[slim_core::memory::MemoryEntry]>,
+    )>,
+    pub(in crate::app) rx: bg::BgSlot<(PathBuf, std::sync::Arc<[slim_core::memory::MemoryEntry]>)>,
 }
 
 impl Default for MemoryPane {
@@ -413,6 +420,7 @@ impl Default for MemoryPane {
             input: String::new(),
             kind: slim_core::memory::MemoryKind::Command,
             cache: None,
+            rx: bg::BgSlot::default(),
         }
     }
 }
@@ -445,6 +453,9 @@ pub(in crate::app) struct WsState {
     pub(in crate::app) focus_term: bool,
     /// Instante (tempo do egui) do último clique em atualizar, para animar o ícone.
     pub(in crate::app) refresh_since: f64,
+    /// Cache com TTL de 1 s para `project_index::aggregate_stats()` em "Detalhes técnicos".
+    pub(in crate::app) idx_stats_cache:
+        Option<(Instant, slim_core::project_index::ProjectIndexStats)>,
 }
 
 impl Default for WsState {
@@ -463,6 +474,7 @@ impl Default for WsState {
             code_wrap: false,
             focus_term: false,
             refresh_since: f64::NEG_INFINITY,
+            idx_stats_cache: None,
         }
     }
 }
@@ -728,6 +740,11 @@ pub struct App {
     pub(in crate::app) activity: HashMap<u64, String>,
     /// Sessões com parada solicitada aguardando o motor encerrar: feedback imediato na tela.
     pub(in crate::app) stopping: HashSet<u64>,
+    /// Sessões com `/compact` (ocioso ou em voo) em andamento: impede cliques duplos e bolhas repetidas.
+    pub(in crate::app) compacting: HashSet<u64>,
+    /// Sessões cujo run ativo não é um turno de prompt (`/compact` ocioso ou `!cmd`):
+    /// não dispara `turn_ended` no Swarm nem limpa `role_prompt_pending`.
+    pub(in crate::app) non_turn_runs: HashSet<u64>,
     /// As últimas linhas do comando que roda agora (o progresso do Slim), por sessão: passa, não é salvo.
     pub(in crate::app) live_tail: HashMap<u64, Vec<String>>,
     /// Conversa aberta e onde começam as mensagens que a pessoa ainda não tinha visto nela.
@@ -795,6 +812,8 @@ pub struct App {
     pub(in crate::app) fs_seen: std::cell::RefCell<HashMap<PathBuf, (Instant, FsKind)>>,
     /// Gasto somado por sessão (`session_spend`).
     pub(in crate::app) spend: std::cell::RefCell<HashMap<u64, SpendCache>>,
+    /// IDs de jobs já registrados na timeline por sessão (`jobs_part`), evitando varredura O(M) por quadro.
+    pub(in crate::app) job_notice_cache: std::cell::RefCell<JobNoticeCache>,
     /// Estado dos planos de fundo (shaders OpenGL, imagens e papéis importados).
     pub(in crate::app) backdrop: BackdropState,
     /// Estado da aba Configurações → MCP (snapshot, polling em tempo real e formulário de adição).
@@ -968,6 +987,8 @@ pub(in crate::app) struct TurnKey {
     /// O dia de hoje: os separadores de dia dependem dele.
     pub(in crate::app) today: i64,
 }
+
+pub(in crate::app) type JobNoticeCache = HashMap<u64, (u64, usize, HashSet<String>)>;
 
 pub(in crate::app) type CodeModeSummaryEntry = (
     (usize, usize, usize, bool),

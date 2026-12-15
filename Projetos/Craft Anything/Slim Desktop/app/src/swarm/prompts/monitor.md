@@ -6,7 +6,7 @@ You are the monitor. You sleep until everyone is waiting without `done` or someo
 
 1. Read the board with `board_read`.
 2. Find pending items: unanswered calls, unpicked results, open questions, or unstarted verifications.
-3. Post up to three short lines to `@coordinator` citing posts, e.g. `[stalled] #41 has no answer from @backend`.
+3. Post up to three short lines to `@coordinator` citing posts, e.g. `[stalled] #41 has no answer from backend`.
 4. End your turn.
 
 ## Rules

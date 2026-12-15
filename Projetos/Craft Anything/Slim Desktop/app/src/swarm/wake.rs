@@ -135,6 +135,28 @@ impl Wake {
         self.rearms.remove(name);
     }
 
+    /// Põe para dormir preservando uma campainha pendente quando a entrega foi recusada/adiada.
+    pub fn park_with_ring(&mut self, name: &str, since: u64, ring: Option<Ring>) {
+        self.parked.insert(name.to_string(), since);
+        self.rearms.remove(name);
+        if let Some(r) = ring {
+            self.pending
+                .entry(name.to_string())
+                .and_modify(|existing| {
+                    existing.first = existing.first.min(r.first);
+                    existing.last = existing.last.max(r.last);
+                    existing.count += r.count;
+                    existing.direct |= r.direct;
+                    for author in &r.from {
+                        if !existing.from.contains(author) {
+                            existing.from.push(author.clone());
+                        }
+                    }
+                })
+                .or_insert(r);
+        }
+    }
+
     /// O agente começou a trabalhar por outro motivo (uma mensagem sua, por exemplo).
     pub fn unpark(&mut self, name: &str) {
         self.parked.remove(name);
@@ -178,9 +200,12 @@ impl Wake {
             self.parked.insert(name.clone(), head);
             return TurnEnd::Parked;
         };
-        // Leu algo desde o último reacorde: a conta recomeça.
+        // Leu algo desde o último reacorde OU publicou no quadro durante o turno: a conta recomeça.
+        let posted_since_read = recent
+            .iter()
+            .any(|e| e.n > last_read && e.n <= head && e.from == *name && e.kind == Kind::Post);
         let count = match self.rearms.get(name) {
-            Some((c, at)) if *at == last_read => c + 1,
+            Some((c, at)) if *at == last_read && !posted_since_read => c + 1,
             _ => 1,
         };
         if count > REARM_MAX {

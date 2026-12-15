@@ -22,7 +22,7 @@ const READ_MAX: u64 = 4 * 1024 * 1024;
 /// Espera máxima pela trava do arquivo antes de desistir da escrita.
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     /// Mensagem de um agente.
@@ -207,6 +207,9 @@ impl Board {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let mut f = opts.open(&self.path)?;
+        // Serializa escritas dentro do mesmo processo por Mutex (sem spin/sleep em `flock`).
+        let _proc_lock = inprocess_append_lock(&self.path);
+        let _proc_guard = crate::util::lock_unpoisoned(&_proc_lock);
         lock(&f)?;
         let len = f.metadata()?.len();
         let (last, ends_in_newline) = last_number(&mut f, len)?;
@@ -335,6 +338,22 @@ impl Board {
         }
         Ok(out)
     }
+}
+
+/// Trava por arquivo dentro do processo para evitar spin/sleep de `flock` entre threads locais.
+fn inprocess_append_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut map = crate::util::lock_unpoisoned(&LOCKS);
+    if map.len() > 64 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    Arc::clone(
+        map.entry(path.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
 }
 
 /// Trava exclusiva entre processos e entre aberturas no mesmo processo (solta ao fechar), com

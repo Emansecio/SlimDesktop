@@ -999,7 +999,9 @@ impl App {
                             if bar_icon(bar, "✎", "Editar e reenviar", &p).clicked() {
                                 actions.push(TranscriptAction::EditUser(text.clone()));
                             }
-                            if can_rewind && bar_icon(bar, "↩", "Voltar a este turno", &p).clicked()
+                            if can_rewind
+                                && !is_non_turn_command_bubble(text)
+                                && bar_icon(bar, "↩", "Voltar a este turno", &p).clicked()
                             {
                                 actions.push(TranscriptAction::Rewind {
                                     msg_idx: i,
@@ -2209,6 +2211,10 @@ impl App {
     }
 
     fn request_rewind_dialog(&mut self, sid: u64, msg_idx: usize, text: String) {
+        if is_non_turn_command_bubble(&text) {
+            self.toast("Comandos locais não criam turno para rewind.");
+            return;
+        }
         let Some((cwd, agent_sid)) = self
             .store
             .session(sid)
@@ -2223,7 +2229,7 @@ impl App {
             .map(|s| {
                 s.messages[..msg_idx]
                     .iter()
-                    .filter(|m| matches!(m, Msg::User { .. }))
+                    .filter(|m| is_turn_user_msg(m))
                     .count()
             })
             .unwrap_or(0);
@@ -2282,18 +2288,16 @@ impl App {
                 add_turn_files(&mut files, &f.files, f.stats);
             }
         }
+        let forked_context = self
+            .session_context_pair(Some(sid), src.project_id)
+            .unwrap_or((0, 0));
+        let has_later_user = src.messages[end + 1..].iter().any(is_turn_user_msg);
         let forked_journal = if src.agent_session_kind == Some(AgentKind::Slim)
             && let Some(agent_sid) = src.agent_session.as_ref()
             && let Some(cwd) = self.run_cwd(&src)
             && let Some(src_path) = crate::slim::session_path(&cwd, agent_sid)
         {
-            let next_user_ord = kept_msgs
-                .iter()
-                .filter(|m| matches!(m, Msg::User { .. }))
-                .count();
-            let has_later_user = src.messages[end + 1..]
-                .iter()
-                .any(|m| matches!(m, Msg::User { .. }));
+            let next_user_ord = kept_msgs.iter().filter(|m| is_turn_user_msg(m)).count();
             let next_turn_seq = has_later_user
                 .then(|| {
                     crate::slim::session_turns(&cwd, agent_sid)
@@ -2348,6 +2352,7 @@ impl App {
         };
         if let Some(ns) = self.store.session_mut(new_sid) {
             ns.title = format!("{base_title} (ramificação)");
+            ns.spend_msg_offset = kept_msgs.len();
             ns.messages = kept_msgs;
             ns.seen = ns.messages.len();
             ns.unread = false;
@@ -2355,6 +2360,11 @@ impl App {
             ns.autonomy_override = src.autonomy_override;
             ns.cwd = src.cwd;
             ns.continued_from = Some(origin);
+            if !has_later_user && forked_context.1 > 0 {
+                ns.context = forked_context;
+            } else if forked_context.1 > 0 {
+                ns.context = (0, forked_context.1);
+            }
             if let Some(aid) = forked_journal {
                 ns.agent_session = Some(aid);
                 ns.agent_session_kind = Some(AgentKind::Slim);

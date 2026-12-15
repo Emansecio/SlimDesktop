@@ -150,6 +150,10 @@ pub trait Host {
     fn work_pending(&self, session: u64) -> Result<Pending, String>;
     /// Guarda num commit o que o agente deixou sem commit e devolve o que há para integrar.
     fn work_snapshot(&mut self, session: u64, message: &str) -> Result<Pending, String>;
+    /// Guarda snapshot sem bloquear a UI (usado em snapshots oportunistas de wrap-up/parada).
+    fn work_snapshot_background(&mut self, session: u64, message: &str) {
+        let _ = self.work_snapshot(session, message);
+    }
     /// Junta o trabalho da sessão ao checkout da pessoa (ela já confirmou); devolve o commit.
     fn work_land(&mut self, session: u64, expect: &str) -> Result<String, String>;
     /// Apaga a pasta própria da sessão.
@@ -402,6 +406,12 @@ impl Engine {
                 added_start,
                 &self.entries[added_start..],
             );
+        }
+        if batch.restarted {
+            let head = self.roster.head;
+            for m in self.roster.active() {
+                self.wake.park(&m.spec.name, head);
+            }
         }
         Ok(())
     }
@@ -664,7 +674,8 @@ impl Engine {
         let after = host.run_state(session);
         if after != RunState::Working {
             if park_unless_working || after == RunState::Waiting {
-                self.wake.park(name, head);
+                let since = self.cursor_of(name).min(head);
+                self.wake.park(name, since);
             }
             return false;
         }
@@ -701,10 +712,15 @@ impl Engine {
         if !host.send_accepted(session, &prompt) {
             // Não avança cursor nem park em `head`: mantém a menção pendente para entrega futura.
             let since = self.cursor_of(name);
-            self.wake.park(name, since);
+            self.wake.park_with_ring(name, since, ring.cloned());
             return;
         }
-        self.finish_send(name, session, delivered, self.roster.head, true, host);
+        if !self.finish_send(name, session, delivered, self.roster.head, true, host)
+            && ring.is_some()
+        {
+            let since = self.cursor_of(name);
+            self.wake.park_with_ring(name, since, ring.cloned());
+        }
     }
 
     fn is_narrator(&self, name: &str) -> bool {
@@ -854,7 +870,7 @@ impl Engine {
             .collect();
         for (name, session) in targets {
             if host.run_state(session) == RunState::Waiting {
-                let _ = host.work_snapshot(session, &format!("swarm: {label} of @{name}"));
+                host.work_snapshot_background(session, &format!("swarm: {label} of @{name}"));
             }
         }
     }
@@ -1088,7 +1104,7 @@ impl Engine {
         if self.quiet.notes >= QUIET_MAX || self.is_done() {
             self.quiet.since = None;
             self.quiet.armed = false;
-            return None;
+            return narrator_wait;
         }
         let since = match self.quiet.since {
             Some(since) => since,
@@ -1152,7 +1168,7 @@ impl Engine {
             None => {
                 if self.roster.get(COORDINATOR).is_some_and(|m| m.paused) {
                     self.quiet.notes = self.quiet.notes.saturating_sub(1);
-                    return None;
+                    return narrator_wait;
                 }
                 self.note(&format!(
                     "@coordinator [quiet] every member is waiting and the work is not marked done.{open_text} Members only wake up when a post mentions them: call by name whoever must act next, or, if everything is finished, tell the person and call team with action done."
@@ -1163,7 +1179,7 @@ impl Engine {
         self.quiet.head = self.roster.head;
         // O aviso acorda o coordenador pelo `poll` normal.
         let _ = self.poll(host);
-        None
+        narrator_wait
     }
 
     /// Chamadas sem resposta, menos o brief de quem ainda espera a primeira chamada: ninguém o
@@ -1499,6 +1515,48 @@ impl Engine {
         }
     }
 
+    /// A pessoa clicou em "Retomar com mais …" após parada por teto de tokens: aumenta o limite,
+    /// limpa `stopped` e acorda `@coordinator` com um turno real (ou mantém estacionado se não
+    /// conseguir iniciar, nunca surdo).
+    pub fn resume_from_budget(&mut self, session: u64, host: &mut dyn Host) {
+        let _ = self.read_new();
+        let Some(name) = self.member_of(session).map(str::to_string) else {
+            return;
+        };
+        self.runtime.stuck.remove(&name);
+        self.runtime.failed.remove(&name);
+        self.runtime.stagnation_warned.clear();
+        self.runtime.stagnation_floor = self.roster.head;
+        self.quiet.notes = 0;
+        self.quiet.armed = true;
+        if self.roster.get(&name).is_some_and(|m| m.paused) {
+            let _ = self.append(Entry::control(APP, Control::Resume { name: name.clone() }));
+        }
+        if self.meta.stopped {
+            self.meta.stopped = false;
+            self.meta.stop_reason.clear();
+            self.settling = false;
+            self.meta.settling = false;
+            if self.meta.tokens_at_stop > 0 {
+                self.meta.budget_tokens = self
+                    .meta
+                    .tokens_at_stop
+                    .saturating_add(DEFAULT_BUDGET_TOKENS);
+                self.meta.tokens_at_stop = 0;
+            }
+            let _ = write_meta(&self.dir, &self.meta);
+        }
+        if host.run_state(session) == RunState::Waiting {
+            let prompt = "The person raised the token budget and resumed this swarm. Check team status and the board, and continue the work.";
+            self.wake.unpark(&name);
+            if host.send_accepted(session, prompt) {
+                self.finish_send(&name, session, 0, self.roster.head, true, host);
+            } else {
+                self.wake.park(&name, self.cursor_of(&name));
+            }
+        }
+    }
+
     /// Para todos os agentes. Quem estava esperando continua esperando; ninguém é acordado até
     /// você mandar uma mensagem.
     pub fn stop(&mut self, host: &mut dyn Host, why: Stop) {
@@ -1802,6 +1860,14 @@ impl Engine {
         args: &Value,
         host: &mut dyn Host,
     ) -> Result<String, String> {
+        if let Some(m) = self.roster.get(actor)
+            && !m.spec.role.can_use_team()
+        {
+            return Err(format!(
+                "@{actor} ({}) does not have access to the `team` tool",
+                m.spec.role.word()
+            ));
+        }
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
         let b = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
         let target = || args.get("name").and_then(Value::as_str).unwrap_or(actor);
@@ -1932,8 +1998,14 @@ impl Engine {
             ));
         }
         let pending_channels = validate_bootstrap_channels(args, &self.roster)?;
+        let available_models = host.models(self.meta.project_id);
+        let cap = self.meta.max_members * CREATED_FACTOR;
         let mut pending_members: Vec<String> = Vec::new();
         for spec in members {
+            let brief = spec.get("brief").and_then(Value::as_str).unwrap_or("");
+            if brief.trim().is_empty() {
+                return Err("missing `brief`".into());
+            }
             let parsed = ParsedAdd::parse(
                 spec,
                 &self.roster,
@@ -1942,7 +2014,30 @@ impl Engine {
                 &pending_members,
             )?;
             let base = spec.get("name").and_then(Value::as_str).unwrap_or("");
-            pending_members.extend(parsed.names(&self.roster, base)?);
+            let names = parsed.names(&self.roster, base)?;
+            self.roster
+                .check_add(actor, &names, parsed.role, self.meta.max_members)
+                .map_err(|e| e.to_string())?;
+            let model = spec.get("model").and_then(Value::as_str).unwrap_or("");
+            check_model(model, &available_models)?;
+            for name in names {
+                if pending_members.contains(&name) {
+                    return Err(super::roster::RosterError::NameTaken(name).to_string());
+                }
+                if pending_members
+                    .iter()
+                    .any(|prev| mentions::in_group(prev, &name) || mentions::in_group(&name, prev))
+                {
+                    return Err(super::roster::RosterError::GroupName(name).to_string());
+                }
+                pending_members.push(name);
+            }
+        }
+        if self.roster.members.len() + pending_members.len() > cap {
+            return Err(format!(
+                "this swarm already created {} members (limit {cap}, removed ones included); ask the person before adding more",
+                self.roster.members.len()
+            ));
         }
         let mut out = Vec::new();
         if let Some(title) = args
@@ -2154,8 +2249,13 @@ impl Engine {
             }) {
                 Ok(post) => post,
                 Err(e) => {
-                    self.wake.park(name, self.roster.head);
-                    added.push(format!("@{name} (no brief)"));
+                    let _ =
+                        self.append(Entry::control(APP, Control::Remove { name: name.clone() }));
+                    host.stop(created_sid);
+                    if workspace != Workspace::Same {
+                        let _ = host.work_drop_force(created_sid);
+                    }
+                    host.delete_session(created_sid);
                     return Err(add_err(e, &added));
                 }
             };
@@ -3014,15 +3114,89 @@ pub(super) fn latest_verifier_verdict(
 /// Lista `(target, verifier, post_n)` para membros ativos cujo último veredito
 /// de verificador ainda é `fail` (sem `pass` ou `LandState::Done` posterior).
 fn unresolved_verifier_failures(entries: &[Entry], roster: &Roster) -> Vec<(String, String, u64)> {
-    let mut out = Vec::new();
-    for m in roster.active().filter(|m| m.spec.role == Role::Worker) {
-        if let Some(v) = latest_verifier_verdict(entries, roster, &m.spec.name)
-            && !v.passed
+    let active_workers: std::collections::HashSet<&str> = roster
+        .active()
+        .filter(|m| m.spec.role == Role::Worker)
+        .map(|m| m.spec.name.as_str())
+        .collect();
+    if active_workers.is_empty() {
+        return Vec::new();
+    }
+    let mut resolved: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(active_workers.len());
+    let mut failures: HashMap<&str, (String, u64)> = HashMap::new();
+    for e in entries.iter().rev() {
+        if resolved.len() == active_workers.len() {
+            break;
+        }
+        if e.kind == Kind::Control
+            && e.from == APP
+            && let Some(Control::Land {
+                name,
+                state: LandState::Done,
+                ..
+            }) = &e.control
         {
-            out.push((m.spec.name.clone(), v.verifier, v.post_n));
+            if let Some(&w) = active_workers.get(name.as_str()) {
+                resolved.insert(w);
+            }
+            continue;
+        }
+        if e.kind != Kind::Post || e.brief_for.is_some() {
+            continue;
+        }
+        let Some(m) = roster.get(&e.from) else {
+            continue;
+        };
+        if m.removed || m.spec.role != Role::Verifier {
+            continue;
+        }
+        let mut matched: Vec<&str> = Vec::new();
+        for x in &e.mentions {
+            if matches!(x.via, mentions::Via::Name | mentions::Via::Group)
+                && let Some(&w) = active_workers.get(x.to.as_str())
+                && !resolved.contains(w)
+                && !matched.contains(&w)
+            {
+                matched.push(w);
+            }
+        }
+        if !m.spec.with.is_empty()
+            && let Some(&w) = active_workers.get(m.spec.with.as_str())
+            && !resolved.contains(w)
+            && !matched.contains(&w)
+            && !e.mentions.iter().any(|x| {
+                x.to != w
+                    && matches!(x.via, mentions::Via::Name | mentions::Via::Group)
+                    && roster
+                        .get(&x.to)
+                        .is_some_and(|other| other.spec.role == Role::Worker)
+            })
+        {
+            matched.push(w);
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        let Some(passed) = parse_verifier_verdict(&e.text) else {
+            continue;
+        };
+        for target in matched {
+            resolved.insert(target);
+            if !passed {
+                failures.insert(target, (e.from.clone(), e.n));
+            }
         }
     }
-    out
+    roster
+        .active()
+        .filter(|m| m.spec.role == Role::Worker)
+        .filter_map(|m| {
+            failures
+                .remove(m.spec.name.as_str())
+                .map(|(verifier, post_n)| (m.spec.name.clone(), verifier, post_n))
+        })
+        .collect()
 }
 
 /// Normaliza o texto de um post para detectar repetições/estagnação sem falsos

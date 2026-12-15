@@ -1,5 +1,7 @@
 use super::*;
 
+pub(in crate::app) type SubagentArcSlice = (Instant, std::sync::Arc<[SubagentInfo]>);
+
 impl App {
     /// Snapshot em tempo real dos subagentes avulsos pertencentes à sessão `sid`.
     pub(in crate::app) fn session_subagents(&self, sid: u64) -> Vec<SubagentInfo> {
@@ -118,11 +120,13 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_subagent_markdown(
         &mut self,
         ui: &mut Ui,
         sid: u64,
         sub_id: &str,
+        update_seq: u64,
         text: &str,
         live: bool,
         size: f32,
@@ -141,47 +145,61 @@ impl App {
                 .contains_key(&(sid, sub_id.to_string()))
         {
             self.subagent_ui.live_md.retain(|(s, _), _| *s == sid);
+            if self.subagent_ui.live_md.len() >= 16
+                && let Some(evict) = self.subagent_ui.live_md.keys().next().cloned()
+            {
+                self.subagent_ui.live_md.remove(&evict);
+            }
         }
         let state = self
             .subagent_ui
             .live_md
             .entry((sid, sub_id.to_string()))
             .or_default();
-        let valid_prefix = text.len() >= state.last_len
-            && state.stable_bytes <= text.len()
-            && text.is_char_boundary(state.stable_bytes)
-            && text_sig(&text[..state.stable_bytes]) == state.prefix_hash;
-        if !valid_prefix {
-            state.stable_bytes = 0;
-            state.stable_blocks.clear();
-            state.prefix_hash = text_sig("");
+        // Fast path: se `update_seq` e `text.len()` não mudaram desde o último quadro, reutiliza
+        // `stable_blocks` e `tail_blocks` sem re-hash O(N) nem re-parse de Markdown.
+        let unchanged = update_seq != 0
+            && state.last_seq == update_seq
+            && state.last_len == text.len()
+            && state.stable_bytes <= text.len();
+        if !unchanged {
+            let valid_prefix = text.len() >= state.last_len
+                && state.stable_bytes <= text.len()
+                && text.is_char_boundary(state.stable_bytes)
+                && text_sig(&text[..state.stable_bytes]) == state.prefix_hash;
+            if !valid_prefix {
+                state.stable_bytes = 0;
+                state.stable_blocks.clear();
+                state.prefix_hash = text_sig("");
+            }
+            let tail = &text[state.stable_bytes..];
+            let split = find_stable_md_split(tail);
+            if split > 0 {
+                state.stable_blocks.extend(md_blocks(&tail[..split]));
+                state.stable_bytes += split;
+                state.prefix_hash = text_sig(&text[..state.stable_bytes]);
+            }
+            state.tail_blocks = md_blocks(&text[state.stable_bytes..]);
+            state.last_len = text.len();
+            state.last_seq = update_seq;
         }
-        let tail = &text[state.stable_bytes..];
-        let split = find_stable_md_split(tail);
-        if split > 0 {
-            state.stable_blocks.extend(md_blocks(&tail[..split]));
-            state.stable_bytes += split;
-            state.prefix_hash = text_sig(&text[..state.stable_bytes]);
-        }
-        state.last_len = text.len();
-        let tail_blocks = md_blocks(&text[state.stable_bytes..]);
         if !state.stable_blocks.is_empty() {
             markdown_lite_blocks_styled(
                 ui,
                 &state.stable_blocks,
                 &p,
                 0,
-                tail_blocks.first(),
+                state.tail_blocks.first(),
                 MdStyle {
-                    partial: !tail_blocks.is_empty(),
+                    partial: !state.tail_blocks.is_empty(),
                     ..style
                 },
             );
         }
-        if !tail_blocks.is_empty() {
+        if !state.tail_blocks.is_empty() {
             markdown_lite_blocks_styled(
                 ui,
-                &tail_blocks,
+                &state.tail_blocks,
                 &p,
                 state.stable_blocks.len(),
                 None,
@@ -199,6 +217,7 @@ impl App {
         sid: u64,
         id_salt: Id,
         sub: &SubagentInfo,
+        elapsed_ms: u64,
         detail: bool,
     ) {
         let p = self.theme.palette;
@@ -218,7 +237,7 @@ impl App {
                 lbl(ui, head, theme::FS_CAPTION, p.text3);
             }
             detail_slot(ui, detail, p.raised, p.border, |ui| {
-                paint_subagent_steps_list(ui, id_salt.with("steps"), sub, &p, reduce);
+                paint_subagent_steps_list(ui, id_salt.with("steps"), sub, elapsed_ms, &p, reduce);
             });
         }
         if sub.thinking || (!sub.live_thinking.trim().is_empty() && sub.result.is_none()) {
@@ -282,7 +301,7 @@ impl App {
                 } else {
                     theme::FS_SMALL
                 };
-                self.paint_subagent_markdown(ui, sid, &sub.id, text, live, fs);
+                self.paint_subagent_markdown(ui, sid, &sub.id, sub.update_seq, text, live, fs);
             });
         }
         if let Some(err) = &sub.error {
@@ -683,37 +702,25 @@ impl App {
         &self,
         sid: u64,
         want_items: bool,
-    ) -> Option<(TrayChip, Vec<SubagentInfo>)> {
+    ) -> Option<(TrayChip, Option<SubagentArcSlice>)> {
         let dismissed = self.subagent_ui.dismissed.get(&sid);
-        let (total, running, paused, failed) = self.with_session_subagents(sid, |list| {
-            let (mut total, mut running, mut paused, mut failed) = (0usize, 0usize, 0usize, 0usize);
-            for s in list {
-                if !s.status.is_active() && dismissed.is_some_and(|set| set.contains(&s.id)) {
-                    continue;
-                }
-                total += 1;
-                match s.status {
-                    SubagentStatus::Running | SubagentStatus::Queued => running += 1,
-                    SubagentStatus::Paused => paused += 1,
-                    SubagentStatus::Failed => failed += 1,
-                    _ => {}
-                }
+        let (captured_at, list) = self.session_subagents_arc(sid)?;
+        let (mut total, mut running, mut paused, mut failed) = (0usize, 0usize, 0usize, 0usize);
+        for s in list.iter() {
+            if !s.status.is_active() && dismissed.is_some_and(|set| set.contains(&s.id)) {
+                continue;
             }
-            (total, running, paused, failed)
-        })?;
+            total += 1;
+            match s.status {
+                SubagentStatus::Running | SubagentStatus::Queued => running += 1,
+                SubagentStatus::Paused => paused += 1,
+                SubagentStatus::Failed => failed += 1,
+                _ => {}
+            }
+        }
         if total == 0 {
             return None;
         }
-        let visible = if want_items {
-            self.session_subagents(sid)
-                .into_iter()
-                .filter(|s| {
-                    s.status.is_active() || !dismissed.is_some_and(|set| set.contains(&s.id))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         let ended = running + paused == 0;
         let chip = TrayChip {
             text: subagents_summary(running, paused, total, failed),
@@ -727,24 +734,37 @@ impl App {
                 "Acompanhar e controlar os subagentes",
             )
         };
-        Some((chip, visible))
+        Some((chip, want_items.then_some((captured_at, list))))
     }
 
     pub(in crate::app) fn subagents_body(
         &mut self,
         ui: &mut Ui,
         sid: u64,
-        visible: &[SubagentInfo],
+        captured_at: Instant,
+        all: &[SubagentInfo],
     ) {
         let p = self.theme.palette;
         let reduce = self.store.settings.reduce_motion;
-        if visible.iter().any(|s| s.status == SubagentStatus::Running) {
+        let dismissed = self.subagent_ui.dismissed.get(&sid);
+        let visible_indices: Vec<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.status.is_active() || !dismissed.is_some_and(|set| set.contains(&s.id))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if visible_indices
+            .iter()
+            .any(|&i| all[i].status == SubagentStatus::Running)
+        {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         const SUBAGENTS_DOCK_MAX_H: f32 = 196.0;
         let (mut open_detail, mut act, mut toggle_steer, mut send_inline) =
             (None, None, None, None);
-        let est_h = visible.len() as f32 * 31.0
+        let est_h = visible_indices.len() as f32 * 31.0
             + if self
                 .subagent_ui
                 .inline_steer_for
@@ -757,7 +777,9 @@ impl App {
             };
         let mut paint_rows = |ui: &mut Ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
-            for sub in visible {
+            for &idx in &visible_indices {
+                let sub = &all[idx];
+                let elapsed_ms = crate::slim::live_elapsed_ms(sub, captured_at);
                 let (r, row_resp) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
                 let hovered = ui.rect_contains_pointer(r);
@@ -806,7 +828,7 @@ impl App {
                             bar.add_space(theme::SPACE_XS);
                         }
                         let steps = sub.total_steps.max(sub.steps.len());
-                        let meta = format!("{}p · {}", steps, fmt_secs(sub.elapsed_ms / 1000));
+                        let meta = format!("{}p · {}", steps, fmt_secs(elapsed_ms / 1000));
                         bar.add(
                             Label::new(RichText::new(meta).size(theme::FS_CAPTION).color(p.text3))
                                 .extend(),
@@ -926,13 +948,15 @@ impl App {
         else {
             return false;
         };
-        let Some(sub) = self
-            .subagent_session_target(focus_sid)
-            .and_then(|(cwd, aid)| crate::slim::subagent_snapshot_by_id(&cwd, &aid, &sub_id))
-        else {
+        let Some((captured_at, list)) = self.session_subagents_arc(focus_sid) else {
             self.subagent_ui.focus = None;
             return false;
         };
+        let Some(sub) = list.iter().find(|s| s.id == sub_id) else {
+            self.subagent_ui.focus = None;
+            return false;
+        };
+        let elapsed_ms = crate::slim::live_elapsed_ms(sub, captured_at);
         if sub.status == SubagentStatus::Running {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
@@ -992,16 +1016,16 @@ impl App {
                             }
                             let tok = sub.input_tokens + sub.output_tokens;
                             let meta = if tok > 0 && col >= DETAIL_ROOMY_W {
-                                let cache = subagent_cache_pct(&sub)
+                                let cache = subagent_cache_pct(sub)
                                     .map(|pct| format!(" · {pct}% cache"))
                                     .unwrap_or_default();
                                 format!(
                                     "{} · {} tokens{cache}",
-                                    fmt_secs(sub.elapsed_ms / 1000),
+                                    fmt_secs(elapsed_ms / 1000),
                                     int_br(tok)
                                 )
                             } else {
-                                fmt_secs(sub.elapsed_ms / 1000)
+                                fmt_secs(elapsed_ms / 1000)
                             };
                             lbl(ui, meta, theme::FS_CAPTION, p.text3);
                             if col >= DETAIL_ROOMY_W {
@@ -1069,6 +1093,20 @@ impl App {
             );
         });
 
+        let has_parent_notice = self.asks.contains_key(&sid)
+            || self.paused.contains_key(&sid)
+            || self.recover.contains_key(&sid)
+            || self.watch.get(&sid).is_some_and(|w| w.prompt_open());
+        if has_parent_notice {
+            ui.add_space(theme::SPACE_S);
+            centered_col(ui, side, col, |ui| {
+                self.pause_card(ui, sid);
+                self.ask_card(ui, sid);
+                self.recover_card(ui, sid);
+                self.stall_notice(ui, sid);
+            });
+        }
+
         ui.add_space(theme::SPACE_M);
         let body_h = (ui.available_height() - 112.0).max(120.0);
         ScrollArea::vertical()
@@ -1086,14 +1124,15 @@ impl App {
                         ui,
                         sid,
                         Id::unique(("sub-detail", sid, &sub.id)),
-                        &sub,
+                        sub,
+                        elapsed_ms,
                         true,
                     );
                     ui.add_space(theme::SPACE_L);
                 });
             });
 
-        let send_msg = self.subagent_detail_composer(ui, sid, &sub, col, side);
+        let send_msg = self.subagent_detail_composer(ui, sid, sub, col, side);
         // Drena pedidos de abrir arquivo originados nos passos do detalhe (já que `composer.rs`
         // retorna cedo antes de `transcript()`).
         if let Some(file) = ui
@@ -1235,6 +1274,7 @@ impl App {
         sid: u64,
         id_salt: Id,
         live_sub: Option<&SubagentInfo>,
+        captured_at: Option<Instant>,
         meta: Option<&SubagentToolMeta>,
         tool_name: &str,
         input: &str,
@@ -1244,6 +1284,8 @@ impl App {
         let p = self.theme.palette;
         if let Some(sub) = live_sub {
             let reduce = self.store.settings.reduce_motion;
+            let elapsed_ms =
+                captured_at.map_or(sub.elapsed_ms, |at| crate::slim::live_elapsed_ms(sub, at));
             if sub.status == SubagentStatus::Running {
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
@@ -1277,11 +1319,16 @@ impl App {
                                 status_icon_box(ui, 14.0, sub.status, &p, reduce);
                                 let (sc, status_lbl) = subagent_status_style(sub.status, &p);
                                 providers::pill(ui, status_lbl, sc, 1.0);
-                                lbl_t(ui, subagent_row_meta(sub), theme::FS_CAPTION, p.text3);
+                                lbl_t(
+                                    ui,
+                                    subagent_row_meta_with_elapsed(sub, elapsed_ms),
+                                    theme::FS_CAPTION,
+                                    p.text3,
+                                );
                             });
                         });
                     });
-                    self.paint_subagent_live_sections(ui, sid, id_salt, sub, false);
+                    self.paint_subagent_live_sections(ui, sid, id_salt, sub, elapsed_ms, false);
                 },
             );
             if open_focus {
@@ -1319,7 +1366,7 @@ impl App {
                     if is_error {
                         wrap_label(ui, body, f_sm(), p.danger, true);
                     } else {
-                        self.paint_subagent_markdown(ui, sid, "", body, false, theme::FS_SMALL);
+                        self.paint_subagent_markdown(ui, sid, "", 0, body, false, theme::FS_SMALL);
                     }
                 },
             );

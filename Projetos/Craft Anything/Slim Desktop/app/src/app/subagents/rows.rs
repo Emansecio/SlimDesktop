@@ -257,11 +257,13 @@ pub(super) fn paint_delegated_task_card(ui: &mut Ui, p: &Palette, margin: Margin
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_subagent_step_row(
     ui: &mut Ui,
     id_salt: Id,
     step: &crate::slim::SubagentStep,
     sub: &SubagentInfo,
+    sub_elapsed_ms: u64,
     indent: f32,
     p: &Palette,
     reduce: bool,
@@ -353,7 +355,7 @@ pub(super) fn paint_subagent_step_row(
             p.text3,
         );
     }
-    let dur = subagent_step_duration(step, sub.elapsed_ms, sub.status.is_active());
+    let dur = subagent_step_duration(step, sub_elapsed_ms, sub.status.is_active());
     if has_preview && !step.running {
         paint_chevron(
             ui.painter(),
@@ -435,6 +437,7 @@ pub(super) fn paint_subagent_steps_list(
     ui: &mut Ui,
     id_salt: Id,
     sub: &SubagentInfo,
+    sub_elapsed_ms: u64,
     p: &Palette,
     reduce: bool,
 ) {
@@ -448,6 +451,7 @@ pub(super) fn paint_subagent_steps_list(
                     id_salt.with(idx),
                     &sub.steps[idx],
                     sub,
+                    sub_elapsed_ms,
                     0.0,
                     p,
                     reduce,
@@ -495,6 +499,7 @@ pub(super) fn paint_subagent_steps_list(
                             id_salt.with(idx),
                             &sub.steps[idx],
                             sub,
+                            sub_elapsed_ms,
                             14.0,
                             p,
                             reduce,
@@ -615,6 +620,7 @@ pub(super) fn subagent_meta_with_elapsed(sub: &SubagentInfo, elapsed_ms: u64) ->
     }
 }
 
+#[cfg(test)]
 pub(super) fn subagent_row_meta(sub: &SubagentInfo) -> String {
     subagent_row_meta_with_elapsed(sub, sub.elapsed_ms)
 }

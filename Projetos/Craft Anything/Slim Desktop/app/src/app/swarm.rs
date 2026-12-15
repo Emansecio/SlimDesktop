@@ -127,6 +127,7 @@ fn too_late_to_coordinate(s: &store::Session, agent: AgentKind) -> bool {
 
 /// O erro com que o último turno acabou, se acabou com erro. O erro nem sempre vem por último
 /// (pode vir antes da linha de fim): vale o erro mais novo desde a última mensagem enviada.
+#[cfg(test)]
 pub(super) fn turn_error(messages: &[Msg]) -> Option<String> {
     messages
         .iter()
@@ -143,11 +144,39 @@ pub(super) fn turn_error(messages: &[Msg]) -> Option<String> {
 }
 
 /// O erro que o motor do swarm fica sabendo. Um erro no meio de um turno que depois concluiu (um
-/// servidor MCP que não subiu, por exemplo) não é falha do turno: o agente não aparece como
-/// "Falhou" nem o coordenador é avisado. O de cota conta sempre: ele pausa o agente.
+/// servidor MCP que não subiu, ou um 429 transitório seguido de resposta real do assistente) não é
+/// falha do turno: o agente não aparece como "Falhou" nem é pausado à toa. Um erro de cota sem
+/// resposta do assistente depois conta sempre e pausa o agente.
 pub(super) fn turn_failure(messages: &[Msg]) -> Option<String> {
-    let done = messages.iter().rev().take_while(|m| !matches!(m, Msg::User { .. })).any(|m| matches!(m, Msg::Status { text, is_error: false, .. } if text.starts_with("Concluído")));
-    turn_error(messages).filter(|e| !done || crate::swarm::quota::is_quota_error(e))
+    let turn_start = messages
+        .iter()
+        .rposition(|m| matches!(m, Msg::User { .. }))
+        .map_or(0, |i| i + 1);
+    let turn = &messages[turn_start..];
+    let done = turn.iter().any(|m| {
+        matches!(
+            m,
+            Msg::Status {
+                text,
+                is_error: false,
+                ..
+            } if text.starts_with("Concluído")
+        )
+    });
+    let err_idx = turn
+        .iter()
+        .rposition(|m| matches!(m, Msg::Status { is_error: true, .. }))?;
+    let Msg::Status { text, .. } = &turn[err_idx] else {
+        return None;
+    };
+    let recovered = done
+        && turn[err_idx + 1..]
+            .iter()
+            .any(|m| matches!(m, Msg::Assistant { text } if !text.trim().is_empty()));
+    if recovered {
+        return None;
+    }
+    (!done || crate::swarm::quota::is_quota_error(text)).then(|| text.clone())
 }
 
 /// Id de swarm vira nome de pasta: só letras, algarismos e hífen.
@@ -499,6 +528,11 @@ impl App {
         let mut touched = HashSet::new();
         let test_dirs: Option<Vec<PathBuf>> =
             cfg!(test).then(|| swarms.values().map(|e| e.dir.clone()).collect());
+        for err in crate::swarm::inprocess::take_worktree_drop_errors() {
+            self.toast_error(format!(
+                "Não consegui remover pasta temporária do swarm: {err}"
+            ));
+        }
         // 1. Conclui RPCs cujos worktrees já foram preparados em paralelo fora da thread da UI.
         for prepared in crate::swarm::inprocess::take_ready_rpcs(test_dirs.as_deref()) {
             let PreparedSwarmRpc {
@@ -507,7 +541,9 @@ impl App {
                 project,
                 swarm_dir,
             } = prepared;
+            let rpc_dir = rpc.dir.clone();
             if rpc.reply.is_closed() {
+                crate::swarm::inprocess::finish_worktree_prep(&rpc_dir);
                 cleanup_unused_worktrees(project, swarm_dir, worktrees);
                 continue;
             }
@@ -523,12 +559,19 @@ impl App {
                 },
                 None => (Err("swarm engine is not loaded".into()), worktrees),
             };
+            crate::swarm::inprocess::finish_worktree_prep(&rpc_dir);
             cleanup_unused_worktrees(project, swarm_dir, leftover);
             let _ = rpc.reply.send(res);
         }
         // 2. Drena novos RPCs: os que criam worktrees (`add` / `bootstrap`) sobem para worker
         // threads em background para nunca travar a UI com `git worktree add` ou clone APFS.
+        // RPCs posteriores do mesmo swarm esperam em FIFO até o prep em andamento atualizar o Roster.
+        let mut deferred_rpcs = Vec::new();
         for rpc in crate::swarm::inprocess::take_rpcs(test_dirs.as_deref()) {
+            if crate::swarm::inprocess::is_swarm_prep_inflight(&rpc.dir) {
+                deferred_rpcs.push(rpc);
+                continue;
+            }
             let Some(e) = swarms.values_mut().find(|e| e.dir == rpc.dir) else {
                 let _ = rpc.reply.send(Err("swarm engine is not loaded".into()));
                 continue;
@@ -555,6 +598,7 @@ impl App {
             let res = e.handle_inprocess(&rpc.actor, &rpc.args, self);
             let _ = rpc.reply.send(res);
         }
+        crate::swarm::inprocess::requeue_rpcs_front(deferred_rpcs);
         for &sid in ended {
             self.sync_weighted_tokens(sid);
             let Some(s) = self.store.session(sid) else {
@@ -649,6 +693,38 @@ impl App {
             && let Some(s) = self.store.session_mut(sid)
         {
             s.weighted_tokens = s.weighted_tokens.saturating_add(delta);
+        }
+    }
+
+    /// Conta swarms ativos com trabalho em andamento (ou operações de worktree em voo) para `guard_close`.
+    pub(in crate::app) fn active_swarms_count(&self) -> usize {
+        let active = self
+            .swarm
+            .engines
+            .values()
+            .filter(|e| !e.meta.stopped && self.any_swarm_member_busy(e))
+            .count();
+        if active > 0 {
+            active
+        } else {
+            usize::from(crate::swarm::inprocess::has_inflight_worktrees())
+        }
+    }
+
+    /// Para todos os swarms abertos de forma limpa no encerramento do app (`on_exit`).
+    pub(crate) fn stop_all_swarms_for_exit(&mut self) {
+        let ids: Vec<String> = self
+            .swarm
+            .engines
+            .iter()
+            .filter(|(_, e)| !e.meta.stopped)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in ids {
+            if let Some(mut e) = self.swarm.engines.remove(&id) {
+                e.stop(self, Stop::Person);
+                crate::swarm::inprocess::evict_swarm(&e.dir);
+            }
         }
     }
 
@@ -767,19 +843,60 @@ impl App {
         }
         let pending_total = needs_count + e.lands_asked().len();
         let live = !e.meta.stopped && (working_count > 0 || needs_count > 0);
-        let (tokens, weighted, budget_tokens) = (
-            e.tokens(self),
-            e.weighted_tokens(self),
-            e.meta.budget_tokens,
-        );
-        let raise = if e.meta.tokens_at_stop > 0 {
+        let budget_tokens = e.meta.budget_tokens;
+        let tokens_at_stop = e.meta.tokens_at_stop;
+        let head = e.roster.head;
+        let members_len = e.roster.members.len();
+        let usage_rev = crate::slim::subagent_usage_revision();
+        let mut base_sig = crate::util::Fnv64::new();
+        for m in &e.roster.members {
+            if let Some(s) = self.store.session(m.spec.session_id) {
+                base_sig.u64(s.rev);
+                base_sig.u64(s.weighted_tokens);
+            }
+        }
+        let base_sig = base_sig.finish_u64();
+        let cached_tokens = self
+            .swarm
+            .ui
+            .strip_tokens
+            .as_ref()
+            .filter(|c| {
+                c.swarm == link.id
+                    && c.head == head
+                    && c.working == working_count
+                    && c.members == members_len
+                    && c.usage_rev == usage_rev
+                    && c.base_sig == base_sig
+                    && (working_count == 0 || c.at.elapsed() < Duration::from_millis(250))
+            })
+            .map(|c| (c.tokens, c.weighted));
+        let (tokens, weighted) = match cached_tokens {
+            Some(pair) => pair,
+            None => (e.tokens(self), e.weighted_tokens(self)),
+        };
+        let is_stopped = e.meta.stopped;
+        if cached_tokens.is_none() {
+            self.swarm.ui.strip_tokens = Some(swarm_panel::StripTokensCache {
+                swarm: link.id.clone(),
+                head,
+                working: working_count,
+                members: members_len,
+                usage_rev,
+                base_sig,
+                at: Instant::now(),
+                tokens,
+                weighted,
+            });
+        }
+        let raise = if tokens_at_stop > 0 {
             format!(" com mais {}", fmt_tokens(DEFAULT_BUDGET_TOKENS))
         } else {
             String::new()
         };
         let agents = plural(active, "agente", "agentes");
         let used =
-            (!e.meta.stopped && budget_tokens > 0).then(|| weighted as f64 / budget_tokens as f64);
+            (!is_stopped && budget_tokens > 0).then(|| weighted as f64 / budget_tokens as f64);
         let near = used.is_some_and(|u| u >= BUDGET_WARN);
         let meta = if near {
             format!("{agents} · {} · perto do teto", fmt_tokens(tokens))
@@ -817,15 +934,15 @@ impl App {
                                 .clicked();
                         }
                         None => {
-                            lbl(
-                                ui,
-                                "Concluído · escreva para voltar ao normal",
-                                theme::FS_CAPTION,
-                                p.text3,
-                            );
+                            let done_hint = if link.member == COORDINATOR {
+                                "Concluído · escreva para voltar ao normal"
+                            } else {
+                                "Concluído"
+                            };
+                            lbl(ui, done_hint, theme::FS_CAPTION, p.text3);
                         }
                         Some(why) => {
-                            if e.meta.tokens_at_stop > 0 && link.member == COORDINATOR {
+                            if tokens_at_stop > 0 && link.member == COORDINATOR {
                                 resume_budget = text_link(
                                     ui,
                                     &format!("Retomar{raise}"),
@@ -889,9 +1006,7 @@ impl App {
             self.with_engine(&link.id, |e, this| e.stop(this, Stop::Person));
         }
         if resume_budget {
-            if let Some(e) = self.swarm.engines.get_mut(&link.id) {
-                e.user_message(sid);
-            }
+            self.with_engine(&link.id, |e, this| e.resume_from_budget(sid, this));
             self.mark_dirty();
         }
     }
@@ -1081,6 +1196,7 @@ struct ForkedSession {
     cwd: Option<PathBuf>,
     model: Option<String>,
     messages: Vec<Msg>,
+    context: (u64, u64),
 }
 
 impl App {
@@ -1164,6 +1280,9 @@ impl App {
             cwd: src.cwd,
             model: src.model_override,
             messages: src.messages,
+            context: self
+                .session_context_pair(Some(src_sid), src.project_id)
+                .unwrap_or((0, 0)),
         })
     }
 }
@@ -1242,6 +1361,9 @@ impl Host for App {
             s.agent_session_kind = Some(AgentKind::Slim);
             s.spend_msg_offset = f.messages.len();
             s.messages = f.messages;
+            if f.context.1 > 0 {
+                s.context = f.context;
+            }
             f.model.or(coord_model)
         } else {
             coord_model
@@ -1277,10 +1399,10 @@ impl Host for App {
                 slot.push_str("\n\n");
             }
             slot.push_str(text);
+            true
         } else {
-            self.send_from_swarm(session, text.to_string());
+            self.try_send_from_swarm(session, text.to_string())
         }
-        true
     }
 
     fn delete_session(&mut self, session: u64) {
@@ -1405,6 +1527,20 @@ impl Host for App {
         worktree::snapshot(w, message)
     }
 
+    fn work_snapshot_background(&mut self, session: u64, message: &str) {
+        let Ok(s) = self.swarm_session(session) else {
+            return;
+        };
+        let Some(w) = s.work.clone() else {
+            return;
+        };
+        if cfg!(test) {
+            let _ = worktree::snapshot(&w, message);
+        } else {
+            crate::swarm::inprocess::spawn_worktree_snapshot(w, message.to_string());
+        }
+    }
+
     fn work_land(&mut self, session: u64, expect: &str) -> Result<String, String> {
         if !self.swarm_member(session) {
             return Err("the member's session is gone".into());
@@ -1448,19 +1584,17 @@ impl App {
         let swarm = s.swarm.as_ref().map(|l| l.id.clone()).unwrap_or_default();
         let project = self.project_path(s.project_id)?;
         let swarm_dir = self.swarm.root.join(&swarm);
+        // Valida contenção/repositório de forma síncrona antes de limpar `s.work` e confirmar.
+        worktree::check_removable_under(&project, &swarm_dir, &w)?;
         if let Some(s) = self.store.session_mut(session) {
             s.work = None;
             s.cwd = None;
         }
         self.mark_dirty();
-        // Em testes síncronos remove direto; no app vivo remove em background para não travar a UI
-        // ao apagar clones com `target`/`node_modules`.
         if cfg!(test) {
             worktree::remove_with(&project, &swarm_dir, &w, force_branch)?;
         } else {
-            std::thread::spawn(move || {
-                let _ = worktree::remove_with(&project, &swarm_dir, &w, force_branch);
-            });
+            crate::swarm::inprocess::spawn_worktree_removal(project, swarm_dir, w, force_branch);
         }
         Ok(())
     }
@@ -1967,6 +2101,18 @@ mod tests {
         assert_eq!(
             turn_failure(&[user("a"), status(quota, true), status("Concluído", false)]).as_deref(),
             Some(quota)
+        );
+        // S10d: transient 429 followed by a real assistant reply + Concluído recovered and must not fail.
+        assert_eq!(
+            turn_failure(&[
+                user("a"),
+                status("HTTP 429 Too Many Requests", true),
+                Msg::Assistant {
+                    text: "Pronto, corrigido.".into()
+                },
+                status("Concluído", false)
+            ]),
+            None
         );
         // Os tokens das linhas de fim do Slim somam no teto do swarm (o coordenador está no registro).
         app.store.session_mut(sid).unwrap().messages.push(status(
@@ -2638,5 +2784,103 @@ mod tests {
 
         crate::swarm::inprocess::evict_swarm(&swarm_dir);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn lote6_steer_queues_slash_commands_resume_budget_wakes_and_project_delete_evicts_swarms() {
+        let dir = crate::util::TestDir::new("lote6-swarm-ui-lifecycle");
+        let mut st = Store::default();
+        let pid = st.add_project(
+            "App",
+            dir.path().to_path_buf(),
+            AgentKind::Mock,
+            Autonomy::Full,
+        );
+        let sid = st.add_session(pid);
+        st.selected_session = Some(sid);
+        let mut app = App::new(st, None, None);
+        app.swarm.root = dir.path().join("swarms");
+
+        // S3 + NEW-2: steer() queues /swarm, /subagents, and /prompt-audit deep instead of leaking raw steer.
+        app.waiting.insert(sid, "in flight".into());
+        assert!(app.steer(sid, "/swarm audite tudo".into()));
+        assert!(app.steer(sid, "/subagents verifique logs".into()));
+        assert!(app.steer(sid, "/prompt-audit deep".into()));
+        let queued = app.queued.get(&sid).expect("commands queued for next turn");
+        assert!(queued.iter().any(|q| q == "/swarm audite tudo"));
+        assert!(queued.iter().any(|q| q == "/subagents verifique logs"));
+        assert!(queued.iter().any(|q| q == "/prompt-audit deep"));
+        app.waiting.remove(&sid);
+        app.queued.remove(&sid);
+
+        // Create a real swarm engine with coordinator + worker.
+        let mut eng =
+            Engine::create(&app.swarm.root, pid, sid, AgentKind::Mock, "mock-fast").unwrap();
+        let swarm_id = eng.id().to_string();
+        let swarm_dir = eng.dir.clone();
+        if let Some(s) = app.store.session_mut(sid) {
+            s.swarm = Some(store::SwarmLink {
+                id: swarm_id.clone(),
+                member: COORDINATOR.into(),
+                role: Role::Coordinator,
+                role_prompt_pending: false,
+                tokens_baseline: 0,
+            });
+        }
+        eng.handle_inprocess(
+            COORDINATOR,
+            &serde_json::json!({"action": "add", "name": "worker", "brief": "help"}),
+            &mut app,
+        )
+        .unwrap();
+        let worker_sid = eng.roster.get("worker").unwrap().spec.session_id;
+        app.swarm.engines.insert(swarm_id.clone(), eng);
+
+        // S4: Stop::Tokens -> resume_from_budget raises cap and wakes coordinator (never deaf).
+        app.with_engine(&swarm_id, |e, this| e.stop(this, Stop::Tokens));
+        assert!(app.swarm.engines[&swarm_id].meta.stopped);
+        app.with_engine(&swarm_id, |e, this| e.resume_from_budget(sid, this));
+        let e_after = &app.swarm.engines[&swarm_id];
+        assert!(!e_after.meta.stopped);
+        assert_eq!(e_after.meta.tokens_at_stop, 0);
+        assert!(
+            app.busy(sid)
+                || e_after.state(COORDINATOR, &app) == crate::swarm::engine::State::Waiting,
+            "coordinator must either be running or properly parked after resume_from_budget"
+        );
+
+        // S8: Act::Open on deleted session refuses to select ghost session.
+        app.store.remove_session(worker_sid);
+        let mut e = app.swarm.engines.remove(&swarm_id).unwrap();
+        app.swarm_act(&mut e, crate::app::swarm_panel::Act::Open(worker_sid));
+        assert_eq!(
+            app.store.selected_session,
+            Some(sid),
+            "clicking deleted member session must not select ghost session"
+        );
+
+        // S5: Act::Archive stops running swarm before evicting.
+        app.swarm_act(&mut e, crate::app::swarm_panel::Act::Archive);
+        assert!(e.meta.stopped, "Act::Archive must stop engine");
+        app.swarm.engines.insert(swarm_id.clone(), e);
+
+        // S10g: active_swarms_count detects active non-stopped swarm with busy member.
+        app.swarm.engines.get_mut(&swarm_id).unwrap().meta.stopped = false;
+        app.waiting.insert(sid, "working".into());
+        assert_eq!(app.active_swarms_count(), 1);
+        app.waiting.remove(&sid);
+
+        // S5: remove_project_confirmed stops, removes engine from RAM, and evicts cache.
+        crate::swarm::inprocess::sync_member_cursor(&swarm_dir, COORDINATOR, 99);
+        app.remove_project_confirmed(pid);
+        assert!(
+            !app.swarm.engines.contains_key(&swarm_id),
+            "remove_project_confirmed must remove project's swarm engines from RAM"
+        );
+        assert_eq!(
+            crate::swarm::inprocess::synced_member_cursor(&swarm_dir, COORDINATOR),
+            None,
+            "remove_project_confirmed must evict swarm from inprocess cache"
+        );
     }
 }

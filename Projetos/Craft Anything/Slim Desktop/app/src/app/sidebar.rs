@@ -1755,8 +1755,10 @@ impl App {
         let path = self.store.project(s.project_id).map(|pr| pr.path.clone());
         ui.spacing_mut().item_spacing.y = 2.0;
         let (tokens, cost) = self.session_spend(id);
-        let context = (s.context.1 > 0)
-            .then(|| format!("contexto {}%", context_pct(s.context.0, s.context.1)));
+        let context = self
+            .session_context_pair(Some(id), s.project_id)
+            .filter(|&(_, w)| w > 0)
+            .map(|(u, w)| format!("contexto {}%", context_pct(u, w)));
         let usage = [
             Some(spend_label(tokens, cost)).filter(|t| !t.is_empty()),
             context,

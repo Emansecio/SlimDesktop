@@ -32,6 +32,8 @@ mod graph;
 pub(in crate::app) mod tests;
 mod widgets;
 
+#[cfg(test)]
+pub(in crate::app) use widgets::Act;
 use widgets::*;
 pub(in crate::app) use widgets::{
     alloc_dot_pulse, appear, f_cap, f_sm, lbl, lbl_m, lbl_t, lbl_w, ltr, paint_live_pulse,
@@ -39,6 +41,27 @@ pub(in crate::app) use widgets::{
 };
 
 pub(super) type DataRosterLinesCache = ((String, usize, usize, bool, u64), Rc<[String]>);
+pub(super) type BoardJobKey = (String, i32, Color32, Color32, Color32, bool, i32);
+pub(super) type BoardJobVal = Rc<(egui::text::LayoutJob, Vec<(std::ops::Range<usize>, u64)>)>;
+/// Cache de `LayoutJob` + referências clicáveis das linhas visíveis do Quadro.
+/// Nunca guarda `Arc<Galley>` entre quadros porque o atlas de fontes do egui pode realocar
+/// texturas e invalidar UVs; `painter.layout_job(job.clone())` acerta o `GalleyCache` interno do egui.
+#[derive(Default)]
+pub(super) struct BoardJobCache {
+    pub(super) key: Option<BoardJobKey>,
+    pub(super) entries: HashMap<(u64, Color32), BoardJobVal>,
+}
+pub(super) struct StripTokensCache {
+    pub(super) swarm: String,
+    pub(super) head: u64,
+    pub(super) working: usize,
+    pub(super) members: usize,
+    pub(super) usage_rev: u64,
+    pub(super) base_sig: u64,
+    pub(super) at: Instant,
+    pub(super) tokens: u64,
+    pub(super) weighted: u64,
+}
 pub(super) struct BoardMetaCache {
     pub(super) swarm: String,
     pub(super) head: u64,
@@ -109,6 +132,12 @@ pub(super) struct SwarmUi {
     chan_counts: Option<(String, u64, u64, Rc<[ChannelCount]>)>,
     /// Cache por `(swarm, head)` de contagem de posts, narradores e resumos parseados.
     pub(super) board_meta: Option<BoardMetaCache>,
+    /// Cache de `LayoutJob` + referências clicáveis das linhas visíveis do Quadro (evita
+    /// `board_display_text` + `post_job` a 60 FPS durante animações de pulso).
+    pub(super) post_jobs: BoardJobCache,
+    /// Cache curto de tokens totais/ponderados da faixa `swarm_strip` (evita consultar `LIVE_CONTEXT`
+    /// por membro a cada quadro).
+    pub(super) strip_tokens: Option<StripTokensCache>,
     /// Quem tem trabalho por integrar, para o cartão de concluído, por (swarm, último post):
     /// roda `git` por agente em background, então não trava a UI.
     pub(super) done_left: Option<(String, u64, Rc<[String]>)>,
@@ -194,6 +223,8 @@ impl Default for SwarmUi {
             limits: None,
             chan_counts: None,
             board_meta: None,
+            post_jobs: BoardJobCache::default(),
+            strip_tokens: None,
             done_left: None,
             done_left_rx: None,
             done_hidden: false,

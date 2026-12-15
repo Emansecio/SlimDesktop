@@ -402,7 +402,7 @@ struct TurnReview {
 #[derive(Default)]
 pub(super) struct AssistState {
     ch: bg::BgQueue<AssistDone>,
-    title_in_flight: HashSet<u64>,
+    title_in_flight: HashMap<u64, CancellationToken>,
     commit_draft: Option<(PathBuf, CancellationToken)>,
     reviews: HashMap<(u64, usize), TurnReview>,
     next_review_id: u64,
@@ -545,7 +545,7 @@ impl App {
     pub(super) fn maybe_request_title(&mut self, sid: u64) {
         if !self.store.settings.auto_titles
             || self.accounts.offline
-            || self.assist.title_in_flight.contains(&sid)
+            || self.assist.title_in_flight.contains_key(&sid)
         {
             return;
         }
@@ -585,7 +585,8 @@ impl App {
             s.title_asked = true;
         }
         self.mark_dirty();
-        self.assist.title_in_flight.insert(sid);
+        let cancel = CancellationToken::new();
+        self.assist.title_in_flight.insert(sid, cancel.clone());
 
         let u_snip = truncate_utf8(user_text.trim(), 600);
         let a_snip = truncate_utf8(assistant_text.trim(), 600);
@@ -611,7 +612,7 @@ Pedido: {u_snip}\n\nResposta: {a_snip}"
                         max_tool_calls: Some(0),
                         timeout: Duration::from_secs(20),
                     },
-                    CancellationToken::new(),
+                    cancel,
                 );
                 AssistDone::Title { sid, res }
             })
@@ -968,8 +969,24 @@ Responda apenas com a mensagem de commit, sem cercas de código nem explicaçõe
     }
 
     pub(super) fn clear_session_assist(&mut self, sid: u64) {
-        self.assist.title_in_flight.remove(&sid);
+        if let Some(cancel) = self.assist.title_in_flight.remove(&sid) {
+            cancel.cancel();
+        }
         self.clear_session_reviews_from(sid, 0);
+    }
+
+    pub(crate) fn cancel_all_assist(&mut self) {
+        for (_, cancel) in self.assist.title_in_flight.drain() {
+            cancel.cancel();
+        }
+        if let Some((_, cancel)) = self.assist.commit_draft.take() {
+            cancel.cancel();
+        }
+        for rev in self.assist.reviews.values() {
+            if let ReviewStatus::Running(cancel) = &rev.status {
+                cancel.cancel();
+            }
+        }
     }
 
     pub(super) fn clear_session_reviews_from(&mut self, sid: u64, cut: usize) {
@@ -1159,13 +1176,15 @@ mod tests {
         app.accounts.offline = true;
 
         // Título padrão é atualizado normalmente quando chega resultado automático.
-        app.assist.title_in_flight.insert(sid);
+        app.assist
+            .title_in_flight
+            .insert(sid, CancellationToken::new());
         app.apply_title_result(sid, Ok("\"Refatorar cache do git.\"".into()));
         assert_eq!(
             app.store.session(sid).unwrap().title,
             "Refatorar cache do git"
         );
-        assert!(!app.assist.title_in_flight.contains(&sid));
+        assert!(!app.assist.title_in_flight.contains_key(&sid));
 
         // Após renomeação manual (`title_custom = true`), nunca sobrescreve.
         {
@@ -1173,10 +1192,12 @@ mod tests {
             s.title = "Meu título fixo".into();
             s.title_custom = true;
         }
-        app.assist.title_in_flight.insert(sid);
+        app.assist
+            .title_in_flight
+            .insert(sid, CancellationToken::new());
         app.apply_title_result(sid, Ok("Outro título automático".into()));
         assert_eq!(app.store.session(sid).unwrap().title, "Meu título fixo");
-        assert!(!app.assist.title_in_flight.contains(&sid));
+        assert!(!app.assist.title_in_flight.contains_key(&sid));
 
         // Em modo offline, `maybe_request_title` nunca dispara nem marca `title_asked`.
         let sid2 = app.store.add_session(pid);
@@ -1207,5 +1228,46 @@ mod tests {
         assert_eq!(App::local_short_title("linha 1\nlinha 2"), None);
         assert_eq!(App::local_short_title("veja https://example.com"), None);
         assert_eq!(App::local_short_title(&"a".repeat(60)), None);
+    }
+
+    #[test]
+    fn clear_session_assist_and_cancel_all_assist_cancel_all_tokens() {
+        let mut st = Store::default();
+        let pid = st.add_project(
+            "Demo",
+            PathBuf::from("/tmp/demo"),
+            AgentKind::Slim,
+            Autonomy::Edit,
+        );
+        let s1 = st.add_session(pid);
+        let s2 = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+
+        let t1 = CancellationToken::new();
+        let t2 = CancellationToken::new();
+        let commit_tok = CancellationToken::new();
+        let rev_tok = CancellationToken::new();
+        app.assist.title_in_flight.insert(s1, t1.clone());
+        app.assist.title_in_flight.insert(s2, t2.clone());
+        app.assist.commit_draft = Some((PathBuf::from("/tmp/demo"), commit_tok.clone()));
+        app.assist.reviews.insert(
+            (s2, 0),
+            TurnReview {
+                req_id: 1,
+                provider_name: "Test".into(),
+                model: "test-model".into(),
+                status: ReviewStatus::Running(rev_tok.clone()),
+                open: false,
+            },
+        );
+
+        app.clear_session_assist(s1);
+        assert!(t1.is_cancelled());
+        assert!(!t2.is_cancelled());
+
+        app.cancel_all_assist();
+        assert!(t2.is_cancelled());
+        assert!(commit_tok.is_cancelled());
+        assert!(rev_tok.is_cancelled());
     }
 }

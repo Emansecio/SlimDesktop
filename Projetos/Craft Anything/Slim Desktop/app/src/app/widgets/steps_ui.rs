@@ -169,7 +169,7 @@ pub(in crate::app) fn activity_label(msgs: &[Msg]) -> Option<String> {
 pub(in crate::app) fn awaits_subagents(msgs: &[Msg]) -> bool {
     msgs.iter()
         .rev()
-        .take_while(|m| matches!(m, Msg::Tool { .. }))
+        .take_while(|m| matches!(m, Msg::Tool { .. } | Msg::Status { .. }))
         .any(|m| matches!(m, Msg::Tool { name, output: None, .. } if ToolKind::from_name(name) == ToolKind::Subagent))
 }
 

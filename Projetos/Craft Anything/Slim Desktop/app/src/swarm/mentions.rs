@@ -69,7 +69,7 @@ pub fn check_name(name: &str) -> Result<(), NameError> {
 }
 
 /// Por onde a menção chegou ao agente (o grafo desenha `@all` tracejado).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Via {
     /// `@nome`.
@@ -82,7 +82,7 @@ pub enum Via {
     All,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Mention {
     pub to: String,
     pub via: Via,
