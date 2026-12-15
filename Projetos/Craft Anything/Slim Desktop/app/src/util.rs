@@ -153,21 +153,71 @@ pub fn user_shell() -> String {
     }
 }
 
-/// Só endereços http(s) não vazios e sem espaços saem para o navegador.
+/// Só endereços http(s) válidos com host e sem espaços ou caracteres de controle saem para o navegador.
 pub fn is_web_url(url: &str) -> bool {
-    ["https://", "http://"].iter().any(|scheme| {
-        url.strip_prefix(scheme)
-            .is_some_and(|rest| !rest.is_empty() && !rest.contains(char::is_whitespace))
-    })
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((host, after_close)) = after_open.split_once(']') else {
+            return false;
+        };
+        if host.is_empty() {
+            return false;
+        }
+        if !after_close.is_empty() {
+            let Some(port) = after_close.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if host.is_empty() || matches!(host, "." | "..") || host.contains(['[', ']']) {
+        return false;
+    }
+    if let Some(p) = port
+        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    true
 }
 
 const OPENER: &str = if cfg!(target_os = "macos") {
-    "open"
+    "/usr/bin/open"
 } else if cfg!(target_os = "windows") {
     "explorer"
 } else {
     "xdg-open"
 };
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_open_args(path: &Path) -> [&std::ffi::OsStr; 2] {
+    ["--".as_ref(), path.as_os_str()]
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_reveal_args(path: &Path) -> [&std::ffi::OsStr; 3] {
+    ["-R".as_ref(), "--".as_ref(), path.as_os_str()]
+}
 
 fn spawn_detached(mut cmd: std::process::Command) -> bool {
     match cmd
@@ -199,12 +249,15 @@ pub fn open_url(url: &str) -> bool {
 }
 
 pub fn open_in_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = spawn_opener(&macos_open_args(path));
+    #[cfg(not(target_os = "macos"))]
     let _ = spawn_opener(&[path.as_os_str()]);
 }
 
 pub fn reveal_in_finder(path: &Path) {
     #[cfg(target_os = "macos")]
-    let _ = spawn_opener(&["-R".as_ref(), path.as_os_str()]);
+    let _ = spawn_opener(&macos_reveal_args(path));
     #[cfg(not(target_os = "macos"))]
     open_in_file_manager(path.parent().unwrap_or(path));
 }
@@ -333,5 +386,69 @@ impl SeedGitRepo {
 
     pub fn clone_to(&self, dst: &Path) {
         copy_dir_all(self.dir.path(), dst).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_web_url_rejects_control_chars_and_hostless_urls() {
+        for good in [
+            "https://auth.openai.com/oauth/authorize?x=1",
+            "http://localhost:1455/callback",
+            "https://example.com",
+            "https://[::1]:8443/path",
+            "http://127.0.0.1:8080/a?b=1#c",
+        ] {
+            assert!(is_web_url(good), "deveria aceitar {good:?}");
+        }
+        for bad in [
+            "",
+            "https://",
+            "http://",
+            "https:///",
+            "https://?x",
+            "https://#x",
+            "http://:80",
+            "http://example.com:",
+            "http://example.com:abc",
+            "https://.",
+            "https://..",
+            "https://[]",
+            "https://[::1",
+            "https://a\nb",
+            "https://a\tb",
+            "https://a\x00b",
+            "https://a\x7fb",
+            "https://a b",
+            " https://a",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "-a Calculator",
+        ] {
+            assert!(!is_web_url(bad), "deveria rejeitar {bad:?}");
+        }
+    }
+
+    #[test]
+    fn macos_opener_uses_system_open_and_double_dash_before_dash_paths() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(OPENER, "/usr/bin/open");
+
+        let weird = Path::new("-weird");
+        assert_eq!(
+            macos_open_args(weird),
+            [std::ffi::OsStr::new("--"), std::ffi::OsStr::new("-weird")]
+        );
+        assert_eq!(
+            macos_reveal_args(weird),
+            [
+                std::ffi::OsStr::new("-R"),
+                std::ffi::OsStr::new("--"),
+                std::ffi::OsStr::new("-weird"),
+            ]
+        );
     }
 }

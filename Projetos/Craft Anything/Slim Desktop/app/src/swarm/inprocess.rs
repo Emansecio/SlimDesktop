@@ -40,12 +40,26 @@ pub struct PlannedWorktree {
     pub spec: CreateSpec,
 }
 
-/// RPC pronto para conclusão na thread principal após a criação paralela dos worktrees em background.
+/// Resultado pré-computado de `team land` (`snapshot` + `conflict_help`) fora da thread da UI.
+pub struct PreparedLand {
+    pub session_id: u64,
+    pub snapshot: Result<super::worktree::Pending, String>,
+    pub conflicts: Option<(Vec<String>, String)>,
+}
+
+/// RPC pronto para conclusão na thread principal após a preparação em background.
 pub struct PreparedSwarmRpc {
     pub rpc: SwarmRpc,
     pub worktrees: HashMap<String, Result<Work, String>>,
+    pub land: Option<PreparedLand>,
     pub project: PathBuf,
     pub swarm_dir: PathBuf,
+}
+
+/// Nota `[stale-base]` calculada em background após `land` para outro worktree em conflito.
+pub struct StaleBaseNote {
+    pub dir: PathBuf,
+    pub text: String,
 }
 
 static PENDING_RPCS: LazyLock<Mutex<Vec<SwarmRpc>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -57,6 +71,8 @@ static INFLIGHT_WORKTREE_JOBS: AtomicUsize = AtomicUsize::new(0);
 static INFLIGHT_SWARM_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static WORKTREE_DROP_ERRORS: LazyLock<Mutex<Vec<String>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+static STALE_BASE_NOTES: LazyLock<Mutex<Vec<StaleBaseNote>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 static SYNCED_CURSORS: LazyLock<Mutex<HashMap<(PathBuf, String), u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -71,6 +87,42 @@ use crate::util::lock_unpoisoned as lock;
 
 pub fn has_pending_rpcs() -> bool {
     !lock(&PENDING_RPCS).is_empty() || !lock(&READY_RPCS).is_empty()
+}
+
+#[cfg(test)]
+pub fn has_pending_rpcs_for(dirs: &[PathBuf]) -> bool {
+    !dirs.is_empty()
+        && (lock(&PENDING_RPCS)
+            .iter()
+            .any(|r| dirs.iter().any(|d| d == &r.dir))
+            || lock(&READY_RPCS)
+                .iter()
+                .any(|p| dirs.iter().any(|d| d == &p.rpc.dir)))
+}
+
+pub fn has_worktree_drop_errors() -> bool {
+    !lock(&WORKTREE_DROP_ERRORS).is_empty()
+}
+
+pub fn has_stale_base_notes() -> bool {
+    !lock(&STALE_BASE_NOTES).is_empty()
+}
+
+pub fn take_stale_base_notes(only_dirs: Option<&[PathBuf]>) -> Vec<StaleBaseNote> {
+    let mut guard = lock(&STALE_BASE_NOTES);
+    let all = std::mem::take(&mut *guard);
+    let Some(dirs) = only_dirs else {
+        return all;
+    };
+    let mut matched = Vec::new();
+    for note in all {
+        if dirs.iter().any(|d| d == &note.dir) {
+            matched.push(note);
+        } else {
+            guard.push(note);
+        }
+    }
+    matched
 }
 
 pub fn has_inflight_worktrees() -> bool {
@@ -167,6 +219,11 @@ pub fn take_ready_rpcs(only_dirs: Option<&[PathBuf]>) -> Vec<PreparedSwarmRpc> {
 #[cfg(test)]
 pub(crate) fn enqueue_rpc_for_test(rpc: SwarmRpc) {
     lock(&PENDING_RPCS).push(rpc);
+}
+
+#[cfg(test)]
+pub(crate) fn enqueue_ready_rpc_for_test(prep: PreparedSwarmRpc) {
+    lock(&READY_RPCS).push(prep);
 }
 
 /// Planeja em memória os worktrees necessários para um RPC `add` ou `bootstrap`, retornando vazio
@@ -344,6 +401,7 @@ pub fn spawn_worktree_prep(
             ready.push(PreparedSwarmRpc {
                 rpc,
                 worktrees,
+                land: None,
                 project,
                 swarm_dir,
             });
@@ -353,6 +411,92 @@ pub fn spawn_worktree_prep(
         }
         drop(_guard);
         crate::agent::wake();
+    });
+}
+
+/// Executa `worktree::snapshot` e `worktree::conflict_help` de `team land` fora da thread da UI
+/// e devolve o resultado em `READY_RPCS` para revalidação e escrita de `Control::Land` no `Engine`.
+pub fn spawn_land_prep(
+    rpc: SwarmRpc,
+    project: PathBuf,
+    swarm_dir: PathBuf,
+    member: String,
+    session_id: u64,
+    work: Work,
+) {
+    lock(&INFLIGHT_SWARM_DIRS).insert(rpc.dir.clone());
+    INFLIGHT_WORKTREE_JOBS.fetch_add(1, Ordering::AcqRel);
+    let tracked_dir = rpc.dir.clone();
+    std::thread::spawn(move || {
+        let mut _guard = InflightGuard {
+            swarm_dir: Some(tracked_dir),
+        };
+        let snapshot = worktree::snapshot(&work, &format!("swarm: work of @{member}"));
+        let conflicts = match &snapshot {
+            Ok(p) if p.commits > 0 => worktree::conflict_help(&project, &work),
+            _ => None,
+        };
+        if rpc.reply.is_closed() {
+            return;
+        }
+        {
+            let mut ready = lock(&READY_RPCS);
+            ready.push(PreparedSwarmRpc {
+                rpc,
+                worktrees: HashMap::new(),
+                land: Some(PreparedLand {
+                    session_id,
+                    snapshot,
+                    conflicts,
+                }),
+                project,
+                swarm_dir,
+            });
+            _guard.swarm_dir = None;
+        }
+        drop(_guard);
+        crate::agent::wake();
+    });
+}
+
+/// Verifica em background quais outros worktrees entraram em conflito após um `land` concluído,
+/// enfileirando notas `[stale-base]` para o `swarm_pump` postar se o swarm continuar ativo.
+pub fn spawn_stale_worktree_checks(
+    swarm_dir: PathBuf,
+    landed_name: String,
+    landed_head: String,
+    files_summary: String,
+    targets: Vec<(String, PathBuf, Work)>,
+) {
+    INFLIGHT_WORKTREE_JOBS.fetch_add(1, Ordering::AcqRel);
+    std::thread::spawn(move || {
+        struct DropJobGuard;
+        impl Drop for DropJobGuard {
+            fn drop(&mut self) {
+                INFLIGHT_WORKTREE_JOBS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _guard = DropJobGuard;
+        let mut notes = Vec::new();
+        for (other, project, work) in targets {
+            if let Some((conflict_files, cmd)) = worktree::conflict_help(&project, &work) {
+                notes.push(StaleBaseNote {
+                    dir: swarm_dir.clone(),
+                    text: super::engine::format_stale_base_note(
+                        &landed_name,
+                        &landed_head,
+                        &files_summary,
+                        &other,
+                        &conflict_files,
+                        &cmd,
+                    ),
+                });
+            }
+        }
+        if !notes.is_empty() {
+            lock(&STALE_BASE_NOTES).extend(notes);
+            crate::agent::wake();
+        }
     });
 }
 
@@ -503,6 +647,7 @@ pub fn evict_swarm(dir: &Path) {
     lock(&RESTART_EPOCHS).remove(dir);
     lock(&SHARED_BOARDS).remove(dir);
     lock(&INFLIGHT_SWARM_DIRS).remove(dir);
+    lock(&STALE_BASE_NOTES).retain(|n| n.dir != dir);
     lock(&PENDING_RPCS).retain(|r| r.dir != dir);
     let mut abandoned = Vec::new();
     {
@@ -1120,12 +1265,14 @@ mod tests {
         lock(&READY_RPCS).push(PreparedSwarmRpc {
             rpc: make_rpc(a.path()),
             worktrees: HashMap::new(),
+            land: None,
             project: a.path().to_path_buf(),
             swarm_dir: a.path().to_path_buf(),
         });
         lock(&READY_RPCS).push(PreparedSwarmRpc {
             rpc: make_rpc(b.path()),
             worktrees: HashMap::new(),
+            land: None,
             project: b.path().to_path_buf(),
             swarm_dir: b.path().to_path_buf(),
         });
@@ -1142,5 +1289,34 @@ mod tests {
         assert!(lock(&INFLIGHT_SWARM_DIRS).contains(b.path()));
 
         evict_swarm(b.path());
+    }
+
+    #[test]
+    fn drop_errors_and_stale_base_notes_helpers_respect_dir_scoping() {
+        let a = crate::util::TestDir::new("inproc-stale-a");
+        let b = crate::util::TestDir::new("inproc-stale-b");
+        lock(&WORKTREE_DROP_ERRORS).push("drop err".into());
+        assert!(has_worktree_drop_errors());
+        assert_eq!(take_worktree_drop_errors(), vec!["drop err".to_string()]);
+        assert!(!has_worktree_drop_errors());
+
+        lock(&STALE_BASE_NOTES).push(StaleBaseNote {
+            dir: a.path().to_path_buf(),
+            text: "note-a".into(),
+        });
+        lock(&STALE_BASE_NOTES).push(StaleBaseNote {
+            dir: b.path().to_path_buf(),
+            text: "note-b".into(),
+        });
+        assert!(has_stale_base_notes());
+        let taken_a = take_stale_base_notes(Some(std::slice::from_ref(&a.path().to_path_buf())));
+        assert_eq!(taken_a.len(), 1);
+        assert_eq!(taken_a[0].text, "note-a");
+        assert!(has_stale_base_notes());
+
+        evict_swarm(b.path());
+        assert!(
+            take_stale_base_notes(Some(std::slice::from_ref(&b.path().to_path_buf()))).is_empty()
+        );
     }
 }

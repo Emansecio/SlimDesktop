@@ -503,7 +503,7 @@ impl App {
             .as_ref()
             .map(|f| f.query.trim().to_string())
             .filter(|q| !q.is_empty());
-        let hits_rc = self.cached_find_hits(sid, sess.rev, msgs);
+        let hits_rc = self.cached_find_hits(sid, sess.rev, msgs, running);
         let hits: &[usize] = hits_rc.as_deref().unwrap_or(&[]);
         let (focus_hit, scroll_hit) = match &mut self.tcache.find {
             Some(f) => {
@@ -1109,184 +1109,211 @@ impl App {
                             .0
                     } else {
                         let scope_r = ui
-                            .scope(|ui| {
-                                let parsed = (len > 1200 && !narration)
-                                    .then(|| md_blocks_cached(&mut self.tcache.md, text));
-                                let blocks: &[MdBlock] = parsed.as_deref().unwrap_or(&[]);
-                                let long = parsed.is_some() && long_reply(text, blocks);
-                                let folded = long && folded_pref;
-                                let mut jump: Option<usize> = None;
-                                if long {
-                                    let meta_heads = current_seg
-                                        .and_then(|k| layout.meta.get(k))
-                                        .filter(|m| {
-                                            m.reply_idx == Some(i) && !m.headings.is_empty()
-                                        })
-                                        .map(|m| m.headings.as_slice());
-                                    let block_heads: Vec<(u8, String)> = if meta_heads.is_some() {
-                                        Vec::new()
-                                    } else {
-                                        blocks
-                                            .iter()
-                                            .filter_map(|b| match b {
-                                                MdBlock::Heading { level, text } => {
-                                                    Some((*level, text.clone()))
-                                                }
-                                                _ => None,
+                            .scope_builder(
+                                egui::UiBuilder::new().id_salt(("msg-md", sid, i)),
+                                |ui| {
+                                    let parsed = (len > 1200 && !narration)
+                                        .then(|| md_blocks_cached(&mut self.tcache.md, text));
+                                    let blocks: &[MdBlock] = parsed.as_deref().unwrap_or(&[]);
+                                    let long = parsed.is_some() && long_reply(text, blocks);
+                                    let folded = long && folded_pref;
+                                    let mut jump: Option<usize> = None;
+                                    if long {
+                                        let meta_heads = current_seg
+                                            .and_then(|k| layout.meta.get(k))
+                                            .filter(|m| {
+                                                m.reply_idx == Some(i) && !m.headings.is_empty()
                                             })
-                                            .collect()
-                                    };
-                                    let heads: &[(u8, String)] = meta_heads.unwrap_or(&block_heads);
-                                    let toc_id = Id::unique(("toc-aberto", sid, i));
-                                    let toc_open = temp_flag(ui, toc_id);
-                                    let surface = theme::adaptive_surface(
-                                        &p,
-                                        theme::SurfaceRole::Card,
-                                        rich_bg,
-                                        None,
-                                    );
-                                    card(
-                                        ui,
-                                        surface.fill,
-                                        surface.stroke,
-                                        theme::RADIUS_S,
-                                        Margin::symmetric(10, 7),
-                                        |ui| {
-                                            ui.set_width(
-                                                (avail_w.min(theme::PROSE_MAX) - 20.0).max(120.0),
-                                            );
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.0;
-                                                if heads.len() >= 3 && !folded {
-                                                    let toc_lbl = format!(
-                                                        "{} Nesta resposta ({})",
-                                                        if toc_open { "⌄" } else { "›" },
-                                                        heads.len()
-                                                    );
-                                                    if text_link(
-                                                        ui,
-                                                        &toc_lbl,
-                                                        theme::FS_CAPTION,
-                                                        &p,
-                                                    )
-                                                    .on_hover_text(if toc_open {
-                                                        "Ocultar índice"
-                                                    } else {
-                                                        "Mostrar tópicos desta resposta"
-                                                    })
-                                                    .clicked()
-                                                    {
-                                                        set_temp(ui.ctx(), toc_id, !toc_open);
+                                            .map(|m| m.headings.as_slice());
+                                        let block_heads: Vec<(u8, String)> = if meta_heads.is_some()
+                                        {
+                                            Vec::new()
+                                        } else {
+                                            blocks
+                                                .iter()
+                                                .filter_map(|b| match b {
+                                                    MdBlock::Heading { level, text } => {
+                                                        Some((*level, text.clone()))
                                                     }
-                                                }
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        let lbl = if folded {
-                                                            "Mostrar a resposta inteira"
-                                                        } else {
-                                                            "Recolher"
-                                                        };
-                                                        if text_link(ui, lbl, theme::FS_SMALL, &p)
-                                                            .clicked()
-                                                        {
-                                                            set_temp(ui.ctx(), fold_id, !folded);
-                                                        }
-                                                    },
+                                                    _ => None,
+                                                })
+                                                .collect()
+                                        };
+                                        let heads: &[(u8, String)] =
+                                            meta_heads.unwrap_or(&block_heads);
+                                        let toc_id = Id::unique(("toc-aberto", sid, i));
+                                        let toc_open = temp_flag(ui, toc_id);
+                                        let surface = theme::adaptive_surface(
+                                            &p,
+                                            theme::SurfaceRole::Card,
+                                            rich_bg,
+                                            None,
+                                        );
+                                        card(
+                                            ui,
+                                            surface.fill,
+                                            surface.stroke,
+                                            theme::RADIUS_S,
+                                            Margin::symmetric(10, 7),
+                                            |ui| {
+                                                ui.set_width(
+                                                    (avail_w.min(theme::PROSE_MAX) - 20.0)
+                                                        .max(120.0),
                                                 );
-                                            });
-                                            if toc_open && heads.len() >= 3 && !folded {
-                                                ui.add_space(theme::SPACE_XS);
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.spacing_mut().item_spacing =
-                                                        Vec2::new(10.0, 4.0);
-                                                    for (k, (lv, h)) in heads.iter().enumerate() {
-                                                        let prefix =
-                                                            if *lv >= 3 { "↳ " } else { "" };
-                                                        let item = format!(
-                                                            "{prefix}{}",
-                                                            elide_chars(h, 40)
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                                    if heads.len() >= 3 && !folded {
+                                                        let toc_lbl = format!(
+                                                            "{} Nesta resposta ({})",
+                                                            if toc_open { "⌄" } else { "›" },
+                                                            heads.len()
                                                         );
-                                                        if text_link(ui, &item, theme::FS_SMALL, &p)
+                                                        if text_link(
+                                                            ui,
+                                                            &toc_lbl,
+                                                            theme::FS_CAPTION,
+                                                            &p,
+                                                        )
+                                                        .on_hover_text(if toc_open {
+                                                            "Ocultar índice"
+                                                        } else {
+                                                            "Mostrar tópicos desta resposta"
+                                                        })
+                                                        .clicked()
+                                                        {
+                                                            set_temp(ui.ctx(), toc_id, !toc_open);
+                                                        }
+                                                    }
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            let lbl = if folded {
+                                                                "Mostrar a resposta inteira"
+                                                            } else {
+                                                                "Recolher"
+                                                            };
+                                                            if text_link(
+                                                                ui,
+                                                                lbl,
+                                                                theme::FS_SMALL,
+                                                                &p,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                set_temp(
+                                                                    ui.ctx(),
+                                                                    fold_id,
+                                                                    !folded,
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                                if toc_open && heads.len() >= 3 && !folded {
+                                                    ui.add_space(theme::SPACE_XS);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing =
+                                                            Vec2::new(10.0, 4.0);
+                                                        for (k, (lv, h)) in heads.iter().enumerate()
+                                                        {
+                                                            let prefix =
+                                                                if *lv >= 3 { "↳ " } else { "" };
+                                                            let item = format!(
+                                                                "{prefix}{}",
+                                                                elide_chars(h, 40)
+                                                            );
+                                                            if text_link(
+                                                                ui,
+                                                                &item,
+                                                                theme::FS_SMALL,
+                                                                &p,
+                                                            )
                                                             .on_hover_text("Ir para esta parte")
                                                             .clicked()
-                                                        {
-                                                            jump = Some(k);
+                                                            {
+                                                                jump = Some(k);
+                                                            }
                                                         }
-                                                    }
-                                                });
-                                            }
-                                        },
-                                    );
-                                    ui.add_space(theme::SPACE_M);
-                                }
-                                let md_top = ui.cursor().top();
-                                if let Some(k) = jump
-                                    && let Some(off) = ui
-                                        .data(|d| d.get_temp::<Vec<f32>>(tops_id))
-                                        .and_then(|v| v.get(k).copied())
-                                {
-                                    let at = egui::Rect::from_min_size(
-                                        egui::pos2(ui.cursor().left(), md_top + off),
-                                        Vec2::new(1.0, 28.0),
-                                    );
-                                    ui.scroll_to_rect(at.expand(8.0), Some(Align::TOP));
-                                }
-                                if folded {
-                                    let cut = fold_cut(blocks);
-                                    markdown_lite_blocks_styled(
-                                        ui,
-                                        &blocks[..cut],
-                                        &pal,
-                                        0,
-                                        None,
-                                        MdStyle {
-                                            partial: true,
-                                            ..md
-                                        },
-                                    );
-                                    ui.horizontal(|ui| {
-                                        if text_link(
-                                            ui,
-                                            &format!(
-                                                "Mostrar o resto ({})",
-                                                plural(blocks.len() - cut, "bloco", "blocos")
-                                            ),
-                                            theme::FS_SMALL,
-                                            &p,
-                                        )
-                                        .clicked()
-                                        {
-                                            set_temp(ui.ctx(), fold_id, false);
-                                        }
-                                    });
-                                } else {
-                                    if long {
-                                        set_temp(ui.ctx(), heading_sink_id(), Vec::<f32>::new());
-                                    }
-                                    if let Some(blocks) = &parsed {
-                                        markdown_lite_blocks_styled(ui, blocks, &pal, 0, None, md);
-                                    } else {
-                                        markdown_lite_cached_styled(
-                                            ui,
-                                            text,
-                                            &pal,
-                                            &mut self.tcache.md,
-                                            md,
+                                                    });
+                                                }
+                                            },
                                         );
+                                        ui.add_space(theme::SPACE_M);
                                     }
-                                    if long
-                                        && let Some(tops) = ui.data_mut(|d| {
-                                            d.remove_temp::<Vec<f32>>(heading_sink_id())
-                                        })
-                                        && !tops.is_empty()
+                                    let md_top = ui.cursor().top();
+                                    if let Some(k) = jump
+                                        && let Some(off) = ui
+                                            .data(|d| d.get_temp::<Vec<f32>>(tops_id))
+                                            .and_then(|v| v.get(k).copied())
                                     {
-                                        let offs: Vec<f32> =
-                                            tops.iter().map(|t| t - md_top).collect();
-                                        set_temp(ui.ctx(), tops_id, offs);
+                                        let at = egui::Rect::from_min_size(
+                                            egui::pos2(ui.cursor().left(), md_top + off),
+                                            Vec2::new(1.0, 28.0),
+                                        );
+                                        ui.scroll_to_rect(at.expand(8.0), Some(Align::TOP));
                                     }
-                                }
-                            })
+                                    if folded {
+                                        let cut = fold_cut(blocks);
+                                        markdown_lite_blocks_styled(
+                                            ui,
+                                            &blocks[..cut],
+                                            &pal,
+                                            0,
+                                            None,
+                                            MdStyle {
+                                                partial: true,
+                                                ..md
+                                            },
+                                        );
+                                        ui.horizontal(|ui| {
+                                            if text_link(
+                                                ui,
+                                                &format!(
+                                                    "Mostrar o resto ({})",
+                                                    plural(blocks.len() - cut, "bloco", "blocos")
+                                                ),
+                                                theme::FS_SMALL,
+                                                &p,
+                                            )
+                                            .clicked()
+                                            {
+                                                set_temp(ui.ctx(), fold_id, false);
+                                            }
+                                        });
+                                    } else {
+                                        if long {
+                                            set_temp(
+                                                ui.ctx(),
+                                                heading_sink_id(),
+                                                Vec::<f32>::new(),
+                                            );
+                                        }
+                                        if let Some(blocks) = &parsed {
+                                            markdown_lite_blocks_styled(
+                                                ui, blocks, &pal, 0, None, md,
+                                            );
+                                        } else {
+                                            markdown_lite_cached_styled(
+                                                ui,
+                                                text,
+                                                &pal,
+                                                &mut self.tcache.md,
+                                                md,
+                                            );
+                                        }
+                                        if long
+                                            && let Some(tops) = ui.data_mut(|d| {
+                                                d.remove_temp::<Vec<f32>>(heading_sink_id())
+                                            })
+                                            && !tops.is_empty()
+                                        {
+                                            let offs: Vec<f32> =
+                                                tops.iter().map(|t| t - md_top).collect();
+                                            set_temp(ui.ctx(), tops_id, offs);
+                                        }
+                                    }
+                                },
+                            )
                             .response
                             .rect;
                         HeightEntry::record(
@@ -1999,17 +2026,26 @@ impl App {
         sid: u64,
         rev: u64,
         msgs: &[Msg],
+        running: bool,
     ) -> Option<std::rc::Rc<[usize]>> {
         let f = self.tcache.find.as_ref()?;
+        let throttled = running
+            && self
+                .tcache
+                .find_hits_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
         Some(match &self.tcache.find_hits {
             Some((id, crev, len, q, h))
-                if *id == sid && *crev == rev && *len == msgs.len() && *q == f.query =>
+                if *id == sid
+                    && *q == f.query
+                    && ((*crev == rev && *len == msgs.len()) || throttled) =>
             {
                 h.clone()
             }
             _ => {
                 let h: std::rc::Rc<[usize]> = find_hits(msgs, &f.query).into();
                 self.tcache.find_hits = Some((sid, rev, msgs.len(), f.query.clone(), h.clone()));
+                self.tcache.find_hits_at = Some(Instant::now());
                 h
             }
         })
@@ -2149,7 +2185,7 @@ impl App {
             set_temp::<Option<egui::Rect>>(ui.ctx(), caret_sink_id(), None);
         }
         let fallback_pos = ui.cursor().min;
-        ui.scope(|ui| {
+        ui.scope_builder(egui::UiBuilder::new().id_salt(("msg-md", sid, i)), |ui| {
             ui.multiply_opacity(stream_fade_opacity(t));
             if !state.stable_blocks.is_empty() {
                 markdown_lite_blocks_styled(
@@ -2526,5 +2562,160 @@ impl App {
                 session.queue_text(cmd);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_rect(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().find_map(|s| text_rect(s, needle)),
+            egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                Some(t.visual_bounding_rect())
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn msg_md_code_id_is_stable_when_earlier_message_is_skipped() {
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        st.selected_session = Some(sid);
+        let msg0 = (0..45)
+            .map(|n| format!("P{n}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let code_lines = (0..35)
+            .map(|n| format!("let v{n} = {n};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let msg1 = format!("```rust\n{code_lines}\n```");
+        {
+            let s = st.session_mut(sid).unwrap();
+            s.messages.push(Msg::Assistant { text: msg0 });
+            s.messages.push(Msg::Assistant { text: msg1 });
+        }
+        let mut app = App::new(st, None, None);
+        let ctx = crate::app::tests::headless();
+
+        let big_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1360.0, 4000.0));
+        let run_transcript = |app: &mut App, t: f64, events: Vec<egui::Event>, clip: egui::Rect| {
+            let mut raw = crate::app::tests::input(t, events);
+            raw.screen_rect = Some(big_screen);
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.set_clip_rect(clip);
+                app.transcript(ui, sid);
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Frame 1: both messages rendered; find expand link on message 1's code block.
+        let out1 = run_transcript(&mut app, 0.0, Vec::new(), big_screen);
+        let expand_rect = out1
+            .shapes
+            .iter()
+            .find_map(|s| text_rect(&s.shape, "Mostrar todas as 35 linhas"))
+            .expect("expand button on message 1 must render on frame 1");
+        let msg0_h = app
+            .tcache
+            .msg_heights
+            .get(&(sid, 0))
+            .expect("msg 0 height cached")
+            .sizes
+            .get(1360.0, 2000.0)
+            .expect("msg 0 height recorded");
+
+        // Click expand on message 1 -> sets `code_id.with("expandido")` = true.
+        let click = vec![
+            egui::Event::PointerMoved(expand_rect.center()),
+            egui::Event::PointerButton {
+                pos: expand_rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: expand_rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _out1b = run_transcript(&mut app, 0.05, click, big_screen);
+        let out1c = run_transcript(&mut app, 0.08, Vec::new(), big_screen);
+        assert!(
+            out1c
+                .shapes
+                .iter()
+                .any(|s| text_rect(&s.shape, "Recolher").is_some()),
+            "message 1 code block must expand after click"
+        );
+
+        // Frame 2: clip above msg0_h + 200 so msg 0 is skipped via `off_screen_cached`,
+        // while msg 1 remains inside `clip.expand(160.0)` and renders.
+        let skip_clip =
+            egui::Rect::from_min_max(egui::pos2(0.0, msg0_h + 220.0), egui::pos2(1360.0, 4000.0));
+        let out2 = run_transcript(&mut app, 0.10, Vec::new(), skip_clip);
+        assert!(
+            out2.shapes
+                .iter()
+                .any(|s| text_rect(&s.shape, "Recolher").is_some()),
+            "message 1 code_id must stay identical when message 0 is skipped"
+        );
+        assert!(
+            !out2
+                .shapes
+                .iter()
+                .any(|s| text_rect(&s.shape, "Mostrar todas as 35 linhas").is_some()),
+            "message 1 must not lose its expanded state when message 0 is skipped"
+        );
+    }
+
+    #[test]
+    fn cached_find_hits_throttles_while_running_and_flushes_on_idle_or_query_change() {
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        app.tcache.find = Some(Find {
+            query: "alvo".into(),
+            current: 0,
+            total: 0,
+            focus: false,
+            scroll: false,
+        });
+
+        let mut msgs = vec![Msg::Assistant {
+            text: "primeiro alvo".into(),
+        }];
+        let h1 = app.cached_find_hits(sid, 1, &msgs, true).unwrap();
+        assert_eq!(&*h1, &[0]);
+
+        // While running within 250ms, new message is throttled and cached Rc is reused.
+        msgs.push(Msg::Assistant {
+            text: "segundo alvo".into(),
+        });
+        let h2 = app.cached_find_hits(sid, 2, &msgs, true).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&h1, &h2));
+        assert_eq!(&*h2, &[0]);
+
+        // When query changes, recomputation is immediate even while running.
+        app.tcache.find.as_mut().unwrap().query = "segundo".into();
+        let h3 = app.cached_find_hits(sid, 2, &msgs, true).unwrap();
+        assert_eq!(&*h3, &[1]);
+
+        // When running transitions to false, recomputation is immediate on rev change.
+        app.tcache.find.as_mut().unwrap().query = "alvo".into();
+        let _ = app.cached_find_hits(sid, 2, &msgs, true).unwrap();
+        msgs.push(Msg::Assistant {
+            text: "terceiro alvo".into(),
+        });
+        let h4 = app.cached_find_hits(sid, 3, &msgs, false).unwrap();
+        assert_eq!(&*h4, &[0, 1, 2]);
     }
 }

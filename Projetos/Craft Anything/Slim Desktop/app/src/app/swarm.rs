@@ -6,7 +6,7 @@ use super::*;
 use crate::swarm::engine::{
     BUDGET_WARN, DEFAULT_BUDGET_TOKENS, Engine, Host, RunState, State, Stop,
 };
-use crate::swarm::inprocess::PreparedSwarmRpc;
+use crate::swarm::inprocess::{PreparedLand, PreparedSwarmRpc};
 use crate::swarm::mentions::COORDINATOR;
 use crate::swarm::roster::{MemberSpec, Role, Workspace};
 use crate::swarm::worktree::{self, Pending};
@@ -17,6 +17,51 @@ type StagedWorktreeMap = HashMap<String, Result<worktree::Work, String>>;
 
 std::thread_local! {
     static STAGED_WORKTREES: RefCell<Option<(String, StagedWorktreeMap)>> = const { RefCell::new(None) };
+    static STAGED_LAND: RefCell<Option<PreparedLand>> = const { RefCell::new(None) };
+}
+
+struct StagedLandGuard;
+
+impl StagedLandGuard {
+    fn install(land: Option<PreparedLand>) -> Self {
+        STAGED_LAND.with(|cell| {
+            *cell.borrow_mut() = land;
+        });
+        Self
+    }
+}
+
+impl Drop for StagedLandGuard {
+    fn drop(&mut self) {
+        STAGED_LAND.with(|cell| {
+            cell.borrow_mut().take();
+        });
+    }
+}
+
+fn take_staged_land_snapshot(session: u64) -> Option<Result<Pending, String>> {
+    STAGED_LAND.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let staged = slot.as_mut()?;
+        if staged.session_id != session {
+            return None;
+        }
+        Some(std::mem::replace(
+            &mut staged.snapshot,
+            Ok(Pending::default()),
+        ))
+    })
+}
+
+fn take_staged_land_conflicts(session: u64) -> Option<Option<(Vec<String>, String)>> {
+    STAGED_LAND.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_some_and(|l| l.session_id == session) {
+            slot.take().map(|l| l.conflicts)
+        } else {
+            None
+        }
+    })
 }
 
 struct StagedWorktreeGuard;
@@ -247,6 +292,7 @@ impl App {
             .collect();
         for id in ids {
             if let Ok(e) = Engine::open(&self.swarm.root.join(&id)) {
+                self.swarm.ui.evicted_dirs.insert(e.dir.clone());
                 self.swarm.engines.insert(id, e);
             }
         }
@@ -428,6 +474,7 @@ impl App {
         }
         self.snapshot_settled_session_for_fork(sid);
         engine.user_message(sid);
+        self.swarm.ui.evicted_dirs.insert(engine.dir.clone());
         self.swarm.engines.insert(id, engine);
         self.swarm.ui.open = true;
         self.mark_dirty();
@@ -512,13 +559,37 @@ impl App {
     /// quadro na hora (ex.: logo após um agente concluir uma chamada MCP do swarm).
     pub(super) fn swarm_pump(&mut self, ended: &[u64], immediate: bool) {
         crate::swarm::inprocess::mark_hub_active();
+        for e in self.swarm.engines.values() {
+            self.swarm.ui.evicted_dirs.insert(e.dir.clone());
+        }
+        #[cfg(test)]
+        let (test_dirs, has_rpcs) = {
+            let dirs: Vec<PathBuf> = self.swarm.ui.evicted_dirs.iter().cloned().collect();
+            let has = crate::swarm::inprocess::has_pending_rpcs_for(&dirs);
+            (Some(dirs), has)
+        };
+        #[cfg(not(test))]
+        let (test_dirs, has_rpcs): (Option<Vec<PathBuf>>, bool) =
+            (None, crate::swarm::inprocess::has_pending_rpcs());
+        let has_drop_errs = crate::swarm::inprocess::has_worktree_drop_errors();
+        let has_stale_notes = crate::swarm::inprocess::has_stale_base_notes();
+        let has_deliverable = self
+            .swarm
+            .engines
+            .values()
+            .any(|e| e.has_deliverable_pending_ring(self));
         if self.swarm.engines.is_empty() {
             self.swarm.quiet = None;
-            return;
+            if !has_rpcs && !has_drop_errs && !has_stale_notes {
+                return;
+            }
         }
         let due = immediate
             || !ended.is_empty()
-            || crate::swarm::inprocess::has_pending_rpcs()
+            || has_rpcs
+            || has_drop_errs
+            || has_stale_notes
+            || has_deliverable
             || self.swarm.polled.is_none_or(|t| t.elapsed() >= SWARM_POLL);
         if !due {
             return;
@@ -526,18 +597,17 @@ impl App {
         self.swarm.polled = Some(Instant::now());
         let mut swarms = std::mem::take(&mut self.swarm.engines);
         let mut touched = HashSet::new();
-        let test_dirs: Option<Vec<PathBuf>> =
-            cfg!(test).then(|| swarms.values().map(|e| e.dir.clone()).collect());
         for err in crate::swarm::inprocess::take_worktree_drop_errors() {
             self.toast_error(format!(
                 "Não consegui remover pasta temporária do swarm: {err}"
             ));
         }
-        // 1. Conclui RPCs cujos worktrees já foram preparados em paralelo fora da thread da UI.
+        // 1. Conclui RPCs cujos worktrees ou `team land` já foram preparados em paralelo fora da thread da UI.
         for prepared in crate::swarm::inprocess::take_ready_rpcs(test_dirs.as_deref()) {
             let PreparedSwarmRpc {
                 rpc,
                 worktrees,
+                land,
                 project,
                 swarm_dir,
             } = prepared;
@@ -551,6 +621,7 @@ impl App {
                 Some(e) => match check_rpc_actor(e, &rpc.actor) {
                     Ok(()) => {
                         touched.insert(e.id().to_string());
+                        let _land_guard = StagedLandGuard::install(land);
                         let guard = StagedWorktreeGuard::install(e.id().to_string(), worktrees);
                         let res = e.handle_inprocess(&rpc.actor, &rpc.args, self);
                         (res, guard.take_remaining())
@@ -563,8 +634,8 @@ impl App {
             cleanup_unused_worktrees(project, swarm_dir, leftover);
             let _ = rpc.reply.send(res);
         }
-        // 2. Drena novos RPCs: os que criam worktrees (`add` / `bootstrap`) sobem para worker
-        // threads em background para nunca travar a UI com `git worktree add` ou clone APFS.
+        // 2. Drena novos RPCs: os que criam worktrees (`add` / `bootstrap`) ou rodam git (`land`)
+        // sobem para worker threads em background para nunca travar a UI.
         // RPCs posteriores do mesmo swarm esperam em FIFO até o prep em andamento atualizar o Roster.
         let mut deferred_rpcs = Vec::new();
         for rpc in crate::swarm::inprocess::take_rpcs(test_dirs.as_deref()) {
@@ -579,6 +650,31 @@ impl App {
             if let Err(err) = check_rpc_actor(e, &rpc.actor) {
                 let _ = rpc.reply.send(Err(err));
                 continue;
+            }
+            if rpc.args.get("action").and_then(serde_json::Value::as_str) == Some("land")
+                && safe_id(e.id())
+                && let Ok(proj_path) = self.project_path(e.meta.project_id)
+            {
+                let target = rpc
+                    .args
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&rpc.actor)
+                    .to_string();
+                let force = rpc
+                    .args
+                    .get("force")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if let Ok(session) = e.preflight_land(&rpc.actor, &target, force, self)
+                    && let Some(work) = self.store.session(session).and_then(|s| s.work.clone())
+                {
+                    let swarm_dir = self.swarm.root.join(e.id());
+                    crate::swarm::inprocess::spawn_land_prep(
+                        rpc, proj_path, swarm_dir, target, session, work,
+                    );
+                    continue;
+                }
             }
             if safe_id(e.id())
                 && let Ok(proj_path) = self.project_path(e.meta.project_id)
@@ -599,6 +695,15 @@ impl App {
             let _ = rpc.reply.send(res);
         }
         crate::swarm::inprocess::requeue_rpcs_front(deferred_rpcs);
+        for stale in crate::swarm::inprocess::take_stale_base_notes(test_dirs.as_deref()) {
+            if let Some(e) = swarms
+                .values_mut()
+                .find(|e| e.dir == stale.dir && !e.meta.stopped)
+            {
+                e.post_stale_base_note(&stale.text);
+                touched.insert(e.id().to_string());
+            }
+        }
         for &sid in ended {
             self.sync_weighted_tokens(sid);
             let Some(s) = self.store.session(sid) else {
@@ -620,7 +725,10 @@ impl App {
         let now = Instant::now();
         let mut quiet: Option<Duration> = None;
         for (id, e) in swarms.iter_mut() {
-            if touched.contains(id) || self.any_swarm_member_busy(e) {
+            if touched.contains(id)
+                || self.any_swarm_member_busy(e)
+                || e.has_deliverable_pending_ring(self)
+            {
                 let _ = e.poll(self);
             }
             if !self.any_swarm_member_busy(e)
@@ -713,16 +821,13 @@ impl App {
 
     /// Para todos os swarms abertos de forma limpa no encerramento do app (`on_exit`).
     pub(crate) fn stop_all_swarms_for_exit(&mut self) {
-        let ids: Vec<String> = self
-            .swarm
-            .engines
-            .iter()
-            .filter(|(_, e)| !e.meta.stopped)
-            .map(|(k, _)| k.clone())
-            .collect();
+        let ids: Vec<String> = self.swarm.engines.keys().cloned().collect();
         for id in ids {
             if let Some(mut e) = self.swarm.engines.remove(&id) {
-                e.stop(self, Stop::Person);
+                if !e.meta.stopped && !e.is_done() && self.any_swarm_member_busy(&e) {
+                    e.stop(self, Stop::Person);
+                }
+                self.swarm.ui.evicted_dirs.insert(e.dir.clone());
                 crate::swarm::inprocess::evict_swarm(&e.dir);
             }
         }
@@ -1387,10 +1492,7 @@ impl Host for App {
     }
 
     fn send_accepted(&mut self, session: u64, text: &str) -> bool {
-        if !self.swarm_member(session)
-            || self.waiting_held.contains_key(&session)
-            || self.has_held_queued(session)
-        {
+        if !self.swarm_member(session) || self.is_held(session) {
             return false;
         }
         if self.busy(session) {
@@ -1403,6 +1505,11 @@ impl Host for App {
         } else {
             self.try_send_from_swarm(session, text.to_string())
         }
+    }
+
+    fn is_held(&self, session: u64) -> bool {
+        self.waiting_held.contains_key(&session)
+            || self.queued.get(&session).is_some_and(|q| !q.is_empty())
     }
 
     fn delete_session(&mut self, session: u64) {
@@ -1524,6 +1631,9 @@ impl Host for App {
             .work
             .as_ref()
             .ok_or("this member has no folder of its own")?;
+        if let Some(staged) = take_staged_land_snapshot(session) {
+            return staged;
+        }
         worktree::snapshot(w, message)
     }
 
@@ -1563,7 +1673,43 @@ impl Host for App {
     fn work_conflicts(&self, session: u64) -> Option<(Vec<String>, String)> {
         let s = self.swarm_session(session).ok()?;
         let project = self.store.project(s.project_id)?;
-        worktree::conflict_help(&project.path, s.work.as_ref()?)
+        let w = s.work.as_ref()?;
+        if let Some(staged_conflicts) = take_staged_land_conflicts(session) {
+            return staged_conflicts;
+        }
+        worktree::conflict_help(&project.path, w)
+    }
+
+    fn spawn_stale_worktree_check(
+        &self,
+        swarm_dir: &Path,
+        landed_name: &str,
+        landed_head: &str,
+        files_summary: &str,
+        others: Vec<(String, u64)>,
+    ) -> bool {
+        if cfg!(test) {
+            return false;
+        }
+        let targets: Vec<(String, PathBuf, worktree::Work)> = others
+            .into_iter()
+            .filter_map(|(other, session)| {
+                let s = self.swarm_session(session).ok()?;
+                let project = self.store.project(s.project_id)?;
+                let w = s.work.clone()?;
+                Some((other, project.path.clone(), w))
+            })
+            .collect();
+        if !targets.is_empty() {
+            crate::swarm::inprocess::spawn_stale_worktree_checks(
+                swarm_dir.to_path_buf(),
+                landed_name.to_string(),
+                landed_head.to_string(),
+                files_summary.to_string(),
+                targets,
+            );
+        }
+        true
     }
 
     fn work_drop(&mut self, session: u64) -> Result<(), String> {
@@ -1603,6 +1749,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::swarm::mcp::ToolHost;
 
     #[test]
     fn the_mode_menu_turns_the_swarm_on_and_off_without_losing_the_text() {
@@ -2882,5 +3029,438 @@ mod tests {
             None,
             "remove_project_confirmed must evict swarm from inprocess cache"
         );
+    }
+
+    #[test]
+    fn evicted_engine_drains_ready_rpc_cleans_worktree_and_replies_not_loaded() {
+        let git = |dir: &Path, args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(dir)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "git {args:?}"
+            )
+        };
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "slim-app-5d2-{}-{}",
+            std::process::id(),
+            store::now_ms()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        git(&proj, &["init", "-q", "-b", "main"]);
+        for (k, v) in [
+            ("user.name", "Pessoa"),
+            ("user.email", "pessoa@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&proj, &["config", k, v]);
+        }
+        std::fs::write(proj.join("a.txt"), "seed\n").unwrap();
+        git(&proj, &["add", "-A"]);
+        git(&proj, &["commit", "-q", "-m", "seed"]);
+
+        let mut st = Store::default();
+        let pid = st.add_project("p", proj.clone(), AgentKind::Mock, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        app.swarm.root = base.join("swarms");
+        assert!(app.swarm_on_send(sid, "/swarm test eviction").is_some());
+        let swarm_id = app.store.session(sid).unwrap().swarm.clone().unwrap().id;
+        let swarm_dir = app.swarm.engines[&swarm_id].dir.clone();
+
+        let wt_dest = swarm_dir.join("work/orphan");
+        let wt_branch = worktree::branch_name(&swarm_id, "orphan");
+        let work = worktree::create(&proj, &wt_dest, &wt_branch, Workspace::Copy).unwrap();
+        assert!(work.root.exists());
+
+        // Evict engine (now `engines` is empty).
+        app.stop_all_swarms_for_exit();
+        assert!(app.swarm.engines.is_empty());
+
+        // Late-arriving PreparedSwarmRpc pushed after eviction must still be drained and cleaned up.
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut worktrees = HashMap::new();
+        worktrees.insert("orphan".to_string(), Ok(work));
+        crate::swarm::inprocess::enqueue_ready_rpc_for_test(
+            crate::swarm::inprocess::PreparedSwarmRpc {
+                rpc: crate::swarm::inprocess::SwarmRpc {
+                    dir: swarm_dir.clone(),
+                    actor: COORDINATOR.into(),
+                    args: serde_json::json!({"action": "add", "name": "orphan", "brief": "late"}),
+                    reply: tx,
+                },
+                worktrees,
+                land: None,
+                project: proj.clone(),
+                swarm_dir: swarm_dir.clone(),
+            },
+        );
+
+        app.swarm_pump(&[], false);
+
+        assert!(!crate::swarm::inprocess::has_pending_rpcs_for(
+            std::slice::from_ref(&swarm_dir)
+        ));
+        assert!(app.swarm.engines.is_empty());
+        assert!(app.swarm.rings.is_empty());
+        assert!(
+            !wt_dest.exists(),
+            "late PreparedSwarmRpc worktree must be removed when engine is unloaded"
+        );
+        let err = rx
+            .try_recv()
+            .expect("caller must receive immediate reply")
+            .expect_err("reply must be Err");
+        assert_eq!(err, "swarm engine is not loaded");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stop_all_swarms_for_exit_preserves_done_swarm_and_only_stops_busy_active_swarms() {
+        let dir = crate::util::TestDir::new("slim-app-5d5");
+        let mut st = Store::default();
+        let pid = st.add_project(
+            "App",
+            dir.path().to_path_buf(),
+            AgentKind::Mock,
+            Autonomy::Full,
+        );
+        let sid_done = st.add_session(pid);
+        let sid_idle = st.add_session(pid);
+        let sid_busy = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        app.swarm.root = dir.path().join("swarms");
+
+        let mut eng_done = Engine::create(
+            &app.swarm.root,
+            pid,
+            sid_done,
+            AgentKind::Mock,
+            "mock-small",
+        )
+        .unwrap();
+        let done_dir = eng_done.dir.clone();
+        eng_done
+            .handle_inprocess(
+                COORDINATOR,
+                &serde_json::json!({"action": "done"}),
+                &mut app,
+            )
+            .unwrap();
+        assert!(eng_done.is_done());
+        app.swarm
+            .engines
+            .insert(eng_done.id().to_string(), eng_done);
+
+        let eng_idle = Engine::create(
+            &app.swarm.root,
+            pid,
+            sid_idle,
+            AgentKind::Mock,
+            "mock-small",
+        )
+        .unwrap();
+        let idle_dir = eng_idle.dir.clone();
+        app.swarm
+            .engines
+            .insert(eng_idle.id().to_string(), eng_idle);
+
+        let eng_busy = Engine::create(
+            &app.swarm.root,
+            pid,
+            sid_busy,
+            AgentKind::Mock,
+            "mock-small",
+        )
+        .unwrap();
+        let busy_dir = eng_busy.dir.clone();
+        app.swarm
+            .engines
+            .insert(eng_busy.id().to_string(), eng_busy);
+        app.waiting.insert(sid_busy, "running".into());
+
+        app.stop_all_swarms_for_exit();
+        assert!(app.swarm.engines.is_empty());
+
+        let reopened_done = Engine::open(&done_dir).unwrap();
+        assert!(!reopened_done.meta.stopped && reopened_done.is_done());
+
+        let reopened_idle = Engine::open(&idle_dir).unwrap();
+        assert!(!reopened_idle.meta.stopped);
+
+        let reopened_busy = Engine::open(&busy_dir).unwrap();
+        assert!(reopened_busy.meta.stopped);
+    }
+
+    #[test]
+    fn pending_mention_held_by_waiting_held_delivers_immediately_on_release_with_empty_ended() {
+        let dir = crate::util::TestDir::new("slim-app-5d6");
+        let mut st = Store::default();
+        let pid = st.add_project(
+            "App",
+            dir.path().to_path_buf(),
+            AgentKind::Mock,
+            Autonomy::Full,
+        );
+        let coord_sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        app.swarm.root = dir.path().join("swarms");
+
+        assert!(app.swarm_on_send(coord_sid, "/swarm coordinate").is_some());
+        let swarm_id = app
+            .store
+            .session(coord_sid)
+            .unwrap()
+            .swarm
+            .clone()
+            .unwrap()
+            .id;
+        let swarm_dir = app.swarm.engines[&swarm_id].dir.clone();
+        app.with_engine(&swarm_id, |e, this| {
+            e.handle_inprocess(
+                COORDINATOR,
+                &serde_json::json!({
+                    "action": "add",
+                    "name": "worker",
+                    "start": "on_mention",
+                    "brief": "Wait for mention"
+                }),
+                this,
+            )
+            .unwrap()
+        })
+        .unwrap();
+        let worker_sid = app.swarm.engines[&swarm_id]
+            .roster
+            .get("worker")
+            .unwrap()
+            .spec
+            .session_id;
+
+        // Hold worker via `waiting_held`, post `@worker`, and end coordinator turn.
+        app.waiting_held.insert(worker_sid, "held prompt".into());
+        let mut coord_tools =
+            crate::swarm::tools::MemberTools::open(swarm_dir.clone(), COORDINATOR);
+        coord_tools
+            .call(
+                "board_post",
+                &serde_json::json!({"text": "@worker please act"}),
+            )
+            .unwrap();
+        app.swarm_pump(&[coord_sid], false);
+
+        assert!(
+            !app.store
+                .session(worker_sid)
+                .unwrap()
+                .messages
+                .iter()
+                .any(|m| matches!(m, Msg::User { text, .. } if text.contains("please act"))),
+            "held worker must not receive mention while waiting_held is active"
+        );
+        assert!(
+            !app.swarm.engines[&swarm_id].has_deliverable_pending_ring(&app),
+            "held worker must not report deliverable pending ring"
+        );
+        assert!(!app.swarm_busy());
+
+        // Clear waiting_held and pump with `ended = &[]` and `immediate = false`:
+        // worker must immediately receive the pending mention even before SWARM_POLL elapses.
+        app.waiting_held.remove(&worker_sid);
+        assert!(app.swarm.engines[&swarm_id].has_deliverable_pending_ring(&app));
+        app.swarm_pump(&[], false);
+
+        assert!(
+            app.store
+                .session(worker_sid)
+                .unwrap()
+                .messages
+                .iter()
+                .any(|m| matches!(m, Msg::User { text, .. } if text.contains("please act"))),
+            "worker must immediately receive pending mention once waiting_held is cleared"
+        );
+        crate::swarm::inprocess::evict_swarm(&swarm_dir);
+    }
+
+    #[test]
+    fn team_land_rpc_offloads_snapshot_and_conflicts_off_ui_thread_and_revalidates() {
+        let git = |dir: &Path, args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(dir)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "git {args:?}"
+            )
+        };
+        let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "slim-app-5d7-{}-{}",
+            std::process::id(),
+            store::now_ms()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        git(&proj, &["init", "-q", "-b", "main"]);
+        for (k, v) in [
+            ("user.name", "Pessoa"),
+            ("user.email", "pessoa@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&proj, &["config", k, v]);
+        }
+        std::fs::write(proj.join("main.rs"), "fn main() {}\n").unwrap();
+        git(&proj, &["add", "-A"]);
+        git(&proj, &["commit", "-q", "-m", "seed"]);
+
+        let mut st = Store::default();
+        let pid = st.add_project("p", proj.clone(), AgentKind::Mock, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+        app.swarm.root = base.join("swarms");
+        assert!(app.swarm_on_send(sid, "/swarm ship feature").is_some());
+        let swarm_id = app.store.session(sid).unwrap().swarm.clone().unwrap().id;
+        let swarm_dir = app.swarm.engines[&swarm_id].dir.clone();
+
+        app.with_engine(&swarm_id, |e, this| {
+            e.handle_inprocess(
+                COORDINATOR,
+                &serde_json::json!({
+                    "action": "add",
+                    "name": "writer",
+                    "workspace": "copy",
+                    "start": "on_mention",
+                    "brief": "Implement change"
+                }),
+                this,
+            )
+            .unwrap()
+        })
+        .unwrap();
+        let writer_sid = app.swarm.engines[&swarm_id]
+            .roster
+            .get("writer")
+            .unwrap()
+            .spec
+            .session_id;
+        let writer_cwd = app.store.session(writer_sid).unwrap().cwd.clone().unwrap();
+        std::fs::write(
+            writer_cwd.join("main.rs"),
+            "fn main() { println!(\"ok\"); }\n",
+        )
+        .unwrap();
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        crate::swarm::inprocess::enqueue_rpc_for_test(crate::swarm::inprocess::SwarmRpc {
+            dir: swarm_dir.clone(),
+            actor: COORDINATOR.into(),
+            args: serde_json::json!({"action": "land", "name": "writer"}),
+            reply: tx,
+        });
+
+        app.swarm_pump(&[], true);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "team land must be offloaded off the UI thread on first pump"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reply = loop {
+            app.swarm_pump(&[], false);
+            match rx.try_recv() {
+                Ok(res) => break res,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for offloaded team land RPC"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    panic!("team land RPC channel closed unexpectedly")
+                }
+            }
+        }
+        .expect("offloaded team land should succeed");
+        assert!(
+            reply.contains("Asked the person to integrate @writer's work"),
+            "{reply}"
+        );
+        assert_eq!(app.swarm.engines[&swarm_id].lands_asked().len(), 1);
+
+        // State changed while off-thread (`stopped = true`) -> re-validation rejects without Control::Land.
+        app.with_engine(&swarm_id, |e, this| {
+            e.handle_inprocess(
+                COORDINATOR,
+                &serde_json::json!({
+                    "action": "add",
+                    "name": "writer2",
+                    "workspace": "copy",
+                    "start": "on_mention",
+                    "brief": "Second change"
+                }),
+                this,
+            )
+            .unwrap()
+        })
+        .unwrap();
+        let writer2_sid = app.swarm.engines[&swarm_id]
+            .roster
+            .get("writer2")
+            .unwrap()
+            .spec
+            .session_id;
+        let writer2_cwd = app.store.session(writer2_sid).unwrap().cwd.clone().unwrap();
+        std::fs::write(
+            writer2_cwd.join("main.rs"),
+            "fn main() { println!(\"v2\"); }\n",
+        )
+        .unwrap();
+
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        crate::swarm::inprocess::enqueue_rpc_for_test(crate::swarm::inprocess::SwarmRpc {
+            dir: swarm_dir.clone(),
+            actor: COORDINATOR.into(),
+            args: serde_json::json!({"action": "land", "name": "writer2"}),
+            reply: tx2,
+        });
+        app.swarm_pump(&[], true);
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        app.swarm.engines.get_mut(&swarm_id).unwrap().meta.stopped = true;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let err2 = loop {
+            app.swarm_pump(&[], false);
+            match rx2.try_recv() {
+                Ok(res) => break res.unwrap_err(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for revalidated team land RPC"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    panic!("second team land RPC channel closed unexpectedly")
+                }
+            }
+        };
+        assert!(err2.contains("stopped"), "{err2}");
+        assert_eq!(app.swarm.engines[&swarm_id].lands_asked().len(), 1);
+
+        crate::swarm::inprocess::evict_swarm(&swarm_dir);
+        let _ = std::fs::remove_dir_all(base);
     }
 }

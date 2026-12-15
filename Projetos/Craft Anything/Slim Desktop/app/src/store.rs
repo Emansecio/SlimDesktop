@@ -477,6 +477,8 @@ pub struct Store {
     project_idx: std::collections::HashMap<u64, usize>,
     #[serde(skip)]
     session_idx: std::collections::HashMap<u64, usize>,
+    #[serde(skip)]
+    protected_shard_ids: HashSet<u64>,
 }
 
 impl Store {
@@ -1210,6 +1212,8 @@ pub enum LoadOutcome {
     Loaded,
     /// O arquivo estava ilegível; foi guardado com este nome e o app começou do zero.
     Recovered(PathBuf),
+    /// Erro de leitura do SO (ex.: permissão negada); o app não sobrescreve o disco.
+    ReadError(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1261,36 +1265,42 @@ fn fresh_store() -> Store {
 
 pub fn load(path: &Path) -> (Store, LoadOutcome) {
     match std::fs::read(path) {
-        Err(_) => (fresh_store(), LoadOutcome::Fresh),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (fresh_store(), LoadOutcome::Fresh),
+        Err(e) => (fresh_store(), LoadOutcome::ReadError(e.to_string())),
         Ok(bytes) => match serde_json::from_slice::<StateFile>(&bytes) {
             Ok(mut f) => {
+                let mut protected_shard_ids = HashSet::new();
                 let mut sessions = if f.version >= 2
                     || (!f.session_ids.is_empty() && f.sessions.is_empty())
                 {
                     let dir = sessions_dir(path);
                     let ids = f.session_ids;
-                    let load_shard = |dir: &Path, id: u64| -> Option<Arc<Session>> {
+                    enum ShardLoad {
+                        Loaded(Arc<Session>),
+                        Protected(u64),
+                        Missing,
+                    }
+                    let load_shard = |dir: &Path, id: u64| -> ShardLoad {
                         let s_path = session_file_path(dir, id);
                         let s_bytes = match std::fs::read(&s_path) {
                             Ok(b) => b,
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                return ShardLoad::Missing;
+                            }
                             Err(_) => {
-                                backup_unreadable(&s_path);
-                                return None;
+                                return ShardLoad::Protected(id);
                             }
                         };
                         match serde_json::from_slice::<Session>(&s_bytes) {
-                            Ok(sess) => Some(Arc::new(sess)),
+                            Ok(sess) => ShardLoad::Loaded(Arc::new(sess)),
                             Err(_) => {
                                 backup_unreadable(&s_path);
-                                None
+                                ShardLoad::Missing
                             }
                         }
                     };
-                    let loaded: Vec<Arc<Session>> = if ids.len() <= 2 {
-                        ids.into_iter()
-                            .filter_map(|id| load_shard(&dir, id))
-                            .collect()
+                    let outcomes: Vec<ShardLoad> = if ids.len() <= 2 {
+                        ids.into_iter().map(|id| load_shard(&dir, id)).collect()
                     } else {
                         let threads = std::thread::available_parallelism()
                             .map(|n| n.get())
@@ -1298,7 +1308,10 @@ pub fn load(path: &Path) -> (Store, LoadOutcome) {
                             .min(ids.len())
                             .clamp(1, 8);
                         let chunk_size = ids.len().div_ceil(threads);
-                        let mut slots: Vec<Option<Arc<Session>>> = vec![None; ids.len()];
+                        let mut slots: Vec<ShardLoad> =
+                            std::iter::repeat_with(|| ShardLoad::Missing)
+                                .take(ids.len())
+                                .collect();
                         std::thread::scope(|scope| {
                             let dir_ref = &dir;
                             for (id_chunk, slot_chunk) in
@@ -1311,8 +1324,18 @@ pub fn load(path: &Path) -> (Store, LoadOutcome) {
                                 });
                             }
                         });
-                        slots.into_iter().flatten().collect()
+                        slots
                     };
+                    let mut loaded = Vec::with_capacity(outcomes.len());
+                    for item in outcomes {
+                        match item {
+                            ShardLoad::Loaded(sess) => loaded.push(sess),
+                            ShardLoad::Protected(id) => {
+                                protected_shard_ids.insert(id);
+                            }
+                            ShardLoad::Missing => {}
+                        }
+                    }
                     // Fallback para o caso de existir sessão inline residual na transição v1->v2.
                     if loaded.is_empty() && !f.sessions.is_empty() {
                         std::mem::take(&mut f.sessions)
@@ -1333,6 +1356,7 @@ pub fn load(path: &Path) -> (Store, LoadOutcome) {
                     sessions,
                     settings: f.settings,
                     selected_session: f.selected_session,
+                    protected_shard_ids,
                     ..Default::default()
                 };
                 s.rebuild_indices();
@@ -1531,6 +1555,12 @@ fn hash_header_fast(store: &Store) -> (u64, u64) {
 
     const K: u64 = 0x9e37_79b9_7f4a_7c15;
     h.u64(store.sessions.len() as u64);
+    h.u64(store.protected_shard_ids.len() as u64);
+    let mut prot_mix = 0u64;
+    for &id in &store.protected_shard_ids {
+        prot_mix ^= id.wrapping_mul(K).rotate_left((id & 63) as u32);
+    }
+    h.u64(prot_mix);
     let mut h0 = h.finish_u64();
     let mut h1 = h0 ^ 0x517c_c1b7_2722_0a95;
     let mut r0 = 0xcbf2_9ce4_8422_2325u64 ^ (store.sessions.len() as u64);
@@ -1599,6 +1629,13 @@ pub fn prepare_sharded_save(
         }
     }
 
+    for &id in &store.protected_shard_ids {
+        if active_ids.insert(id) {
+            session_ids.push(id);
+        }
+    }
+    session_ids.sort_unstable();
+
     let mut orphan_files = Vec::new();
     if last_header_hash.is_none()
         && let Ok(entries) = std::fs::read_dir(&dir)
@@ -1611,6 +1648,7 @@ pub fn prepare_sharded_save(
                     .and_then(|s| s.to_str())
                     .and_then(|s| s.parse::<u64>().ok())
                 && !active_ids.contains(&id)
+                && !store.protected_shard_ids.contains(&id)
             {
                 orphan_files.push(p);
             }
@@ -1620,7 +1658,7 @@ pub fn prepare_sharded_save(
     let prune_ids: Vec<u64> = saved_revs
         .keys()
         .copied()
-        .filter(|id| !active_ids.contains(id))
+        .filter(|id| !active_ids.contains(id) && !store.protected_shard_ids.contains(id))
         .collect();
 
     let header = if last_header_hash.is_some_and(|h| (h >> 32) == header32) && path.exists() {
@@ -1659,11 +1697,15 @@ pub fn commit_prepared_sharded_save(
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(&prep.dir)?;
     for (s_path, bytes) in prep.files {
-        write_atomic_mode(&s_path, &bytes, false)?;
+        write_atomic_mode(&s_path, &bytes, true)?;
     }
     for (sid, rev) in prep.new_revs {
         saved_revs.insert(sid, rev);
     }
+    if let Some(bytes) = prep.header {
+        write_atomic_mode(path, &bytes, true)?;
+    }
+    *last_header_hash = Some(prep.packed_hash);
     for p in prep.orphan_files {
         let _ = std::fs::remove_file(p);
     }
@@ -1671,10 +1713,6 @@ pub fn commit_prepared_sharded_save(
         let _ = std::fs::remove_file(session_file_path(&prep.dir, id));
         saved_revs.remove(&id);
     }
-    if let Some(bytes) = prep.header {
-        write_atomic_mode(path, &bytes, false)?;
-    }
-    *last_header_hash = Some(prep.packed_hash);
     Ok(())
 }
 
@@ -1711,6 +1749,20 @@ pub fn write_atomic_nosync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_mode(path, bytes, false)
 }
 
+#[cfg(not(test))]
+fn sync_file_barrier(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `f` é um descritor de arquivo aberto válido durante esta chamada.
+        let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_BARRIERFSYNC) };
+        if rc == 0 {
+            return Ok(());
+        }
+    }
+    f.sync_data()
+}
+
 fn write_atomic_mode(path: &Path, bytes: &[u8], sync_disk: bool) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1730,7 +1782,7 @@ fn write_atomic_mode(path: &Path, bytes: &[u8], sync_disk: bool) -> std::io::Res
         f.write_all(bytes)?;
         #[cfg(not(test))]
         if sync_disk {
-            f.sync_all()?;
+            sync_file_barrier(&f)?;
         }
         #[cfg(test)]
         let _ = sync_disk;
@@ -2450,5 +2502,110 @@ mod tests {
         save_sharded_with_header_hash(&f, &st, &mut revs, &mut hdr, &mut buf).unwrap();
         let (reloaded2, _) = load(&f);
         assert!((reloaded2.settings.backdrop.intensity - 0.42).abs() < f32::EPSILON);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_state_and_shards_are_not_treated_as_fresh_or_orphaned() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = TestDir::new("read-error-protected");
+        let f = d.join("state.json");
+        let mut st = Store::default();
+        let pid = st.add_project("p", PathBuf::from("/p"), AgentKind::Slim, Autonomy::Edit);
+        let s1 = st.add_session(pid);
+        let s2 = st.add_session(pid);
+        st.session_mut(s1).unwrap().title = "Legível".into();
+        st.session_mut(s2).unwrap().title = "Protegida".into();
+        save(&f, &st).unwrap();
+
+        let s2_path = d.join("sessions").join(format!("{s2}.json"));
+        std::fs::set_permissions(&s2_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let (reloaded, outcome) = load(&f);
+        assert!(matches!(outcome, LoadOutcome::Loaded));
+        assert_eq!(reloaded.sessions.len(), 1);
+        assert_eq!(reloaded.sessions[0].id, s1);
+        assert!(reloaded.protected_shard_ids.contains(&s2));
+        assert!(
+            s2_path.exists(),
+            "shard com erro de leitura do SO não pode ser movido para .ilegivel-*"
+        );
+        let quarantined = std::fs::read_dir(d.join("sessions"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{s2}.json.ilegivel-"))
+            });
+        assert!(!quarantined);
+
+        let mut revs = std::collections::HashMap::new();
+        let mut buf = Vec::new();
+        let prep = prepare_sharded_save(&f, &reloaded, &revs, None, &mut buf)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !prep.orphan_files.contains(&s2_path),
+            "shard protegido não pode entrar em orphan_files"
+        );
+        let mut hdr = None;
+        commit_prepared_sharded_save(&f, prep, &mut revs, &mut hdr).unwrap();
+        assert!(
+            s2_path.exists(),
+            "salvamento não pode apagar shard protegido"
+        );
+        std::fs::set_permissions(&s2_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (reloaded_after, after_outcome) = load(&f);
+        assert!(matches!(after_outcome, LoadOutcome::Loaded));
+        assert_eq!(
+            reloaded_after.sessions.len(),
+            2,
+            "state.json deve manter session_ids de shards protegidos entre saves e reinícios"
+        );
+
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (empty, state_outcome) = load(&f);
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            matches!(state_outcome, LoadOutcome::ReadError(_)),
+            "chmod 000 em state.json deve retornar ReadError, não Fresh"
+        );
+        assert!(empty.sessions.is_empty());
+    }
+
+    #[test]
+    fn commit_prepared_sharded_save_keeps_pruned_shards_if_header_write_fails() {
+        let d = TestDir::new("header-before-prune");
+        let f = d.join("state.json");
+        let mut st = Store::default();
+        let pid = st.add_project("p", PathBuf::from("/p"), AgentKind::Slim, Autonomy::Edit);
+        let s1 = st.add_session(pid);
+        let s2 = st.add_session(pid);
+
+        let mut revs = std::collections::HashMap::new();
+        let mut hdr = None;
+        let mut buf = Vec::new();
+        save_sharded_with_header_hash(&f, &st, &mut revs, &mut hdr, &mut buf).unwrap();
+        let s2_path = d.join("sessions").join(format!("{s2}.json"));
+        assert!(s2_path.exists());
+        assert!(revs.contains_key(&s2));
+
+        st.remove_session(s2);
+        std::fs::remove_file(&f).unwrap();
+        std::fs::create_dir_all(&f).unwrap();
+
+        let err = save_sharded_with_header_hash(&f, &st, &mut revs, &mut hdr, &mut buf);
+        assert!(err.is_err());
+        assert!(
+            s2_path.exists(),
+            "shard podado deve permanecer no disco quando state.json falha"
+        );
+        assert!(
+            revs.contains_key(&s2),
+            "saved_revs deve reter o shard podado quando state.json falha"
+        );
+        assert!(d.join("sessions").join(format!("{s1}.json")).exists());
     }
 }

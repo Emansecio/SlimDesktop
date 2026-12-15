@@ -254,4 +254,29 @@ impl Wake {
         }
         rings
     }
+
+    /// `true` quando há ao menos uma campainha pendente cujo destinatário satisfaça `can_deliver`.
+    pub fn has_deliverable_pending_ring(&self, mut can_deliver: impl FnMut(&str) -> bool) -> bool {
+        self.pending.keys().any(|name| can_deliver(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_deliverable_pending_ring_respects_predicate() {
+        let mut wake = Wake::default();
+        let ring = Ring {
+            first: 3,
+            last: 3,
+            count: 1,
+            from: vec!["coordinator".into()],
+            direct: true,
+        };
+        wake.park_with_ring("worker", 2, Some(ring));
+        assert!(!wake.has_deliverable_pending_ring(|_| false));
+        assert!(wake.has_deliverable_pending_ring(|name| name == "worker"));
+    }
 }

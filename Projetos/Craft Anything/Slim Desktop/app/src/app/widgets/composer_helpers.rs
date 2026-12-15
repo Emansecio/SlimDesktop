@@ -714,6 +714,33 @@ pub(in crate::app) fn png_full(path: &Path) -> Option<egui::ColorImage> {
     decode_png(path, Some(1600))
 }
 
+/// Resolve um caminho de anexo relativo contra `ws_dir` (com fallback para `proj_path`).
+pub(in crate::app) fn resolve_attachment_path(
+    raw: &str,
+    ws_dir: Option<&Path>,
+    proj_path: Option<&Path>,
+) -> String {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return raw.to_string();
+    }
+    if let Some(ws) = ws_dir {
+        let candidate = ws.join(p);
+        if candidate.exists() || proj_path.is_none() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    if let Some(proj) = proj_path {
+        let candidate = proj.join(p);
+        if candidate.exists() || ws_dir.is_none() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    ws_dir
+        .map(|ws| ws.join(p).to_string_lossy().into_owned())
+        .unwrap_or_else(|| raw.to_string())
+}
+
 /// Miniatura de um anexo PNG, lida uma vez e guardada.
 pub(in crate::app) fn attachment_thumb(
     ui: &Ui,
@@ -1035,4 +1062,48 @@ pub(in crate::app) fn ime_preedit_active(ui: &Ui, edit_id: Id, focused: bool) ->
     }
     set_temp(ui.ctx(), ime_id, ime_preedit);
     ime_preedit || ime_now
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_attachment_path_and_thumb_work_for_relative_path_outside_cwd() {
+        let ws_dir = crate::util::TestDir::new("attach-ws");
+        let proj_dir = crate::util::TestDir::new("attach-proj");
+        let img = egui::ColorImage::filled([8, 8], Color32::from_rgb(12, 180, 90));
+        crate::save_png(&proj_dir.path().join("img.png"), &img).unwrap();
+
+        let resolved =
+            resolve_attachment_path("img.png", Some(ws_dir.path()), Some(proj_dir.path()));
+        let expected = proj_dir
+            .path()
+            .join("img.png")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(resolved, expected);
+        assert!(png_thumbnail(Path::new(&resolved)).is_some());
+
+        let ctx = crate::app::tests::headless();
+        let mut thumbs = HashMap::new();
+        let mut out = ctx.run_ui(crate::app::tests::input(0.0, Vec::new()), |ui| {
+            let tex = attachment_thumb(ui, &resolved, &mut thumbs);
+            assert!(
+                tex.is_some(),
+                "relative attachment resolved to proj_dir must decode"
+            );
+        });
+        out.textures_delta.clear();
+        assert!(thumbs.get(&resolved).is_some_and(Option::is_some));
+
+        // When also present in ws_dir, ws_dir takes precedence over proj_dir.
+        crate::save_png(&ws_dir.path().join("img.png"), &img).unwrap();
+        let resolved_ws =
+            resolve_attachment_path("img.png", Some(ws_dir.path()), Some(proj_dir.path()));
+        assert_eq!(
+            resolved_ws,
+            ws_dir.path().join("img.png").to_string_lossy().into_owned()
+        );
+    }
 }

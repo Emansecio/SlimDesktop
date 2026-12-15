@@ -125,6 +125,10 @@ pub trait Host {
         self.send(session, text);
         true
     }
+    /// `true` quando a sessão tem envio retido pela pessoa (`waiting_held` / `has_held_queued`).
+    fn is_held(&self, _session: u64) -> bool {
+        false
+    }
     /// Remove uma sessão recém-criada quando o `Control::Add` falha (evita sessão órfã na sidebar).
     fn delete_session(&mut self, _session: u64) {}
     /// Entrega instrução imediata durante o turno em andamento (`SteerInbox`).
@@ -166,6 +170,18 @@ pub trait Host {
     /// conflito, ou não deu para prever) e o commit dela que o agente deve juntar na cópia.
     fn work_conflicts(&self, _session: u64) -> Option<(Vec<String>, String)> {
         None
+    }
+    /// Verifica em background (fora de `#[cfg(test)]`) conflitos de outros worktrees após um
+    /// `land`, postando notas `[stale-base]` via canal drenado em `swarm_pump`.
+    fn spawn_stale_worktree_check(
+        &self,
+        _swarm_dir: &Path,
+        _landed_name: &str,
+        _landed_head: &str,
+        _files_summary: &str,
+        _others: Vec<(String, u64)>,
+    ) -> bool {
+        false
     }
 }
 
@@ -698,29 +714,70 @@ impl Engine {
         upto: u64,
         ring: Option<&Ring>,
         host: &mut dyn Host,
-    ) {
+    ) -> bool {
         if host.run_state(session) != RunState::Waiting {
             self.wake.unpark(name);
-            return;
+            return true;
         }
         let (prompt, delivered) = match (self.wake_prompt(name, upto, PUSH_MAX), ring) {
             (Some(p), _) => p,
             (None, Some(r)) => (r.text(), 0),
-            (None, None) => return,
+            (None, None) => return true,
         };
         self.runtime.stuck.remove(name);
         if !host.send_accepted(session, &prompt) {
-            // Não avança cursor nem park em `head`: mantém a menção pendente para entrega futura.
             let since = self.cursor_of(name);
-            self.wake.park_with_ring(name, since, ring.cloned());
-            return;
+            if host.is_held(session) {
+                // Não avança cursor nem park em `head`: mantém a menção pendente para entrega futura.
+                self.wake.park_with_ring(name, since, ring.cloned());
+            } else {
+                self.record_persistent_delivery_failure(name, since);
+            }
+            return false;
         }
-        if !self.finish_send(name, session, delivered, self.roster.head, true, host)
-            && ring.is_some()
-        {
+        if self.finish_send(name, session, delivered, self.roster.head, true, host) {
+            self.wake.unpark(name);
+            true
+        } else {
             let since = self.cursor_of(name);
-            self.wake.park_with_ring(name, since, ring.cloned());
+            if host.is_held(session) {
+                if ring.is_some() {
+                    self.wake.park_with_ring(name, since, ring.cloned());
+                }
+            } else {
+                self.record_persistent_delivery_failure(name, since);
+            }
+            false
         }
+    }
+
+    fn record_persistent_delivery_failure(&mut self, name: &str, since: u64) {
+        self.wake.unpark(name);
+        self.wake.park(name, since);
+        let first_failure = !self.runtime.failed.contains_key(name);
+        let count = self
+            .runtime
+            .failed
+            .get(name)
+            .map_or(1, |(_, n)| n.saturating_add(1));
+        self.runtime.failed.insert(
+            name.to_string(),
+            ("failed to start session".to_string(), count),
+        );
+        if first_failure && name != COORDINATOR {
+            self.note(&format!(
+                "@coordinator member {name} could not start its turn (session unavailable). Switch its model with team model or check its configuration."
+            ));
+        }
+    }
+
+    pub fn has_deliverable_pending_ring(&self, host: &dyn Host) -> bool {
+        !self.meta.stopped
+            && self.wake.has_deliverable_pending_ring(|name| {
+                self.session_of(name).is_some_and(|session| {
+                    host.run_state(session) == RunState::Waiting && !host.is_held(session)
+                })
+            })
     }
 
     fn is_narrator(&self, name: &str) -> bool {
@@ -1358,6 +1415,12 @@ impl Engine {
         shown
     }
 
+    pub fn post_stale_base_note(&mut self, text: &str) {
+        if !self.meta.stopped {
+            self.note(text);
+        }
+    }
+
     /// Após um `land` bem-sucedido, verifica outros worktrees abertos e alerta
     /// apenas aqueles cujo `git merge-tree` já prevê conflito com a nova base.
     fn notify_stale_worktrees(
@@ -1378,18 +1441,29 @@ impl Engine {
             })
             .map(|m| (m.spec.name.clone(), m.spec.session_id))
             .collect();
+        if !cfg!(test)
+            && !others.is_empty()
+            && host.spawn_stale_worktree_check(
+                &self.dir,
+                landed_name,
+                landed_head,
+                files_summary,
+                others.clone(),
+            )
+        {
+            return;
+        }
         for (other, session) in others {
             if let Some((conflict_files, cmd)) = host.work_conflicts(session) {
-                let touched = if files_summary.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", files_summary.replace('@', ""))
-                };
-                let conflicts = worktree::summarize_list(&conflict_files, 8, " ").replace('@', "");
-                let safe_cmd = cmd.replace('@', "");
-                self.note(&format!(
-                    "@coordinator @{other} [stale-base] member {landed_name} landed {landed_head}{touched}; your copy now conflicts in {conflicts}. Run `{safe_cmd}` inside your copy to sync before calling team land."
-                ));
+                let note = format_stale_base_note(
+                    landed_name,
+                    landed_head,
+                    files_summary,
+                    &other,
+                    &conflict_files,
+                    &cmd,
+                );
+                self.note(&note);
             }
         }
     }
@@ -1463,7 +1537,9 @@ impl Engine {
                     self.note(&format!("@coordinator member {name} looks stuck: it was called {REARM_MAX} times in a row and ended its turn without reading the board."));
                 }
             }
-            TurnEnd::Parked | TurnEnd::Gone => {}
+            TurnEnd::Parked | TurnEnd::Gone => {
+                self.narrator_pending.remove(&name);
+            }
         }
     }
 
@@ -1847,8 +1923,35 @@ impl Engine {
         // As primeiras mensagens saem depois do pedido inteiro (mesmo que ele tenha falhado no
         // meio): cada agente novo começa sabendo quem são os outros.
         for (name, brief_n) in std::mem::take(&mut self.starting) {
-            if let Some(session) = self.session_of(&name) {
-                self.deliver(&name, session, brief_n, None, host);
+            if let Some(session) = self.session_of(&name)
+                && !self.deliver(&name, session, brief_n, None, host)
+            {
+                if host.is_held(session) {
+                    let from = self
+                        .entries
+                        .iter()
+                        .find(|e| e.n == brief_n)
+                        .map_or_else(|| vec![COORDINATOR.to_string()], |e| vec![e.from.clone()]);
+                    let ring = Ring {
+                        first: brief_n,
+                        last: brief_n,
+                        count: 1,
+                        from,
+                        direct: true,
+                    };
+                    self.wake.park_with_ring(&name, brief_n, Some(ring));
+                } else {
+                    self.wake.unpark(&name);
+                    self.wake.park(&name, brief_n);
+                    self.runtime
+                        .failed
+                        .insert(name.clone(), ("failed to start session".to_string(), 1));
+                    if name != COORDINATOR {
+                        self.note(&format!(
+                            "@coordinator member {name} failed to start its initial turn (session could not be started). Switch its model with team model or check its configuration."
+                        ));
+                    }
+                }
             }
         }
         res
@@ -2509,15 +2612,25 @@ impl Engine {
         ))
     }
 
-    /// Pede a integração do trabalho de `name` (que tem pasta própria) ao checkout da pessoa. O
-    /// app guarda num commit o que estiver solto e só junta depois que ela confirmar na tela.
-    fn land(
+    pub fn preflight_land(
         &mut self,
         actor: &str,
         name: &str,
         force: bool,
-        host: &mut dyn Host,
-    ) -> Result<String, String> {
+        host: &dyn Host,
+    ) -> Result<u64, String> {
+        let _ = self.read_new();
+        self.check_land_preconditions(actor, name, force, host)
+            .map(|(session, _, _)| session)
+    }
+
+    fn check_land_preconditions(
+        &self,
+        actor: &str,
+        name: &str,
+        force: bool,
+        host: &dyn Host,
+    ) -> Result<(u64, Option<VerifierVerdict>, bool), String> {
         if self.meta.stopped {
             return Err(
                 "the swarm is stopped; nothing is integrated until the person writes again".into(),
@@ -2571,6 +2684,20 @@ impl Engine {
                 v.verifier, v.post_n
             ));
         }
+        Ok((session, verdict, has_verifier))
+    }
+
+    /// Pede a integração do trabalho de `name` (que tem pasta própria) ao checkout da pessoa. O
+    /// app guarda num commit o que estiver solto e só junta depois que ela confirmar na tela.
+    fn land(
+        &mut self,
+        actor: &str,
+        name: &str,
+        force: bool,
+        host: &mut dyn Host,
+    ) -> Result<String, String> {
+        let (session, verdict, has_verifier) =
+            self.check_land_preconditions(actor, name, force, host)?;
         let pending = host.work_snapshot(session, &format!("swarm: work of @{name}"))?;
         if pending.commits == 0 {
             return Err(format!("@{name} has nothing new to integrate"));
@@ -2630,6 +2757,35 @@ impl Engine {
             self.note(&format!("{actor} steered member {name} mid-turn."));
             Ok(format!("Steered @{name} mid-turn."))
         } else {
+            let mut delivered = 0u64;
+            let payload = if state == RunState::Waiting
+                && let Some((intro, d)) = self.wake_prompt(name, self.roster.head, PUSH_MAX)
+            {
+                delivered = d;
+                format!("{intro}\n\n{msg}")
+            } else {
+                msg
+            };
+            if !host.send_accepted(session, &payload) {
+                if state == RunState::Waiting {
+                    let since = self.cursor_of(name);
+                    self.wake.park(name, since);
+                }
+                return Err(format!(
+                    "could not deliver steering instruction to @{name} right now"
+                ));
+            }
+            if state == RunState::Waiting {
+                if !self.finish_send(name, session, delivered, self.roster.head, false, host) {
+                    let since = self.cursor_of(name);
+                    self.wake.park(name, since);
+                    return Err(format!(
+                        "could not start @{name}'s session with the steering instruction"
+                    ));
+                }
+            } else {
+                self.finish_send(name, session, delivered, self.roster.head, false, host);
+            }
             if self.roster.get(name).is_some_and(|m| m.paused) {
                 let _ = self.append(Entry::control(
                     APP,
@@ -2641,17 +2797,6 @@ impl Engine {
             self.runtime.stuck.remove(name);
             self.runtime.failed.remove(name);
             self.wake.unpark(name);
-            let mut delivered = 0u64;
-            let payload = if state == RunState::Waiting
-                && let Some((intro, d)) = self.wake_prompt(name, self.roster.head, PUSH_MAX)
-            {
-                delivered = d;
-                format!("{intro}\n\n{msg}")
-            } else {
-                msg
-            };
-            host.send(session, &payload);
-            self.finish_send(name, session, delivered, self.roster.head, false, host);
             if state == RunState::Waiting {
                 Ok(format!(
                     "@{name} was not mid-turn; delivered the instruction as its next message."
@@ -3232,4 +3377,338 @@ pub(super) fn normalize_post_fingerprint(text: &str) -> String {
     if out.len() < 24 { String::new() } else { out }
 }
 
+pub(super) fn format_stale_base_note(
+    landed_name: &str,
+    landed_head: &str,
+    files_summary: &str,
+    other: &str,
+    conflict_files: &[String],
+    cmd: &str,
+) -> String {
+    let touched = if files_summary.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", files_summary.replace('@', ""))
+    };
+    let conflicts = worktree::summarize_list(conflict_files, 8, " ").replace('@', "");
+    let safe_cmd = cmd.replace('@', "");
+    format!(
+        "@coordinator @{other} [stale-base] member {landed_name} landed {landed_head}{touched}; your copy now conflicts in {conflicts}. Run `{safe_cmd}` inside your copy to sync before calling team land."
+    )
+}
+
 use crate::text_util::one_line;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swarm::mcp::ToolHost;
+    use crate::swarm::tools::MemberTools;
+
+    #[derive(Default)]
+    struct MockHost {
+        next: u64,
+        working: HashSet<u64>,
+        held: HashSet<u64>,
+        reject_send: HashSet<u64>,
+        sent: Vec<(u64, String)>,
+    }
+
+    impl Host for MockHost {
+        fn create_session(
+            &mut self,
+            _swarm: &str,
+            _spec: &MemberSpec,
+            _fork: Option<u64>,
+        ) -> Result<u64, String> {
+            self.next += 1;
+            Ok(100 + self.next)
+        }
+
+        fn send(&mut self, session: u64, text: &str) {
+            self.sent.push((session, text.to_string()));
+            self.working.insert(session);
+        }
+
+        fn send_accepted(&mut self, session: u64, text: &str) -> bool {
+            if self.held.contains(&session) || self.reject_send.contains(&session) {
+                return false;
+            }
+            self.send(session, text);
+            true
+        }
+
+        fn is_held(&self, session: u64) -> bool {
+            self.held.contains(&session)
+        }
+
+        fn stop(&mut self, session: u64) {
+            self.working.remove(&session);
+        }
+
+        fn set_model(&mut self, _session: u64, _model: &str) {}
+
+        fn run_state(&self, session: u64) -> RunState {
+            if self.working.contains(&session) {
+                RunState::Working
+            } else {
+                RunState::Waiting
+            }
+        }
+
+        fn models(&self, _project: u64) -> Vec<String> {
+            vec!["mock-small".into(), "mock-large".into()]
+        }
+
+        fn tokens(&self, _session: u64) -> u64 {
+            0
+        }
+
+        fn silent_secs(&self, _session: u64) -> f64 {
+            0.0
+        }
+
+        fn work_pending(&self, _session: u64) -> Result<Pending, String> {
+            Ok(Pending::default())
+        }
+
+        fn work_snapshot(&mut self, _session: u64, _message: &str) -> Result<Pending, String> {
+            Ok(Pending::default())
+        }
+
+        fn work_land(&mut self, _session: u64, _expect: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+
+        fn work_drop(&mut self, _session: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn narrator_is_unparked_while_working_and_does_not_spuriously_wake_after_board_read() {
+        let tmp = crate::util::TestDir::new("eng-narrator-unpark");
+        let mut eng = Engine::create(tmp.path(), 1, 1, AgentKind::Mock, "mock-small").unwrap();
+        let mut host = MockHost::default();
+        eng.handle_inprocess(
+            COORDINATOR,
+            &json!({"action": "add", "name": "scribe", "role": "narrator", "brief": "Summarize."}),
+            &mut host,
+        )
+        .unwrap();
+        let scribe_sid = eng.roster.get("scribe").unwrap().spec.session_id;
+        host.working.remove(&scribe_sid);
+        eng.turn_ended(scribe_sid, None, &mut host);
+        assert!(eng.is_parked("scribe"));
+
+        // 1) Passive post queues in narrator_pending (debounce), then direct mention flushes it.
+        let mut coord_tools = MemberTools::open(eng.dir.clone(), COORDINATOR);
+        coord_tools
+            .call("board_post", &json!({"text": "passive update"}))
+            .unwrap();
+        eng.poll(&mut host).unwrap();
+        assert!(eng.is_parked("scribe"));
+        assert!(!eng.narrator_pending.is_empty());
+
+        coord_tools
+            .call("board_post", &json!({"text": "@scribe summarize now"}))
+            .unwrap();
+        eng.poll(&mut host).unwrap();
+        assert!(host.working.contains(&scribe_sid));
+        assert!(
+            !eng.is_parked("scribe"),
+            "narrator must be unparked while working after deliver()"
+        );
+
+        // 2) While working, another post arrives; scribe reads board via board_read before turn ends.
+        coord_tools
+            .call("board_post", &json!({"text": "post while scribe works"}))
+            .unwrap();
+        eng.poll(&mut host).unwrap();
+        let mut scribe_tools = MemberTools::open(eng.dir.clone(), "scribe");
+        scribe_tools.call("board_read", &json!({})).unwrap();
+        // Inject a stale narrator_pending entry to also verify turn_ended clears it when caught up.
+        eng.narrator_pending.insert(
+            "scribe".into(),
+            (
+                Ring {
+                    first: 1,
+                    last: 1,
+                    count: 1,
+                    from: vec![COORDINATOR.into()],
+                    direct: false,
+                },
+                Instant::now() - NARRATOR_DEBOUNCE - Duration::from_secs(1),
+            ),
+        );
+        let sent_before_end = host.sent.iter().filter(|(s, _)| *s == scribe_sid).count();
+        host.working.remove(&scribe_sid);
+        eng.turn_ended(scribe_sid, None, &mut host);
+        assert!(
+            !eng.narrator_pending.contains_key("scribe"),
+            "turn_ended must clear narrator_pending when narrator has no unread posts"
+        );
+        let _ = eng.idle_tick(&mut host, Instant::now() + NARRATOR_DEBOUNCE);
+        eng.poll(&mut host).unwrap();
+        assert_eq!(
+            host.sent.iter().filter(|(s, _)| *s == scribe_sid).count(),
+            sent_before_end,
+            "narrator must not get a spurious wake after reading all posts"
+        );
+        super::super::inprocess::evict_swarm(&eng.dir);
+    }
+
+    #[test]
+    fn dispatch_team_brief_rejection_handles_held_vs_persistent_failure() {
+        let tmp = crate::util::TestDir::new("eng-dispatch-reject");
+        let mut eng = Engine::create(tmp.path(), 1, 1, AgentKind::Mock, "mock-small").unwrap();
+        let mut host = MockHost::default();
+
+        // Case A: transient hold (`is_held == true` for session 101) -> parks with synthesized Ring, delivers on release.
+        host.held.insert(101);
+        eng.handle_inprocess(
+            COORDINATOR,
+            &json!({"action": "add", "name": "heldw", "brief": "Held worker task"}),
+            &mut host,
+        )
+        .unwrap();
+        let held_sid = eng.roster.get("heldw").unwrap().spec.session_id;
+        assert_eq!(held_sid, 101);
+        assert!(!host.sent.iter().any(|(s, _)| *s == held_sid));
+        assert!(eng.failure("heldw").is_none());
+        assert!(!eng.has_deliverable_pending_ring(&host));
+
+        host.held.remove(&held_sid);
+        assert!(eng.has_deliverable_pending_ring(&host));
+        eng.poll(&mut host).unwrap();
+        assert!(
+            host.sent
+                .iter()
+                .any(|(s, t)| *s == held_sid && t.contains("Held worker task")),
+            "held worker must receive brief once released"
+        );
+
+        // Case B: persistent rejection (`is_held == false`) -> marks failed and notifies @coordinator without retry spam.
+        host.reject_send.insert(102);
+        eng.handle_inprocess(
+            COORDINATOR,
+            &json!({"action": "add", "name": "badw", "brief": "Broken worker task"}),
+            &mut host,
+        )
+        .unwrap();
+        let bad_sid = eng.roster.get("badw").unwrap().spec.session_id;
+        assert_eq!(bad_sid, 102);
+        assert_eq!(eng.state("badw", &host), State::Failed);
+        assert!(eng.failure("badw").is_some());
+        assert!(
+            eng.entries.iter().any(|e| e.kind == Kind::Note
+                && e.text.contains("badw")
+                && e.mentions_member(COORDINATOR)),
+            "persistent initial brief failure must notify @coordinator"
+        );
+        let coord_sent_before = host.sent.len();
+        eng.poll(&mut host).unwrap();
+        eng.poll(&mut host).unwrap();
+        assert!(
+            !eng.has_deliverable_pending_ring(&host),
+            "non-held initial brief failure must not loop in wake.pending"
+        );
+        let bad_attempts = host.sent[coord_sent_before..]
+            .iter()
+            .filter(|(s, _)| *s == bad_sid)
+            .count();
+        assert_eq!(
+            bad_attempts, 0,
+            "must not spam retries for persistent failure"
+        );
+        super::super::inprocess::evict_swarm(&eng.dir);
+    }
+
+    #[test]
+    fn steer_member_failure_returns_err_preserves_cursor_and_defers_state_clear() {
+        let tmp = crate::util::TestDir::new("eng-steer-reject");
+        let mut eng = Engine::create(tmp.path(), 1, 1, AgentKind::Mock, "mock-small").unwrap();
+        let mut host = MockHost::default();
+        eng.handle_inprocess(
+            COORDINATOR,
+            &json!({"action": "add", "name": "worker", "brief": "Initial brief"}),
+            &mut host,
+        )
+        .unwrap();
+        let worker_sid = eng.roster.get("worker").unwrap().spec.session_id;
+        host.working.remove(&worker_sid);
+        eng.turn_ended(worker_sid, Some("turn error"), &mut host);
+        assert_eq!(eng.state("worker", &host), State::Failed);
+
+        let mut coord_tools = MemberTools::open(eng.dir.clone(), COORDINATOR);
+        coord_tools
+            .call("board_post", &json!({"text": "unread context"}))
+            .unwrap();
+        eng.poll(&mut host).unwrap();
+        let cursor_before = cursors::effective(&eng.dir, "worker");
+
+        host.reject_send.insert(worker_sid);
+        let err = eng
+            .handle_inprocess(
+                COORDINATOR,
+                &json!({"action": "steer", "name": "worker", "text": "try new approach"}),
+                &mut host,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("could not deliver steering instruction"),
+            "{err}"
+        );
+        assert_eq!(cursors::effective(&eng.dir, "worker"), cursor_before);
+        assert!(eng.is_parked("worker"));
+        assert_eq!(
+            eng.state("worker", &host),
+            State::Failed,
+            "failed state must remain until send_accepted succeeds"
+        );
+        super::super::inprocess::evict_swarm(&eng.dir);
+    }
+
+    #[test]
+    fn deliver_non_held_persistent_rejection_does_not_requeue_pending_ring() {
+        let tmp = crate::util::TestDir::new("eng-deliver-no-loop");
+        let mut eng = Engine::create(tmp.path(), 1, 1, AgentKind::Mock, "mock-small").unwrap();
+        let mut host = MockHost::default();
+        eng.handle_inprocess(
+            COORDINATOR,
+            &json!({"action": "add", "name": "worker", "brief": "Initial brief"}),
+            &mut host,
+        )
+        .unwrap();
+        let worker_sid = eng.roster.get("worker").unwrap().spec.session_id;
+        host.working.remove(&worker_sid);
+        eng.turn_ended(worker_sid, None, &mut host);
+
+        host.reject_send.insert(worker_sid);
+        let mut coord_tools = MemberTools::open(eng.dir.clone(), COORDINATOR);
+        coord_tools
+            .call("board_post", &json!({"text": "@worker new task"}))
+            .unwrap();
+        eng.poll(&mut host).unwrap();
+        assert!(!eng.has_deliverable_pending_ring(&host));
+        assert_eq!(eng.state("worker", &host), State::Failed);
+        let sent_after_first = host.sent.len();
+        let notes_after_first = eng.entries.len();
+        eng.poll(&mut host).unwrap();
+        let worker_sends = host.sent.iter().filter(|(s, _)| *s == worker_sid).count();
+        assert_eq!(
+            worker_sends, 1,
+            "worker must not be retried after initial brief"
+        );
+        assert_eq!(
+            host.sent.len(),
+            sent_after_first + 1,
+            "coordinator must be woken once with the failure note"
+        );
+        let sent_after_notify = host.sent.len();
+        eng.poll(&mut host).unwrap();
+        assert_eq!(host.sent.len(), sent_after_notify);
+        assert_eq!(eng.entries.len(), notes_after_first);
+        super::super::inprocess::evict_swarm(&eng.dir);
+    }
+}

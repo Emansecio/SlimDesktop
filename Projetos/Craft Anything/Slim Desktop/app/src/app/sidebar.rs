@@ -986,18 +986,18 @@ impl App {
             .iter()
             .map(|&idx| self.store.sessions[idx].id)
             .collect();
-        let mut coord_swarms: HashMap<u64, Vec<String>> = HashMap::new();
-        let mut worker_swarm: HashMap<u64, String> = HashMap::new();
+        let mut coord_swarms: HashMap<u64, Vec<&str>> = HashMap::new();
+        let mut worker_swarm: HashMap<u64, &str> = HashMap::new();
         for &idx in indices.iter() {
             let s = &self.store.sessions[idx];
-            let mut owned = s.past_swarms.clone();
+            let mut owned: Vec<&str> = s.past_swarms.iter().map(String::as_str).collect();
             if let Some(l) = s.swarm.as_ref() {
                 if l.member == crate::swarm::mentions::COORDINATOR {
-                    if !owned.iter().any(|id| id == &l.id) {
-                        owned.push(l.id.clone());
+                    if !owned.contains(&l.id.as_str()) {
+                        owned.push(l.id.as_str());
                     }
                 } else {
-                    worker_swarm.insert(s.id, l.id.clone());
+                    worker_swarm.insert(s.id, l.id.as_str());
                 }
             }
             if !owned.is_empty() {
@@ -1010,7 +1010,7 @@ impl App {
             swarm_panel::agents_under_coordinators(
                 &raw,
                 |id| coord_swarms.get(&id).map(Vec::as_slice).unwrap_or(&[]),
-                |id| worker_swarm.get(&id).map(String::as_str),
+                |id| worker_swarm.get(&id).copied(),
             )
         }
     }

@@ -1671,37 +1671,46 @@ impl App {
         &mut self,
         sid: u64,
         proj: &Project,
-    ) -> HashSet<String> {
-        let edits: Vec<(usize, String, String)> = self
-            .store
-            .session(sid)
-            .map(|s| {
-                s.messages
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, m)| match m {
-                        Msg::Tool {
-                            name,
-                            input,
-                            is_error: false,
-                            ..
-                        } if is_edit_tool(name) => Some((k, name.clone(), input.clone())),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+    ) -> std::rc::Rc<HashSet<String>> {
+        let Some(sess) = self.store.session_arc(sid) else {
+            return std::rc::Rc::default();
+        };
         let ws_dir = self.active_workspace_dir(proj);
+        if let Some((csid, crev, cws, cproj, cached)) = &self.ws.changes.session_touched_cache
+            && *csid == sid
+            && *crev == sess.rev
+            && *cws == ws_dir
+            && *cproj == proj.path
+        {
+            return std::rc::Rc::clone(cached);
+        }
         let mut out = HashSet::new();
-        for (k, name, input) in edits {
-            for f in &self.facts(sid, k, &name, &input).files {
-                let rel = rel_to_workspace(Path::new(f), &ws_dir, &proj.path);
-                if !rel.is_empty() {
-                    out.insert(rel);
+        for (k, m) in sess.messages.iter().enumerate() {
+            if let Msg::Tool {
+                name,
+                input,
+                is_error: false,
+                ..
+            } = m
+                && is_edit_tool(name)
+            {
+                for f in &self.facts(sid, k, name, input).files {
+                    let rel = rel_to_workspace(Path::new(f), &ws_dir, &proj.path);
+                    if !rel.is_empty() {
+                        out.insert(rel);
+                    }
                 }
             }
         }
-        out
+        let rc = std::rc::Rc::new(out);
+        self.ws.changes.session_touched_cache = Some((
+            sid,
+            sess.rev,
+            ws_dir,
+            proj.path.clone(),
+            std::rc::Rc::clone(&rc),
+        ));
+        rc
     }
 
     pub(in crate::app) fn changes_tab(&mut self, ui: &mut Ui, proj: &Project) {
@@ -1739,7 +1748,7 @@ impl App {
                 .map(|sid| self.session_touched_rel_paths(sid, proj))
                 .unwrap_or_default()
         } else {
-            HashSet::new()
+            std::rc::Rc::default()
         };
         let list = |this: &mut Self, ui: &mut Ui| {
             ui.horizontal(|ui| {
@@ -4370,5 +4379,77 @@ pub(in crate::app) fn fmt_size(bytes: u64) -> String {
         0..1024 => format!("{bytes} B"),
         1024..1_048_576 => format!("{} KB", agent::decimal_br(bytes as f64 / 1024.0, 1)),
         _ => format!("{} MB", agent::decimal_br(bytes as f64 / 1_048_576.0, 1)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_touched_rel_paths_hits_cache_and_invalidates_on_rev_or_ws_dir_change() {
+        let dir = crate::util::TestDir::new("ws-touched-cache");
+        let proj_dir = dir.path().join("proj");
+        let wt_dir = dir.path().join("wt");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+
+        let mut st = Store::default();
+        let pid = st.add_project("p", proj_dir.clone(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        st.selected_session = Some(sid);
+        {
+            let s = st.session_mut(sid).unwrap();
+            s.messages.push(Msg::Tool {
+                id: "e1".into(),
+                name: "Edit".into(),
+                input: format!(
+                    r#"{{"file_path":"{}"}}"#,
+                    proj_dir.join("src/lib.rs").display()
+                ),
+                output: Some("ok".into()),
+                is_error: false,
+                started_ms: 1,
+                ended_ms: 2,
+            });
+            s.rev = 1;
+        }
+        let mut app = App::new(st, None, None);
+        let proj = app.store.project(pid).unwrap().clone();
+
+        let first = app.session_touched_rel_paths(sid, &proj);
+        assert!(first.contains("src/lib.rs"));
+        let hit = app.session_touched_rel_paths(sid, &proj);
+        assert!(
+            std::rc::Rc::ptr_eq(&first, &hit),
+            "unchanged (sid, rev, ws_dir, proj.path) must return cached Rc"
+        );
+
+        // Invalidation on `rev` change.
+        app.store.session_mut(sid).unwrap().rev += 1;
+        let after_rev = app.session_touched_rel_paths(sid, &proj);
+        assert!(
+            !std::rc::Rc::ptr_eq(&first, &after_rev),
+            "rev change must invalidate session_touched_cache"
+        );
+
+        // Invalidation on `ws_dir` change (e.g., switching to a worktree cwd).
+        {
+            let s = app.store.session_mut(sid).unwrap();
+            s.cwd = Some(wt_dir.clone());
+            s.work = Some(crate::swarm::worktree::Work {
+                kind: crate::swarm::roster::Workspace::Copy,
+                root: wt_dir.clone(),
+                cwd: wt_dir,
+                branch: "slim/wt-cache".into(),
+                base: "deadbeef".into(),
+                landed: String::new(),
+            });
+        }
+        let after_ws = app.session_touched_rel_paths(sid, &proj);
+        assert!(
+            !std::rc::Rc::ptr_eq(&after_rev, &after_ws),
+            "ws_dir change must invalidate session_touched_cache"
+        );
     }
 }

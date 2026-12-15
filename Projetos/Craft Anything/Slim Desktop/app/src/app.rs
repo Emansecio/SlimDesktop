@@ -376,7 +376,12 @@ pub(in crate::app) struct ChangesView {
     pub(in crate::app) discard_confirm: Option<String>,
     /// Branch git atual do diretório em uso (atualizado junto ao status git).
     pub(in crate::app) branch: Option<String>,
+    /// Cache de caminhos relativos tocados pela sessão selecionada: `(sid, rev, ws_dir, proj_path, paths)`.
+    pub(in crate::app) session_touched_cache: Option<SessionTouchedCache>,
 }
+
+pub(in crate::app) type SessionTouchedCache =
+    (u64, u64, PathBuf, PathBuf, std::rc::Rc<HashSet<String>>);
 
 #[derive(Default)]
 pub(in crate::app) struct FileTree {
@@ -633,6 +638,8 @@ pub(in crate::app) struct TranscriptCache {
     pub(in crate::app) md: HashMap<u64, (String, std::sync::Arc<[MdBlock]>)>,
     /// Estado incremental da resposta que está chegando em streaming (evita re-analisar o prefixo estável).
     pub(in crate::app) stream_md: Option<StreamMdState>,
+    /// Estado incremental do raciocínio (`Msg::Thinking`) expandido em streaming.
+    pub(in crate::app) think_stream_md: Option<ThinkStreamMdState>,
     /// Altura medida de mensagens finalizadas do agente, por `(sessão, índice)`.
     pub(in crate::app) msg_heights: HashMap<(u64, usize), HeightEntry>,
     /// Altura medida de mensagens da pessoa fora da tela, por `(sessão, índice)`.
@@ -644,6 +651,8 @@ pub(in crate::app) struct TranscriptCache {
     pub(in crate::app) find: Option<Find>,
     /// Achados da busca na conversa: (sessão, `rev`, mensagens, texto buscado, índices).
     pub(in crate::app) find_hits: Option<FindHitsCache>,
+    /// Instante da última atualização de `find_hits` (para limitar recomputação durante streaming).
+    pub(in crate::app) find_hits_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -1411,6 +1420,18 @@ pub(in crate::app) struct StreamMdState {
     pub(in crate::app) stable_blocks: Vec<MdBlock>,
     pub(in crate::app) last_shown_chars: usize,
     pub(in crate::app) last_shown_bytes: usize,
+}
+
+/// Estado incremental do Markdown durante o streaming de um bloco de raciocínio expandido.
+#[derive(Default)]
+pub(in crate::app) struct ThinkStreamMdState {
+    pub(in crate::app) sid: u64,
+    pub(in crate::app) msg_idx: usize,
+    pub(in crate::app) last_len: usize,
+    pub(in crate::app) last_sig: u64,
+    pub(in crate::app) stable_bytes: usize,
+    pub(in crate::app) stable_blocks: Vec<MdBlock>,
+    pub(in crate::app) tail_blocks: Vec<MdBlock>,
 }
 
 /// O que uma sessão era quando a busca a leu (ver `App::search_hits`).

@@ -1251,9 +1251,7 @@ impl App {
                             self.comp.history_stash = self.composer.clone();
                             Some(prompts.len() - 1)
                         }
-                        Some(idx) if idx > 0 => Some(idx - 1),
-                        Some(0) => Some(0),
-                        _ => None,
+                        Some(idx) => Some(idx.saturating_sub(1).min(prompts.len() - 1)),
                     };
                     if let Some(i) = next {
                         self.comp.history_idx = Some(i);
@@ -1261,9 +1259,10 @@ impl App {
                         focus_composer_at_end(ui.ctx(), &self.composer);
                     }
                 } else if want_down && let Some(idx) = self.comp.history_idx {
-                    if idx + 1 < prompts.len() {
-                        self.comp.history_idx = Some(idx + 1);
-                        self.composer = prompts[idx + 1].clone();
+                    if let Some(next) = idx.checked_add(1).filter(|&n| n < prompts.len()) {
+                        let next = next.min(prompts.len() - 1);
+                        self.comp.history_idx = Some(next);
+                        self.composer = prompts[next].clone();
                     } else {
                         self.comp.history_idx = None;
                         self.composer = std::mem::take(&mut self.comp.history_stash);
@@ -1381,8 +1380,28 @@ impl App {
                             .layouter(&mut layouter),
                     )
                 };
+                let attach_roots = (!self.comp.attachments.is_empty())
+                    .then(|| {
+                        pid.and_then(|id| self.store.project(id).cloned())
+                            .map(|proj| (self.active_workspace_dir(&proj), proj.path))
+                    })
+                    .flatten();
+                let resolved_attachments: Vec<String> = self
+                    .comp
+                    .attachments
+                    .iter()
+                    .map(|a| {
+                        resolve_attachment_path(
+                            a,
+                            attach_roots.as_ref().map(|(w, _)| w.as_path()),
+                            attach_roots.as_ref().map(|(_, p)| p.as_path()),
+                        )
+                    })
+                    .collect();
                 if !self.comp.attach_thumbs.is_empty() {
-                    self.comp.attach_thumbs.retain(|k, _| self.comp.attachments.iter().any(|a| a == k));
+                    self.comp
+                        .attach_thumbs
+                        .retain(|k, _| resolved_attachments.iter().any(|r| r == k));
                 }
                 egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
                     eased_height(ui, Id::unique(("composer-anim", sid)), |ui| {
@@ -1406,12 +1425,12 @@ impl App {
                             {
                                 strip_mode_cmd = Some(SUBAGENTS_COMMAND);
                             }
-                            if !self.comp.attachments.is_empty() {
+                            if !resolved_attachments.is_empty() {
                                 egui::Frame::NONE.inner_margin(margin_trbl(TEXT_INSET as i8, 0, 0, 10)).show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = Vec2::splat(6.0);
-                                        for (i, a) in self.comp.attachments.iter().enumerate() {
-                                            if attachment_pill(ui, &p, a, &mut self.comp.attach_thumbs).clicked() {
+                                        for (i, resolved) in resolved_attachments.iter().enumerate() {
+                                            if attachment_pill(ui, &p, resolved, &mut self.comp.attach_thumbs).clicked() {
                                                 remove = Some(i);
                                             }
                                         }
@@ -4191,6 +4210,38 @@ pub(in crate::app) struct Find {
     pub(in crate::app) scroll: bool,
 }
 
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    let mut needle_chars = needle_lower.chars();
+    let Some(first_nc) = needle_chars.next() else {
+        return true;
+    };
+    for (i, ch) in haystack.char_indices() {
+        let mut lc = ch.to_lowercase();
+        if lc.next() != Some(first_nc) {
+            continue;
+        }
+        let mut rest_h = lc.chain(
+            haystack[i + ch.len_utf8()..]
+                .chars()
+                .flat_map(char::to_lowercase),
+        );
+        if needle_chars.clone().all(|nc| rest_h.next() == Some(nc)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Mensagens (da pessoa, agente, status, raciocínio e passos) que contêm o texto buscado.
 pub(in crate::app) fn find_hits(msgs: &[Msg], query: &str) -> Vec<usize> {
     let q = query.trim().to_lowercase();
@@ -4203,19 +4254,19 @@ pub(in crate::app) fn find_hits(msgs: &[Msg], query: &str) -> Vec<usize> {
             Msg::User { text, .. }
             | Msg::Assistant { text }
             | Msg::Status { text, .. }
-            | Msg::Thinking { text, .. } => text.to_lowercase().contains(&q),
+            | Msg::Thinking { text, .. } => contains_ignore_case(text, &q),
             Msg::Tool {
                 name,
                 input,
                 output,
                 ..
             } => {
-                name.to_lowercase().contains(&q)
-                    || tool_summary(input).to_lowercase().contains(&q)
-                    || input.to_lowercase().contains(&q)
+                contains_ignore_case(name, &q)
+                    || contains_ignore_case(&tool_summary(input), &q)
+                    || contains_ignore_case(input, &q)
                     || output
                         .as_deref()
-                        .is_some_and(|o| o.to_lowercase().contains(&q))
+                        .is_some_and(|o| contains_ignore_case(o, &q))
             }
         })
         .map(|(i, _)| i)
@@ -4442,4 +4493,131 @@ pub(in crate::app) fn context_chip_tooltip(
         agent::int_br(window),
         auto_compact_status_text(auto_pct),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composer_arrow_up_clamps_out_of_bounds_history_idx() {
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        st.selected_session = Some(sid);
+        for p in ["p1", "p2", "p3"] {
+            st.session_mut(sid).unwrap().messages.push(Msg::User {
+                text: p.into(),
+                at_ms: 1,
+                model: String::new(),
+            });
+        }
+        let mut app = App::new(st, None, None);
+        let ctx = crate::app::tests::headless();
+        let _ = crate::app::tests::run_frame(&ctx, 0.0, |ui| {
+            ui.memory_mut(|m| m.request_focus(composer_id()));
+            app.composer_box(ui, Some(sid));
+        });
+
+        app.comp.history_idx = Some(2);
+        app.composer = "p3".into();
+
+        // Simulate rewind/truncate down to 1 prompt while history_idx was still Some(2).
+        app.store.session_mut(sid).unwrap().messages.truncate(1);
+
+        let up = vec![crate::app::tests::key_ev(
+            Key::ArrowUp,
+            egui::Modifiers::NONE,
+        )];
+        let mut out1 = ctx.run_ui(crate::app::tests::input(0.05, up), |ui| {
+            app.composer_box(ui, Some(sid));
+        });
+        out1.textures_delta.clear();
+        assert_eq!(app.comp.history_idx, Some(0));
+        assert_eq!(app.composer, "p1");
+
+        // Also test ArrowDown clamping when out-of-bounds.
+        app.comp.history_idx = Some(5);
+        app.comp.history_stash = "rascunho".into();
+        let down = vec![crate::app::tests::key_ev(
+            Key::ArrowDown,
+            egui::Modifiers::NONE,
+        )];
+        let mut out2 = ctx.run_ui(crate::app::tests::input(0.10, down), |ui| {
+            app.composer_box(ui, Some(sid));
+        });
+        out2.textures_delta.clear();
+        assert_eq!(app.comp.history_idx, None);
+        assert_eq!(app.composer, "rascunho");
+    }
+
+    #[test]
+    fn composer_relative_attachment_thumb_resolves_and_survives_retain() {
+        let dir = crate::util::TestDir::new("composer-rel-thumb");
+        let img = egui::ColorImage::filled([8, 8], Color32::from_rgb(20, 120, 220));
+        crate::save_png(&dir.path().join("img.png"), &img).unwrap();
+
+        let mut st = Store::default();
+        let pid = st.add_project(
+            "p",
+            dir.path().to_path_buf(),
+            AgentKind::Slim,
+            Autonomy::Edit,
+        );
+        let sid = st.add_session(pid);
+        st.selected_session = Some(sid);
+        let mut app = App::new(st, None, None);
+        app.comp.attachments = vec!["img.png".into()];
+
+        let expected_key = dir.path().join("img.png").to_string_lossy().into_owned();
+        let ctx = crate::app::tests::headless();
+        for t in [0.0, 0.05] {
+            let _ = crate::app::tests::run_frame(&ctx, t, |ui| {
+                app.composer_tray(ui, Some(sid), false);
+            });
+            assert!(
+                app.comp
+                    .attach_thumbs
+                    .get(&expected_key)
+                    .is_some_and(Option::is_some),
+                "resolved relative attachment thumb must decode and survive retain on frame t={t}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_hits_zero_alloc_matches_ascii_and_pt_br_accents() {
+        let msgs = vec![
+            Msg::User {
+                text: "Revisar AÇÃO de autenticação".into(),
+                at_ms: 1,
+                model: String::new(),
+            },
+            Msg::Assistant {
+                text: "Tudo CONCLUÍDO com café e pão.".into(),
+            },
+            Msg::Tool {
+                id: "1".into(),
+                name: "Bash".into(),
+                input: r#"{"command":"echo ÓTIMO"}"#.into(),
+                output: Some("Saída: Órgão".into()),
+                is_error: false,
+                started_ms: 1,
+                ended_ms: 2,
+            },
+            Msg::Thinking {
+                text: "Verificando ASCII pure case".into(),
+                at_ms: 1,
+            },
+        ];
+
+        assert_eq!(find_hits(&msgs, "ação"), vec![0]);
+        assert_eq!(find_hits(&msgs, "AUTENTICAÇÃO"), vec![0]);
+        assert_eq!(find_hits(&msgs, "concluído"), vec![1]);
+        assert_eq!(find_hits(&msgs, "CAFÉ"), vec![1]);
+        assert_eq!(find_hits(&msgs, "ótimo"), vec![2]);
+        assert_eq!(find_hits(&msgs, "órgão"), vec![2]);
+        assert_eq!(find_hits(&msgs, "ascii PURE"), vec![3]);
+        assert!(find_hits(&msgs, "   ").is_empty());
+    }
 }

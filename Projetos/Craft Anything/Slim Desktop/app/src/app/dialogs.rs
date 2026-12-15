@@ -805,6 +805,10 @@ impl App {
             s.rev += 1;
         }
         self.invalidate_msg_caches_from(sid, cut);
+        if self.store.selected_session == Some(sid) {
+            self.comp.history_idx = None;
+            self.comp.history_stash.clear();
+        }
         self.composer = draft_prompt;
         self.mark_dirty();
         let msg = if let Some(sum) = summary {

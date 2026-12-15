@@ -144,6 +144,8 @@ pub(super) struct SwarmUi {
     pub(super) done_left_rx: Option<(String, u64, std::sync::mpsc::Receiver<Vec<String>>)>,
     /// A pessoa escondeu o cartão de concluído.
     pub(super) done_hidden: bool,
+    /// Pastas de swarms vistos ou desalojados neste `App` (isolamento por teste em `swarm_pump`).
+    pub(super) evicted_dirs: HashSet<PathBuf>,
 }
 
 type DiffStat = Result<(Vec<FileStat>, usize), String>;
@@ -164,6 +166,7 @@ impl SwarmUi {
             draw_all: self.draw_all,
             uniform: self.uniform,
             speed: self.speed,
+            evicted_dirs: std::mem::take(&mut self.evicted_dirs),
             ..SwarmUi::default()
         };
     }
@@ -228,6 +231,7 @@ impl Default for SwarmUi {
             done_left: None,
             done_left_rx: None,
             done_hidden: false,
+            evicted_dirs: HashSet::new(),
         }
     }
 }
@@ -245,15 +249,23 @@ use crate::fmt::fmt_elapsed;
 
 /// As sessões na ordem da sidebar, com os agentes de cada swarm (ativo ou encerrado em
 /// `past_swarms`) logo abaixo da conversa que os coordenou.
-pub(super) fn agents_under_coordinators<'a>(
+pub(super) fn agents_under_coordinators<'a, S: AsRef<str> + 'a>(
     ids: &[u64],
-    coord_swarms: impl Fn(u64) -> &'a [String],
+    coord_swarms: impl Fn(u64) -> &'a [S],
     worker_swarm: impl Fn(u64) -> Option<&'a str>,
 ) -> Vec<u64> {
     let coords: HashSet<&str> = ids
         .iter()
-        .flat_map(|id| coord_swarms(*id).iter().map(String::as_str))
+        .flat_map(|id| coord_swarms(*id).iter().map(AsRef::as_ref))
         .collect();
+    let mut buckets: HashMap<&str, Vec<u64>> = HashMap::new();
+    for &id in ids {
+        if let Some(sw) = worker_swarm(id)
+            && coords.contains(sw)
+        {
+            buckets.entry(sw).or_default().push(id);
+        }
+    }
     let mut out = Vec::with_capacity(ids.len());
     for &id in ids {
         if let Some(sw) = worker_swarm(id)
@@ -264,15 +276,16 @@ pub(super) fn agents_under_coordinators<'a>(
         out.push(id);
         let owned = coord_swarms(id);
         if !owned.is_empty() {
-            let mut team: Vec<u64> = ids
-                .iter()
-                .copied()
-                .filter(|&cid| {
-                    worker_swarm(cid).is_some_and(|w| owned.iter().any(|o| o.as_str() == w))
-                })
-                .collect();
-            team.sort_unstable();
-            out.extend(team);
+            let mut team = Vec::new();
+            for sw in owned {
+                if let Some(members) = buckets.remove(sw.as_ref()) {
+                    team.extend(members);
+                }
+            }
+            if !team.is_empty() {
+                team.sort_unstable();
+                out.extend(team);
+            }
         }
     }
     out
@@ -312,4 +325,43 @@ pub(super) fn agents_under_coordinator(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn agents_under_coordinators_orders_multiple_coordinators_past_swarms_and_orphans() {
+        // Coordinators:
+        //   1 owns past "s1-old" (and duplicate "s1-old") + active "s1-new"
+        //   5 owns past "s2-old" + active "s2-new"
+        // Workers:
+        //   30 in "s1-old", 10 in "s1-new", 20 in "s1-old" -> sorted combined under 1: [10, 20, 30]
+        //   60 in "s2-old", 40 in "s2-new" -> sorted combined under 5: [40, 60]
+        // Orphan worker (coordinator not in `ids`): 77 in "missing-coord" -> stays in place
+        // Plain sessions: 2, 99 -> stay in place
+        let ids = [30, 2, 77, 1, 60, 10, 5, 20, 99, 40];
+        let c1 = ["s1-old", "s1-new", "s1-old"];
+        let c5 = ["s2-old", "s2-new"];
+        let owned = |id: u64| -> &[&str] {
+            match id {
+                1 => &c1,
+                5 => &c5,
+                _ => &[],
+            }
+        };
+        let worker = |id: u64| match id {
+            10 => Some("s1-new"),
+            20 | 30 => Some("s1-old"),
+            40 => Some("s2-new"),
+            60 => Some("s2-old"),
+            77 => Some("missing-coord"),
+            _ => None,
+        };
+        assert_eq!(
+            agents_under_coordinators(&ids, owned, worker),
+            vec![2, 77, 1, 10, 20, 30, 5, 40, 60, 99]
+        );
+    }
 }

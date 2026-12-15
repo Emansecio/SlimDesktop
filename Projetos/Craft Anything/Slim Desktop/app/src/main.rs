@@ -247,6 +247,41 @@ fn parse_args_from(args: &[String]) -> Result<Mode, String> {
     Ok(Mode::Normal)
 }
 
+fn prepare_normal_launch(
+    path: PathBuf,
+    st: &mut store::Store,
+    outcome: store::LoadOutcome,
+) -> (Option<PathBuf>, Option<String>, bool) {
+    match outcome {
+        store::LoadOutcome::ReadError(err) => (
+            None,
+            Some(format!(
+                "Não foi possível ler {} ({err}). Salvamento automático desativado para proteger suas sessões.",
+                path.display()
+            )),
+            false,
+        ),
+        store::LoadOutcome::Recovered(b) => {
+            // Os dois rodam sempre: `|` não pula o segundo quando o primeiro já mudou algo.
+            let bootstrapped = app::mcp::ensure_chrome_devtools_mcp_global(&mut st.settings)
+                | skills::ensure_agent_browser(&mut st.settings);
+            (
+                Some(path),
+                Some(format!(
+                    "Os dados salvos estavam ilegíveis; guardei uma cópia em {}.",
+                    b.display()
+                )),
+                bootstrapped,
+            )
+        }
+        store::LoadOutcome::Fresh | store::LoadOutcome::Loaded => {
+            let bootstrapped = app::mcp::ensure_chrome_devtools_mcp_global(&mut st.settings)
+                | skills::ensure_agent_browser(&mut st.settings);
+            (Some(path), None, bootstrapped)
+        }
+    }
+}
+
 fn unwrap_or_exit<T, E: std::fmt::Display>(res: Result<T, E>, code: i32) -> T {
     match res {
         Ok(v) => v,
@@ -395,18 +430,9 @@ fn main() {
                         Some((early, loaded)) if early == path => loaded,
                         _ => store::load(&path),
                     };
-                    // Os dois rodam sempre: `|` não pula o segundo quando o primeiro já mudou algo.
-                    let bootstrapped =
-                        app::mcp::ensure_chrome_devtools_mcp_global(&mut st.settings)
-                            | skills::ensure_agent_browser(&mut st.settings);
-                    let notice = match outcome {
-                        store::LoadOutcome::Recovered(b) => Some(format!(
-                            "Os dados salvos estavam ilegíveis; guardei uma cópia em {}.",
-                            b.display()
-                        )),
-                        _ => None,
-                    };
-                    let mut app = App::new(st, Some(path), notice);
+                    let (state_path, notice, bootstrapped) =
+                        prepare_normal_launch(path, &mut st, outcome);
+                    let mut app = App::new(st, state_path, notice);
                     if bootstrapped {
                         app.mark_dirty();
                     }
@@ -1607,5 +1633,23 @@ mod tests {
                 Ok(())
             },
         );
+    }
+
+    #[test]
+    fn read_error_disables_autosave_and_skips_bootstrap_dirty_marking() {
+        let mut st = store::Store::default();
+        let path = PathBuf::from("/tmp/slim-test/state.json");
+        let (state_path, notice, bootstrapped) = prepare_normal_launch(
+            path,
+            &mut st,
+            store::LoadOutcome::ReadError("permission denied".into()),
+        );
+        assert!(state_path.is_none());
+        assert!(!bootstrapped);
+        let msg = notice.expect("esperava aviso de erro de leitura");
+        assert!(msg.contains("state.json"));
+        assert!(msg.contains("desativado"));
+        assert!(!st.settings.chrome_devtools_mcp_bootstrapped);
+        assert!(!st.settings.agent_browser_skill_bootstrapped);
     }
 }

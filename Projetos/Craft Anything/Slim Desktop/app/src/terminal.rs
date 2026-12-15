@@ -50,14 +50,14 @@ pub struct TerminalSession {
 /// que ela mostra muda (o shell parado não refaz 24×80 células a cada quadro).
 struct Grid {
     key: GridKey,
-    lines: Vec<(u16, Arc<egui::Galley>)>,
+    lines: Vec<(u16, egui::text::LayoutJob)>,
     /// Fundos: (linha, coluna inicial, coluna final, cor).
     bgs: Vec<(u16, u16, u16, Color32)>,
     /// Cursor vazado (terminal sem foco), quando aparece.
     hollow: Option<(u16, u16)>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct GridKey {
     generation: u64,
     rows: u16,
@@ -72,18 +72,46 @@ struct GridKey {
     cell_h: u32,
 }
 
-fn kill_and_reap_child(mut child: Box<dyn portable_pty::Child + Send + Sync>) {
+fn kill_and_reap_child(
+    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    #[cfg(unix)] fg_pgrp: Option<libc::pid_t>,
+) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
     #[cfg(unix)]
     {
         if let Some(pid) = child.process_id()
             && pid > 0
         {
-            // Encerra o grupo de processos do shell (netos como vite/cargo watch) para que o lado
-            // slave do PTY feche e a thread leitora encerre sem vazar.
+            let shell_pid = pid as libc::pid_t;
+            let valid_fg = fg_pgrp.filter(|&fg| {
+                fg > 0
+                    && fg != shell_pid
+                    && fg != unsafe { libc::getpgrp() }
+                    && unsafe { libc::getsid(fg) } == shell_pid
+            });
+            // Encerra o grupo de processos em primeiro plano (se distinto do shell) e o grupo do
+            // shell com SIGHUP primeiro para dar chance de encerramento limpo.
             unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGHUP);
-                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                if let Some(fg) = valid_fg {
+                    libc::kill(-fg, libc::SIGHUP);
+                }
+                libc::kill(-shell_pid, libc::SIGHUP);
+            }
+            for _ in 0..15 {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            // Escalona para SIGKILL caso o shell ou trabalho em primeiro plano ignore SIGHUP.
+            unsafe {
+                if let Some(fg) = valid_fg {
+                    libc::kill(-fg, libc::SIGKILL);
+                }
+                libc::kill(-shell_pid, libc::SIGKILL);
+                libc::kill(shell_pid, libc::SIGKILL);
             }
         }
         // Evita o `child.kill()` do portable-pty: no Unix ele espera até 250 ms em passos de
@@ -113,7 +141,12 @@ fn kill_and_reap_child(mut child: Box<dyn portable_pty::Child + Send + Sync>) {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         self.writer_tx = None;
+        #[cfg(unix)]
+        let fg = self.master.process_group_leader();
         if let Some(child) = self.child.take() {
+            #[cfg(unix)]
+            kill_and_reap_child(child, fg);
+            #[cfg(not(unix))]
             kill_and_reap_child(child);
         }
     }
@@ -133,6 +166,9 @@ struct ChildGuard(Option<Box<dyn portable_pty::Child + Send + Sync>>);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(child) = self.0.take() {
+            #[cfg(unix)]
+            kill_and_reap_child(child, None);
+            #[cfg(not(unix))]
             kill_and_reap_child(child);
         }
     }
@@ -264,6 +300,15 @@ impl TerminalSession {
         self.exited.load(Ordering::Relaxed)
     }
 
+    pub fn reap_if_exited(&mut self) {
+        if self.exited.load(Ordering::Relaxed)
+            && let Some(child) = self.child.as_mut()
+            && matches!(child.try_wait(), Ok(Some(_)))
+        {
+            self.child = None;
+        }
+    }
+
     pub fn resize(&mut self, rows: u16, cols: u16) {
         let rows = rows.max(MIN_ROWS);
         let cols = cols.max(MIN_COLS);
@@ -328,14 +373,8 @@ impl TerminalSession {
     }
 
     fn selected_text(&self) -> Option<String> {
-        let ((r0, c0), (r1, c1)) = self.selection?;
-        let (sr, sc, er, ec) = normalize_selection((r0, c0), (r1, c1));
-        if sr == er && sc == ec {
-            return None;
-        }
         let p = self.parser.lock().ok()?;
-        let screen = p.screen();
-        Some(screen.contents_between(sr, sc, er, ec))
+        selected_text_from_screen(p.screen(), self.selection)
     }
 
     fn visible_text(&self) -> String {
@@ -386,6 +425,7 @@ pub fn show_terminal(
     p: &Palette,
     request_focus: bool,
 ) -> TermUiAction {
+    session.reap_if_exited();
     let mut action = TermUiAction::None;
     session.flush_pending();
 
@@ -485,8 +525,13 @@ pub fn show_terminal(
         if let Some((start, _)) = session.selection {
             session.selection = Some((start, pos_to_cell(pos)));
         }
-    } else if resp.drag_stopped() {
+    } else if resp.drag_stopped() || (session.selecting && ui.input(|i| i.pointer.any_released())) {
         session.selecting = false;
+        if let Some((start, end)) = session.selection
+            && start == end
+        {
+            session.selection = None;
+        }
     } else if resp.clicked() {
         session.selection = None;
     }
@@ -621,18 +666,11 @@ pub fn show_terminal(
         cell_h: cell_h.to_bits(),
     };
     if session.grid.as_ref().is_none_or(|g| g.key != key) {
-        session.grid = build_grid(session, key, &mono, cell_h).map(|(jobs, bgs, hollow)| {
-            // A trava da tela do shell já foi solta: medir o texto não segura quem lê o PTY.
-            let lines = jobs
-                .into_iter()
-                .map(|(r, job)| (r, painter.layout_job(job)))
-                .collect();
-            Grid {
-                key,
-                lines,
-                bgs,
-                hollow,
-            }
+        session.grid = build_grid(session, key, &mono, cell_h).map(|(lines, bgs, hollow)| Grid {
+            key,
+            lines,
+            bgs,
+            hollow,
         });
     }
     if let Some(grid) = &session.grid {
@@ -648,10 +686,10 @@ pub fn show_terminal(
                 color,
             );
         }
-        for (r, galley) in &grid.lines {
+        for (r, job) in &grid.lines {
             painter.galley(
                 Pos2::new(canvas.left(), canvas.top() + f32::from(*r) * cell_h),
-                galley.clone(),
+                painter.layout_job(job.clone()),
                 fg_default,
             );
         }
@@ -843,6 +881,19 @@ fn build_grid(
     let hollow =
         (show_cursor && !focused && cur_r < rows && cur_c < cols).then_some((cur_r, cur_c));
     Some((jobs, bgs, hollow))
+}
+
+fn selected_text_from_screen(
+    screen: &vt100::Screen,
+    selection: Option<((u16, u16), (u16, u16))>,
+) -> Option<String> {
+    let ((r0, c0), (r1, c1)) = selection?;
+    let (sr, sc, er, ec) = normalize_selection((r0, c0), (r1, c1));
+    if sr == er && sc == ec {
+        return None;
+    }
+    let (_, cols) = screen.size();
+    Some(screen.contents_between(sr, sc, er, ec.saturating_add(1).min(cols)))
 }
 
 fn normalize_selection(a: (u16, u16), b: (u16, u16)) -> (u16, u16, u16, u16) {
@@ -1157,5 +1208,257 @@ mod tests {
                 "http://localhost:5173/",
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_session_kills_foreground_pgrp_job() {
+        let mut session = TerminalSession::spawn(&std::env::temp_dir(), 24, 80).expect("spawn PTY");
+        session
+            .write_bytes(b"set -m; sh -c 'printf \"FG_%s_%s\\n\" \"PID\" \"$$\"; exec sleep 30'\r");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut fg_pid: Option<libc::pid_t> = None;
+        while std::time::Instant::now() < deadline {
+            let text = session.visible_text();
+            if let Some(idx) = text.find("FG_PID_") {
+                let digits: String = text[idx + 7..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(pid) = digits.parse::<libc::pid_t>()
+                    && pid > 0
+                    && session.master.process_group_leader() == Some(pid)
+                {
+                    fg_pid = Some(pid);
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let pid = fg_pid.expect("foreground sleep job should report PID and become pgrp leader");
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "foreground job must be alive before dropping TerminalSession"
+        );
+
+        drop(session);
+
+        let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut gone = false;
+        while std::time::Instant::now() < reap_deadline {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            gone,
+            "foreground pgrp job {pid} survived TerminalSession drop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_if_exited_clears_child_handle() {
+        let mut session = TerminalSession::spawn(&std::env::temp_dir(), 24, 80).expect("spawn PTY");
+        session.write_bytes(b"exec sh -c 'exit 0'\r");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.is_exited() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(session.is_exited(), "shell should report exited");
+
+        let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while session.child.is_some() && std::time::Instant::now() < reap_deadline {
+            session.reap_if_exited();
+            if session.child.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            session.child.is_none(),
+            "reap_if_exited must reap exited child and clear handle"
+        );
+    }
+
+    #[cfg(test)]
+    fn spawn_exited_session() -> TerminalSession {
+        let mut session = TerminalSession::spawn(&std::env::temp_dir(), 24, 80).expect("spawn PTY");
+        session.write_bytes(b"exit 0\r");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.is_exited() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(session.is_exited(), "test shell should exit cleanly");
+        let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while session.child.is_some() && std::time::Instant::now() < reap_deadline {
+            session.reap_if_exited();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        session
+    }
+
+    #[test]
+    fn grid_caches_layout_jobs_and_renders_across_unicode_frames() {
+        let mut session = spawn_exited_session();
+
+        if let Ok(mut p) = session.parser.lock() {
+            p.process(b"\x1b[2J\x1b[Hhello ASCII\r\n");
+        }
+        session.touched();
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, &theme::DARK);
+        let raw_at = |t: f64| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+            time: Some(t),
+            ..Default::default()
+        };
+
+        let mut out1 = ctx.run_ui(raw_at(0.0), |ui| {
+            show_terminal(ui, &mut session, &theme::DARK, false);
+        });
+        out1.textures_delta.clear();
+        let grid1 = session.grid.as_ref().expect("grid built on first frame");
+        assert!(!grid1.lines.is_empty());
+        let _: &egui::text::LayoutJob = &grid1.lines[0].1;
+        let key1 = grid1.key;
+
+        // Second frame with identical state reuses the cached LayoutJob grid.
+        let mut out2 = ctx.run_ui(raw_at(0.05), |ui| {
+            show_terminal(ui, &mut session, &theme::DARK, false);
+        });
+        out2.textures_delta.clear();
+        assert_eq!(
+            session.grid.as_ref().map(|g| g.key),
+            Some(key1),
+            "idle frame should reuse cached Grid"
+        );
+
+        // Introduce Unicode glyphs in terminal output and verify rebuild + clean rendering.
+        if let Ok(mut p) = session.parser.lock() {
+            p.process("➜ ★ 日本語 🚀 ☃ ✓\r\n".as_bytes());
+        }
+        session.touched();
+
+        let mut out3 = ctx.run_ui(raw_at(0.10), |ui| {
+            show_terminal(ui, &mut session, &theme::DARK, false);
+        });
+        out3.textures_delta.clear();
+        assert!(!out3.shapes.is_empty());
+        let key3 = session
+            .grid
+            .as_ref()
+            .expect("grid rebuilt for unicode output")
+            .key;
+        assert_ne!(key3.generation, key1.generation);
+
+        // Introduce additional glyphs in the atlas while the terminal Grid remains cached.
+        let mut out4 = ctx.run_ui(raw_at(0.15), |ui| {
+            egui::Area::new(Id::unique("extra-unicode-glyphs")).show(ui.ctx(), |ui| {
+                ui.label("Ω ∑ ∞ ≈ ≠ ≤ ≥ 漢字 한글 кириллица 🎨 🔧 🧪");
+            });
+            show_terminal(ui, &mut session, &theme::DARK, false);
+        });
+        out4.textures_delta.clear();
+        assert!(!out4.shapes.is_empty());
+        assert_eq!(session.grid.as_ref().map(|g| g.key), Some(key3));
+    }
+
+    #[test]
+    fn selected_text_is_inclusive_and_single_cell_release_clears_selection() {
+        let mut parser = vt100::Parser::new(4, 12, 0);
+        parser.process(b"hello world!");
+        assert_eq!(
+            selected_text_from_screen(parser.screen(), Some(((0, 0), (0, 4)))),
+            Some("hello".into())
+        );
+        // Inclusive end column reaching `cols - 1` (column 11).
+        assert_eq!(
+            selected_text_from_screen(parser.screen(), Some(((0, 6), (0, 11)))),
+            Some("world!".into())
+        );
+        // Single-cell selection produces no copied text.
+        assert_eq!(
+            selected_text_from_screen(parser.screen(), Some(((0, 3), (0, 3)))),
+            None
+        );
+
+        // Multi-line selection across rows (including reversed drag endpoints).
+        parser.process(b"\x1b[2J\x1b[Hfirst line\r\nsecond line");
+        assert_eq!(
+            selected_text_from_screen(parser.screen(), Some(((0, 6), (1, 5)))),
+            Some("line\nsecond".into())
+        );
+        assert_eq!(
+            selected_text_from_screen(parser.screen(), Some(((1, 5), (0, 6)))),
+            Some("line\nsecond".into())
+        );
+
+        // Also verify TerminalSession::selected_text() and single-cell pointer release cleanup.
+        let mut session = spawn_exited_session();
+        if let Ok(mut p) = session.parser.lock() {
+            p.process(b"\x1b[2J\x1b[Hhello world");
+        }
+        session.selection = Some(((0, 0), (0, 4)));
+        assert_eq!(session.selected_text(), Some("hello".into()));
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, &theme::DARK);
+        let pos = Pos2::new(40.0, 40.0);
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                time: Some(0.0),
+                events: vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                show_terminal(ui, &mut session, &theme::DARK, false);
+            },
+        );
+        out1.textures_delta.clear();
+
+        session.selecting = true;
+        session.selection = Some(((0, 2), (0, 2)));
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                time: Some(0.05),
+                events: vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                show_terminal(ui, &mut session, &theme::DARK, false);
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(!session.selecting);
+        assert_eq!(session.selection, None);
+        assert_eq!(session.selected_text(), None);
     }
 }

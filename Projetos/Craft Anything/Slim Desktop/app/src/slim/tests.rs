@@ -12720,10 +12720,20 @@ fn lote7_pool_host_oneshot_and_activity_fixes_hold() {
         "https://env-override.example/v1"
     );
     assert_eq!(
-        oneshot::resolve_oneshot_endpoint_with_env(
+        oneshot::resolve_oneshot_endpoint_inner(
             slim_core::provider::ProviderKind::OpenAiCompatible,
             &dir,
             None,
+            false,
+        ),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        oneshot::resolve_oneshot_endpoint_inner(
+            slim_core::provider::ProviderKind::OpenAiCompatible,
+            &dir,
+            None,
+            true,
         ),
         "https://custom-toml.example/v1"
     );

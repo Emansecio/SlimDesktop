@@ -283,21 +283,57 @@ fn parse_porcelain(s: &str) -> Vec<Change> {
         .collect()
 }
 
-fn git_stdout_lossy(dir: &Path, args: &[&str]) -> String {
-    git_cmd(dir)
+fn git_stdout_bounded(dir: &Path, args: &[&str], max_bytes: usize) -> (String, bool) {
+    use std::io::Read;
+    let Ok(mut child) = git_cmd(dir)
         .args(args)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return (String::new(), false);
+    };
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = stdout.take(max_bytes as u64 + 1);
+        if reader.read_to_end(&mut buf).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (String::new(), false);
+        }
+    }
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    if truncated {
+        let slice = trim_incomplete_utf8_tail(&buf[..max_bytes]);
+        (String::from_utf8_lossy(slice).into_owned(), true)
+    } else {
+        (String::from_utf8_lossy(&buf).into_owned(), false)
+    }
 }
 
 fn nonempty_clip(s: &str) -> Option<String> {
     (!s.trim().is_empty()).then(|| crate::agent::clip(s, MAX_PREVIEW))
 }
 
+fn nonempty_bounded_clip(s: &str, truncated: bool) -> Option<String> {
+    if truncated {
+        (!s.trim().is_empty()).then(|| format!("{s}\n… (1 caracteres omitidos)"))
+    } else {
+        nonempty_clip(s)
+    }
+}
+
 pub fn git_diff(dir: &Path, file: &str) -> String {
-    let d = git_stdout_lossy(dir, &["diff", "--no-color", "HEAD", "--", file]);
-    nonempty_clip(&d).unwrap_or_else(|| untracked_diff_preview(dir, file))
+    let (d, truncated) = git_stdout_bounded(
+        dir,
+        &["diff", "--no-color", "HEAD", "--", file],
+        MAX_PREVIEW,
+    );
+    nonempty_bounded_clip(&d, truncated).unwrap_or_else(|| untracked_diff_preview(dir, file))
 }
 
 enum RawDiff {
@@ -308,14 +344,18 @@ enum RawDiff {
 
 fn raw_git_diff_mode(dir: &Path, file: &str, staged: bool) -> RawDiff {
     if staged {
-        let d = git_stdout_lossy(dir, &["diff", "--no-color", "--cached", "--", file]);
-        return nonempty_clip(&d).map_or(RawDiff::None, RawDiff::Git);
+        let (d, truncated) = git_stdout_bounded(
+            dir,
+            &["diff", "--no-color", "--cached", "--", file],
+            MAX_PREVIEW,
+        );
+        return nonempty_bounded_clip(&d, truncated).map_or(RawDiff::None, RawDiff::Git);
     }
-    let d = git_stdout_lossy(dir, &["diff", "--no-color", "--", file]);
-    if let Some(clipped) = nonempty_clip(&d) {
+    let (d, truncated) = git_stdout_bounded(dir, &["diff", "--no-color", "--", file], MAX_PREVIEW);
+    if let Some(clipped) = nonempty_bounded_clip(&d, truncated) {
         return RawDiff::Git(clipped);
     }
-    let st = git_stdout_lossy(dir, &["status", "--short", "--", file]);
+    let (st, _) = git_stdout_bounded(dir, &["status", "--short", "--", file], MAX_PREVIEW);
     if st.starts_with("??") {
         return RawDiff::Untracked(untracked_diff_preview(dir, file));
     }
@@ -1322,7 +1362,11 @@ fn head_name(head: &str) -> Option<String> {
 /// num repositório, os que o git conhece e os novos não ignorados (respeita o .gitignore); fora
 /// dele, uma varredura que pula pastas ocultas e as de build mais comuns.
 pub fn project_files(dir: &Path, limit: usize) -> Vec<String> {
-    let git = git_cmd(dir)
+    use std::io::BufRead;
+    if limit == 0 {
+        return Vec::new();
+    }
+    if let Ok(mut child) = git_cmd(dir)
         .args([
             "ls-files",
             "--cached",
@@ -1332,18 +1376,51 @@ pub fn project_files(dir: &Path, limit: usize) -> Vec<String> {
             "--",
             ".",
         ])
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output();
-    if let Ok(out) = git
-        && out.status.success()
+        .spawn()
     {
-        return out
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|s| !s.is_empty())
-            .take(limit)
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect();
+        let mut files = Vec::new();
+        let mut hit_limit = false;
+        let mut read_ok = true;
+        if let Some(stdout) = child.stdout.take() {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut rec = Vec::with_capacity(128);
+            loop {
+                rec.clear();
+                match reader.read_until(0, &mut rec) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if rec.last() == Some(&0) {
+                            rec.pop();
+                        }
+                        if rec.is_empty() {
+                            continue;
+                        }
+                        files.push(String::from_utf8_lossy(&rec).into_owned());
+                        if files.len() >= limit {
+                            hit_limit = true;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        read_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if hit_limit || !read_ok {
+            let _ = child.kill();
+            let _ = child.wait();
+            if hit_limit {
+                return files;
+            }
+        } else if let Ok(status) = child.wait()
+            && status.success()
+        {
+            return files;
+        }
     }
     let mut out = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
@@ -3389,5 +3466,60 @@ R  old.rs -> new.rs
                 Ok(())
             },
         );
+    }
+
+    #[test]
+    fn tracked_large_diff_is_bounded_without_reading_full_output() {
+        let root = init_test_git_repo("bounded-5mib-diff");
+        let file = root.join("huge.txt");
+        std::fs::write(&file, "linha-inicial\n").unwrap();
+        let run_git = |args: &[&str]| {
+            let out = git_cmd(&root).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} falhou");
+        };
+        run_git(&["add", "huge.txt"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // 5 MiB de alteração rastreada: deve truncar no limite MAX_PREVIEW.
+        let line = format!("{}\n", "a".repeat(127));
+        let payload = line.repeat((5 * 1024 * 1024) / line.len());
+        assert!(payload.len() >= 5 * 1024 * 1024);
+        std::fs::write(&file, &payload).unwrap();
+
+        let raw = git_diff(&root, "huge.txt");
+        assert!(raw.ends_with(" caracteres omitidos)"));
+        assert!(raw.len() <= MAX_PREVIEW + 64);
+
+        let parsed = git_diff_mode_parsed(&root, "huge.txt", false).unwrap();
+        assert!(parsed.truncated);
+        assert!(
+            !parsed
+                .lines
+                .iter()
+                .any(|l| l.text.contains("caracteres omitidos"))
+        );
+    }
+
+    #[test]
+    fn project_files_in_git_repo_streams_up_to_limit_and_reaps_child() {
+        let root = init_test_git_repo("bounded-ls-files");
+        for i in 0..40 {
+            std::fs::write(root.join(format!("f{i:02}.txt")), "x").unwrap();
+        }
+        let add = git_cmd(&root).args(["add", "-A"]).output().unwrap();
+        assert!(add.status.success());
+        let commit = git_cmd(&root)
+            .args(["commit", "-q", "-m", "seed"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+
+        assert!(project_files(&root, 0).is_empty());
+        let limited = project_files(&root, 5);
+        assert_eq!(limited.len(), 5);
+        for p in &limited {
+            assert!(root.join(p).is_file(), "caminho inválido: {p}");
+        }
+        assert_eq!(project_files(&root, 100).len(), 40);
     }
 }

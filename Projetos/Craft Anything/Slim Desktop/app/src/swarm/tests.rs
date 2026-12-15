@@ -5838,7 +5838,9 @@ fn post_land_notifies_diffstat_and_warns_conflicting_worktrees() {
     let s1 = eng.roster.get("w1").unwrap().spec.session_id;
     let s2 = eng.roster.get("w2").unwrap().spec.session_id;
     let s3 = eng.roster.get("w3").unwrap().spec.session_id;
-    host.working.clear();
+    end_turn(&mut eng, &mut host, s1, None);
+    end_turn(&mut eng, &mut host, s2, None);
+    end_turn(&mut eng, &mut host, s3, None);
     host.work.insert(
         s1,
         Pending {

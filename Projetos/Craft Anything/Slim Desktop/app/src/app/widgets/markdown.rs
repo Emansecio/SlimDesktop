@@ -478,6 +478,50 @@ pub(in crate::app) fn md_blocks(text: &str) -> Vec<MdBlock> {
 
 pub(in crate::app) const MD_CACHE_MAX: usize = 512;
 
+type BlockSigsCache = HashMap<usize, (std::sync::Weak<[MdBlock]>, std::sync::Arc<[u64]>)>;
+std::thread_local! {
+    static BLOCK_SIGS: std::cell::RefCell<BlockSigsCache> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn record_block_sigs(blocks: &std::sync::Arc<[MdBlock]>) {
+    if blocks.is_empty() {
+        return;
+    }
+    let ptr = blocks.as_ptr() as usize;
+    let weak = std::sync::Arc::downgrade(blocks);
+    let sigs: std::sync::Arc<[u64]> = blocks.iter().map(block_sig).collect::<Vec<_>>().into();
+    BLOCK_SIGS.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= MD_CACHE_MAX {
+            map.retain(|_, (w, _)| w.strong_count() > 0);
+            if map.len() >= MD_CACHE_MAX {
+                map.clear();
+            }
+        }
+        map.insert(ptr, (weak, sigs));
+    });
+}
+
+pub(in crate::app) fn cached_block_sigs(blocks: &[MdBlock]) -> Option<std::sync::Arc<[u64]>> {
+    if blocks.is_empty() {
+        return None;
+    }
+    let ptr = blocks.as_ptr() as usize;
+    BLOCK_SIGS.with(|c| {
+        let mut map = c.borrow_mut();
+        let hit = map.get(&ptr).and_then(|(w, sigs)| {
+            w.upgrade()
+                .filter(|arc| arc.len() >= blocks.len())
+                .map(|_| std::sync::Arc::clone(sigs))
+        });
+        if hit.is_none() {
+            map.remove(&ptr);
+        }
+        hit
+    })
+}
+
 pub(in crate::app) fn md_blocks_cached(
     cache: &mut HashMap<u64, (String, std::sync::Arc<[MdBlock]>)>,
     text: &str,
@@ -486,12 +530,16 @@ pub(in crate::app) fn md_blocks_cached(
     if let Some((cached_text, blocks)) = cache.get(&key)
         && cached_text == text
     {
+        if cached_block_sigs(blocks).is_none() {
+            record_block_sigs(blocks);
+        }
         return std::sync::Arc::clone(blocks);
     }
     if cache.len() >= MD_CACHE_MAX {
         cache.clear();
     }
     let blocks: std::sync::Arc<[MdBlock]> = md_blocks(text).into();
+    record_block_sigs(&blocks);
     cache.insert(key, (text.to_string(), std::sync::Arc::clone(&blocks)));
     blocks
 }
@@ -1108,6 +1156,7 @@ pub(in crate::app) fn markdown_lite_blocks_styled(
         static BLOCK_HEIGHTS: std::cell::RefCell<HashMap<BlockHeightsKey, f32>> = std::cell::RefCell::new(HashMap::new());
     }
     let large = blocks.len() > 24 && !style.streaming;
+    let cached_sigs = large.then(|| cached_block_sigs(blocks)).flatten();
     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
     let zoom_bits = ui.ctx().zoom_factor().to_bits();
     let spacing_y = ui.spacing().item_spacing.y;
@@ -1150,8 +1199,12 @@ pub(in crate::app) fn markdown_lite_blocks_styled(
             0
         };
         let block_key = (large && !matches!(b, MdBlock::Heading { .. })).then(|| {
+            let sig = cached_sigs
+                .as_deref()
+                .and_then(|s| s.get(k).copied())
+                .unwrap_or_else(|| block_sig(b));
             (
-                block_sig(b),
+                sig,
                 avail_w.to_bits(),
                 ppp_bits,
                 zoom_bits,
@@ -2126,4 +2179,66 @@ pub(in crate::app) fn galley_span_rects(
         ci += usize::from(placed.ends_with_newline);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_block_sigs_matches_block_sig_for_all_variants() {
+        let md = "\
+# Heading
+
+Paragraph with **bold** and `code`.
+
+- list item
+- [x] checked task
+
+> plain quote
+
+> [!NOTE] callout quote
+
+---
+
+```rust
+let x = 1;
+```
+
+| Col A | Col B |
+| :--- | ---: |
+| 1 | 2 |
+";
+        let mut cache = HashMap::new();
+        let blocks = md_blocks_cached(&mut cache, md);
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Heading { .. })));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Para(_))));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Item { .. })));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Check { .. })));
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b, MdBlock::Quote { callout: None, .. }))
+        );
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Quote {
+                callout: Some(_),
+                ..
+            }
+        )));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Rule)));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Code { .. })));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Table { .. })));
+
+        let sigs = cached_block_sigs(&blocks).expect("cached signatures must exist");
+        assert_eq!(sigs.len(), blocks.len());
+        for (sig, block) in sigs.iter().zip(blocks.iter()) {
+            assert_eq!(*sig, block_sig(block));
+        }
+
+        // Prefix slice (used when a long reply is folded) also hits the precomputed sigs.
+        let prefix_sigs = cached_block_sigs(&blocks[..3]).expect("prefix slice must hit cache");
+        assert_eq!(&prefix_sigs[..3], &sigs[..3]);
+    }
 }

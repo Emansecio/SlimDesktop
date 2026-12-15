@@ -58,12 +58,22 @@ pub(super) fn resolve_oneshot_endpoint_with_env(
     cwd: &Path,
     env_endpoint: Option<&str>,
 ) -> String {
+    let trusted = slim_cli::is_workspace_trusted(cwd);
+    resolve_oneshot_endpoint_inner(kind, cwd, env_endpoint, trusted)
+}
+
+pub(super) fn resolve_oneshot_endpoint_inner(
+    kind: slim_core::provider::ProviderKind,
+    cwd: &Path,
+    env_endpoint: Option<&str>,
+    trusted: bool,
+) -> String {
     if let Some(endpoint) = env_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
         return endpoint.to_owned();
     }
     if let Some(endpoint) = slim_cli::load_layered_for(cwd)
         .ok()
-        .and_then(|cfg| cfg.endpoint)
+        .and_then(|cfg| cfg.effective_endpoint(trusted).map(str::to_owned))
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
     {

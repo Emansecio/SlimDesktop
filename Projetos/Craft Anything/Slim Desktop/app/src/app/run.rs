@@ -2368,6 +2368,7 @@ impl App {
         self.tcache.turn_layout.remove(&sid);
         if self.tcache.find_hits.as_ref().is_some_and(|f| f.0 == sid) {
             self.tcache.find_hits = None;
+            self.tcache.find_hits_at = None;
         }
         if self
             .tcache
@@ -2376,6 +2377,14 @@ impl App {
             .is_some_and(|s| s.sid == sid && s.msg_idx >= cut)
         {
             self.tcache.stream_md = None;
+        }
+        if self
+            .tcache
+            .think_stream_md
+            .as_ref()
+            .is_some_and(|s| s.sid == sid && s.msg_idx >= cut)
+        {
+            self.tcache.think_stream_md = None;
         }
     }
 
@@ -3029,6 +3038,7 @@ impl App {
         let mut asked = Vec::new();
         let mut requeued: Vec<String> = Vec::new();
         let mut requeue_cut: Option<usize> = None;
+        let mut requeue_shown = false;
         let mut recovery = None;
         let mut no_login = false;
         let mut ws_mutated = false;
@@ -3075,14 +3085,16 @@ impl App {
                     continue;
                 }
                 AgentEvent::Requeue { text, shown } => {
-                    if shown
-                        && let Some(i) = s
+                    if shown {
+                        requeue_shown = true;
+                        if let Some(i) = s
                             .messages
                             .iter()
                             .rposition(|m| matches!(m, Msg::User { text: t, .. } if *t == text))
-                    {
-                        s.messages.remove(i);
-                        requeue_cut = Some(requeue_cut.map_or(i, |prev| prev.min(i)));
+                        {
+                            s.messages.remove(i);
+                            requeue_cut = Some(requeue_cut.map_or(i, |prev| prev.min(i)));
+                        }
                     }
                     requeued.push(text);
                     continue;
@@ -3131,6 +3143,10 @@ impl App {
         }
         if let Some(cut) = requeue_cut {
             self.invalidate_msg_caches_from(sid, cut);
+        }
+        if requeue_shown && selected {
+            self.comp.history_idx = None;
+            self.comp.history_stash.clear();
         }
         if !requeued.is_empty() {
             self.queue_front(sid, requeued);
@@ -3239,35 +3255,34 @@ impl App {
         let now = self.now_s();
         self.take_adopted(now);
         self.take_notices();
-        if self.runs.is_empty() && self.closing.is_empty() {
-            return (Vec::new(), false);
-        }
-        let mut ids: Vec<u64> = self.runs.keys().copied().collect();
-        for &sid in self.closing.keys() {
-            if !self.runs.contains_key(&sid) {
-                ids.push(sid);
-            }
-        }
-        let mut events = Vec::new();
         let mut ended = Vec::new();
-        let mut title_candidates = Vec::new();
         let mut swarm_immediate = false;
-        for sid in ids {
-            if self.drain_one_run(
-                sid,
-                now,
-                &mut events,
-                &mut title_candidates,
-                &mut swarm_immediate,
-            ) {
-                ended.push(sid);
+        if !self.runs.is_empty() || !self.closing.is_empty() {
+            let mut ids: Vec<u64> = self.runs.keys().copied().collect();
+            for &sid in self.closing.keys() {
+                if !self.runs.contains_key(&sid) {
+                    ids.push(sid);
+                }
             }
-        }
-        for sid in title_candidates {
-            self.maybe_request_title(sid);
-        }
-        for &sid in &ended {
-            self.sync_subagent_tokens(sid);
+            let mut events = Vec::new();
+            let mut title_candidates = Vec::new();
+            for sid in ids {
+                if self.drain_one_run(
+                    sid,
+                    now,
+                    &mut events,
+                    &mut title_candidates,
+                    &mut swarm_immediate,
+                ) {
+                    ended.push(sid);
+                }
+            }
+            for sid in title_candidates {
+                self.maybe_request_title(sid);
+            }
+            for &sid in &ended {
+                self.sync_subagent_tokens(sid);
+            }
         }
         let usage_rev = crate::slim::subagent_usage_revision();
         if usage_rev != self.subagent_ui.usage_rev {
@@ -4427,3 +4442,73 @@ pub(in crate::app) fn apply_event(
 }
 
 // ---------- peças visuais ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_runs_syncs_subagent_usage_when_parent_idle() {
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        st.selected_session = Some(sid);
+        let mut app = App::new(st, None, None);
+
+        assert!(app.runs.is_empty() && app.closing.is_empty());
+        let current_rev = crate::slim::subagent_usage_revision();
+        let stale_rev = current_rev.wrapping_sub(1);
+        app.subagent_ui.usage_rev = stale_rev;
+
+        let (ended, _) = app.drain_runs();
+        assert!(ended.is_empty());
+        assert_eq!(app.subagent_ui.usage_rev, current_rev);
+        assert_ne!(app.subagent_ui.usage_rev, stale_rev);
+    }
+
+    #[test]
+    fn requeue_shown_resets_history_only_for_selected_session() {
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let s1 = st.add_session(pid);
+        let s2 = st.add_session(pid);
+        st.session_mut(s1).unwrap().messages.push(Msg::User {
+            text: "msg 1".into(),
+            at_ms: 1,
+            model: String::new(),
+        });
+        st.session_mut(s2).unwrap().messages.push(Msg::User {
+            text: "msg 2".into(),
+            at_ms: 1,
+            model: String::new(),
+        });
+        st.selected_session = Some(s1);
+        let mut app = App::new(st, None, None);
+        app.comp.history_idx = Some(0);
+        app.comp.history_stash = "draft".into();
+
+        // Requeue on unselected session s2 must NOT reset composer history.
+        let (h2, tx2) = crate::slim::scripted_run();
+        tx2.send(AgentEvent::Requeue {
+            text: "msg 2".into(),
+            shown: true,
+        })
+        .unwrap();
+        app.runs.insert(s2, h2);
+        app.drain_runs();
+        assert_eq!(app.comp.history_idx, Some(0));
+        assert_eq!(app.comp.history_stash, "draft");
+
+        // Requeue on selected session s1 MUST reset composer history.
+        let (h1, tx1) = crate::slim::scripted_run();
+        tx1.send(AgentEvent::Requeue {
+            text: "msg 1".into(),
+            shown: true,
+        })
+        .unwrap();
+        app.runs.insert(s1, h1);
+        app.drain_runs();
+        assert_eq!(app.comp.history_idx, None);
+        assert!(app.comp.history_stash.is_empty());
+    }
+}

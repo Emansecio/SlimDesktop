@@ -29,6 +29,14 @@ pub struct UserWallpapers {
     items: Vec<UserWallpaper>,
 }
 
+fn valid_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
 impl UserWallpapers {
     pub fn load(dir: PathBuf) -> Self {
         let index_path = dir.join("index.json");
@@ -37,8 +45,8 @@ impl UserWallpapers {
             .and_then(|b| serde_json::from_slice::<Index>(&b).ok())
             .map(|idx| idx.items)
             .unwrap_or_default();
-        // Descarta entradas cujo arquivo sumiu do disco.
-        items.retain(|it| dir.join(&it.file).is_file());
+        // Descarta entradas inválidas ou cujo arquivo sumiu do disco.
+        items.retain(|it| valid_filename(&it.file) && dir.join(&it.file).is_file());
         Self { dir, items }
     }
 
@@ -49,12 +57,16 @@ impl UserWallpapers {
     pub fn find(&self, id: &str) -> Option<(&UserWallpaper, PathBuf)> {
         self.items
             .iter()
-            .find(|it| it.id == id)
+            .find(|it| it.id == id && valid_filename(&it.file))
             .map(|it| (it, self.dir.join(&it.file)))
     }
 
     pub fn path_of(&self, item: &UserWallpaper) -> PathBuf {
-        self.dir.join(&item.file)
+        if valid_filename(&item.file) {
+            self.dir.join(&item.file)
+        } else {
+            PathBuf::new()
+        }
     }
 
     /// Valida e importa uma imagem (PNG, JPG ou WebP) para a pasta do app.
@@ -99,9 +111,22 @@ impl UserWallpapers {
             suffix += 1;
             slug = format!("{stamp}-{suffix}");
         }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let file = format!("{slug}.{ext}");
         let dst = self.dir.join(&file);
-        std::fs::copy(src, &dst).map_err(|e| format!("Não consegui copiar a imagem: {e}"))?;
+        let tmp = self.dir.join(format!(
+            ".tmp-{}-{}.{ext}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if let Err(e) = std::fs::copy(src, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Não consegui copiar a imagem: {e}"));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Não consegui salvar a imagem: {e}"));
+        }
 
         let item = UserWallpaper {
             id: format!("{USER_PREFIX}{slug}"),
@@ -109,7 +134,11 @@ impl UserWallpapers {
             file,
         };
         self.items.push(item.clone());
-        self.save_index();
+        if let Err(e) = self.save_index() {
+            self.items.pop();
+            let _ = std::fs::remove_file(&dst);
+            return Err(e);
+        }
         Ok(item)
     }
 
@@ -118,18 +147,24 @@ impl UserWallpapers {
             return false;
         };
         let item = self.items.remove(pos);
-        let _ = std::fs::remove_file(self.dir.join(&item.file));
-        self.save_index();
+        if valid_filename(&item.file) {
+            let path = self.dir.join(&item.file);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink()) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        let _ = self.save_index();
         true
     }
 
-    fn save_index(&self) {
+    fn save_index(&self) -> Result<(), String> {
         let idx = Index {
             items: self.items.clone(),
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&idx) {
-            let _ = crate::store::write_atomic(&self.dir.join("index.json"), &bytes);
-        }
+        let bytes = serde_json::to_vec_pretty(&idx)
+            .map_err(|e| format!("Não consegui serializar o índice de fundos: {e}"))?;
+        crate::store::write_atomic(&self.dir.join("index.json"), &bytes)
+            .map_err(|e| format!("Não consegui salvar o índice de fundos: {e}"))
     }
 }
 
@@ -181,5 +216,105 @@ mod tests {
         .unwrap();
         let future = UserWallpapers::load(wp_dir);
         assert!(future.list().is_empty());
+    }
+
+    #[test]
+    fn traversal_filenames_and_symlinks_are_rejected_and_never_deleted() {
+        assert!(valid_filename("1234.png"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../outside.txt",
+            "/tmp/outside.txt",
+            "sub/file.png",
+            "sub\\file.png",
+        ] {
+            assert!(!valid_filename(bad), "deveria rejeitar {bad:?}");
+        }
+
+        let dir = crate::util::TestDir::new("wp-traversal");
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"nao-apagar").unwrap();
+
+        let wp_dir = dir.join("wallpapers");
+        std::fs::create_dir_all(&wp_dir).unwrap();
+        let seeded = Index {
+            items: vec![
+                UserWallpaper {
+                    id: "user:rel".into(),
+                    name: "rel".into(),
+                    file: "../outside.txt".into(),
+                },
+                UserWallpaper {
+                    id: "user:abs".into(),
+                    name: "abs".into(),
+                    file: "/tmp/outside.txt".into(),
+                },
+                UserWallpaper {
+                    id: "user:abs_local".into(),
+                    name: "abs_local".into(),
+                    file: outside.to_string_lossy().into_owned(),
+                },
+            ],
+        };
+        std::fs::write(
+            wp_dir.join("index.json"),
+            serde_json::to_vec(&seeded).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = UserWallpapers::load(wp_dir.clone());
+        assert!(loaded.list().is_empty(), "load() deve descartar traversal");
+        assert!(outside.exists());
+
+        // Mesmo com entradas inválidas em memória, find/path_of/remove nunca atingem arquivos externos.
+        let mut store = UserWallpapers {
+            dir: wp_dir.clone(),
+            items: seeded.items,
+        };
+        assert!(store.find("user:rel").is_none());
+        assert!(store.path_of(&store.items[0]).as_os_str().is_empty());
+        assert!(store.remove("user:rel"));
+        assert!(store.remove("user:abs"));
+        assert!(store.remove("user:abs_local"));
+        assert!(outside.exists(), "remove() não pode apagar arquivo externo");
+
+        #[cfg(unix)]
+        {
+            let link = wp_dir.join("link.png");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            store.items.push(UserWallpaper {
+                id: "user:sym".into(),
+                name: "sym".into(),
+                file: "link.png".into(),
+            });
+            assert!(store.remove("user:sym"));
+            assert!(
+                link.symlink_metadata().is_ok(),
+                "symlink não deve ser removido"
+            );
+            assert!(outside.exists());
+        }
+    }
+
+    #[test]
+    fn import_rolls_back_image_file_when_index_save_fails() {
+        let dir = crate::util::TestDir::new("wp-rollback");
+        let src = dir.join("origem.png");
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        img.save(&src).unwrap();
+
+        let wp_dir = dir.join("wallpapers");
+        std::fs::create_dir_all(wp_dir.join("index.json")).unwrap();
+        let mut store = UserWallpapers::load(wp_dir.clone());
+        assert!(store.import(&src).is_err());
+        assert!(store.list().is_empty());
+        let leftovers: Vec<_> = std::fs::read_dir(&wp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name() != "index.json")
+            .collect();
+        assert!(leftovers.is_empty(), "imagem deve ser removida no rollback");
     }
 }

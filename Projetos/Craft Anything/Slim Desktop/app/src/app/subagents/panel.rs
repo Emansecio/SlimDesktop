@@ -301,7 +301,9 @@ impl App {
                 } else {
                     theme::FS_SMALL
                 };
-                self.paint_subagent_markdown(ui, sid, &sub.id, sub.update_seq, text, live, fs);
+                ui.scope_builder(egui::UiBuilder::new().id_salt(id_salt.with("md")), |ui| {
+                    self.paint_subagent_markdown(ui, sid, &sub.id, sub.update_seq, text, live, fs);
+                });
             });
         }
         if let Some(err) = &sub.error {
@@ -1141,6 +1143,12 @@ impl App {
         {
             self.open_project_file(ui.ctx(), sid, &file);
         }
+        if let Some(cmd) = ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<String>(terminal_request_id()))
+        {
+            self.take_to_terminal(cmd);
+        }
         if let Some((notice, payload)) = copy_payload {
             ui.ctx().copy_text(payload);
             self.toast(notice);
@@ -1366,7 +1374,20 @@ impl App {
                     if is_error {
                         wrap_label(ui, body, f_sm(), p.danger, true);
                     } else {
-                        self.paint_subagent_markdown(ui, sid, "", 0, body, false, theme::FS_SMALL);
+                        ui.scope_builder(
+                            egui::UiBuilder::new().id_salt(id_salt.with("out-md")),
+                            |ui| {
+                                self.paint_subagent_markdown(
+                                    ui,
+                                    sid,
+                                    "",
+                                    0,
+                                    body,
+                                    false,
+                                    theme::FS_SMALL,
+                                );
+                            },
+                        );
                     }
                 },
             );
@@ -1466,4 +1487,73 @@ fn subagent_body_text(sub: &SubagentInfo) -> Option<(&str, bool)> {
         .filter(|s| !s.trim().is_empty())
         .map(|s| (s, false))
         .or_else(|| (!sub.live_text.trim().is_empty()).then_some((sub.live_text.as_str(), true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_detail_view_drains_terminal_request_id_on_same_frame() {
+        let dir = crate::util::TestDir::new("subagents-detail-term-req");
+        let mut st = Store::default();
+        let pid = st.add_project(
+            "p",
+            dir.path().to_path_buf(),
+            AgentKind::Slim,
+            Autonomy::Edit,
+        );
+        let sid = st.add_session(pid);
+        st.selected_session = Some(sid);
+        let mut app = App::new(st, None, None);
+        app.store.session_mut(sid).unwrap().agent_session = Some("detail-term-test".into());
+        let sub = SubagentInfo {
+            id: "sa-term".into(),
+            role: "Runner".into(),
+            prompt_summary: String::new(),
+            mode: slim_core::OperatingMode::Auto,
+            status: SubagentStatus::Running,
+            activity: String::new(),
+            steps: Vec::new(),
+            live_text: String::new(),
+            thinking: false,
+            live_thinking: String::new(),
+            result: None,
+            error: None,
+            elapsed_ms: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            model: None,
+            model_tier: Default::default(),
+            worktree_path: None,
+            pending_steers: 0,
+            queued_messages: 0,
+            uncached_input_tokens: 0,
+            reasoning_tokens: 0,
+            turns_used: 0,
+            max_turns: 40,
+            total_steps: 0,
+            update_seq: 0,
+            tool_call_id: None,
+        };
+        crate::slim::demo_live_subagents(dir.path(), "detail-term-test", vec![sub]);
+        app.subagent_ui.focus = Some((sid, "sa-term".into()));
+
+        let ctx = crate::app::tests::headless();
+        set_temp(&ctx, terminal_request_id(), "echo ok".to_string());
+        let _ = crate::app::tests::run_frame(&ctx, 0.05, |ui| {
+            assert!(app.subagent_detail_view(ui, sid));
+        });
+        assert!(
+            ctx.data_mut(|d| d.remove_temp::<String>(terminal_request_id()))
+                .is_none(),
+            "subagent_detail_view must drain terminal_request_id()"
+        );
+        assert_eq!(app.ws.tab, Some(WsTab::Terminal));
+
+        app.term.sessions.clear();
+        crate::slim::demo_live_subagents(dir.path(), "detail-term-test", Vec::new());
+    }
 }

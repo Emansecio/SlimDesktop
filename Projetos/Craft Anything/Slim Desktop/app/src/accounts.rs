@@ -6,7 +6,7 @@ use slim_cli::TuiRuntimeHandle;
 use slim_cli::oauth::{OAuthProvider, OAuthService};
 use slim_core::provider::ProviderKind;
 use slim_tui::api::{LoginProvider, OpenCodeModelView, UiChannels, UiCommand, UiEvent};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -710,6 +710,71 @@ pub struct Accounts {
     agy_login: Option<AgyLoginTask>,
 }
 
+fn accounts_workspace_path() -> PathBuf {
+    crate::store::data_dir().join("accounts-workspace")
+}
+
+fn prepare_accounts_workspace(workspace: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(workspace) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("Pasta de trabalho de contas não pode ser link simbólico.".into());
+            }
+            if !meta.is_dir() {
+                return Err("Pasta de trabalho de contas não é um diretório.".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = workspace.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                if let Err(err) = std::fs::DirBuilder::new().mode(0o700).create(workspace)
+                    && err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(err.to_string());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Err(err) = std::fs::create_dir(workspace)
+                    && err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(err.to_string());
+                }
+            }
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(workspace).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err("Pasta de trabalho de contas não pode ser link simbólico.".into());
+        }
+        if !meta.is_dir() {
+            return Err("Pasta de trabalho de contas não é um diretório.".into());
+        }
+        // SAFETY: `geteuid()` é sempre segura de chamar no Unix.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(format!(
+                "Pasta de trabalho de contas pertence a outro usuário (uid {}).",
+                meta.uid()
+            ));
+        }
+        if (meta.mode() & 0o777) != 0o700 {
+            std::fs::set_permissions(workspace, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 impl Accounts {
     pub fn new(offline: bool) -> Self {
         let mut catalogs =
@@ -941,14 +1006,13 @@ impl Accounts {
             return true;
         }
         // O motor precisa de uma pasta de trabalho; roda em background sem MCP ou LSP (`PL-B1`).
-        let workspace: PathBuf = std::env::temp_dir().join("slim-desktop-contas");
+        let workspace = accounts_workspace_path();
         let args = self.runtime_args();
         let (tx, rx) = channel();
         let started = std::thread::Builder::new()
             .name("slim-accounts-runtime".into())
             .spawn(move || {
-                let res = std::fs::create_dir_all(&workspace)
-                    .map_err(|e| e.to_string())
+                let res = prepare_accounts_workspace(&workspace)
                     .and_then(|()| {
                         let extras = slim_cli::EmbeddedRuntimeExtras {
                             external_code_intelligence_managed: true,
@@ -3494,5 +3558,41 @@ mod tests {
             },
             "events_data",
         );
+    }
+
+    #[test]
+    fn accounts_workspace_uses_private_data_dir_and_rejects_symlinks() {
+        let expected = crate::store::data_dir().join("accounts-workspace");
+        assert_eq!(accounts_workspace_path(), expected);
+
+        let dir = crate::util::TestDir::new("accounts-ws");
+        let ws = dir.path().join("accounts-workspace");
+        prepare_accounts_workspace(&ws).unwrap();
+        assert!(ws.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&ws).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+
+            std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+            prepare_accounts_workspace(&ws).unwrap();
+            let tightened = std::fs::symlink_metadata(&ws).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o700);
+
+            let target = dir.path().join("real");
+            std::fs::create_dir_all(&target).unwrap();
+            let link = dir.path().join("sym-ws");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(
+                prepare_accounts_workspace(&link).is_err(),
+                "link simbólico pré-existente deve ser recusado"
+            );
+        }
+
+        let file_ws = dir.path().join("file-ws");
+        std::fs::write(&file_ws, b"x").unwrap();
+        assert!(prepare_accounts_workspace(&file_ws).is_err());
     }
 }

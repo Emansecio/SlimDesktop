@@ -988,6 +988,7 @@ impl App {
         reduce: bool,
         find_match: Option<(bool, bool)>,
         guide_end: &mut f32,
+        think_stream: &mut Option<super::ThinkStreamMdState>,
     ) {
         let streaming_now = live_thinking;
         let next = steps.get(k + 1).and_then(|m| match m {
@@ -1005,7 +1006,7 @@ impl App {
         let focus_here = find_match.is_some() && is_hit && focus_scroll;
         let open = temp_flag(ui, more_id) || focus_here;
         let trimmed = text.trim();
-        let render_md = |ui: &mut Ui, wrap_w: f32, bar_color: Color32| {
+        let mut render_md = |ui: &mut Ui, wrap_w: f32, bar_color: Color32| {
             let think_pal = Palette { ink: p.text2, ..*p };
             let think_md = MdStyle::of(&den, theme::FS_SMALL, theme::PROSE_LINE);
             let r = egui::Frame::NONE
@@ -1017,18 +1018,56 @@ impl App {
                 })
                 .show(ui, |ui| {
                     ui.set_width((wrap_w - 10.0).max(60.0));
-                    type ThinkMdCache = HashMap<u64, (String, std::sync::Arc<[MdBlock]>)>;
-                    std::thread_local! {
-                        static THINK_MD: std::cell::RefCell<ThinkMdCache> =
-                            std::cell::RefCell::new(HashMap::new());
-                    }
-                    THINK_MD.with(|cache| {
-                        let mut map = cache.borrow_mut();
-                        if map.len() >= 64 {
-                            map.clear();
+                    if streaming_now {
+                        let state = sync_think_stream_md(think_stream, sid, start + k, trimmed);
+                        if !state.stable_blocks.is_empty() {
+                            markdown_lite_blocks_styled(
+                                ui,
+                                &state.stable_blocks,
+                                &think_pal,
+                                0,
+                                state.tail_blocks.first(),
+                                MdStyle {
+                                    partial: !state.tail_blocks.is_empty(),
+                                    ..think_md
+                                },
+                            );
                         }
-                        markdown_lite_cached_styled(ui, trimmed, &think_pal, &mut map, think_md);
-                    });
+                        if !state.tail_blocks.is_empty() {
+                            markdown_lite_blocks_styled(
+                                ui,
+                                &state.tail_blocks,
+                                &think_pal,
+                                state.stable_blocks.len(),
+                                None,
+                                MdStyle {
+                                    streaming: true,
+                                    ..think_md
+                                },
+                            );
+                        }
+                    } else {
+                        if think_stream
+                            .as_ref()
+                            .is_some_and(|s| s.sid == sid && s.msg_idx == start + k)
+                        {
+                            *think_stream = None;
+                        }
+                        type ThinkMdCache = HashMap<u64, (String, std::sync::Arc<[MdBlock]>)>;
+                        std::thread_local! {
+                            static THINK_MD: std::cell::RefCell<ThinkMdCache> =
+                                std::cell::RefCell::new(HashMap::new());
+                        }
+                        THINK_MD.with(|cache| {
+                            let mut map = cache.borrow_mut();
+                            if map.len() >= 64 {
+                                map.clear();
+                            }
+                            markdown_lite_cached_styled(
+                                ui, trimmed, &think_pal, &mut map, think_md,
+                            );
+                        });
+                    }
                 })
                 .response
                 .rect;
@@ -1208,6 +1247,108 @@ impl App {
     }
 
     /// Bloco de passos do agente. `since` marca o começo quando ainda não há passo (o envio da mensagem).
+    fn work_group_layout(
+        &mut self,
+        sid: u64,
+        start: usize,
+        steps: &[Msg],
+        active: bool,
+        plan_visible: bool,
+        hidden: usize,
+    ) -> super::WorkGroupValue {
+        let mut h = crate::util::Fnv64::new();
+        for m in steps {
+            match m {
+                Msg::Tool {
+                    name,
+                    input,
+                    output,
+                    is_error,
+                    ended_ms,
+                    ..
+                } => {
+                    h.str_fast(name);
+                    let ib = input.as_bytes();
+                    h.u64(ib.len() as u64);
+                    h.bytes(&ib[..ib.len().min(16)]);
+                    if ib.len() > 16 {
+                        h.bytes(&ib[ib.len() - 16..]);
+                    }
+                    h.u64(
+                        ((output.as_deref().map_or(0, str::len) as u64) << 8)
+                            ^ (u64::from(*is_error) << 1)
+                            ^ u64::from(*ended_ms != 0),
+                    );
+                }
+                Msg::Thinking { .. } => h.u64(1),
+                Msg::Status { text, at_ms, .. } => {
+                    h.u64(2);
+                    h.str_fast(text);
+                    h.u64(*at_ms);
+                }
+                _ => h.u64(0),
+            }
+        }
+        let last_sig: u64 = h.finish_u64();
+        let wg_key: super::WorkGroupKey = (sid, start, steps.len(), active, plan_visible, hidden);
+        if let Some((sig, hm, grp, hsum)) = self.work_group_cache.get(&wg_key)
+            && *sig == last_sig
+        {
+            return (
+                *sig,
+                std::rc::Rc::clone(hm),
+                std::rc::Rc::clone(grp),
+                hsum.clone(),
+            );
+        }
+        let last_todo = steps
+            .iter()
+            .rposition(|m| matches!(m, Msg::Tool { name, .. } if is_todo_tool(name)));
+        let hidden_mask: std::rc::Rc<[bool]> = steps
+            .iter()
+            .enumerate()
+            .map(|(k, m)| {
+                matches!(m, Msg::Tool { name, .. } if is_todo_tool(name))
+                    && ((active && plan_visible) || (!active && Some(k) != last_todo))
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let single_files: Vec<Option<String>> = steps
+            .iter()
+            .enumerate()
+            .map(|(k, m)| match m {
+                Msg::Tool { name, input, .. } if is_edit_tool(name) => {
+                    let f = self.facts(sid, start + k, name, input);
+                    (f.files.len() == 1).then(|| f.files[0].clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let groups: std::rc::Rc<[(usize, SmartGroup)]> =
+            smart_step_groups(steps, &hidden_mask, |k, _, _| {
+                single_files.get(k).cloned().flatten()
+            })
+            .into();
+        let hsum = if hidden > 0 {
+            hidden_steps_summary(&steps[..hidden])
+        } else {
+            String::new()
+        };
+        if self.work_group_cache.len() > 256 {
+            self.work_group_cache.clear();
+        }
+        self.work_group_cache.insert(
+            wg_key,
+            (
+                last_sig,
+                std::rc::Rc::clone(&hidden_mask),
+                std::rc::Rc::clone(&groups),
+                hsum.clone(),
+            ),
+        );
+        (last_sig, hidden_mask, groups, hsum)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn work_group(
         &mut self,
@@ -1405,93 +1546,6 @@ impl App {
             drawn - KEEP_STEPS
         } else {
             0
-        };
-        let mut h = crate::util::Fnv64::new();
-        for m in steps {
-            match m {
-                Msg::Tool {
-                    name,
-                    input,
-                    output,
-                    is_error,
-                    ended_ms,
-                    ..
-                } => {
-                    h.str_fast(name);
-                    h.str_fast(input);
-                    h.u64(
-                        ((output.as_deref().map_or(0, str::len) as u64) << 8)
-                            ^ (u64::from(*is_error) << 1)
-                            ^ u64::from(*ended_ms != 0),
-                    );
-                }
-                Msg::Thinking { .. } => h.u64(1),
-                Msg::Status { text, at_ms, .. } => {
-                    h.u64(2);
-                    h.str_fast(text);
-                    h.u64(*at_ms);
-                }
-                _ => h.u64(0),
-            }
-        }
-        let last_sig: u64 = h.finish_u64();
-        let wg_key: super::WorkGroupKey = (sid, start, steps.len(), active, plan_visible, hidden);
-        let (hidden_mask, groups, hidden_summary) = if let Some((sig, hm, grp, hsum)) =
-            self.work_group_cache.get(&wg_key)
-            && *sig == last_sig
-        {
-            (
-                std::rc::Rc::clone(hm),
-                std::rc::Rc::clone(grp),
-                hsum.clone(),
-            )
-        } else {
-            let last_todo = steps
-                .iter()
-                .rposition(|m| matches!(m, Msg::Tool { name, .. } if is_todo_tool(name)));
-            let hidden_mask: std::rc::Rc<[bool]> = steps
-                .iter()
-                .enumerate()
-                .map(|(k, m)| {
-                    matches!(m, Msg::Tool { name, .. } if is_todo_tool(name))
-                        && ((active && plan_visible) || (!active && Some(k) != last_todo))
-                })
-                .collect::<Vec<_>>()
-                .into();
-            let single_files: Vec<Option<String>> = steps
-                .iter()
-                .enumerate()
-                .map(|(k, m)| match m {
-                    Msg::Tool { name, input, .. } if is_edit_tool(name) => {
-                        let f = self.facts(sid, start + k, name, input);
-                        (f.files.len() == 1).then(|| f.files[0].clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            let groups: std::rc::Rc<[(usize, SmartGroup)]> =
-                smart_step_groups(steps, &hidden_mask, |k, _, _| {
-                    single_files.get(k).cloned().flatten()
-                })
-                .into();
-            let hsum = if hidden > 0 {
-                hidden_steps_summary(&steps[..hidden])
-            } else {
-                String::new()
-            };
-            if self.work_group_cache.len() > 256 {
-                self.work_group_cache.clear();
-            }
-            self.work_group_cache.insert(
-                wg_key,
-                (
-                    last_sig,
-                    std::rc::Rc::clone(&hidden_mask),
-                    std::rc::Rc::clone(&groups),
-                    hsum.clone(),
-                ),
-            );
-            (hidden_mask, groups, hsum)
         };
 
         let mut copied = false;
@@ -1712,6 +1766,8 @@ impl App {
                 state.store(ui.ctx());
 
                 eased_collapse(ui, id.with("body"), work_open, |ui| {
+                    let (_, hidden_mask, groups, hidden_summary) =
+                        self.work_group_layout(sid, start, steps, active, plan_visible, hidden);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.add_space(theme::TIMELINE_CHEVRON_X);
@@ -1919,6 +1975,7 @@ impl App {
                                                     reduce,
                                                     is_hit.then_some((is_hit, focus_scroll)),
                                                     &mut guide_end,
+                                                    &mut self.tcache.think_stream_md,
                                                 );
                                             },
                                         );
@@ -3577,4 +3634,147 @@ pub(in crate::app) fn read_input_parts(input: &str) -> Option<(String, Option<St
         _ => None,
     };
     Some((path, range))
+}
+
+fn sync_think_stream_md<'a>(
+    slot: &'a mut Option<super::ThinkStreamMdState>,
+    sid: u64,
+    msg_idx: usize,
+    trimmed: &str,
+) -> &'a super::ThinkStreamMdState {
+    let sig = fast_msg_sig(trimmed);
+    let reset = slot.as_ref().is_none_or(|s| {
+        s.sid != sid
+            || s.msg_idx != msg_idx
+            || trimmed.len() < s.last_len
+            || s.stable_bytes > trimmed.len()
+            || !trimmed.is_char_boundary(s.stable_bytes)
+    });
+    if reset {
+        *slot = Some(super::ThinkStreamMdState {
+            sid,
+            msg_idx,
+            ..Default::default()
+        });
+    }
+    let state = slot.as_mut().expect("think stream state initialized");
+    if !reset && state.last_len == trimmed.len() && state.last_sig == sig {
+        return state;
+    }
+    let tail = &trimmed[state.stable_bytes..];
+    let split = find_stable_md_split(tail);
+    if split > 0 {
+        state.stable_blocks.extend(md_blocks(&tail[..split]));
+        state.stable_bytes += split;
+    }
+    state.tail_blocks = md_blocks(&trimmed[state.stable_bytes..]);
+    state.last_len = trimmed.len();
+    state.last_sig = sig;
+    state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_group_cache_updates_on_output_or_ended_ms_without_scanning_full_input() {
+        let mut st = Store::default();
+        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
+        let sid = st.add_session(pid);
+        let mut app = App::new(st, None, None);
+
+        let mid_a = format!("{}_tail_0123456789abcd", "a".repeat(2048));
+        let mid_b = format!("{}_tail_0123456789abcd", "b".repeat(2048));
+        let mut steps = vec![Msg::Tool {
+            id: "t1".into(),
+            name: "Write".into(),
+            input: format!(r#"{{"file_path":"src/a.rs","content":"{mid_a}"}}"#),
+            output: None,
+            is_error: false,
+            started_ms: 10,
+            ended_ms: 0,
+        }];
+
+        // Collapsed work_group does zero work_group_cache hashing.
+        let ctx = crate::app::tests::headless();
+        let _ = crate::app::tests::run_frame(&ctx, 0.0, |ui| {
+            let mut job_out = None;
+            app.work_group(
+                ui,
+                sid,
+                0,
+                &steps,
+                false,
+                false,
+                false,
+                theme::CHAT_COMFY,
+                100,
+                None,
+                None,
+                &mut job_out,
+            );
+        });
+        assert!(
+            app.work_group_cache.is_empty(),
+            "collapsed work_group must not populate work_group_cache"
+        );
+
+        let key = (sid, 0, steps.len(), true, false, 0);
+        app.work_group_layout(sid, 0, &steps, true, false, 0);
+        let sig1 = app.work_group_cache[&key].0;
+
+        // Mutating middle bytes outside the 16-byte prefix/suffix sample keeps the same sig.
+        if let Msg::Tool { input, .. } = &mut steps[0] {
+            *input = format!(r#"{{"file_path":"src/a.rs","content":"{mid_b}"}}"#);
+        }
+        app.work_group_layout(sid, 0, &steps, true, false, 0);
+        let sig_mid = app.work_group_cache[&key].0;
+        assert_eq!(sig_mid, sig1, "middle input bytes must not be scanned");
+
+        // Mutating output updates work_group_cache signature.
+        if let Msg::Tool { output, .. } = &mut steps[0] {
+            *output = Some("ok".into());
+        }
+        app.work_group_layout(sid, 0, &steps, true, false, 0);
+        let sig2 = app.work_group_cache[&key].0;
+        assert_ne!(sig2, sig1, "output mutation must update work_group_cache");
+
+        // Mutating ended_ms (0 -> non-zero) updates work_group_cache signature.
+        if let Msg::Tool { ended_ms, .. } = &mut steps[0] {
+            *ended_ms = 25;
+        }
+        app.work_group_layout(sid, 0, &steps, true, false, 0);
+        let sig3 = app.work_group_cache[&key].0;
+        assert_ne!(sig3, sig2, "ended_ms mutation must update work_group_cache");
+    }
+
+    #[test]
+    fn incremental_thinking_md_matches_full_parse() {
+        let full = "Primeiro parágrafo com **negrito**.\n\n- item 1\n- item 2\n\n```rust\nlet x = 1;\n```\n\nParágrafo final.";
+        let mut slot = None;
+        for end in 1..=full.len() {
+            if !full.is_char_boundary(end) {
+                continue;
+            }
+            let prefix = full[..end].trim();
+            let state = sync_think_stream_md(&mut slot, 1, 0, prefix);
+            let expected = md_blocks(prefix);
+            let combined: Vec<&MdBlock> = state
+                .stable_blocks
+                .iter()
+                .chain(state.tail_blocks.iter())
+                .collect();
+            let expected_refs: Vec<&MdBlock> = expected.iter().collect();
+            assert_eq!(
+                combined, expected_refs,
+                "incremental thinking blocks diverged at byte {end}"
+            );
+        }
+        let state = slot.as_ref().unwrap();
+        assert!(
+            state.stable_bytes > 0 && !state.stable_blocks.is_empty(),
+            "expected stable prefix blocks to advance across blank lines"
+        );
+    }
 }
