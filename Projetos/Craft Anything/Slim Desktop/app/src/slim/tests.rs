@@ -12159,6 +12159,7 @@ fn subagent_pulse_changes_on_update_seq_and_pending_keys_isolate_new_sessions() 
         output_tokens: 50,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
+        provider: None,
         model: None,
         model_tier: Default::default(),
         worktree_path: None,
@@ -13029,6 +13030,7 @@ fn detached_cancelled_run_with_subagents_arms_close_at_once_subagents_finish() {
         output_tokens: 0,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
+        provider: None,
         model: None,
         model_tier: Default::default(),
         worktree_path: None,
@@ -13121,4 +13123,96 @@ fn detached_cancelled_run_with_subagents_arms_close_at_once_subagents_finish() {
     assert!(matches!(rig.host.drive_for_test(&mut run), Next::Close));
 
     clear_live_subagents(&cwd, Some("s-sub-close"), None);
+}
+
+#[test]
+fn subagents_only_toml_edit_preserves_config_stamp_and_apply_broadcasts_non_swarm() {
+    let _g = PoolTestGuard::new();
+    let dir = crate::util::TestDir::new("subagent-stamp-broadcast");
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let cfg_path = dir.path().join("global-slim.toml");
+
+    std::fs::write(&cfg_path, "model = \"gpt-5.6-sol\"\n").unwrap();
+    let stamp1 = config_stamp_for(Some(cfg_path.clone()), &project_dir);
+    let hub1 = hub_config_stamp_u64(stamp1);
+
+    std::fs::write(
+        &cfg_path,
+        "model = \"gpt-5.6-sol\"\n\n[subagents]\nenabled = true\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-4-6\"\n",
+    )
+    .unwrap();
+    let stamp2 = config_stamp_for(Some(cfg_path.clone()), &project_dir);
+    let hub2 = hub_config_stamp_u64(stamp2);
+    assert_eq!(
+        stamp1, stamp2,
+        "editar [subagents] não pode invalidar ConfigStamp"
+    );
+    assert_eq!(
+        hub1, hub2,
+        "editar [subagents] não pode invalidar hub_config_stamp_u64"
+    );
+
+    std::fs::write(
+        &cfg_path,
+        "model = \"gpt-5.6-terra\"\n\n[subagents]\nenabled = true\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-4-6\"\n",
+    )
+    .unwrap();
+    let stamp3 = config_stamp_for(Some(cfg_path), &project_dir);
+    assert_ne!(stamp2, stamp3, "editar model deve invalidar ConfigStamp");
+
+    // Broadcast para motores não-Swarm e ignora Swarm.
+    let (normal_tx, normal_rx) = std::sync::mpsc::channel();
+    let (swarm_tx, swarm_rx) = std::sync::mpsc::channel();
+    let id_normal = NEXT_HOST.fetch_add(1, Ordering::Relaxed);
+    let id_swarm = NEXT_HOST.fetch_add(1, Ordering::Relaxed);
+    let (host_tx1, _host_rx1) = std::sync::mpsc::channel();
+    let (host_tx2, _host_rx2) = std::sync::mpsc::channel();
+    {
+        let mut pool = lock(&POOL);
+        pool.insert(
+            id_normal,
+            HostEntry {
+                tx: Some(host_tx1),
+                commands: Some(normal_tx),
+                key: EngineKey::default(),
+                ..HostEntry::default()
+            },
+        );
+        pool.insert(
+            id_swarm,
+            HostEntry {
+                tx: Some(host_tx2),
+                commands: Some(swarm_tx),
+                key: EngineKey {
+                    board: Some(("srv".into(), "cmd".into(), Vec::new())),
+                    ..EngineKey::default()
+                },
+                ..HostEntry::default()
+            },
+        );
+    }
+
+    apply_subagent_default(true, "devin", "claude-sonnet-4-6");
+    let got = normal_rx
+        .try_recv()
+        .expect("motor normal deve receber SetSubagentDefault");
+    assert_eq!(
+        got,
+        UiCommand::SetSubagentDefault {
+            enabled: true,
+            provider: Some("devin".into()),
+            model: Some("claude-sonnet-4-6".into()),
+        }
+    );
+    assert!(
+        swarm_rx.try_recv().is_err(),
+        "motor Swarm não deve receber SetSubagentDefault"
+    );
+
+    {
+        let mut pool = lock(&POOL);
+        pool.remove(&id_normal);
+        pool.remove(&id_swarm);
+    }
 }

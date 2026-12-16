@@ -19233,6 +19233,7 @@ fn guard_close_awake_busy_and_sync_weighted_reset_behave_correctly() {
         output_tokens: 0,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
+        provider: None,
         model: None,
         model_tier: Default::default(),
         worktree_path: None,
@@ -20155,4 +20156,68 @@ fn auto_compact_disabled_hides_tick_and_shows_disabled_label() {
         !labels.iter().any(|l| l.contains("Auto-compact em 0%")),
         "{labels:?}"
     );
+}
+
+#[test]
+fn settings_general_subagents_toggle_preserves_selection_and_warns_when_disconnected() {
+    let (mut app, _, dir) = mock_app("settings-subagents-ui");
+    app.use_demo_accounts();
+    app.store.settings.subagent_provider = "devin".into();
+    app.store.settings.subagent_model = "claude-sonnet-4-6".into();
+    app.open_settings();
+    app.dlg.settings_tab = SettingsTab::General;
+    app.dlg.settings_jump_section = Some(4);
+    let ctx = headless();
+    ctx.enable_accesskit();
+
+    let find_switch = |out: &egui::FullOutput| {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .into_iter()
+            .flat_map(|u| &u.nodes)
+            .find(|(_, n)| {
+                n.role() == egui::accesskit::Role::CheckBox
+                    && n.label() == Some("Usar provedor e modelo próprios")
+            })
+            .and_then(|(_, n)| n.bounds())
+            .map(|b| egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+    };
+
+    let _ = run_frame(&ctx, 0.05, |ui| app.dialogs(ui.ctx()));
+    let _ = run_frame(&ctx, 0.30, |ui| app.dialogs(ui.ctx()));
+    let out = run_frame(&ctx, 0.60, |ui| app.dialogs(ui.ctx()));
+    let sw_pos = find_switch(&out).expect("switch de Subagentes deve existir em Geral");
+    assert!(!app.store.settings.subagent_custom_enabled);
+
+    click_at(&ctx, sw_pos, 0.65, |ui| app.dialogs(ui.ctx()));
+    assert!(app.store.settings.subagent_custom_enabled);
+
+    // Provedor salvo ('devin') não está conectado em Accounts::demo("") -> deve mostrar aviso.
+    let _ = run_frame(&ctx, 0.90, |ui| app.dialogs(ui.ctx()));
+    let out_on = run_frame(&ctx, 1.15, |ui| app.dialogs(ui.ctx()));
+    let mut texts = Vec::new();
+    fn gather_txt(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| gather_txt(s, out)),
+            _ => {}
+        }
+    }
+    for s in &out_on.shapes {
+        gather_txt(&s.shape, &mut texts);
+    }
+    assert!(
+        texts.iter().any(|t| t == "Desconectado"),
+        "provedor salvo desconectado deve exibir pill Desconectado: {texts:?}"
+    );
+
+    // Desligar preserva provedor e modelo salvos.
+    let sw_pos2 = find_switch(&out_on).expect("switch visível com seção aberta");
+    click_at(&ctx, sw_pos2, 1.20, |ui| app.dialogs(ui.ctx()));
+    assert!(!app.store.settings.subagent_custom_enabled);
+    assert_eq!(app.store.settings.subagent_provider, "devin");
+    assert_eq!(app.store.settings.subagent_model, "claude-sonnet-4-6");
+
+    let _ = std::fs::remove_dir_all(dir);
 }

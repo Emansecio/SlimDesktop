@@ -758,6 +758,7 @@ fn subagents_panel_12_entries_and_streaming_markdown_stays_fast() {
             output_tokens: 1_500,
             cache_read_tokens: 9_000,
             cache_write_tokens: 1_000,
+            provider: None,
             model: Some("anthropic/claude-sonnet-4".into()),
             model_tier: Default::default(),
             worktree_path: (i % 3 == 0).then(|| format!("/tmp/wt-{i}")),

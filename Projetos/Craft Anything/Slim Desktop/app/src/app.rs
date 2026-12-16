@@ -583,6 +583,8 @@ pub(in crate::app) struct DialogState {
     /// O campo da chave de API acabou de abrir e deve receber o cursor.
     pub(in crate::app) focus_key: bool,
     pub(in crate::app) settings_tab: SettingsTab,
+    /// Seção específica de Geral para rolar ao abrir (usado por screenshots).
+    pub(in crate::app) settings_jump_section: Option<usize>,
     /// Aba das Configurações desenhada no último quadro e quando ela entrou (anima a troca).
     pub(in crate::app) settings_shown: Option<(SettingsTab, f64)>,
     /// Foco ativo antes da abertura do diálogo, para restaurar ao fechar.

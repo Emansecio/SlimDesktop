@@ -598,6 +598,56 @@ pub(super) fn short_model_badge(model: &str) -> &str {
     tail.split(':').next().unwrap_or(tail)
 }
 
+pub(super) fn subagent_provider_name(provider: &str) -> &str {
+    crate::accounts::by_key(provider)
+        .map(|lp| crate::accounts::meta(lp).name)
+        .unwrap_or_else(|| {
+            if provider.eq_ignore_ascii_case("openai-compatible") {
+                "OpenAI"
+            } else if provider.eq_ignore_ascii_case("cline-pass") {
+                "ClinePass"
+            } else {
+                provider
+            }
+        })
+}
+
+pub(super) fn subagent_is_cross_provider(
+    sub: &SubagentInfo,
+    parent_provider: Option<&str>,
+) -> bool {
+    let Some(sub_prov) = sub
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    else {
+        return false;
+    };
+    let Some(parent) = parent_provider.map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    !sub_prov.eq_ignore_ascii_case(parent)
+}
+
+pub(super) fn subagent_model_label(
+    sub: &SubagentInfo,
+    parent_provider: Option<&str>,
+) -> Option<String> {
+    let model = sub
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(short_model_badge)?;
+    if subagent_is_cross_provider(sub, parent_provider)
+        && let Some(prov) = sub.provider.as_deref().map(str::trim)
+    {
+        return Some(format!("{} / {model}", subagent_provider_name(prov)));
+    }
+    Some(model.to_string())
+}
+
 pub(super) fn subagent_cache_pct(sub: &SubagentInfo) -> Option<u8> {
     if sub.cache_read_tokens == 0 {
         return None;
@@ -625,7 +675,16 @@ pub(super) fn subagent_row_meta(sub: &SubagentInfo) -> String {
     subagent_row_meta_with_elapsed(sub, sub.elapsed_ms)
 }
 
+#[cfg(test)]
 pub(super) fn subagent_row_meta_with_elapsed(sub: &SubagentInfo, elapsed_ms: u64) -> String {
+    subagent_row_meta_for(sub, elapsed_ms, None)
+}
+
+pub(super) fn subagent_row_meta_for(
+    sub: &SubagentInfo,
+    elapsed_ms: u64,
+    parent_provider: Option<&str>,
+) -> String {
     let mut parts = vec![subagent_meta_with_elapsed(sub, elapsed_ms)];
     let total_tok = sub.input_tokens.saturating_add(sub.output_tokens);
     if total_tok > 0 {
@@ -634,13 +693,8 @@ pub(super) fn subagent_row_meta_with_elapsed(sub: &SubagentInfo, elapsed_ms: u64
     if let Some(pct) = subagent_cache_pct(sub) {
         parts.push(format!("{pct}% cache"));
     }
-    if let Some(m) = sub
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
-        parts.push(short_model_badge(m).to_string());
+    if let Some(model_lbl) = subagent_model_label(sub, parent_provider) {
+        parts.push(model_lbl);
     }
     if sub.worktree_path.is_some() {
         parts.push("wt".to_string());
@@ -797,6 +851,7 @@ pub(super) fn sub_row(
     sub: &SubagentInfo,
     elapsed_ms: u64,
     selected: bool,
+    parent_provider: Option<&str>,
     p: &Palette,
 ) -> SubRowOut {
     let key = Id::unique(("sub-row", sid, sub.id.as_str()));
@@ -905,7 +960,7 @@ pub(super) fn sub_row(
     let toggle_r = cancel_r.translate(Vec2::new(-(SUB_ACT_BTN + 2.0), 0.0));
     let meta_g = measure_text(
         &pt,
-        &subagent_row_meta_with_elapsed(sub, elapsed_ms),
+        &subagent_row_meta_for(sub, elapsed_ms, parent_provider),
         FontId::proportional(theme::FS_CAPTION),
     );
     let meta_x = row.right() - 8.0 - meta_g.size().x;
@@ -995,6 +1050,7 @@ pub(super) fn sub_row(
                 line.as_deref(),
                 status_lbl,
                 &queue,
+                parent_provider,
             ));
         })
         .clicked()
@@ -1008,6 +1064,7 @@ fn sub_row_tooltip(
     line: Option<&str>,
     status_lbl: &str,
     queue: &str,
+    parent_provider: Option<&str>,
 ) -> String {
     let activity = sub.activity.trim();
     let now = line.filter(|l| !l.is_empty()).unwrap_or(activity);
@@ -1015,6 +1072,11 @@ fn sub_row_tooltip(
     extras.push(format!("ID: {}", sub.id));
     if sub.mode == slim_core::OperatingMode::ReadOnly {
         extras.push("Modo: Somente leitura".to_string());
+    }
+    if subagent_is_cross_provider(sub, parent_provider)
+        && let Some(prov) = sub.provider.as_deref().map(str::trim)
+    {
+        extras.push(format!("Provedor: {}", subagent_provider_name(prov)));
     }
     if let Some(m) = sub.model.as_deref().filter(|m| !m.is_empty()) {
         extras.push(format!("Modelo: {m}"));

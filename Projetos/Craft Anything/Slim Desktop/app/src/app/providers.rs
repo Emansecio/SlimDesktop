@@ -1132,7 +1132,7 @@ impl App {
             && (self.accounts.active == Some(m.login) || m.login != LoginProvider::OpenAiCodex)
     }
 
-    fn connected_providers(&self) -> Vec<&'static Meta> {
+    pub(super) fn connected_providers(&self) -> Vec<&'static Meta> {
         let mut list: Vec<&'static Meta> = PROVIDERS
             .iter()
             .filter(|m| self.accounts.is_connected(m.login))

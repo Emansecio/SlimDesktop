@@ -182,7 +182,9 @@ impl App {
             .data(|d| d.get_temp::<egui::Rect>(settings_area_id()))
             .unwrap_or_else(|| ui.clip_rect());
         let clip = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), area.y_range());
-        let tops: [f32; 6] = ui.data(|d| d.get_temp(tops_id)).unwrap_or([f32::MAX; 6]);
+        let tops: [f32; GENERAL_SECTIONS.len() + 1] = ui
+            .data(|d| d.get_temp(tops_id))
+            .unwrap_or([f32::MAX; GENERAL_SECTIONS.len() + 1]);
         let current = section_in_view(&tops, clip.top(), clip.bottom());
         let nav = ui
             .horizontal(|ui| {
@@ -194,8 +196,13 @@ impl App {
             .response
             .rect;
         ui.add_space(theme::SPACE_L);
-        let want_jump = jump_to.or_else(|| ui.data_mut(|d| d.remove_temp::<usize>(jump_id)));
-        let mut seen = [0.0f32; 6];
+        let want_jump = self
+            .dlg
+            .settings_jump_section
+            .take()
+            .or(jump_to)
+            .or_else(|| ui.data_mut(|d| d.remove_temp::<usize>(jump_id)));
+        let mut seen = [0.0f32; GENERAL_SECTIONS.len() + 1];
         let mut anchor = |ui: &mut Ui, idx: usize| {
             let (r, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
@@ -349,6 +356,10 @@ impl App {
         });
         ui.add_space(GROUP_GAP);
         anchor(ui, 4);
+        settings_group(ui, &p, "Subagentes");
+        self.settings_subagents_section(ui);
+        ui.add_space(GROUP_GAP);
+        anchor(ui, 5);
         settings_group(ui, &p, "Avisos");
         option_group(ui, |ui| {
             self.save.dirty |= switch_row(
@@ -359,7 +370,7 @@ impl App {
                 &mut self.store.settings.notify_done,
             );
         });
-        seen[5] = ui.min_rect().bottom();
+        seen[GENERAL_SECTIONS.len()] = ui.min_rect().bottom();
         set_temp(ui.ctx(), tops_id, seen);
         if nav.top() < clip.top() {
             let bar =
@@ -1137,8 +1148,14 @@ pub(in crate::app) fn settings_area_id() -> Id {
 }
 
 /// As seções da aba Geral, na ordem da página.
-pub(in crate::app) const GENERAL_SECTIONS: [&str; 5] =
-    ["Aparência", "Sidebar", "Conversa", "Agente", "Avisos"];
+pub(in crate::app) const GENERAL_SECTIONS: [&str; 6] = [
+    "Aparência",
+    "Sidebar",
+    "Conversa",
+    "Agente",
+    "Subagentes",
+    "Avisos",
+];
 
 /// Altura da barra de links das seções quando ela fica presa no alto.
 pub(in crate::app) const SECTION_BAR_H: f32 = 36.0;
@@ -1471,6 +1488,375 @@ pub(in crate::app) const SWARM_NEW: &str = "Abre uma sessão para coordenar uma 
 
 /// Largura de todos os menus de ações (⋯, clique direito, conta, filtros): a mesma em toda parte.
 pub(in crate::app) const ACTION_MENU_W: f32 = 260.0;
+
+impl App {
+    fn settings_subagents_section(&mut self, ui: &mut Ui) {
+        let p = self.theme.palette;
+        self.accounts.ensure_status();
+        option_group(ui, |ui| {
+            let mut enabled = self.store.settings.subagent_custom_enabled;
+            let toggled = switch_row(
+                ui,
+                &p,
+                "Usar provedor e modelo próprios",
+                "Ativado, os subagentes usam o provedor e o modelo escolhidos abaixo. Desativado, seguem o mesmo modelo do agente principal.",
+                &mut enabled,
+            );
+            if toggled {
+                self.store.settings.subagent_custom_enabled = enabled;
+                if enabled && self.store.settings.subagent_provider.trim().is_empty() {
+                    let connected = self.connected_providers();
+                    if let Some(pick) = self
+                        .accounts
+                        .active
+                        .filter(|lp| self.accounts.is_connected(*lp))
+                        .or_else(|| connected.first().map(|m| m.login))
+                    {
+                        self.store.settings.subagent_provider =
+                            crate::accounts::meta(pick).store_key.to_owned();
+                        if let Some(first_model) = self
+                            .accounts
+                            .catalog(pick)
+                            .and_then(|c| c.models.first())
+                            .map(|m| m.id.clone())
+                        {
+                            self.store.settings.subagent_model = first_model;
+                        }
+                    }
+                }
+                self.mark_dirty();
+                crate::slim::apply_subagent_default(
+                    self.store.settings.subagent_custom_enabled,
+                    &self.store.settings.subagent_provider,
+                    &self.store.settings.subagent_model,
+                );
+            }
+
+            let open = self.store.settings.subagent_custom_enabled;
+            let mut changed = false;
+            let mut open_providers = false;
+            eased_collapse(ui, Id::unique("subagentes-config"), open, |ui| {
+                self.accounts.load_missing_catalogs();
+                self.ensure_logos(ui.ctx());
+                if self.accounts.busy() {
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                }
+                providers::hairline(ui, &p);
+
+                let connected = self.connected_providers();
+                let saved_prov_key = self.store.settings.subagent_provider.trim().to_owned();
+                let saved_lp = (!saved_prov_key.is_empty())
+                    .then(|| crate::accounts::by_key(&saved_prov_key))
+                    .flatten();
+                let saved_connected = saved_lp.is_some_and(|lp| self.accounts.is_connected(lp));
+
+                if connected.is_empty() && saved_prov_key.is_empty() {
+                    let connect = Btn::new("Conectar provedor", Kind::Secondary).small();
+                    setting_row(
+                        ui,
+                        &p,
+                        "Provedor",
+                        "Nenhum provedor conectado. Conecte uma conta para escolher o padrão dos subagentes.",
+                        connect.width(ui) + 12.0,
+                        |ui| {
+                            if connect.show(ui, &p).clicked() {
+                                open_providers = true;
+                            }
+                        },
+                    );
+                } else {
+                    let prov_label = saved_lp
+                        .map(|lp| crate::accounts::meta(lp).name)
+                        .unwrap_or_else(|| {
+                            if saved_prov_key.is_empty() {
+                                "Escolher provedor"
+                            } else {
+                                saved_prov_key.as_str()
+                            }
+                        });
+                    let prov_btn_txt = elide_chars(prov_label, 24);
+                    let prov_btn = Btn::new(&prov_btn_txt, Kind::Secondary).chevron();
+                    setting_row(
+                        ui,
+                        &p,
+                        "Provedor",
+                        "Conta usada por padrão para rodar os subagentes.",
+                        prov_btn.width(ui) + 12.0,
+                        |ui| {
+                            let resp = prov_btn
+                                .show(ui, &p)
+                                .on_hover_text("Escolher provedor padrão dos subagentes");
+                            egui::Popup::menu(&resp).show(|ui| {
+                                ui.set_width(theme::MENU_WIDTH.min(260.0));
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if connected.is_empty() {
+                                    menu_note(ui, &p, "Nenhum provedor conectado.", theme::ROW_H);
+                                } else {
+                                    for m in &connected {
+                                        let active = self.accounts.active == Some(m.login);
+                                        let selected = saved_lp == Some(m.login);
+                                        if provider_menu_row(
+                                            ui,
+                                            &p,
+                                            m,
+                                            &self.logos,
+                                            active,
+                                            selected,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.store.settings.subagent_provider =
+                                                m.store_key.to_owned();
+                                            self.store.settings.subagent_model = self
+                                                .accounts
+                                                .catalog(m.login)
+                                                .and_then(|c| c.models.first())
+                                                .map(|model| model.id.clone())
+                                                .unwrap_or_default();
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            });
+                        },
+                    );
+
+                    if !saved_prov_key.is_empty() && !saved_connected {
+                        ui.add_space(theme::SPACE_XXS);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::SPACE_S;
+                            providers::pill(ui, "Desconectado", p.warning, 1.0);
+                            if btn_sm(ui, "Abrir Provedores", Kind::Ghost, &p).clicked() {
+                                open_providers = true;
+                            }
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Os subagentes usarão o modelo principal até reconectar ou escolher outro.",
+                                )
+                                .size(theme::FS_SMALL)
+                                .color(p.text2),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(theme::SPACE_XS);
+                    }
+                }
+
+                if let Some(prov) = saved_lp {
+                    let meta = crate::accounts::meta(prov);
+                    let models: Vec<crate::accounts::Model> = self
+                        .accounts
+                        .catalog(prov)
+                        .map(|c| c.models.clone())
+                        .unwrap_or_default();
+                    let loading =
+                        self.accounts.loading.is_some_and(|(l, _)| l == prov) && meta.catalog;
+                    let cur_model = self.store.settings.subagent_model.trim().to_owned();
+                    let model_label = if cur_model.is_empty() {
+                        "Modelo padrão".to_owned()
+                    } else {
+                        models
+                            .iter()
+                            .find(|m| m.id == cur_model)
+                            .map(|m| {
+                                if m.name.is_empty() {
+                                    m.id.clone()
+                                } else {
+                                    m.name.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| cur_model.clone())
+                    };
+                    let model_btn_txt = elide_chars(&model_label, 28);
+                    let model_btn = Btn::new(&model_btn_txt, Kind::Secondary).chevron();
+                    let model_desc = if loading && models.is_empty() {
+                        "Carregando catálogo…"
+                    } else {
+                        "Usa o esforço padrão do modelo escolhido."
+                    };
+                    setting_row(
+                        ui,
+                        &p,
+                        "Modelo",
+                        model_desc,
+                        model_btn.width(ui) + 12.0,
+                        |ui| {
+                            let resp = model_btn
+                                .show(ui, &p)
+                                .on_hover_text("Escolher modelo padrão dos subagentes");
+                            egui::Popup::menu(&resp).show(|ui| {
+                                ui.set_width(theme::MENU_WIDTH);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if (MenuRow {
+                                    title: "Modelo padrão",
+                                    selected: cur_model.is_empty(),
+                                    ..MenuRow::default()
+                                })
+                                .show(ui, &p)
+                                .clicked()
+                                {
+                                    self.store.settings.subagent_model.clear();
+                                    changed = true;
+                                }
+                                if !models.is_empty() {
+                                    menu_rule(ui, &p);
+                                    egui::ScrollArea::vertical()
+                                        .max_height(240.0)
+                                        .show(ui, |ui| {
+                                            for m in &models {
+                                                let title = if m.name.is_empty() {
+                                                    m.id.as_str()
+                                                } else {
+                                                    m.name.as_str()
+                                                };
+                                                let ctx_s = crate::accounts::context_label(
+                                                    m.context_tokens,
+                                                );
+                                                if (MenuRow {
+                                                    title,
+                                                    trailing: &ctx_s,
+                                                    selected: cur_model == m.id,
+                                                    ..MenuRow::default()
+                                                })
+                                                .show(ui, &p)
+                                                .clicked()
+                                                {
+                                                    self.store.settings.subagent_model =
+                                                        m.id.clone();
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                } else if loading {
+                                    menu_rule(ui, &p);
+                                    menu_note(ui, &p, "Carregando catálogo…", theme::ROW_H);
+                                } else {
+                                    menu_rule(ui, &p);
+                                    menu_note(
+                                        ui,
+                                        &p,
+                                        "Catálogo indisponível; usará o padrão.",
+                                        theme::ROW_H,
+                                    );
+                                }
+                            });
+                        },
+                    );
+                    if !cur_model.is_empty()
+                        && !models.is_empty()
+                        && !models.iter().any(|m| m.id == cur_model)
+                    {
+                        ui.add_space(theme::SPACE_XXS);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Modelo fora do catálogo atual; selecione outro ou usará o modelo principal.",
+                                )
+                                .size(theme::FS_SMALL)
+                                .color(p.warning),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            });
+            if open_providers {
+                self.dlg.settings_tab = SettingsTab::Providers;
+            }
+            if changed {
+                self.mark_dirty();
+                crate::slim::apply_subagent_default(
+                    self.store.settings.subagent_custom_enabled,
+                    &self.store.settings.subagent_provider,
+                    &self.store.settings.subagent_model,
+                );
+            }
+        });
+    }
+}
+
+fn provider_menu_row(
+    ui: &mut Ui,
+    p: &Palette,
+    m: &'static crate::accounts::Meta,
+    logos: &std::collections::HashMap<&'static str, providers::Logo>,
+    active: bool,
+    selected: bool,
+) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), theme::ROW_H),
+        Sense::click(),
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, m.name)
+    });
+    ax_clip(ui, &resp);
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    let lit = anim(ui, resp.id.with("hover"), resp.hovered());
+    let hover_bg = if p.dark {
+        theme::raised_fill(p)
+    } else {
+        p.highlight
+    };
+    let rest_alpha: f32 = if selected {
+        if p.dark { 0.45 } else { 0.55 }
+    } else {
+        0.0
+    };
+    let fill = if resp.is_pointer_button_down_on() {
+        p.border
+    } else {
+        hover_bg.gamma_multiply(rest_alpha.max(lit))
+    };
+    rect_fill(ui.painter(), r, theme::ROW_RADIUS, fill);
+    let y = r.center().y;
+    let mut x = r.left() + MENU_PAD;
+    let logo_r = egui::Rect::from_center_size(egui::pos2(x + 7.0, y), Vec2::splat(14.0));
+    let logo_c = if selected || lit > 0.5 {
+        p.ink
+    } else {
+        p.text2
+    };
+    providers::paint_provider_logo(ui.painter(), logo_r, m, logos, logo_c);
+    x += 22.0;
+
+    let mut right = r.right() - MENU_PAD;
+    if selected {
+        paint_icon(ui.painter(), egui::pos2(right - 7.0, y), "✓", 14.0, p.ink);
+        right -= 24.0;
+    }
+    if active {
+        let font = FontId::proportional(theme::FS_CAPTION);
+        let t = measure_text(ui.painter(), "ativo", font);
+        let w = t.size().x;
+        galley_mid_y(ui.painter(), right - w, y, t, p.text3);
+        right -= w + 10.0;
+    }
+    let ink = if selected {
+        p.ink
+    } else {
+        p.ink.lerp_to_gamma(p.text2, 0.4 * (1.0 - lit))
+    };
+    let title_font = if selected {
+        theme::medium(theme::FS_UI)
+    } else {
+        FontId::proportional(theme::FS_UI)
+    };
+    paint_elided(
+        ui.painter(),
+        egui::pos2(x, y),
+        m.name,
+        title_font,
+        ink,
+        (right - x).max(0.0),
+    );
+    focus_ring(ui, &resp, r, theme::ROW_RADIUS, p);
+    resp
+}
 
 impl MenuRow<'_> {
     pub(in crate::app) fn show(self, ui: &mut Ui, p: &Palette) -> egui::Response {

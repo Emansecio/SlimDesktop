@@ -128,6 +128,11 @@ impl App {
         a.load_swarms();
         a.seed_legacy_weighted_tokens();
         a.restore_queues();
+        crate::slim::init_subagent_default(
+            a.store.settings.subagent_custom_enabled,
+            &a.store.settings.subagent_provider,
+            &a.store.settings.subagent_model,
+        );
         a.accounts.ensure_status();
         if !cfg!(test) {
             a.prewarm_selected();

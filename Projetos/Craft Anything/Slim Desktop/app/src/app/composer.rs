@@ -29,6 +29,12 @@ impl App {
             "about" => SettingsTab::About,
             _ => SettingsTab::General,
         };
+        if tab == "subagents" {
+            self.store.settings.subagent_custom_enabled = true;
+            self.store.settings.subagent_provider = "anthropic".into();
+            self.store.settings.subagent_model = "claude-sonnet-4-6".into();
+            self.dlg.settings_jump_section = Some(4);
+        }
         self.open_settings();
     }
 

@@ -324,14 +324,43 @@ pub(super) fn check_images(cwd: &Path, prompt: &str) -> Result<(), String> {
 pub(super) struct ConfigStamp(pub(super) [Option<(SystemTime, u64)>; 2]);
 
 pub(super) fn config_stamp(cwd: &Path) -> ConfigStamp {
-    let of = |p: Option<PathBuf>| {
-        p.and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
-    };
-    ConfigStamp([
-        of(slim_cli::global_config_path()),
-        of(Some(slim_cli::project_config_path(cwd))),
-    ])
+    config_stamp_for(slim_cli::global_config_path(), cwd)
+}
+
+pub(super) fn config_stamp_for(global_path: Option<PathBuf>, cwd: &Path) -> ConfigStamp {
+    type GlobalStampCacheEntry = (PathBuf, SystemTime, u64, u64);
+    static GLOBAL_STAMP_CACHE: std::sync::LazyLock<Mutex<Option<GlobalStampCacheEntry>>> =
+        std::sync::LazyLock::new(|| Mutex::new(None));
+
+    let global = global_path.and_then(|path| {
+        let meta = std::fs::metadata(&path).ok()?;
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let len = meta.len();
+        {
+            let cache = GLOBAL_STAMP_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_path, cached_mtime, cached_len, cached_hash)) = cache.as_ref()
+                && *cached_path == path
+                && *cached_mtime == mtime
+                && *cached_len == len
+            {
+                return Some((SystemTime::UNIX_EPOCH, *cached_hash));
+            }
+        }
+        if let Some(hash) = slim_cli::global_config_fingerprint_without_subagents(&path) {
+            let mut cache = GLOBAL_STAMP_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *cache = Some((path, mtime, len, hash));
+            return Some((SystemTime::UNIX_EPOCH, hash));
+        }
+        Some((mtime, len))
+    });
+    let project = std::fs::metadata(slim_cli::project_config_path(cwd))
+        .ok()
+        .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
+    ConfigStamp([global, project])
 }
 
 pub(super) fn mcp_trust_path() -> Option<PathBuf> {

@@ -77,6 +77,28 @@ impl App {
         ))
     }
 
+    fn session_parent_provider(&self, sid: u64) -> Option<String> {
+        if let Some((cwd, aid)) = self.subagent_session_target(sid)
+            && let Some(telemetry) = crate::slim::context_telemetry_snapshot(&cwd, &aid)
+        {
+            let live = telemetry.provider.trim();
+            if !live.is_empty() {
+                return Some(live.to_owned());
+            }
+        }
+        if let Some(s) = self.store.session(sid)
+            && let Some(proj) = self.store.project(s.project_id)
+        {
+            let p = proj.provider.trim();
+            if !p.is_empty() {
+                return Some(p.to_owned());
+            }
+        }
+        self.accounts
+            .active
+            .map(|lp| crate::accounts::meta(lp).store_key.to_owned())
+    }
+
     fn open_subagent_focus(&mut self, sid: u64, id: String) {
         self.subagent_ui.focus = Some((sid, id));
     }
@@ -488,6 +510,7 @@ impl App {
             .collect();
         order.sort_by_key(|&idx| (!list[idx].status.is_active(), idx));
         let (mut open_id, mut action) = (None, None);
+        let parent_provider = self.session_parent_provider(sid);
         ScrollArea::vertical()
             .id_salt(("subagents-tab", sid))
             .auto_shrink([false, false])
@@ -502,6 +525,7 @@ impl App {
                         sub,
                         elapsed,
                         selected_sub.as_deref() == Some(sub.id.as_str()),
+                        parent_provider.as_deref(),
                         &p,
                     );
                     if out.open {
@@ -664,6 +688,7 @@ impl App {
                     output_tokens: 0,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    provider: None,
                     model: None,
                     model_tier: Default::default(),
                     worktree_path: None,
@@ -679,8 +704,14 @@ impl App {
                 },
             )
             .collect();
+        list[0].provider = Some("openai-codex".into());
+        list[0].model = Some("gpt-5.6-sol".into());
+        list[1].provider = Some("devin".into());
+        list[1].model = Some("claude-sonnet-4-6".into());
         list[1].live_text = "### Resultado parcial\n\n- **H-014** (`drop_chunk`) confirmado como primitiva entre papéis\n- `freeze_chunk` bloqueado pela licença\n\nNenhum caminho novo além de `anon.set_shift`.".into();
         list[1].input_tokens = 18_400;
+        list[2].provider = Some("anthropic".into());
+        list[2].model = Some("claude-haiku-5-5".into());
         crate::slim::demo_live_subagents(&cwd, DEMO_ID, list);
         if view == "subagents-selected" {
             self.subagent_ui.focus = Some((sid, "b".into()));
@@ -764,6 +795,7 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         const SUBAGENTS_DOCK_MAX_H: f32 = 196.0;
+        let parent_provider = self.session_parent_provider(sid);
         let (mut open_detail, mut act, mut toggle_steer, mut send_inline) =
             (None, None, None, None);
         let est_h = visible_indices.len() as f32 * 31.0
@@ -830,7 +862,13 @@ impl App {
                             bar.add_space(theme::SPACE_XS);
                         }
                         let steps = sub.total_steps.max(sub.steps.len());
-                        let meta = format!("{}p · {}", steps, fmt_secs(elapsed_ms / 1000));
+                        let mut meta = format!("{}p · {}", steps, fmt_secs(elapsed_ms / 1000));
+                        if let Some(model_lbl) =
+                            subagent_model_label(sub, parent_provider.as_deref())
+                        {
+                            meta.push_str(" · ");
+                            meta.push_str(&elide_chars(&model_lbl, 24));
+                        }
                         bar.add(
                             Label::new(RichText::new(meta).size(theme::FS_CAPTION).color(p.text3))
                                 .extend(),
@@ -964,6 +1002,7 @@ impl App {
         }
         let p = self.theme.palette;
         let reduce = self.store.settings.reduce_motion;
+        let parent_provider = self.session_parent_provider(sid);
         let parent_title = self
             .store
             .session(sid)
@@ -1082,6 +1121,11 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
+                        if subagent_is_cross_provider(sub, parent_provider.as_deref())
+                            && let Some(prov) = sub.provider.as_deref().map(str::trim)
+                        {
+                            providers::pill(ui, subagent_provider_name(prov), p.accent, 1.0);
+                        }
                         lbl(ui, meta_bits.join(" · "), theme::FS_CAPTION, p.text3);
                         if let Some(wt) = &sub.worktree_path
                             && btn_sm(ui, "Copiar worktree", Kind::Ghost, &p)
@@ -1292,6 +1336,7 @@ impl App {
         let p = self.theme.palette;
         if let Some(sub) = live_sub {
             let reduce = self.store.settings.reduce_motion;
+            let parent_provider = self.session_parent_provider(sid);
             let elapsed_ms =
                 captured_at.map_or(sub.elapsed_ms, |at| crate::slim::live_elapsed_ms(sub, at));
             if sub.status == SubagentStatus::Running {
@@ -1329,7 +1374,11 @@ impl App {
                                 providers::pill(ui, status_lbl, sc, 1.0);
                                 lbl_t(
                                     ui,
-                                    subagent_row_meta_with_elapsed(sub, elapsed_ms),
+                                    subagent_row_meta_for(
+                                        sub,
+                                        elapsed_ms,
+                                        parent_provider.as_deref(),
+                                    ),
                                     theme::FS_CAPTION,
                                     p.text3,
                                 );
@@ -1525,6 +1574,7 @@ mod tests {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            provider: None,
             model: None,
             model_tier: Default::default(),
             worktree_path: None,

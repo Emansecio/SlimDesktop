@@ -89,7 +89,7 @@ enum ShotView {
     Swarm(&'static str),
 }
 
-const SHOT_VIEWS: [(&str, ShotView); 47] = [
+const SHOT_VIEWS: [(&str, ShotView); 48] = [
     ("new", ShotView::New),
     ("empty", ShotView::Empty),
     ("panel", ShotView::Panel),
@@ -104,6 +104,7 @@ const SHOT_VIEWS: [(&str, ShotView); 47] = [
     ("stall", ShotView::Stall),
     ("settings", ShotView::Settings("general")),
     ("settings-general", ShotView::Settings("general")),
+    ("settings-subagents", ShotView::Settings("subagents")),
     ("settings-backdrop", ShotView::Settings("backdrop")),
     ("settings-shortcuts", ShotView::Settings("shortcuts")),
     ("settings-providers", ShotView::Settings("providers")),
@@ -149,8 +150,8 @@ const SHOT_VIEWS: [(&str, ShotView); 47] = [
 ];
 
 impl ShotView {
-    const ALL_NAMES: [&'static str; 47] = {
-        let mut out = [""; 47];
+    const ALL_NAMES: [&'static str; 48] = {
+        let mut out = [""; 48];
         let mut i = 0;
         while i < SHOT_VIEWS.len() {
             out[i] = SHOT_VIEWS[i].0;

@@ -136,15 +136,15 @@ pub use host::{
 pub use models::{prewarm, prewarm_connected_http_providers};
 pub use oneshot::{OneshotRequest, run_oneshot};
 pub use pool::{
-    ContextTelemetry, JobView, Notice, SubagentPulse, background_shell, close_engine, compact_live,
-    compaction_policy_for, context_telemetry_snapshot, demo_jobs, demo_live_subagents,
-    finished_jobs, has_live_engine, job_control, job_output, jobs, jobs_snapshot, live_elapsed_ms,
-    live_mcp_action, live_mcp_revision, live_mcp_servers, maybe_keep_alive,
-    notify_project_trust_changed_async, reload_live_mcp_async, retire_idle_engines, running_jobs,
-    running_subagents, set_mode, shutdown_engines, subagent_cancel, subagent_message,
-    subagent_pause, subagent_resume, subagent_usage_revision, subagents_arc, subagents_pulse,
-    subagents_snapshot, take_adopted, take_notices, update_live_context_window,
-    with_live_subagents,
+    ContextTelemetry, JobView, Notice, SubagentPulse, apply_subagent_default, background_shell,
+    close_engine, compact_live, compaction_policy_for, context_telemetry_snapshot, demo_jobs,
+    demo_live_subagents, finished_jobs, has_live_engine, init_subagent_default, job_control,
+    job_output, jobs, jobs_snapshot, live_elapsed_ms, live_mcp_action, live_mcp_revision,
+    live_mcp_servers, maybe_keep_alive, notify_project_trust_changed_async, reload_live_mcp_async,
+    retire_idle_engines, running_jobs, running_subagents, set_mode, shutdown_engines,
+    subagent_cancel, subagent_message, subagent_pause, subagent_resume, subagent_usage_revision,
+    subagents_arc, subagents_pulse, subagents_snapshot, take_adopted, take_notices,
+    update_live_context_window, with_live_subagents,
 };
 #[cfg(test)]
 pub(crate) use pool::{clear_test_live_context, demo_jobs_with_ids, record_test_weighted_usage};

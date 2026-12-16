@@ -418,6 +418,15 @@ pub struct Settings {
     /// Cria um worktree isolado automaticamente ao abrir uma conversa paralela no mesmo projeto.
     #[serde(default)]
     pub auto_lanes: bool,
+    /// Usa provedor e modelo próprios como padrão para subagentes nativos.
+    #[serde(default)]
+    pub subagent_custom_enabled: bool,
+    /// Chave do provedor padrão dos subagentes (`anthropic`, `devin`, `openai-codex`, etc.).
+    #[serde(default)]
+    pub subagent_provider: String,
+    /// Identificador do modelo padrão dos subagentes no catálogo do provedor escolhido.
+    #[serde(default)]
+    pub subagent_model: String,
 }
 
 fn default_scale() -> f32 {
@@ -457,6 +466,9 @@ impl Default for Settings {
             auto_titles: true,
             collapse_lead_ins: true,
             auto_lanes: false,
+            subagent_custom_enabled: false,
+            subagent_provider: String::new(),
+            subagent_model: String::new(),
         }
     }
 }
@@ -594,6 +606,10 @@ impl Store {
                 s.rev = s.rev.wrapping_add(1);
                 changed = true;
             }
+        }
+        if crate::accounts::is_fusion_model_id(&self.settings.subagent_model) {
+            self.settings.subagent_model.clear();
+            changed = true;
         }
         changed
     }
@@ -1492,6 +1508,9 @@ fn hash_header_fast(store: &Store) -> (u64, u64) {
         auto_titles,
         collapse_lead_ins,
         auto_lanes,
+        subagent_custom_enabled,
+        subagent_provider,
+        subagent_model,
     } = &store.settings;
 
     h.byte(match theme {
@@ -1540,10 +1559,13 @@ fn hash_header_fast(store: &Store) -> (u64, u64) {
         (17, auto_titles),
         (18, collapse_lead_ins),
         (19, auto_lanes),
+        (20, subagent_custom_enabled),
     ] {
         flags |= u64::from(val) << bit;
     }
     h.u64(flags);
+    h.str_fast(subagent_provider);
+    h.str_fast(subagent_model);
 
     hash_opt_f32(&mut h, *workspace_panel_width);
     hash_f32(&mut h, *sidebar_width);
@@ -2607,5 +2629,36 @@ mod tests {
             "saved_revs deve reter o shard podado quando state.json falha"
         );
         assert!(d.join("sessions").join(format!("{s1}.json")).exists());
+    }
+
+    #[test]
+    fn subagent_settings_persist_hash_header_fast_and_migrate_fusion_models() {
+        let mut st = Store::default();
+        let h0 = hash_header_fast(&st);
+        st.settings.subagent_custom_enabled = true;
+        let h1 = hash_header_fast(&st);
+        assert_ne!(h0, h1);
+        st.settings.subagent_provider = "devin".into();
+        let h2 = hash_header_fast(&st);
+        assert_ne!(h1, h2);
+        st.settings.subagent_model = "fusion-2026".into();
+        let h3 = hash_header_fast(&st);
+        assert_ne!(h2, h3);
+
+        let d = TestDir::new("subagent-settings-roundtrip");
+        let f = d.join("state.json");
+        let mut revs = std::collections::HashMap::new();
+        let mut hdr = None;
+        let mut buf = Vec::new();
+        save_sharded_with_header_hash(&f, &st, &mut revs, &mut hdr, &mut buf).unwrap();
+
+        let (reloaded, outcome) = load(&f);
+        assert!(matches!(outcome, LoadOutcome::Loaded));
+        assert!(reloaded.settings.subagent_custom_enabled);
+        assert_eq!(reloaded.settings.subagent_provider, "devin");
+        assert!(
+            reloaded.settings.subagent_model.is_empty(),
+            "migrate_removed_models deve limpar fusion-* de subagent_model"
+        );
     }
 }

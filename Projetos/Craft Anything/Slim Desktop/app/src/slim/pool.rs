@@ -387,6 +387,9 @@ pub(super) static LIVE_SUBAGENTS: LazyLock<Mutex<LiveSubagentsMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Contagem total de subagentes presentes (fast path zero-lock quando nenhum subagente existe).
 pub(super) static SUBAGENTS_PRESENT: AtomicUsize = AtomicUsize::new(0);
+/// Padrão de provedor/modelo para subagentes nativos com geração monotônica (evita corrida no boot).
+pub(super) static SUBAGENT_DEFAULT: LazyLock<Mutex<(u64, slim_cli::SubagentDefaultConfig)>> =
+    LazyLock::new(|| Mutex::new((0, slim_cli::SubagentDefaultConfig::default())));
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CacheDriftInfo {
@@ -1769,6 +1772,93 @@ pub fn compact_live(cwd: &Path, session_id: &str, instructions: String) -> bool 
 /// `false`: sem motor aberto (a próxima mensagem abre um no modo dela).
 pub fn set_mode(cwd: &Path, session_id: &str, mode: OperatingMode) -> bool {
     to_live_engine(cwd, session_id, HostMsg::Mode(mode))
+}
+
+fn normalized_subagent_default(
+    enabled: bool,
+    provider: &str,
+    model: &str,
+) -> slim_cli::SubagentDefaultConfig {
+    let norm = |raw: &str| {
+        let t = raw.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    };
+    slim_cli::SubagentDefaultConfig {
+        enabled,
+        provider: norm(provider),
+        model: norm(model),
+    }
+}
+
+pub(super) fn snapshot_subagent_default() -> (u64, slim_cli::SubagentDefaultConfig) {
+    let guard = lock(&SUBAGENT_DEFAULT);
+    (guard.0, guard.1.clone())
+}
+
+pub(super) fn latest_subagent_default_since(
+    since_gen: u64,
+) -> Option<slim_cli::SubagentDefaultConfig> {
+    let guard = lock(&SUBAGENT_DEFAULT);
+    (guard.0 != since_gen).then(|| guard.1.clone())
+}
+
+fn enqueue_subagent_toml_mirror(cfg: slim_cli::SubagentDefaultConfig) {
+    if cfg!(test) && std::env::var_os("SLIM_CONFIG_FILE").is_none() {
+        return;
+    }
+    let Some(target_path) = slim_cli::global_config_path() else {
+        return;
+    };
+    static WRITER: LazyLock<Sender<(PathBuf, slim_cli::SubagentDefaultConfig)>> =
+        LazyLock::new(|| {
+            let (tx, rx) = channel::<(PathBuf, slim_cli::SubagentDefaultConfig)>();
+            let _ = std::thread::Builder::new()
+                .name("slim-subagents-toml".into())
+                .spawn(move || {
+                    while let Ok(first) = rx.recv() {
+                        let (path, latest) = rx.try_iter().last().unwrap_or(first);
+                        let _ = slim_cli::save_global_subagent_config_to(&path, &latest);
+                    }
+                });
+            tx
+        });
+    let _ = WRITER.send((target_path, cfg));
+}
+
+/// Inicializa o padrão de subagentes a partir de `state.json` ao abrir o app (sem gravar em disco).
+pub fn init_subagent_default(enabled: bool, provider: &str, model: &str) {
+    let cfg = normalized_subagent_default(enabled, provider, model);
+    let mut guard = lock(&SUBAGENT_DEFAULT);
+    guard.0 = guard.0.saturating_add(1);
+    guard.1 = cfg;
+}
+
+/// Atualiza o padrão de subagentes para todos os motores vivos não-Swarm e espelha no `slim.toml`
+/// global em background sem reiniciar runtimes aquecidos.
+pub fn apply_subagent_default(enabled: bool, provider: &str, model: &str) {
+    let cfg = normalized_subagent_default(enabled, provider, model);
+    {
+        let mut guard = lock(&SUBAGENT_DEFAULT);
+        guard.0 = guard.0.saturating_add(1);
+        guard.1 = cfg.clone();
+    }
+    {
+        let pool = lock(&POOL);
+        for e in pool.values() {
+            if e.tx.is_some()
+                && e.key.board.is_none()
+                && let Some(cmds) = &e.commands
+            {
+                let _ = cmds.send(UiCommand::SetSubagentDefault {
+                    enabled: cfg.enabled,
+                    provider: cfg.provider.clone(),
+                    model: cfg.model.clone(),
+                });
+                e.notify();
+            }
+        }
+    }
+    enqueue_subagent_toml_mirror(cfg);
 }
 
 /// Política de compactação efetiva (`global + projeto slim.toml`) em cache por `(cwd, ConfigStamp)`.

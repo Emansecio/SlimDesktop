@@ -503,15 +503,15 @@ fn run_reserved_host(
     session: Option<String>,
 ) {
     match start_engine(&req, config) {
-        Ok(engine) => {
+        Ok((engine, subagent_gen)) => {
             let commands = engine.channels.commands.clone();
             let wake = engine.channels.wake.clone();
             let closed_early = {
                 let mut pool = lock(&POOL);
                 match pool.get_mut(&id) {
                     Some(e) if e.tx.is_some() => {
-                        e.commands = Some(commands);
-                        e.wake = Some(wake);
+                        e.commands = Some(commands.clone());
+                        e.wake = Some(wake.clone());
                         false
                     }
                     _ => true,
@@ -521,6 +521,16 @@ fn run_reserved_host(
                 first.refuse("O motor do Slim foi fechado antes de iniciar.");
                 retire(id, &msgs, done, Some(engine), VecDeque::new());
                 return;
+            }
+            if req.swarm.is_none()
+                && let Some(cfg) = super::pool::latest_subagent_default_since(subagent_gen)
+            {
+                let _ = commands.send(UiCommand::SetSubagentDefault {
+                    enabled: cfg.enabled,
+                    provider: cfg.provider,
+                    model: cfg.model,
+                });
+                wake.notify();
             }
             let mut h = Host {
                 id,
@@ -862,9 +872,10 @@ pub fn undo_last_rewind(cwd: &Path) -> Result<slim_core::checkpoint::RestoreSumm
     }
 }
 
-pub(super) fn start_engine(req: &RunRequest, config: ConfigStamp) -> Result<Engine, String> {
+pub(super) fn start_engine(req: &RunRequest, config: ConfigStamp) -> Result<(Engine, u64), String> {
     let stamp = hub_config_stamp_u64(config);
     let trust_epoch = HUB_TRUST_EPOCH.load(Ordering::Acquire);
+    let (subagent_gen, subagent_cfg) = super::pool::snapshot_subagent_default();
     let mut extras = slim_cli::EmbeddedRuntimeExtras {
         // Pure ReadOnly sessions rarely mutate; avoid carrying write/patch/shell
         // tool schemas on every turn while keeping Plan/Auto/Code cache-stable.
@@ -880,6 +891,7 @@ pub(super) fn start_engine(req: &RunRequest, config: ConfigStamp) -> Result<Engi
         ),
         external_code_intelligence_managed: true,
         disable_subagents: req.swarm.is_some(),
+        subagent_default: req.swarm.is_none().then_some(subagent_cfg),
         ..Default::default()
     };
     if let Some(sw) = req.swarm.as_ref()
@@ -898,13 +910,16 @@ pub(super) fn start_engine(req: &RunRequest, config: ConfigStamp) -> Result<Engi
     let (runtime, channels, _) = started.map_err(|e| format!("O Slim não iniciou: {e}"))?;
     #[cfg(test)]
     ENGINES_STARTED.fetch_add(1, Ordering::Relaxed);
-    Ok(Engine {
-        channels,
-        #[cfg(not(test))]
-        _runtime: runtime,
-        #[cfg(test)]
-        _runtime: Some(runtime),
-    })
+    Ok((
+        Engine {
+            channels,
+            #[cfg(not(test))]
+            _runtime: runtime,
+            #[cfg(test)]
+            _runtime: Some(runtime),
+        },
+        subagent_gen,
+    ))
 }
 
 /// Fim de um motor: ninguém mais acha ele, as filas e o runtime caem, e o que chegou enquanto ele

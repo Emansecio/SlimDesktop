@@ -54,6 +54,7 @@ fn info(status: SubagentStatus) -> SubagentInfo {
         output_tokens: 0,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
+        provider: None,
         model: None,
         model_tier: Default::default(),
         worktree_path: None,
@@ -1060,4 +1061,22 @@ fn subagent_detail_view_surfaces_parent_ask_card() {
         "parent ask_card must be rendered while subagent_detail_view is open"
     );
     crate::slim::demo_live_subagents(dir.path(), "detail-ask-test", Vec::new());
+}
+
+#[test]
+fn subagent_model_label_shows_provider_only_when_different_from_parent() {
+    let mut sub = info(SubagentStatus::Running);
+    sub.provider = Some("devin".into());
+    sub.model = Some("claude-sonnet-4-6".into());
+
+    assert_eq!(
+        subagent_model_label(&sub, Some("openai-codex")).as_deref(),
+        Some("Devin / claude-sonnet-4-6")
+    );
+    assert_eq!(
+        subagent_model_label(&sub, Some("devin")).as_deref(),
+        Some("claude-sonnet-4-6")
+    );
+    let meta = subagent_row_meta_for(&sub, 5_000, Some("anthropic"));
+    assert!(meta.contains("Devin / claude-sonnet-4-6"), "{meta}");
 }
