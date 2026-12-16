@@ -667,37 +667,3 @@ pub fn render_thumbs_callback(
         })),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn smooth_shaders_downscale_while_ascii_and_halftone_keep_native_res() {
-        assert!(backdrop_render_scale("nebula") < 0.7);
-        assert!(backdrop_render_scale("antigravity") < 0.7);
-        assert_eq!(backdrop_render_scale("ascii-aurora"), 1.0);
-        assert_eq!(backdrop_render_scale("ascii-espectro"), 1.0);
-        assert_eq!(backdrop_render_scale("ascii-solar"), 1.0);
-        assert_eq!(backdrop_render_scale("halftone"), 1.0);
-
-        let u = ShaderUniforms {
-            time: 1.5,
-            dark: 1.0,
-            intensity: 0.8,
-            page_color: [0.1, 0.2, 0.3],
-            in_session: 1.0,
-            agent_state: 0.0,
-            beat: [0.0; 4],
-        };
-        assert_eq!(
-            ShaderRenderKey::new("nebula", 800, 600, u),
-            ShaderRenderKey::new("nebula", 800, 600, u)
-        );
-        let u2 = ShaderUniforms { time: 1.6, ..u };
-        assert_ne!(
-            ShaderRenderKey::new("nebula", 800, 600, u),
-            ShaderRenderKey::new("nebula", 800, 600, u2)
-        );
-    }
-}

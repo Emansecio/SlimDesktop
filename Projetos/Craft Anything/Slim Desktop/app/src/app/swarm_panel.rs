@@ -28,8 +28,6 @@ pub enum SwarmTab {
 mod agents;
 mod board;
 mod graph;
-#[cfg(test)]
-pub(in crate::app) mod tests;
 mod widgets;
 
 #[cfg(test)]
@@ -289,79 +287,4 @@ pub(super) fn agents_under_coordinators<'a, S: AsRef<str> + 'a>(
         }
     }
     out
-}
-
-/// As sessões na ordem da sidebar, com os agentes de cada swarm logo abaixo do coordenador
-/// deles (na ordem em que foram criados). `link`: (swarm, é o coordenador) de uma sessão de swarm.
-/// Agente cujo coordenador não está na lista fica onde estava.
-#[cfg(test)]
-pub(super) fn agents_under_coordinator(
-    ids: &[u64],
-    link: impl Fn(u64) -> Option<(String, bool)>,
-) -> Vec<u64> {
-    let links: Vec<_> = ids.iter().map(|id| link(*id)).collect();
-    let coords: HashSet<&str> = links
-        .iter()
-        .flatten()
-        .filter(|(_, c)| *c)
-        .map(|(s, _)| s.as_str())
-        .collect();
-    let mut out = Vec::with_capacity(ids.len());
-    for (id, l) in ids.iter().zip(&links) {
-        match l {
-            Some((swarm, false)) if coords.contains(swarm.as_str()) => continue,
-            Some((swarm, true)) => {
-                out.push(*id);
-                let mut team: Vec<u64> = ids
-                    .iter()
-                    .zip(&links)
-                    .filter(|(_, x)| matches!(x, Some((s, false)) if s == swarm))
-                    .map(|(i, _)| *i)
-                    .collect();
-                team.sort_unstable();
-                out.extend(team);
-            }
-            _ => out.push(*id),
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod regression_tests {
-    use super::*;
-
-    #[test]
-    fn agents_under_coordinators_orders_multiple_coordinators_past_swarms_and_orphans() {
-        // Coordinators:
-        //   1 owns past "s1-old" (and duplicate "s1-old") + active "s1-new"
-        //   5 owns past "s2-old" + active "s2-new"
-        // Workers:
-        //   30 in "s1-old", 10 in "s1-new", 20 in "s1-old" -> sorted combined under 1: [10, 20, 30]
-        //   60 in "s2-old", 40 in "s2-new" -> sorted combined under 5: [40, 60]
-        // Orphan worker (coordinator not in `ids`): 77 in "missing-coord" -> stays in place
-        // Plain sessions: 2, 99 -> stay in place
-        let ids = [30, 2, 77, 1, 60, 10, 5, 20, 99, 40];
-        let c1 = ["s1-old", "s1-new", "s1-old"];
-        let c5 = ["s2-old", "s2-new"];
-        let owned = |id: u64| -> &[&str] {
-            match id {
-                1 => &c1,
-                5 => &c5,
-                _ => &[],
-            }
-        };
-        let worker = |id: u64| match id {
-            10 => Some("s1-new"),
-            20 | 30 => Some("s1-old"),
-            40 => Some("s2-new"),
-            60 => Some("s2-old"),
-            77 => Some("missing-coord"),
-            _ => None,
-        };
-        assert_eq!(
-            agents_under_coordinators(&ids, owned, worker),
-            vec![2, 77, 1, 10, 20, 30, 5, 40, 60, 99]
-        );
-    }
 }

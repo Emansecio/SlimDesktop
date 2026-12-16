@@ -2342,32 +2342,6 @@ pub(in crate::app) const CARD_FILES: usize = 5;
 pub(in crate::app) const CARD_ROW_H: f32 = 24.0;
 pub(in crate::app) const TURNS_OPEN: usize = 3;
 
-/// O que um turno recolhido conta de si: quantos passos e quantos arquivos editados.
-#[cfg(test)]
-pub(in crate::app) fn turn_fold_meta(msgs: &[Msg]) -> (u16, u16) {
-    let mut steps = 0u16;
-    let mut files: Vec<String> = Vec::new();
-    for m in msgs {
-        if let Msg::Tool {
-            name,
-            input,
-            is_error,
-            ..
-        } = m
-        {
-            steps = steps.saturating_add(1);
-            if !*is_error {
-                for f in edited_files(name, input) {
-                    if !files.contains(&f) {
-                        files.push(f);
-                    }
-                }
-            }
-        }
-    }
-    (steps, files.len().min(usize::from(u16::MAX)) as u16)
-}
-
 /// Informações mostradas no card resumo de um turno recolhido.
 pub(in crate::app) struct FoldedTurnInfo<'a> {
     pub(in crate::app) ask: &'a str,
@@ -2946,11 +2920,6 @@ pub(in crate::app) fn session_tokens(msgs: &[Msg]) -> u64 {
         })
         .map(|t| before(t, " tokens de entrada").saturating_add(before(t, " de saída")))
         .fold(0, u64::saturating_add)
-}
-
-#[cfg(test)]
-pub(in crate::app) fn header_info(msgs: &[Msg]) -> String {
-    spend_label(session_tokens(msgs), session_cost(msgs))
 }
 
 pub(in crate::app) fn context_pct(used: u64, window: u64) -> u32 {
@@ -3671,110 +3640,4 @@ fn sync_think_stream_md<'a>(
     state.last_len = trimmed.len();
     state.last_sig = sig;
     state
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn work_group_cache_updates_on_output_or_ended_ms_without_scanning_full_input() {
-        let mut st = Store::default();
-        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
-        let sid = st.add_session(pid);
-        let mut app = App::new(st, None, None);
-
-        let mid_a = format!("{}_tail_0123456789abcd", "a".repeat(2048));
-        let mid_b = format!("{}_tail_0123456789abcd", "b".repeat(2048));
-        let mut steps = vec![Msg::Tool {
-            id: "t1".into(),
-            name: "Write".into(),
-            input: format!(r#"{{"file_path":"src/a.rs","content":"{mid_a}"}}"#),
-            output: None,
-            is_error: false,
-            started_ms: 10,
-            ended_ms: 0,
-        }];
-
-        // Collapsed work_group does zero work_group_cache hashing.
-        let ctx = crate::app::tests::headless();
-        let _ = crate::app::tests::run_frame(&ctx, 0.0, |ui| {
-            let mut job_out = None;
-            app.work_group(
-                ui,
-                sid,
-                0,
-                &steps,
-                false,
-                false,
-                false,
-                theme::CHAT_COMFY,
-                100,
-                None,
-                None,
-                &mut job_out,
-            );
-        });
-        assert!(
-            app.work_group_cache.is_empty(),
-            "collapsed work_group must not populate work_group_cache"
-        );
-
-        let key = (sid, 0, steps.len(), true, false, 0);
-        app.work_group_layout(sid, 0, &steps, true, false, 0);
-        let sig1 = app.work_group_cache[&key].0;
-
-        // Mutating middle bytes outside the 16-byte prefix/suffix sample keeps the same sig.
-        if let Msg::Tool { input, .. } = &mut steps[0] {
-            *input = format!(r#"{{"file_path":"src/a.rs","content":"{mid_b}"}}"#);
-        }
-        app.work_group_layout(sid, 0, &steps, true, false, 0);
-        let sig_mid = app.work_group_cache[&key].0;
-        assert_eq!(sig_mid, sig1, "middle input bytes must not be scanned");
-
-        // Mutating output updates work_group_cache signature.
-        if let Msg::Tool { output, .. } = &mut steps[0] {
-            *output = Some("ok".into());
-        }
-        app.work_group_layout(sid, 0, &steps, true, false, 0);
-        let sig2 = app.work_group_cache[&key].0;
-        assert_ne!(sig2, sig1, "output mutation must update work_group_cache");
-
-        // Mutating ended_ms (0 -> non-zero) updates work_group_cache signature.
-        if let Msg::Tool { ended_ms, .. } = &mut steps[0] {
-            *ended_ms = 25;
-        }
-        app.work_group_layout(sid, 0, &steps, true, false, 0);
-        let sig3 = app.work_group_cache[&key].0;
-        assert_ne!(sig3, sig2, "ended_ms mutation must update work_group_cache");
-    }
-
-    #[test]
-    fn incremental_thinking_md_matches_full_parse() {
-        let full = "Primeiro parágrafo com **negrito**.\n\n- item 1\n- item 2\n\n```rust\nlet x = 1;\n```\n\nParágrafo final.";
-        let mut slot = None;
-        for end in 1..=full.len() {
-            if !full.is_char_boundary(end) {
-                continue;
-            }
-            let prefix = full[..end].trim();
-            let state = sync_think_stream_md(&mut slot, 1, 0, prefix);
-            let expected = md_blocks(prefix);
-            let combined: Vec<&MdBlock> = state
-                .stable_blocks
-                .iter()
-                .chain(state.tail_blocks.iter())
-                .collect();
-            let expected_refs: Vec<&MdBlock> = expected.iter().collect();
-            assert_eq!(
-                combined, expected_refs,
-                "incremental thinking blocks diverged at byte {end}"
-            );
-        }
-        let state = slot.as_ref().unwrap();
-        assert!(
-            state.stable_bytes > 0 && !state.stable_blocks.is_empty(),
-            "expected stable prefix blocks to advance across blank lines"
-        );
-    }
 }

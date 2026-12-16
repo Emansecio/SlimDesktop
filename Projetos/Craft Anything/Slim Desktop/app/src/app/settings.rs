@@ -1480,8 +1480,6 @@ pub(in crate::app) struct MenuRow<'a> {
 /// Recuo do conteúdo das linhas de menu; o ícone da busca usa a mesma vertical.
 pub(in crate::app) const MENU_PAD: f32 = 10.0;
 
-#[cfg(test)]
-pub(in crate::app) const MENU_DESC_MAX: usize = 44;
 /// O swarm no menu de modo: nesta sessão ou numa nova.
 pub(in crate::app) const SWARM_HERE: &str = "Esta sessão coordena uma equipe de agentes.";
 pub(in crate::app) const SWARM_NEW: &str = "Abre uma sessão para coordenar uma equipe.";

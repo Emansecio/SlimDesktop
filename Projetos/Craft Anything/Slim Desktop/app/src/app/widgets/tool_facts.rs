@@ -85,19 +85,6 @@ impl ToolFacts {
     }
 }
 
-/// Linhas acrescentadas e tiradas por um passo de edição, quando a entrada diz: Edit (antes e
-/// depois), MultiEdit, Write (o arquivo todo) e patches (linhas com + e −).
-#[cfg(test)]
-pub(in crate::app) fn edit_stats(name: &str, input: &str) -> Option<(usize, usize)> {
-    if !is_edit_tool(name) {
-        return None;
-    }
-    if let Ok(scanned) = scan_tool_input::<SCAN_STATS>(input) {
-        return scanned.stats;
-    }
-    edit_stats_slow(name, input)
-}
-
 fn json_str<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| v.get(*k).and_then(|x| x.as_str()))
 }
@@ -146,18 +133,6 @@ fn edit_stats_slow(name: &str, input: &str) -> Option<(usize, usize)> {
         return Some((line_count(content), 0));
     }
     json_str(&v, &["patch", "input"]).and_then(patch_line_stats)
-}
-
-/// Arquivos mexidos por um passo de edição (o caminho como o agente escreveu).
-#[cfg(test)]
-pub(in crate::app) fn edited_files(name: &str, input: &str) -> Vec<String> {
-    if !is_edit_tool(name) {
-        return Vec::new();
-    }
-    if let Ok(scanned) = scan_tool_input::<SCAN_FILES>(input) {
-        return scanned.files;
-    }
-    edited_files_slow(name, input)
 }
 
 fn edited_files_slow(name: &str, input: &str) -> Vec<String> {

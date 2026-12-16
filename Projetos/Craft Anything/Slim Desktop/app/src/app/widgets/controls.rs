@@ -1409,13 +1409,6 @@ impl<'a> Btn<'a> {
         self
     }
 
-    /// Marcado (aba escolhida). Hoje só os testes usam; os chips marcam sozinhos com o menu aberto.
-    #[cfg(test)]
-    pub(in crate::app) fn selected(mut self, on: bool) -> Self {
-        self.selected = on;
-        self
-    }
-
     pub(in crate::app) fn icon(mut self, glyph: &'static str, color: Color32) -> Self {
         self.icon = Some((glyph, color));
         self

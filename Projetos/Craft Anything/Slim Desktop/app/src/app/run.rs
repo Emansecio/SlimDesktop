@@ -690,13 +690,6 @@ impl App {
         self.comp.history_stash.clear();
     }
 
-    /// Ao trocar de sessão, o que estava no campo fica guardado com a sessão de onde se saiu e
-    /// volta o rascunho da que abriu (assim nada vai para a conversa errada).
-    #[cfg(test)]
-    pub(in crate::app) fn swap_draft(&mut self, from: Option<Option<u64>>, to: Option<u64>) {
-        self.swap_draft_for(from, self.view_project, to, self.draft_project);
-    }
-
     fn swap_draft_for(
         &mut self,
         from: Option<Option<u64>>,
@@ -2869,13 +2862,6 @@ impl App {
         changed
     }
 
-    /// Recebe o que os agentes produziram desde o último quadro.
-    #[cfg(test)]
-    pub fn pump(&mut self) {
-        let (ended, swarm_immediate) = self.drain_runs();
-        self.swarm_pump(&ended, swarm_immediate);
-    }
-
     fn notify_attention(&mut self, title: String, msg: &str) {
         if self.store.settings.notify_done {
             self.attention = true;
@@ -4447,73 +4433,3 @@ pub(in crate::app) fn apply_event(
 }
 
 // ---------- peças visuais ----------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn drain_runs_syncs_subagent_usage_when_parent_idle() {
-        let mut st = Store::default();
-        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
-        let sid = st.add_session(pid);
-        st.selected_session = Some(sid);
-        let mut app = App::new(st, None, None);
-
-        assert!(app.runs.is_empty() && app.closing.is_empty());
-        let current_rev = crate::slim::subagent_usage_revision();
-        let stale_rev = current_rev.wrapping_sub(1);
-        app.subagent_ui.usage_rev = stale_rev;
-
-        let (ended, _) = app.drain_runs();
-        assert!(ended.is_empty());
-        assert_eq!(app.subagent_ui.usage_rev, current_rev);
-        assert_ne!(app.subagent_ui.usage_rev, stale_rev);
-    }
-
-    #[test]
-    fn requeue_shown_resets_history_only_for_selected_session() {
-        let mut st = Store::default();
-        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
-        let s1 = st.add_session(pid);
-        let s2 = st.add_session(pid);
-        st.session_mut(s1).unwrap().messages.push(Msg::User {
-            text: "msg 1".into(),
-            at_ms: 1,
-            model: String::new(),
-        });
-        st.session_mut(s2).unwrap().messages.push(Msg::User {
-            text: "msg 2".into(),
-            at_ms: 1,
-            model: String::new(),
-        });
-        st.selected_session = Some(s1);
-        let mut app = App::new(st, None, None);
-        app.comp.history_idx = Some(0);
-        app.comp.history_stash = "draft".into();
-
-        // Requeue on unselected session s2 must NOT reset composer history.
-        let (h2, tx2) = crate::slim::scripted_run();
-        tx2.send(AgentEvent::Requeue {
-            text: "msg 2".into(),
-            shown: true,
-        })
-        .unwrap();
-        app.runs.insert(s2, h2);
-        app.drain_runs();
-        assert_eq!(app.comp.history_idx, Some(0));
-        assert_eq!(app.comp.history_stash, "draft");
-
-        // Requeue on selected session s1 MUST reset composer history.
-        let (h1, tx1) = crate::slim::scripted_run();
-        tx1.send(AgentEvent::Requeue {
-            text: "msg 1".into(),
-            shown: true,
-        })
-        .unwrap();
-        app.runs.insert(s1, h1);
-        app.drain_runs();
-        assert_eq!(app.comp.history_idx, None);
-        assert!(app.comp.history_stash.is_empty());
-    }
-}

@@ -19,20 +19,6 @@ impl App {
                 .is_some_and(|s| self.swarm_of(s).is_some())
     }
 
-    /// Estado do agente desta sessão, para a bolinha da sidebar (o coordenador não tem).
-    #[cfg(test)]
-    pub(in crate::app) fn swarm_agent_state(&self, sid: u64) -> Option<State> {
-        let l = self.store.session(sid)?.swarm.as_ref()?;
-        (l.member != COORDINATOR)
-            .then(|| {
-                self.swarm
-                    .engines
-                    .get(&l.id)
-                    .map(|e| e.state(&l.member, self))
-            })
-            .flatten()
-    }
-
     pub(in crate::app) fn toast_ok_err(&mut self, res: Result<String, String>) {
         if let Some(msg) = self.toast_result(res) {
             self.toast_with(msg, ToastIcon::Ok, None);

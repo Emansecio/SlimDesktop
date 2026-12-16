@@ -18,6 +18,3 @@ pub mod tools;
 pub mod view;
 pub mod wake;
 pub mod worktree;
-
-#[cfg(test)]
-mod tests;

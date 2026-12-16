@@ -3031,111 +3031,6 @@ impl Host {
     }
 }
 
-#[cfg(test)]
-pub(super) struct FakeHostRig {
-    pub(super) host: Host,
-    pub(super) msgs_tx: Sender<HostMsg>,
-    pub(super) ctrl_tx: Sender<UiEvent>,
-    pub(super) data_tx: Sender<UiEvent>,
-    pub(super) cmds_rx: Receiver<UiCommand>,
-    pub(super) wake: WakeSignal,
-}
-
-#[cfg(test)]
-impl Host {
-    pub(super) fn fake_for_test(id: u64, cwd: PathBuf, session: Option<String>) -> FakeHostRig {
-        let (msgs_tx, msgs) = channel();
-        let (ctrl_tx, events) = channel();
-        let (data_tx, events_data) = channel();
-        let (commands, cmds_rx) = channel();
-        let wake = WakeSignal::new().unwrap();
-        let lane_space = WakeSignal::new().unwrap();
-        let done = DoneSignal::new();
-        let engine = Engine {
-            channels: UiChannels {
-                commands,
-                wake: wake.clone(),
-                lane_space,
-                events,
-                events_data,
-            },
-            _runtime: None,
-        };
-        let host = Host {
-            id,
-            engine,
-            msgs,
-            done,
-            cwd,
-            session,
-            pending_key: None,
-            key: EngineKey::default(),
-            modes: Modes::new(OperatingMode::Auto),
-            attached: Vec::new(),
-            next_prompt: 1,
-            next_shell: 1,
-            pending: VecDeque::new(),
-            peek_msg: Peek::Empty,
-            peek_ctrl: Peek::Empty,
-            peek_data: Peek::Empty,
-            cancelled_runs: HashSet::new(),
-            jobs: 0,
-            subagents: 0,
-            memory: Memory::default(),
-            mcp_asked: false,
-            in_flight_model: None,
-            provider_ran: false,
-        };
-        FakeHostRig {
-            host,
-            msgs_tx,
-            ctrl_tx,
-            data_tx,
-            cmds_rx,
-            wake,
-        }
-    }
-
-    pub(super) fn begin_for_test(&mut self, msg: HostMsg) -> Option<Run> {
-        self.begin(msg, true)
-    }
-
-    pub(super) fn drive_for_test(&mut self, run: &mut Run) -> Next {
-        self.drive(run)
-    }
-
-    pub(super) fn peek_data_for_test(&mut self) -> Option<UiEvent> {
-        self.peek_data.next(&self.engine.channels.events_data).ok()
-    }
-
-    pub(super) fn pending_len_for_test(&self) -> usize {
-        self.pending.len()
-    }
-
-    pub(super) fn key_for_test(&self) -> &EngineKey {
-        &self.key
-    }
-
-    pub(super) fn set_key_for_test(&mut self, key: EngineKey) {
-        self.key = key.clone();
-        self.entry(|e| e.key = key);
-    }
-
-    pub(super) fn expire_gate_for_test(&self, run: &mut Run) {
-        if let Some(g) = run.st.gate.as_mut() {
-            g.since = Instant::now() - GATE_WAIT - Duration::from_secs(1);
-        }
-    }
-
-    pub(super) fn adopt_for_test(&mut self, st: State, out: Vec<AgentEvent>) -> Run {
-        self.adopt(st, out)
-    }
-
-    pub(super) fn idle_events_for_test(&mut self) -> (Option<(State, Vec<AgentEvent>)>, bool) {
-        self.idle_events()
-    }
-}
-
 fn model_cmd_expects_effort(cmd: &UiCommand) -> bool {
     !matches!(
         cmd,
@@ -3218,6 +3113,8 @@ fn is_run_scoped_event(ev: &UiEvent) -> bool {
             | UiEvent::UsagePartial { .. }
             | UiEvent::Usage { .. }
             | UiEvent::UsageBreakdown { .. }
+            | UiEvent::ContextUsage { .. }
+            | UiEvent::CumulativeUsage { .. }
             | UiEvent::UsageEstimate { .. }
             | UiEvent::UsageEstimateForRun { .. }
             | UiEvent::ContextTelemetry { .. }

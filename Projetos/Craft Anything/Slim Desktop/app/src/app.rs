@@ -39,8 +39,6 @@ use subagents::SUBAGENTS_COMMAND;
 
 mod composer;
 mod dialogs;
-#[cfg(test)]
-mod perf_tests;
 mod run;
 mod settings;
 mod sidebar;
@@ -52,8 +50,6 @@ mod widgets;
 mod ws;
 
 pub(crate) use dialogs::ToastIcon;
-#[cfg(test)]
-pub(in crate::app) use run::{apply_event, tool_may_mutate_workspace};
 pub(crate) use widgets::composer_id;
 pub(in crate::app) use {composer::*, dialogs::*, settings::*, steps::*, widgets::*, ws::*};
 

@@ -75,11 +75,6 @@ impl Control {
         }
     }
 
-    #[cfg(test)]
-    fn dummy(tx: Sender<Ctl>) -> Self {
-        Self::new(tx, DoneSignal::new(), Arc::new(Mutex::new(None)))
-    }
-
     fn notify_wake(&self) {
         if let Some(wake) = lock(&self.wake).as_ref() {
             wake.notify();
@@ -247,61 +242,4 @@ pub(super) fn pair() -> (RunHandle, Sub) {
             finished: false,
         },
     )
-}
-
-/// Para os testes da tela: um motor aberto (sem Slim) com `jobs` comandos em segundo plano
-/// rodando, até a guarda cair.
-#[cfg(test)]
-pub(crate) struct FakeJobs(u64);
-
-#[cfg(test)]
-impl FakeJobs {
-    pub(crate) fn new(jobs: usize) -> Self {
-        let id = u64::MAX - 2000 - NEXT_HOST.fetch_add(1, Ordering::Relaxed);
-        let mut pool = lock(&POOL);
-        pool.insert(
-            id,
-            HostEntry {
-                tx: Some(channel().0),
-                cwd: PathBuf::from("/teste-jobs-falsos"),
-                jobs,
-                ..HostEntry::default()
-            },
-        );
-        recount_jobs(&pool);
-        FakeJobs(id)
-    }
-}
-
-#[cfg(test)]
-impl Drop for FakeJobs {
-    fn drop(&mut self) {
-        let mut pool = lock(&POOL);
-        pool.remove(&self.0);
-        recount_jobs(&pool);
-    }
-}
-
-/// Para os testes da tela: uma execução cujos eventos o próprio teste manda.
-#[cfg(test)]
-pub(crate) fn scripted_run() -> (RunHandle, Sender<AgentEvent>) {
-    let (tx, rx) = channel();
-    let (ctl, _) = channel();
-    (RunHandle::new(rx, Control::dummy(ctl)), tx)
-}
-
-/// Para os testes da tela: como `scripted_run`, guardando as mensagens em trânsito que a tela
-/// mandou para a execução.
-#[cfg(test)]
-pub(crate) fn scripted_run_with_steers() -> (RunHandle, Sender<AgentEvent>, impl Fn() -> Vec<String>)
-{
-    let (tx, rx) = channel();
-    let (ctl, ctl_rx) = channel();
-    let steers = move || {
-        ctl_rx
-            .try_iter()
-            .filter_map(|c| if let Ctl::Steer(t) = c { Some(t) } else { None })
-            .collect()
-    };
-    (RunHandle::new(rx, Control::dummy(ctl)), tx, steers)
 }

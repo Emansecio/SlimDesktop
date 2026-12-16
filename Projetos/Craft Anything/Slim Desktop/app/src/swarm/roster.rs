@@ -355,15 +355,6 @@ impl fmt::Display for RosterError {
 }
 
 impl Roster {
-    #[cfg(test)]
-    pub fn rebuild<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Roster {
-        let mut r = Roster::default();
-        for e in entries {
-            r.apply(e);
-        }
-        r
-    }
-
     /// Aplica uma linha do quadro. Linhas já aplicadas (número menor ou igual) são ignoradas,
     /// então reaplicar um trecho não muda nada.
     pub fn apply(&mut self, e: &Entry) {

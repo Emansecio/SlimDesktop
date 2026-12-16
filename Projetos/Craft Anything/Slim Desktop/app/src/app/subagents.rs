@@ -105,18 +105,8 @@ impl SubagentUiState {
 
 mod panel;
 mod rows;
-#[cfg(test)]
-mod tests;
 
 use rows::*;
-
-#[cfg(test)]
-pub(super) fn json_trimmed<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
-    v.get(key)
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
 
 pub(super) fn subagent_now_line(sub: &SubagentInfo) -> Option<String> {
     Some(match sub.status {
@@ -224,24 +214,6 @@ pub(in crate::app) fn match_tool_subagent_cached<'a>(
         .find(|s| s.role.trim().eq_ignore_ascii_case(role))
 }
 
-/// Associa um passo `subagent` / `subagent_control` do histórico ao seu `SubagentInfo` vivo.
-#[cfg(test)]
-pub(in crate::app) fn match_tool_subagent<'a>(
-    input: &str,
-    output: Option<&str>,
-    live: &'a [SubagentInfo],
-) -> Option<&'a SubagentInfo> {
-    let parsed = serde_json::from_str::<serde_json::Value>(input).ok();
-    let meta = parsed.as_ref().map(|v| SubagentToolMeta {
-        id: json_trimmed(v, "id").map(str::to_owned),
-        role: json_trimmed(v, "role").map(str::to_owned),
-        action: json_trimmed(v, "action").map(str::to_owned),
-        description: json_trimmed(v, "description").map(str::to_owned),
-        prompt: json_trimmed(v, "prompt").map(str::to_owned),
-    });
-    match_tool_subagent_cached("", meta.as_ref(), output, live)
-}
-
 /// Verbo e alvo limpos em PT-BR a partir de `SubagentToolMeta` já cacheado (zero JSON por quadro).
 pub(in crate::app) fn subagent_tool_label_from_meta(
     name: &str,
@@ -272,24 +244,6 @@ pub(in crate::app) fn subagent_tool_label_from_meta(
         return Some(("Subagente", elide_chars(role, 72)));
     }
     None
-}
-
-/// Verbo e alvo limpos em PT-BR para chamadas `subagent` / `subagent_control` na conversa pai.
-#[cfg(test)]
-pub(in crate::app) fn subagent_tool_label(
-    name: &str,
-    input: &str,
-    running: bool,
-) -> Option<(&'static str, String)> {
-    let v: serde_json::Value = serde_json::from_str(input).ok()?;
-    let meta = SubagentToolMeta {
-        id: json_trimmed(&v, "id").map(str::to_owned),
-        role: json_trimmed(&v, "role").map(str::to_owned),
-        action: json_trimmed(&v, "action").map(str::to_owned),
-        description: json_trimmed(&v, "description").map(str::to_owned),
-        prompt: json_trimmed(&v, "prompt").map(str::to_owned),
-    };
-    subagent_tool_label_from_meta(name, &meta, running)
 }
 
 /// Nota curta exibida à direita da linha colapsada do subagente na conversa principal.

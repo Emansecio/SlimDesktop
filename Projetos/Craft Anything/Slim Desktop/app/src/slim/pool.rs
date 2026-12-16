@@ -500,6 +500,14 @@ pub(super) enum ContextUpdate {
         cache_write_tokens: u64,
         output_tokens: u64,
     },
+    /// Consumo cumulativo somado de múltiplas chamadas internas em um único prompt ACP.
+    /// Alimenta totais de faturamento e Prompt cache, sem sobrescrever a ocupação da janela.
+    CumulativeUsage {
+        uncached_input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        output_tokens: u64,
+    },
     SubagentUsage {
         uncached_input_tokens: u64,
         cache_read_tokens: u64,
@@ -560,6 +568,19 @@ pub(super) fn apply_context_update(t: &mut ContextTelemetry, upd: ContextUpdate)
             t.last_uncached_input_tokens = uncached_input_tokens;
             t.last_cache_read_tokens = cache_read_tokens;
             t.last_cache_write_tokens = cache_write_tokens;
+            t.output_tokens = t.output_tokens.saturating_add(output_tokens);
+        }
+        ContextUpdate::CumulativeUsage {
+            uncached_input_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            output_tokens,
+        } => {
+            t.uncached_input_tokens = t
+                .uncached_input_tokens
+                .saturating_add(uncached_input_tokens);
+            t.cache_read_tokens = t.cache_read_tokens.saturating_add(cache_read_tokens);
+            t.cache_write_tokens = t.cache_write_tokens.saturating_add(cache_write_tokens);
             t.output_tokens = t.output_tokens.saturating_add(output_tokens);
         }
         ContextUpdate::SubagentUsage {
@@ -648,6 +669,21 @@ impl ContextUpdate {
                 output_tokens,
                 ..
             } => Some(Self::Usage {
+                uncached_input_tokens: *uncached_input_tokens,
+                cache_read_tokens: *cache_read_tokens,
+                cache_write_tokens: *cache_write_tokens,
+                output_tokens: *output_tokens,
+            }),
+            UiEvent::ContextUsage { used_tokens, .. } if *used_tokens > 0 => {
+                Some(Self::ContextTokens(*used_tokens))
+            }
+            UiEvent::CumulativeUsage {
+                uncached_input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                output_tokens,
+                ..
+            } => Some(Self::CumulativeUsage {
                 uncached_input_tokens: *uncached_input_tokens,
                 cache_read_tokens: *cache_read_tokens,
                 cache_write_tokens: *cache_write_tokens,
@@ -796,25 +832,6 @@ pub fn update_live_context_window(
     }
 }
 
-#[cfg(test)]
-pub fn record_test_weighted_usage(cwd: &Path, session_id: &str, uncached_input_tokens: u64) {
-    update_live_context(
-        cwd,
-        Some(session_id),
-        vec![ContextUpdate::Usage {
-            uncached_input_tokens,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            output_tokens: 0,
-        }],
-    );
-}
-
-#[cfg(test)]
-pub fn clear_test_live_context(cwd: &Path, session_id: &str) {
-    clear_live_context(cwd, Some(session_id));
-}
-
 fn sync_subagents_count(map: &LiveSubagentsMap) {
     let total: usize = map.values().map(|(_, list)| list.len()).sum();
     SUBAGENTS_PRESENT.store(total, Ordering::Relaxed);
@@ -877,19 +894,6 @@ pub fn demo_jobs(cwd: &Path, session: &str, list: &[(&str, &str, u64, Option<i32
         .iter()
         .enumerate()
         .map(|(k, (cmd, state, ms, code))| (format!("demo-{k}"), *cmd, *state, *ms, *code))
-        .collect();
-    insert_demo_jobs(cwd, session, &owned);
-}
-
-#[cfg(test)]
-pub fn demo_jobs_with_ids(
-    cwd: &Path,
-    session: &str,
-    list: &[(&str, &str, &str, u64, Option<i32>)],
-) {
-    let owned: Vec<(String, &str, &str, u64, Option<i32>)> = list
-        .iter()
-        .map(|(id, cmd, state, ms, code)| ((*id).to_string(), *cmd, *state, *ms, *code))
         .collect();
     insert_demo_jobs(cwd, session, &owned);
 }
@@ -1377,11 +1381,6 @@ pub(super) fn eviction_rank(e: &HostEntry, now: Instant) -> (u8, u8, u8, u8, u64
 /// (`MAX_IDLE + swarm_idle`, teto 20), fecha o motor ocioso de menor valor de cache.
 /// Devolve `false` se `has_msg()` indicar que já há mensagem na fila (evita marcar ocioso ou
 /// auto-evictar um motor que acabou de receber trabalho).
-#[cfg(test)]
-pub(super) fn try_mark_idle(id: u64, since: Instant, has_msg: impl FnOnce() -> bool) -> bool {
-    try_mark_idle_with_activity(id, since, true, has_msg)
-}
-
 pub(super) fn try_mark_idle_with_activity(
     id: u64,
     since: Instant,
@@ -1427,11 +1426,6 @@ pub(super) fn try_mark_idle_with_activity(
     }
     recount_jobs(&pool);
     true
-}
-
-#[cfg(test)]
-pub(super) fn mark_idle(id: u64, since: Instant) {
-    let _ = try_mark_idle(id, since, || false);
 }
 
 /// Guardião preditivo de TTL de KV-cache: quando a pessoa está ativa (ou com rascunho digitado),
@@ -1483,7 +1477,7 @@ pub fn maybe_keep_alive(
         // usa TTL de 1h e OpenAI oficial >= 8k tokens usa retenção de 24h.
         if matches!(
             e.key.provider.as_str(),
-            "devin" | "antigravity-cli" | "antigravity"
+            "devin" | "antigravity-cli" | "antigravity" | "qoder-cli"
         ) {
             continue;
         }
@@ -1614,11 +1608,6 @@ pub fn retire_idle_engines(store_key: &str) {
         |_, e| e.key.provider == store_key || e.key.provider.is_empty(),
         api_key_relogin,
     );
-}
-
-#[cfg(test)]
-pub(super) fn retire_idle_where(pick: impl Fn(u64, &HostEntry) -> bool) {
-    retire_idle_where_kind(pick, false);
 }
 
 fn retire_idle_where_kind(pick: impl Fn(u64, &HostEntry) -> bool, api_key_relogin: bool) {

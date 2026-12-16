@@ -1471,17 +1471,6 @@ impl App {
                     self.composer = prev;
                     focus_composer_at_end(ctx, &self.composer);
                 }
-                #[cfg(test)]
-                ToastAction::RestoreModel {
-                    pid,
-                    agent,
-                    model,
-                    provider,
-                    effort,
-                    active,
-                } => {
-                    self.restore_model(pid, agent, model, provider, effort, active);
-                }
             }
             self.toasts.remove(n);
         } else if let Some(n) = close {
@@ -1565,16 +1554,6 @@ pub(crate) enum ToastIcon {
 pub(crate) enum ToastAction {
     Unarchive(u64),
     RestoreComposer(String),
-    /// Volta o modelo do projeto e o provedor do Slim de antes da escolha no menu.
-    #[cfg(test)]
-    RestoreModel {
-        pid: u64,
-        agent: AgentKind,
-        model: String,
-        provider: String,
-        effort: String,
-        active: Option<slim_tui::api::LoginProvider>,
-    },
 }
 
 pub(in crate::app) struct Toast {

@@ -1451,6 +1451,17 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
             out.push(AgentEvent::Beat);
             note_provider_context(st, out, input_tokens.saturating_add(output_tokens));
         }
+        UiEvent::ContextUsage {
+            used_tokens,
+            window_tokens,
+        } => {
+            if let Some(window) = window_tokens.filter(|&w| w > 0)
+                && st.usage.context.1 == 0
+            {
+                st.usage.context.1 = window;
+            }
+            note_provider_context(st, out, used_tokens);
+        }
         _ if let Some(upd) = ContextUpdate::from_ui_event(&ev) => {
             match &upd {
                 ContextUpdate::Snapshot { sizes, .. } => {
@@ -1485,6 +1496,22 @@ pub(super) fn project(ev: UiEvent, st: &mut State, out: &mut Vec<AgentEvent>) {
                         .saturating_add(*cache_read_tokens)
                         .saturating_add(*output_tokens);
                     note_provider_context(st, out, used);
+                }
+                ContextUpdate::CumulativeUsage {
+                    uncached_input_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    output_tokens,
+                } => {
+                    st.usage.cache_read = st.usage.cache_read.saturating_add(*cache_read_tokens);
+                    st.usage.breakdown_input = st
+                        .usage
+                        .breakdown_input
+                        .saturating_add(*uncached_input_tokens)
+                        .saturating_add(*cache_write_tokens)
+                        .saturating_add(*cache_read_tokens);
+                    st.usage.breakdown_output =
+                        st.usage.breakdown_output.saturating_add(*output_tokens);
                 }
                 ContextUpdate::SubagentUsage {
                     uncached_input_tokens,

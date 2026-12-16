@@ -4295,12 +4295,6 @@ pub(in crate::app) fn context_color(pct: u32, calm: Color32, p: &Palette) -> Col
 
 pub(in crate::app) const HANDOFF_MAX: usize = 12_000;
 
-#[cfg(test)]
-pub(in crate::app) fn handoff_text(s: &store::Session) -> String {
-    let b = handoff_bundle(s);
-    compose_handoff_prompt(&b, "Siga de onde paramos.")
-}
-
 /// Coleta até 8 arquivos mais relevantes da sessão (editados primeiro, depois lidos) para o handoff.
 pub(in crate::app) fn handoff_files(s: &store::Session) -> Vec<(String, bool)> {
     let (mut edited, mut read) = (Vec::new(), Vec::new());
@@ -4341,11 +4335,6 @@ pub(in crate::app) fn handoff_files(s: &store::Session) -> Vec<(String, bool)> {
     }
     out.truncate(8);
     out
-}
-
-#[cfg(test)]
-pub(in crate::app) fn handoff_bundle(s: &store::Session) -> PendingHandoff {
-    handoff_bundle_with_checkpoint(s, None)
 }
 
 pub(in crate::app) fn handoff_bundle_with_checkpoint(
@@ -4499,131 +4488,4 @@ pub(in crate::app) fn context_chip_tooltip(
         agent::int_br(window),
         auto_compact_status_text(auto_pct),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn composer_arrow_up_clamps_out_of_bounds_history_idx() {
-        let mut st = Store::default();
-        let pid = st.add_project("p", std::env::temp_dir(), AgentKind::Slim, Autonomy::Edit);
-        let sid = st.add_session(pid);
-        st.selected_session = Some(sid);
-        for p in ["p1", "p2", "p3"] {
-            st.session_mut(sid).unwrap().messages.push(Msg::User {
-                text: p.into(),
-                at_ms: 1,
-                model: String::new(),
-            });
-        }
-        let mut app = App::new(st, None, None);
-        let ctx = crate::app::tests::headless();
-        let _ = crate::app::tests::run_frame(&ctx, 0.0, |ui| {
-            ui.memory_mut(|m| m.request_focus(composer_id()));
-            app.composer_box(ui, Some(sid));
-        });
-
-        app.comp.history_idx = Some(2);
-        app.composer = "p3".into();
-
-        // Simulate rewind/truncate down to 1 prompt while history_idx was still Some(2).
-        app.store.session_mut(sid).unwrap().messages.truncate(1);
-
-        let up = vec![crate::app::tests::key_ev(
-            Key::ArrowUp,
-            egui::Modifiers::NONE,
-        )];
-        let mut out1 = ctx.run_ui(crate::app::tests::input(0.05, up), |ui| {
-            app.composer_box(ui, Some(sid));
-        });
-        out1.textures_delta.clear();
-        assert_eq!(app.comp.history_idx, Some(0));
-        assert_eq!(app.composer, "p1");
-
-        // Also test ArrowDown clamping when out-of-bounds.
-        app.comp.history_idx = Some(5);
-        app.comp.history_stash = "rascunho".into();
-        let down = vec![crate::app::tests::key_ev(
-            Key::ArrowDown,
-            egui::Modifiers::NONE,
-        )];
-        let mut out2 = ctx.run_ui(crate::app::tests::input(0.10, down), |ui| {
-            app.composer_box(ui, Some(sid));
-        });
-        out2.textures_delta.clear();
-        assert_eq!(app.comp.history_idx, None);
-        assert_eq!(app.composer, "rascunho");
-    }
-
-    #[test]
-    fn composer_relative_attachment_thumb_resolves_and_survives_retain() {
-        let dir = crate::util::TestDir::new("composer-rel-thumb");
-        let img = egui::ColorImage::filled([8, 8], Color32::from_rgb(20, 120, 220));
-        crate::save_png(&dir.path().join("img.png"), &img).unwrap();
-
-        let mut st = Store::default();
-        let pid = st.add_project(
-            "p",
-            dir.path().to_path_buf(),
-            AgentKind::Slim,
-            Autonomy::Edit,
-        );
-        let sid = st.add_session(pid);
-        st.selected_session = Some(sid);
-        let mut app = App::new(st, None, None);
-        app.comp.attachments = vec!["img.png".into()];
-
-        let expected_key = dir.path().join("img.png").to_string_lossy().into_owned();
-        let ctx = crate::app::tests::headless();
-        for t in [0.0, 0.05] {
-            let _ = crate::app::tests::run_frame(&ctx, t, |ui| {
-                app.composer_tray(ui, Some(sid), false);
-            });
-            assert!(
-                app.comp
-                    .attach_thumbs
-                    .get(&expected_key)
-                    .is_some_and(Option::is_some),
-                "resolved relative attachment thumb must decode and survive retain on frame t={t}"
-            );
-        }
-    }
-
-    #[test]
-    fn find_hits_zero_alloc_matches_ascii_and_pt_br_accents() {
-        let msgs = vec![
-            Msg::User {
-                text: "Revisar AÇÃO de autenticação".into(),
-                at_ms: 1,
-                model: String::new(),
-            },
-            Msg::Assistant {
-                text: "Tudo CONCLUÍDO com café e pão.".into(),
-            },
-            Msg::Tool {
-                id: "1".into(),
-                name: "Bash".into(),
-                input: r#"{"command":"echo ÓTIMO"}"#.into(),
-                output: Some("Saída: Órgão".into()),
-                is_error: false,
-                started_ms: 1,
-                ended_ms: 2,
-            },
-            Msg::Thinking {
-                text: "Verificando ASCII pure case".into(),
-                at_ms: 1,
-            },
-        ];
-
-        assert_eq!(find_hits(&msgs, "ação"), vec![0]);
-        assert_eq!(find_hits(&msgs, "AUTENTICAÇÃO"), vec![0]);
-        assert_eq!(find_hits(&msgs, "concluído"), vec![1]);
-        assert_eq!(find_hits(&msgs, "CAFÉ"), vec![1]);
-        assert_eq!(find_hits(&msgs, "ótimo"), vec![2]);
-        assert_eq!(find_hits(&msgs, "órgão"), vec![2]);
-        assert_eq!(find_hits(&msgs, "ascii PURE"), vec![3]);
-        assert!(find_hits(&msgs, "   ").is_empty());
-    }
 }

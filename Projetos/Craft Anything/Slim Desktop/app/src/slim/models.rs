@@ -463,17 +463,3 @@ pub(super) fn can_live_switch_model_with_cmd(
         && ((e.config == config && !e.stale) || e.jobs > 0 || e.subagents > 0 || e.shell_notes)
         && live_target_ok
 }
-
-#[cfg(test)]
-pub(super) fn can_live_switch_model(e: &HostEntry, key: &EngineKey, config: ConfigStamp) -> bool {
-    let has_live_model_cmd = live_model_command(&key.provider, &key.model, &key.effort).is_some();
-    let allow_cross_provider_live_switch = e.key.provider == key.provider
-        || (has_live_model_cmd && cross_provider_live_switch_supported(&key.provider));
-    can_live_switch_model_with_cmd(
-        e,
-        key,
-        config,
-        has_live_model_cmd,
-        allow_cross_provider_live_switch,
-    )
-}

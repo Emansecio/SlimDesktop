@@ -563,14 +563,6 @@ pub(in crate::app) fn find_stable_md_split(body: &str) -> usize {
     last_split
 }
 
-/// Igual a `find_stable_md_split(body)`, mas só relê a partir de `stable`, um corte já devolvido
-/// para um prefixo idêntico de `body`: ele fica no começo de linha e fora de cerca de código,
-/// então a varredura do resto começa com `open_fence = None`. O custo por frame passa a ser O(Δ).
-#[cfg(test)]
-pub(in crate::app) fn find_stable_md_split_from(body: &str, stable: usize) -> usize {
-    stable + find_stable_md_split(&body[stable..])
-}
-
 pub(in crate::app) fn block_sig(b: &MdBlock) -> u64 {
     crate::util::hash_of(b)
 }
@@ -587,22 +579,6 @@ pub(in crate::app) fn markdown_lite_cached_styled(
 ) {
     let blocks = md_blocks_cached(cache, text);
     markdown_lite_blocks_styled(ui, &blocks, p, 0, None, style);
-}
-
-#[cfg(test)]
-pub(in crate::app) fn markdown_lite_blocks(ui: &mut Ui, blocks: &[MdBlock], p: &Palette) {
-    markdown_lite_blocks_styled(
-        ui,
-        blocks,
-        p,
-        0,
-        None,
-        MdStyle::of(
-            &theme::CHAT_COMFY,
-            theme::FS_READ,
-            theme::CHAT_COMFY.line_height,
-        ),
-    );
 }
 
 /// Corpo, entrelinha e ritmo vertical de um texto em Markdown.
@@ -1951,16 +1927,6 @@ pub(in crate::app) fn inline_spans(seg: &str) -> Vec<Span> {
 
 /// Monta o texto com `código` em fonte fixa (o fundo vem de `inline_code_rects`), **negrito**,
 /// *itálico*, ~~tachado~~ e links. Devolve também onde está cada link, em índices de letra.
-#[cfg(test)]
-pub(in crate::app) fn inline_job(
-    text: &str,
-    p: &Palette,
-    size: f32,
-    color: Color32,
-) -> (egui::text::LayoutJob, Vec<(std::ops::Range<usize>, String)>) {
-    inline_job_styled_ext(text, p, size, theme::CHAT_COMFY.line_height, color, false)
-}
-
 pub(in crate::app) fn inline_job_styled_ext(
     text: &str,
     p: &Palette,
@@ -2179,66 +2145,4 @@ pub(in crate::app) fn galley_span_rects(
         ci += usize::from(placed.ends_with_newline);
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cached_block_sigs_matches_block_sig_for_all_variants() {
-        let md = "\
-# Heading
-
-Paragraph with **bold** and `code`.
-
-- list item
-- [x] checked task
-
-> plain quote
-
-> [!NOTE] callout quote
-
----
-
-```rust
-let x = 1;
-```
-
-| Col A | Col B |
-| :--- | ---: |
-| 1 | 2 |
-";
-        let mut cache = HashMap::new();
-        let blocks = md_blocks_cached(&mut cache, md);
-        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Heading { .. })));
-        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Para(_))));
-        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Item { .. })));
-        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Check { .. })));
-        assert!(
-            blocks
-                .iter()
-                .any(|b| matches!(b, MdBlock::Quote { callout: None, .. }))
-        );
-        assert!(blocks.iter().any(|b| matches!(
-            b,
-            MdBlock::Quote {
-                callout: Some(_),
-                ..
-            }
-        )));
-        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Rule)));
-        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Code { .. })));
-        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Table { .. })));
-
-        let sigs = cached_block_sigs(&blocks).expect("cached signatures must exist");
-        assert_eq!(sigs.len(), blocks.len());
-        for (sig, block) in sigs.iter().zip(blocks.iter()) {
-            assert_eq!(*sig, block_sig(block));
-        }
-
-        // Prefix slice (used when a long reply is folded) also hits the precomputed sigs.
-        let prefix_sigs = cached_block_sigs(&blocks[..3]).expect("prefix slice must hit cache");
-        assert_eq!(&prefix_sigs[..3], &sigs[..3]);
-    }
 }

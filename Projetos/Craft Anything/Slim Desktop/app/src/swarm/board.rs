@@ -181,11 +181,6 @@ impl Board {
         }
     }
 
-    #[cfg(test)]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     #[cfg(unix)]
     fn set_idle_cache(&self, key: Option<IdleKey>) {
         *crate::util::lock_unpoisoned(&self.cached_idle) = key;

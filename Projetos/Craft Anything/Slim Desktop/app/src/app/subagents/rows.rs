@@ -588,11 +588,6 @@ pub(super) fn paint_subagent_thinking(
     }
 }
 
-#[cfg(test)]
-pub(super) fn subagent_meta(sub: &SubagentInfo) -> String {
-    subagent_meta_with_elapsed(sub, sub.elapsed_ms)
-}
-
 pub(super) fn short_model_badge(model: &str) -> &str {
     let tail = model.rsplit('/').next().unwrap_or(model);
     tail.split(':').next().unwrap_or(tail)
@@ -674,16 +669,6 @@ pub(super) fn subagent_meta_with_elapsed(sub: &SubagentInfo, elapsed_ms: u64) ->
         let steps = sub.total_steps.max(sub.steps.len());
         plural(steps, "passo", "passos")
     }
-}
-
-#[cfg(test)]
-pub(super) fn subagent_row_meta(sub: &SubagentInfo) -> String {
-    subagent_row_meta_with_elapsed(sub, sub.elapsed_ms)
-}
-
-#[cfg(test)]
-pub(super) fn subagent_row_meta_with_elapsed(sub: &SubagentInfo, elapsed_ms: u64) -> String {
-    subagent_row_meta_for(sub, elapsed_ms, None)
 }
 
 pub(super) fn subagent_row_meta_for(

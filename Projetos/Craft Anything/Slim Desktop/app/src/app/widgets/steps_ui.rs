@@ -102,30 +102,6 @@ impl ToolKind {
     }
 }
 
-/// Ícone e verbo de cada ferramenta dos agentes.
-#[cfg(test)]
-pub(in crate::app) fn tool_icon(name: &str) -> (&'static str, String) {
-    let kind = ToolKind::from_name(name);
-    (kind.icon(), kind.verb().unwrap_or(name).to_string())
-}
-
-/// O verbo de um passo ainda em andamento ("Leu" → "Lendo").
-#[cfg(test)]
-pub(in crate::app) fn running_verb(done: &str) -> &str {
-    match done {
-        "Leu" => "Lendo",
-        "Leu a saída" => "Lendo a saída",
-        "Editou" => "Editando",
-        "Rodou" => "Rodando",
-        "Buscou" => "Buscando",
-        "Web" => "Na web",
-        "Executou programa" => "Executando programa",
-        "Analisou" => "Analisando",
-        "Chamou" => "Chamando",
-        other => other,
-    }
-}
-
 /// Alvo curto de um passo para frases de andamento: o nome do arquivo (sem a pasta) ou o
 /// começo do comando.
 pub(in crate::app) fn short_target(input: &str) -> String {
@@ -859,20 +835,6 @@ pub(in crate::app) fn push_tail(tail: &mut Vec<String>, line: &str) {
         tail.remove(0);
     }
     tail.push(elide_chars(line, 200));
-}
-
-/// O que um grupo de passos iguais fez, contado ("6 arquivos", "3 comandos").
-#[cfg(test)]
-pub(in crate::app) fn run_noun(verb: &str, n: usize) -> String {
-    match verb {
-        "Leu" | "Editou" => plural(n, "arquivo", "arquivos"),
-        "Rodou" => plural(n, "comando", "comandos"),
-        "Buscou" => plural(n, "busca", "buscas"),
-        "Executou programa" => plural(n, "programa", "programas"),
-        "Analisou" => plural(n, "análise", "análises"),
-        "Chamou" => plural(n, "ferramenta", "ferramentas"),
-        _ => plural(n, "vez", "vezes"),
-    }
 }
 
 /// Ferramenta de lista de tarefas (`TodoWrite`, `update_plan`, …).

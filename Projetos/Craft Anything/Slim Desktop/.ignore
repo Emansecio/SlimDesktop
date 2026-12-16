@@ -1,0 +1,18 @@
+# Root workspace session/investigation artifacts excluded from code search tools
+capture/
+checks/
+investigation.cany/
+pinned/
+inbox/
+attachments/
+reference/
+.slim/
+.slim-edits/
+agent-session.jsonl
+build-activity.log
+craft.json
+feed.json
+usage.json
+*.whl
+app/target/
+app/shots/

@@ -385,63 +385,6 @@ pub(super) fn hub_config_stamp_u64(config: ConfigStamp) -> u64 {
     crate::util::hash_of(&(config.0, trust_meta))
 }
 
-/// O servidor do quadro no formato do `--mcp-config` do Slim. Os valores são TOML: uma string
-/// JSON é uma string TOML válida (aspas, barras e controles escapados do mesmo jeito).
-#[cfg(test)]
-pub(super) fn mcp_toml(sw: &SwarmRun) -> String {
-    let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
-    let args = sw.args.iter().map(|a| q(a)).collect::<Vec<_>>().join(", ");
-    // `direct`: as ferramentas aparecem com nome próprio (`mcp__<servidor>__board_post`), sem
-    // passar pela ferramenta genérica `mcp`.
-    format!(
-        "[mcp.servers.{}]\ncommand = {}\nargs = [{args}]\nexposure = \"direct\"\ndescription = \"The shared board of this Slim Desktop swarm\"\n",
-        q(&sw.server),
-        q(&sw.command)
-    )
-}
-
-/// Arquivo do `--mcp-config` usado apenas em testes legados; motores ao vivo rodam MCP in-process.
-#[cfg(test)]
-pub(super) struct McpFile(pub(super) PathBuf);
-
-#[cfg(test)]
-impl McpFile {
-    pub(super) fn write(sw: &SwarmRun) -> std::io::Result<McpFile> {
-        use std::io::Write;
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut tries = 0;
-        loop {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "slim-desktop-swarm-{}-{n}.toml",
-                std::process::id()
-            ));
-            // `create_new`: nunca escreve por cima de um arquivo (ou link) que já estava lá.
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut f) => {
-                    let file = McpFile(path);
-                    f.write_all(mcp_toml(sw).as_bytes())?;
-                    return Ok(file);
-                }
-                // Sobra de outro processo com o mesmo número: tenta o próximo nome.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 64 => tries += 1,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-impl Drop for McpFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// Opções do Slim para abrir um motor. O valor de `--prompt` nunca é lido como opção; ele só
 /// existe porque o Slim exige um ao retomar: a mensagem em si vai pelo `PreparePrompt` (ver
 /// `Host::send_prompt`). `mcp_config`: o arquivo com o servidor do quadro (agentes de swarm).

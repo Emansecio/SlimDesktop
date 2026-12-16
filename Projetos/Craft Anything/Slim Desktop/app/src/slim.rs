@@ -22,8 +22,6 @@ use slim_tui::api::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -127,8 +125,6 @@ pub use attachments::{
 };
 pub use commands::{compact, mcp, mcp_command, user_shell};
 pub use control::Control;
-#[cfg(test)]
-pub(crate) use control::{FakeJobs, scripted_run, scripted_run_with_steers};
 pub use host::{
     Recovery, has_undo_rewind, preview_turn_restore, recover_session, rewind_turn, session_turns,
     spawn, spawn_silent, undo_last_rewind,
@@ -146,12 +142,8 @@ pub use pool::{
     subagents_arc, subagents_pulse, subagents_snapshot, take_adopted, take_notices,
     update_live_context_window, with_live_subagents,
 };
-#[cfg(test)]
-pub(crate) use pool::{clear_test_live_context, demo_jobs_with_ids, record_test_weighted_usage};
 pub(crate) use project::clip_ends;
 pub(crate) use project::is_routine_context_prune_notice;
-#[cfg(test)]
-pub(crate) use project::tool_input as test_tool_input;
 
 use attachments::*;
 use control::*;

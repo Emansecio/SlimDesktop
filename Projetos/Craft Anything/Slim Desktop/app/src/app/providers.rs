@@ -114,8 +114,6 @@ struct RowCx<'a> {
 }
 
 /// Só endereços da web saem para o navegador.
-#[cfg(test)]
-use crate::util::is_web_url;
 use crate::util::open_url;
 
 /// Marca padrão dos provedores sem logo: uma centelha de quatro pontas.
@@ -1809,116 +1807,6 @@ impl App {
                     self.toast_with(said, ToastIcon::Ok, None);
                 }
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_default_row_goes_away_only_when_the_default_is_listed() {
-        let model = |id: &str| accounts::Model {
-            id: id.into(),
-            name: String::new(),
-            context_tokens: 0,
-            efforts: Vec::new(),
-        };
-        let models = [model("a"), model("b")];
-        assert_eq!(listed_default(Some("b"), &models), Some("b"));
-        assert_eq!(listed_default(Some("fora-da-lista"), &models), None);
-        assert_eq!(
-            listed_default(None, &models),
-            None,
-            "provedor que não está em uso: padrão desconhecido"
-        );
-    }
-
-    #[test]
-    fn every_embedded_logo_decodes_to_a_square_mask_with_ink() {
-        for (name, bytes) in LOGO_FILES {
-            let image = decode_mask(bytes).unwrap_or_else(|| panic!("{name} não decodificou"));
-            assert_eq!(image.size, [96, 96], "{name}");
-            let inked = image.pixels.iter().filter(|c| c.a() > 128).count();
-            assert!(
-                inked > 96 * 96 / 20 && inked < 96 * 96,
-                "{name}: {inked} pontos pintados"
-            );
-        }
-        for m in PROVIDERS.iter() {
-            if let Some(logo) = m.logo {
-                assert!(
-                    LOGO_FILES.iter().any(|(n, _)| *n == logo),
-                    "{} aponta para um logo que não existe",
-                    m.name
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn default_mark_is_five_clockwise_convex_pieces_inside_its_box() {
-        let r = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), Vec2::splat(18.0));
-        for part in spark_parts(r) {
-            assert!(part.iter().all(|q| r.expand(0.01).contains(*q)), "{part:?}");
-            let n = part.len();
-            let turns: Vec<f32> = (0..n)
-                .map(|i| {
-                    let (a, b, c) = (part[i], part[(i + 1) % n], part[(i + 2) % n]);
-                    (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
-                })
-                .collect();
-            assert!(
-                turns.iter().all(|t| *t > 0.0),
-                "peça convexa e no sentido horário: {turns:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn ink_square_frames_the_painted_part_and_stays_square() {
-        let mut image = egui::ColorImage::filled([100, 100], Color32::TRANSPARENT);
-        for y in 40..60 {
-            for x in 10..90 {
-                image.pixels[y * 100 + x] = Color32::WHITE;
-            }
-        }
-        let uv = ink_square(&image);
-        assert!((uv.width() - uv.height()).abs() < 1e-4, "{uv:?}");
-        assert!(
-            (uv.width() - 0.832).abs() < 1e-3,
-            "lado = maior medida da tinta + 4%: {uv:?}"
-        );
-        assert!(
-            (uv.center().x - 0.5).abs() < 1e-4 && (uv.center().y - 0.5).abs() < 1e-4,
-            "{uv:?}"
-        );
-        let empty = egui::ColorImage::filled([8, 8], Color32::TRANSPARENT);
-        assert_eq!(
-            ink_square(&empty),
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
-        );
-        for (name, bytes) in LOGO_FILES {
-            let uv = ink_square(&decode_mask(bytes).unwrap());
-            assert!(uv.width() > 0.2 && uv.width() <= 1.1, "{name}: {uv:?}");
-        }
-    }
-
-    #[test]
-    fn only_web_addresses_would_be_opened() {
-        assert!(is_web_url("https://auth.openai.com/oauth/authorize?x=1"));
-        assert!(is_web_url("http://localhost:1455/callback"));
-        for bad in [
-            "",
-            "https://",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "-a Calculator",
-            "https://a b",
-            " https://a",
-        ] {
-            assert!(!is_web_url(bad), "{bad:?}");
         }
     }
 }

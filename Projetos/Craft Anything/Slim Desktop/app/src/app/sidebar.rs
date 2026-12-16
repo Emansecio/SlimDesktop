@@ -542,11 +542,6 @@ impl App {
         arc
     }
 
-    #[cfg(test)]
-    pub(in crate::app) fn search_hits(&mut self, q: &str) -> HashSet<u64> {
-        (*self.search_hits_arc(q)).clone()
-    }
-
     /// Sessões que a busca da sidebar mostra (texto e filtro juntos); `None` sem busca nem filtro.
     pub(in crate::app) fn search_shown(&mut self) -> Option<HashSet<u64>> {
         let q = self.sidebar.query.trim().to_lowercase();
@@ -1832,38 +1827,6 @@ impl App {
             ToastIcon::Ok,
             Some(("Desfazer", ToastAction::Unarchive(id))),
         );
-    }
-
-    /// Volta o modelo do projeto e o provedor do Slim ao estado anterior.
-    #[cfg(test)]
-    pub(in crate::app) fn restore_model(
-        &mut self,
-        pid: u64,
-        agent: AgentKind,
-        model: String,
-        provider: String,
-        effort: String,
-        active: Option<slim_tui::api::LoginProvider>,
-    ) {
-        if let Some(prev) = active
-            && self.accounts.active != Some(prev)
-        {
-            self.accounts.use_provider(prev);
-            if self.accounts.active != Some(prev) {
-                self.toast_error(format!(
-                    "Não consegui voltar para {}.",
-                    crate::accounts::meta(prev).name
-                ));
-                return;
-            }
-        }
-        if let Some(pr) = self.store.project_mut(pid) {
-            pr.agent = agent;
-            pr.model = model;
-            pr.provider = provider;
-            pr.effort = effort;
-        }
-        self.mark_dirty();
     }
 
     pub(in crate::app) fn undo_archive(&mut self, id: u64) {

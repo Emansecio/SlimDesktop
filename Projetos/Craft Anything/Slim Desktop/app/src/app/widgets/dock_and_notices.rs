@@ -877,8 +877,6 @@ pub(in crate::app) struct JobNotice<'a> {
     pub(in crate::app) status: String,
     /// Código de saída se presente ("exit 2").
     pub(in crate::app) exit_code: Option<String>,
-    #[cfg(test)]
-    pub(in crate::app) secs: Option<u64>,
     /// Duração formatada para alinhar na coluna da direita ("776 ms", "38 s", "1m 12s").
     pub(in crate::app) duration: Option<String>,
     pub(in crate::app) failed: bool,
@@ -895,7 +893,7 @@ pub(in crate::app) fn job_notice(text: &str) -> Option<JobNotice<'_>> {
         id.strip_prefix("shell-")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     })?;
-    let (secs, duration) = parts
+    let (_secs, duration) = parts
         .last()
         .filter(|_| parts.len() >= 3)
         .and_then(|t| crate::fmt::parse_duration_token(t))
@@ -903,8 +901,6 @@ pub(in crate::app) fn job_notice(text: &str) -> Option<JobNotice<'_>> {
             parts.pop();
             (s, Some(d))
         });
-    #[cfg(not(test))]
-    let _ = secs;
     let rest = parts.get(1..).filter(|rest| !rest.is_empty())?;
     let outcome = rest.join(" · ");
     let mut status_parts = Vec::new();
@@ -930,8 +926,6 @@ pub(in crate::app) fn job_notice(text: &str) -> Option<JobNotice<'_>> {
         outcome,
         status,
         exit_code,
-        #[cfg(test)]
-        secs,
         duration,
         failed,
         canceled,

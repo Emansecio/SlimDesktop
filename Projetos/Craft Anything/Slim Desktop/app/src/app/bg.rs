@@ -19,11 +19,6 @@ impl<T: Send + 'static> BgSlot<T> {
         self.rx.is_some()
     }
 
-    #[cfg(test)]
-    pub fn set_rx(&mut self, rx: Receiver<T>) {
-        self.rx = Some(rx);
-    }
-
     pub fn clear(&mut self) {
         self.rx = None;
     }

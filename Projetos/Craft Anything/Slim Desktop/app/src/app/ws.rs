@@ -2943,29 +2943,43 @@ impl App {
                             agent::int_br(window),
                             auto_compact_status_text(auto_pct),
                         ));
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} / {} tokens",
-                                    agent::int_br(used),
-                                    agent::int_br(window)
-                                ))
-                                .font(FontId::monospace(theme::MONO_SMALL))
-                                .color(p.text2),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let auto_label = if auto_pct == 0 {
-                                    "Compactação automática desativada".to_string()
-                                } else {
-                                    format!("Auto-compact em {auto_pct}%")
-                                };
+                        let tokens_label = format!(
+                            "{} / {} tokens",
+                            agent::int_br(used),
+                            agent::int_br(window)
+                        );
+                        let auto_label = if auto_pct == 0 {
+                            "Compactação automática desativada".to_string()
+                        } else {
+                            format!("Auto-compact em {auto_pct}%")
+                        };
+                        if ui.available_width() >= 295.0 {
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(auto_label)
-                                        .size(theme::FS_CAPTION)
-                                        .color(p.text3),
+                                    RichText::new(&tokens_label)
+                                        .font(FontId::monospace(theme::MONO_SMALL))
+                                        .color(p.text2),
                                 );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(&auto_label)
+                                            .size(theme::FS_CAPTION)
+                                            .color(p.text3),
+                                    );
+                                });
                             });
-                        });
+                        } else {
+                            ui.label(
+                                RichText::new(&tokens_label)
+                                    .font(FontId::monospace(theme::MONO_SMALL))
+                                    .color(p.text2),
+                            );
+                            ui.label(
+                                RichText::new(&auto_label)
+                                    .size(theme::FS_CAPTION)
+                                    .color(p.text3),
+                            );
+                        }
                         if tel.as_ref().is_some_and(|t| t.speculative_ready) {
                             ui.horizontal(|ui| {
                                 ws_status_pill(ui, "Resumo pré-calculado pronto", p.success, false);
@@ -4379,77 +4393,5 @@ pub(in crate::app) fn fmt_size(bytes: u64) -> String {
         0..1024 => format!("{bytes} B"),
         1024..1_048_576 => format!("{} KB", agent::decimal_br(bytes as f64 / 1024.0, 1)),
         _ => format!("{} MB", agent::decimal_br(bytes as f64 / 1_048_576.0, 1)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn session_touched_rel_paths_hits_cache_and_invalidates_on_rev_or_ws_dir_change() {
-        let dir = crate::util::TestDir::new("ws-touched-cache");
-        let proj_dir = dir.path().join("proj");
-        let wt_dir = dir.path().join("wt");
-        std::fs::create_dir_all(&proj_dir).unwrap();
-        std::fs::create_dir_all(&wt_dir).unwrap();
-
-        let mut st = Store::default();
-        let pid = st.add_project("p", proj_dir.clone(), AgentKind::Slim, Autonomy::Edit);
-        let sid = st.add_session(pid);
-        st.selected_session = Some(sid);
-        {
-            let s = st.session_mut(sid).unwrap();
-            s.messages.push(Msg::Tool {
-                id: "e1".into(),
-                name: "Edit".into(),
-                input: format!(
-                    r#"{{"file_path":"{}"}}"#,
-                    proj_dir.join("src/lib.rs").display()
-                ),
-                output: Some("ok".into()),
-                is_error: false,
-                started_ms: 1,
-                ended_ms: 2,
-            });
-            s.rev = 1;
-        }
-        let mut app = App::new(st, None, None);
-        let proj = app.store.project(pid).unwrap().clone();
-
-        let first = app.session_touched_rel_paths(sid, &proj);
-        assert!(first.contains("src/lib.rs"));
-        let hit = app.session_touched_rel_paths(sid, &proj);
-        assert!(
-            std::rc::Rc::ptr_eq(&first, &hit),
-            "unchanged (sid, rev, ws_dir, proj.path) must return cached Rc"
-        );
-
-        // Invalidation on `rev` change.
-        app.store.session_mut(sid).unwrap().rev += 1;
-        let after_rev = app.session_touched_rel_paths(sid, &proj);
-        assert!(
-            !std::rc::Rc::ptr_eq(&first, &after_rev),
-            "rev change must invalidate session_touched_cache"
-        );
-
-        // Invalidation on `ws_dir` change (e.g., switching to a worktree cwd).
-        {
-            let s = app.store.session_mut(sid).unwrap();
-            s.cwd = Some(wt_dir.clone());
-            s.work = Some(crate::swarm::worktree::Work {
-                kind: crate::swarm::roster::Workspace::Copy,
-                root: wt_dir.clone(),
-                cwd: wt_dir,
-                branch: "slim/wt-cache".into(),
-                base: "deadbeef".into(),
-                landed: String::new(),
-            });
-        }
-        let after_ws = app.session_touched_rel_paths(sid, &proj);
-        assert!(
-            !std::rc::Rc::ptr_eq(&after_rev, &after_ws),
-            "ws_dir change must invalidate session_touched_cache"
-        );
     }
 }

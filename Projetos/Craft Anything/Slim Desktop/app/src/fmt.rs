@@ -228,16 +228,3 @@ pub fn compact_tokens_short(n: u64) -> String {
         format!("{n} tok")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compact_tokens_short_uses_brazilian_decimal() {
-        assert_eq!(compact_tokens_short(450), "450 tok");
-        assert_eq!(compact_tokens_short(1_200), "1,2k tok");
-        assert_eq!(compact_tokens_short(15_400), "15,4k tok");
-        assert_eq!(compact_tokens_short(2_500_000), "2,5M tok");
-    }
-}

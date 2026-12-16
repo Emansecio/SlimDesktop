@@ -31,14 +31,6 @@ pub fn starts_group(prev: Option<&Entry>, e: &Entry) -> bool {
     })
 }
 
-/// Índices (em `posts`) em que começa um grupo (o painel usa `starts_group` post a post).
-#[cfg(test)]
-pub fn group_starts(posts: &[&Entry]) -> Vec<usize> {
-    (0..posts.len())
-        .filter(|&i| starts_group(i.checked_sub(1).map(|k| posts[k]), posts[i]))
-        .collect()
-}
-
 /// O post passa pelo filtro: texto procurado (sem diferenciar maiúsculas) e agente (de ou para).
 pub fn matches(e: &Entry, query: &str, agent: Option<&str>) -> bool {
     let by_agent = agent.is_none_or(|a| e.from == a || e.mentions.iter().any(|m| m.to == a));
