@@ -627,7 +627,13 @@ pub(super) fn subagent_is_cross_provider(
     let Some(parent) = parent_provider.map(str::trim).filter(|p| !p.is_empty()) else {
         return false;
     };
-    !sub_prov.eq_ignore_ascii_case(parent)
+    match (
+        slim_cli::parse_provider_key(sub_prov),
+        slim_cli::parse_provider_key(parent),
+    ) {
+        (Some(a), Some(b)) => a != b,
+        _ => !sub_prov.eq_ignore_ascii_case(parent),
+    }
 }
 
 pub(super) fn subagent_model_label(

@@ -328,7 +328,7 @@ pub(super) fn config_stamp(cwd: &Path) -> ConfigStamp {
 }
 
 pub(super) fn config_stamp_for(global_path: Option<PathBuf>, cwd: &Path) -> ConfigStamp {
-    type GlobalStampCacheEntry = (PathBuf, SystemTime, u64, u64);
+    type GlobalStampCacheEntry = (PathBuf, SystemTime, u64, Option<u64>);
     static GLOBAL_STAMP_CACHE: std::sync::LazyLock<Mutex<Option<GlobalStampCacheEntry>>> =
         std::sync::LazyLock::new(|| Mutex::new(None));
 
@@ -345,15 +345,15 @@ pub(super) fn config_stamp_for(global_path: Option<PathBuf>, cwd: &Path) -> Conf
                 && *cached_mtime == mtime
                 && *cached_len == len
             {
-                return Some((SystemTime::UNIX_EPOCH, *cached_hash));
+                return cached_hash.map(|h| (SystemTime::UNIX_EPOCH, h));
             }
         }
-        if let Some(hash) = slim_cli::global_config_fingerprint_without_subagents(&path) {
+        if let Some(maybe_hash) = slim_cli::global_config_fingerprint_without_subagents(&path) {
             let mut cache = GLOBAL_STAMP_CACHE
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *cache = Some((path, mtime, len, hash));
-            return Some((SystemTime::UNIX_EPOCH, hash));
+            *cache = Some((path, mtime, len, maybe_hash));
+            return maybe_hash.map(|h| (SystemTime::UNIX_EPOCH, h));
         }
         Some((mtime, len))
     });

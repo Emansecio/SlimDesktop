@@ -1079,4 +1079,17 @@ fn subagent_model_label_shows_provider_only_when_different_from_parent() {
     );
     let meta = subagent_row_meta_for(&sub, 5_000, Some("anthropic"));
     assert!(meta.contains("Devin / claude-sonnet-4-6"), "{meta}");
+
+    sub.provider = Some("clinepass".into());
+    sub.model = Some("cline-pass/kimi-k3".into());
+    assert!(!subagent_is_cross_provider(&sub, Some("cline-pass")));
+    assert_eq!(
+        subagent_model_label(&sub, Some("cline-pass")).as_deref(),
+        Some("kimi-k3")
+    );
+    assert!(subagent_is_cross_provider(&sub, Some("anthropic")));
+    assert_eq!(
+        subagent_model_label(&sub, Some("anthropic")).as_deref(),
+        Some("ClinePass / kimi-k3")
+    );
 }

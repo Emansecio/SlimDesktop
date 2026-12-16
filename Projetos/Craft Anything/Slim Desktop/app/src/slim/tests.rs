@@ -13133,9 +13133,32 @@ fn subagents_only_toml_edit_preserves_config_stamp_and_apply_broadcasts_non_swar
     std::fs::create_dir_all(&project_dir).unwrap();
     let cfg_path = dir.path().join("global-slim.toml");
 
+    let stamp0 = config_stamp_for(Some(cfg_path.clone()), &project_dir);
+    let hub0 = hub_config_stamp_u64(stamp0);
+
+    std::fs::write(
+        &cfg_path,
+        "[subagents]\nenabled = true\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-4-6\"\n",
+    )
+    .unwrap();
+    let stamp0_sub = config_stamp_for(Some(cfg_path.clone()), &project_dir);
+    let hub0_sub = hub_config_stamp_u64(stamp0_sub);
+    assert_eq!(
+        stamp0, stamp0_sub,
+        "criar slim.toml apenas com [subagents] não pode invalidar ConfigStamp"
+    );
+    assert_eq!(
+        hub0, hub0_sub,
+        "criar slim.toml apenas com [subagents] não pode invalidar hub_config_stamp_u64"
+    );
+
     std::fs::write(&cfg_path, "model = \"gpt-5.6-sol\"\n").unwrap();
     let stamp1 = config_stamp_for(Some(cfg_path.clone()), &project_dir);
     let hub1 = hub_config_stamp_u64(stamp1);
+    assert_ne!(
+        stamp0_sub, stamp1,
+        "adicionar model deve invalidar ConfigStamp"
+    );
 
     std::fs::write(
         &cfg_path,
@@ -13158,8 +13181,12 @@ fn subagents_only_toml_edit_preserves_config_stamp_and_apply_broadcasts_non_swar
         "model = \"gpt-5.6-terra\"\n\n[subagents]\nenabled = true\nprovider = \"anthropic\"\nmodel = \"claude-sonnet-4-6\"\n",
     )
     .unwrap();
-    let stamp3 = config_stamp_for(Some(cfg_path), &project_dir);
+    let stamp3 = config_stamp_for(Some(cfg_path.clone()), &project_dir);
     assert_ne!(stamp2, stamp3, "editar model deve invalidar ConfigStamp");
+
+    std::fs::write(&cfg_path, "broken = [\n").unwrap();
+    let stamp4 = config_stamp_for(Some(cfg_path), &project_dir);
+    assert_ne!(stamp3, stamp4, "TOML inválido deve invalidar ConfigStamp");
 
     // Broadcast para motores não-Swarm e ignora Swarm.
     let (normal_tx, normal_rx) = std::sync::mpsc::channel();
