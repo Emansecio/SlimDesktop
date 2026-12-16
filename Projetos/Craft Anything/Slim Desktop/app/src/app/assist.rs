@@ -32,6 +32,7 @@ fn default_review_model(provider: LoginProvider, catalog: Option<&Catalog>) -> S
         LoginProvider::OpenDesign => slim_core::provider::OPEN_DESIGN_DEFAULT_MODEL.into(),
         LoginProvider::Devin => slim_core::provider::DEVIN_DEFAULT_MODEL.into(),
         LoginProvider::AntigravityCli => slim_core::provider::ANTIGRAVITY_DEFAULT_MODEL.into(),
+        LoginProvider::QoderCli => slim_core::provider::QODER_DEFAULT_MODEL.into(),
     }
 }
 

@@ -3140,6 +3140,7 @@ fn model_cmd_expects_effort(cmd: &UiCommand) -> bool {
     !matches!(
         cmd,
         UiCommand::SetAntigravityModel { effort: None, .. }
+            | UiCommand::SetQoderModel { effort: None, .. }
             | UiCommand::SetDevinModel { effort: None, .. }
     )
 }

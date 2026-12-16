@@ -79,7 +79,7 @@ pub fn prewarm_connected_http_providers(providers: &[&str]) {
         .iter()
         .filter_map(|&p| {
             let trimmed = p.trim();
-            if trimmed == "antigravity-cli" {
+            if matches!(trimmed, "antigravity-cli" | "qoder-cli") {
                 return None;
             }
             prewarm_endpoint_for(trimmed).map(|ep| (trimmed.to_owned(), ep))
@@ -238,6 +238,14 @@ pub(super) fn live_effort_for(
                         | ReasoningEffort::High
                         | ReasoningEffort::XHigh
                 ),
+                "qoder-cli" => matches!(
+                    eff,
+                    ReasoningEffort::Low
+                        | ReasoningEffort::Medium
+                        | ReasoningEffort::High
+                        | ReasoningEffort::XHigh
+                        | ReasoningEffort::Max
+                ),
                 _ => false,
             }
         };
@@ -264,6 +272,7 @@ pub(super) fn live_effort_for(
         }),
         "opencode-zen" => sp::zen_model(model).and_then(|m| pick(m.reasoning_levels)),
         "antigravity-cli" => Some(ReasoningEffort::High),
+        "qoder-cli" => Some(ReasoningEffort::High),
         _ => None,
     }
 }
@@ -286,6 +295,7 @@ pub(super) fn live_model_command(provider: &str, model: &str, effort: &str) -> O
         "open-design" => Some(sp::OPEN_DESIGN_DEFAULT_MODEL),
         "devin" => Some(sp::DEVIN_DEFAULT_MODEL),
         "antigravity-cli" => Some(sp::ANTIGRAVITY_DEFAULT_MODEL),
+        "qoder-cli" => Some(sp::QODER_DEFAULT_MODEL),
         _ => None,
     };
     let model = match model.trim() {
@@ -306,6 +316,7 @@ pub(super) fn live_model_command(provider: &str, model: &str, effort: &str) -> O
         "open-design" => sp::is_open_design_model_id(model),
         "devin" => sp::is_devin_model_id(model),
         "antigravity-cli" => sp::is_antigravity_model_id(model),
+        "qoder-cli" => sp::is_qoder_model_id(model),
         _ => return None,
     };
     if !valid_model {
@@ -318,6 +329,17 @@ pub(super) fn live_model_command(provider: &str, model: &str, effort: &str) -> O
             Some(live_effort_for(provider, model, effort)?)
         };
         return Some(UiCommand::SetAntigravityModel {
+            model: model.to_string(),
+            effort,
+        });
+    }
+    if provider == "qoder-cli" {
+        let effort = if effort.trim().is_empty() {
+            None
+        } else {
+            Some(live_effort_for(provider, model, effort)?)
+        };
+        return Some(UiCommand::SetQoderModel {
             model: model.to_string(),
             effort,
         });
@@ -376,6 +398,7 @@ fn provider_uses_env_credential(kind: slim_core::provider::ProviderKind) -> bool
         P::OpenDesign => has_non_empty_env("OPEN_DESIGN_API_KEY"),
         P::Devin => has_non_empty_env("DEVIN_API_KEY"),
         P::AntigravityCli => has_non_empty_env("ANTIGRAVITY_CLI_TOKEN"),
+        P::QoderCli => has_non_empty_env("QODER_PERSONAL_ACCESS_TOKEN"),
     }
 }
 
@@ -401,7 +424,7 @@ pub(super) fn cross_provider_live_switch_supported(provider: &str) -> bool {
         return false;
     }
     match kind {
-        P::Anthropic | P::AntigravityCli | P::OpenCodeZen => true,
+        P::Anthropic | P::AntigravityCli | P::OpenCodeZen | P::QoderCli => true,
         P::OpenAiCodex => slim_auth_file_path()
             .and_then(|p| slim_cli::load_auth_credential(&p, kind).ok().flatten())
             .is_some_and(|c| c.oauth),

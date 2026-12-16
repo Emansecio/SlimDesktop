@@ -4300,6 +4300,17 @@ fn live_model_command_covers_all_providers_including_anthropic_and_defaults() {
         live_model_command("devin", sp::DEVIN_DEFAULT_MODEL, ""),
         Some(UiCommand::SetDevinModel { effort: None, .. })
     ));
+    assert!(matches!(
+        live_model_command("qoder-cli", "ultimate", "high"),
+        Some(UiCommand::SetQoderModel {
+            effort: Some(slim_tui::api::ReasoningEffort::High),
+            ..
+        })
+    ));
+    assert!(matches!(
+        live_model_command("qoder-cli", "", ""),
+        Some(UiCommand::SetQoderModel { effort: None, .. })
+    ));
     assert!(live_model_command("anthropic", "claude-opus-4-6", "off").is_none());
     assert!(live_model_command("", "gpt-5.6-luna", "high").is_none());
 }

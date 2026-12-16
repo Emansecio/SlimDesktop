@@ -343,6 +343,7 @@ pub(in crate::app) fn model_context_window(
         P::OpenDesign => sp::open_design_model(model).map(|m| m.context_window),
         P::Devin => sp::devin_model(model).map(|m| m.context_window),
         P::AntigravityCli => sp::antigravity_model(model).map(|m| m.context_window),
+        P::QoderCli => sp::qoder_model(model).map(|m| m.context_window),
     }
 }
 

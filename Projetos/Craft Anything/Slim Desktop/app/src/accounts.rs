@@ -65,7 +65,7 @@ pub struct Meta {
 }
 
 /// Na mesma ordem do `/login` do Slim.
-pub const PROVIDERS: [Meta; 10] = [
+pub const PROVIDERS: [Meta; 11] = [
     Meta {
         login: LoginProvider::Anthropic,
         kind: ProviderKind::Anthropic,
@@ -176,6 +176,17 @@ pub const PROVIDERS: [Meta; 10] = [
         logo: None,
         catalog: true,
     },
+    Meta {
+        login: LoginProvider::QoderCli,
+        kind: ProviderKind::QoderCli,
+        name: "Qoder CLI",
+        plan: "Conta Qoder (qodercli ACP)",
+        method: Method::Browser,
+        oauth: None,
+        store_key: "qoder-cli",
+        logo: None,
+        catalog: true,
+    },
 ];
 
 pub fn index(p: LoginProvider) -> usize {
@@ -197,29 +208,43 @@ pub fn by_key(key: &str) -> Option<LoginProvider> {
         .map(|m| m.login)
 }
 
+fn acp_model_from_parts(id: String, name: String, context_tokens: u64, levels: &[String]) -> Model {
+    Model {
+        id,
+        name,
+        context_tokens,
+        efforts: levels.iter().filter_map(|l| static_effort(l)).collect(),
+    }
+}
+
+fn source_from_catalog(source: slim_cli::command_code_catalog::CatalogSource) -> Source {
+    match source {
+        slim_cli::command_code_catalog::CatalogSource::Live => Source::Live,
+        slim_cli::command_code_catalog::CatalogSource::Cache => Source::Cache,
+        slim_cli::command_code_catalog::CatalogSource::Fallback => Source::Bundled,
+    }
+}
+
 fn antigravity_models_from_snap(
     snap: slim_cli::antigravity_catalog::AntigravityCatalogSnapshot,
 ) -> (Vec<Model>, Source) {
     let models = snap
         .models
         .into_iter()
-        .map(|m| Model {
-            id: m.id,
-            name: m.display_name,
-            context_tokens: m.context_window,
-            efforts: m
-                .reasoning_levels
-                .iter()
-                .filter_map(|l| static_effort(l))
-                .collect(),
-        })
+        .map(|m| acp_model_from_parts(m.id, m.display_name, m.context_window, &m.reasoning_levels))
         .collect();
-    let source = match snap.source {
-        slim_cli::antigravity_catalog::CatalogSource::Live => Source::Live,
-        slim_cli::antigravity_catalog::CatalogSource::Cache => Source::Cache,
-        slim_cli::antigravity_catalog::CatalogSource::Fallback => Source::Bundled,
-    };
-    (models, source)
+    (models, source_from_catalog(snap.source))
+}
+
+fn qoder_models_from_snap(
+    snap: slim_cli::qoder_catalog::QoderCatalogSnapshot,
+) -> (Vec<Model>, Source) {
+    let models = snap
+        .models
+        .into_iter()
+        .map(|m| acp_model_from_parts(m.id, m.display_name, m.context_window, &m.reasoning_levels))
+        .collect();
+    (models, source_from_catalog(snap.source))
 }
 
 /// Modelos compostos do modo Fusion no Devin (`fusion-*`): removidos do catálogo e migrados.
@@ -314,6 +339,22 @@ fn bundled_with_cache(p: LoginProvider, allow_disk_cache: bool) -> Option<Catalo
                 return Some(Catalog { models, source });
             }
             sp::antigravity_models()
+                .iter()
+                .map(|m| Model {
+                    id: m.id.into(),
+                    name: m.display_name.into(),
+                    context_tokens: m.context_window,
+                    efforts: m.reasoning_levels.to_vec(),
+                })
+                .collect()
+        }
+        LoginProvider::QoderCli => {
+            if allow_disk_cache && let Ok(cat) = slim_cli::qoder_catalog::QoderCatalog::production()
+            {
+                let (models, source) = qoder_models_from_snap(cat.load_or_fallback());
+                return Some(Catalog { models, source });
+            }
+            sp::qoder_models()
                 .iter()
                 .map(|m| Model {
                     id: m.id.into(),
@@ -624,6 +665,16 @@ struct AgyLoginTask {
     events_rx: Receiver<AgyLoginEvent>,
 }
 
+enum QoderLoginEvent {
+    Progress(String),
+    Done(Result<(), String>),
+}
+
+struct QoderLoginTask {
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    events_rx: Receiver<QoderLoginEvent>,
+}
+
 fn static_effort(s: &str) -> Option<&'static str> {
     match s {
         "low" => Some("low"),
@@ -656,6 +707,23 @@ fn fetch_antigravity_models() -> Result<Vec<Model>, String> {
         cat.refresh(&cred).await.map_err(|e| format!("{e:?}"))
     })?;
     Ok(antigravity_models_from_snap(snap).0)
+}
+
+fn fetch_qoder_models() -> Result<Vec<Model>, String> {
+    let pat = slim_cli::resolve_provider_credential(ProviderKind::QoderCli)
+        .ok()
+        .flatten()
+        .map(|c| c.access)
+        .filter(|t| !t.trim().is_empty() && t != slim_core::provider::QODER_LOCAL_CLI_SENTINEL);
+    let rt = slim_cli::shared_runtime().map_err(|e| format!("{e:?}"))?;
+    let snap = rt.block_on(async move {
+        let cat =
+            slim_cli::qoder_catalog::QoderCatalog::production().map_err(|e| format!("{e:?}"))?;
+        cat.refresh(pat.as_deref())
+            .await
+            .map_err(|e| format!("{e:?}"))
+    })?;
+    Ok(qoder_models_from_snap(snap).0)
 }
 
 struct RuntimeSlot {
@@ -708,6 +776,10 @@ pub struct Accounts {
     /// Respostas das consultas feitas pelo próprio app (Anthropic e Antigravity CLI).
     fetched: FetchedPair,
     agy_login: Option<AgyLoginTask>,
+    qoder_login: Option<QoderLoginTask>,
+    qoder_probe_rx: Option<Receiver<bool>>,
+    qoder_cli_logged_in: bool,
+    qoder_disconnected_locally: bool,
 }
 
 fn accounts_workspace_path() -> PathBuf {
@@ -827,6 +899,10 @@ impl Accounts {
             service: None,
             fetched: channel(),
             agy_login: None,
+            qoder_login: None,
+            qoder_probe_rx: None,
+            qoder_cli_logged_in: false,
+            qoder_disconnected_locally: false,
         }
     }
 
@@ -939,6 +1015,43 @@ impl Accounts {
                         .map(|m| m.login)
                         .filter(|p| self.connected[index(*p)])
                 });
+                let qoder_idx = index(LoginProvider::QoderCli);
+                if self.connected[qoder_idx] {
+                    self.qoder_disconnected_locally = false;
+                } else if self.qoder_cli_logged_in && !self.qoder_disconnected_locally {
+                    self.connected[qoder_idx] = true;
+                } else if !self.qoder_disconnected_locally && self.qoder_probe_rx.is_none() {
+                    let isolated_auth_test = {
+                        #[cfg(test)]
+                        {
+                            self.skip_runtime_for_test
+                                || (std::env::var_os("SLIM_AUTH_FILE").is_some()
+                                    && std::env::var_os("SLIM_QODER_CLI_PATH").is_none())
+                        }
+                        #[cfg(not(test))]
+                        {
+                            std::env::var_os("SLIM_AUTH_FILE").is_some()
+                                && std::env::var_os("SLIM_QODER_CLI_PATH").is_none()
+                        }
+                    };
+                    if !isolated_auth_test {
+                        let (tx, rx) = channel();
+                        self.qoder_probe_rx = Some(rx);
+                        if std::thread::Builder::new()
+                            .name("probe-qoder-cli".into())
+                            .spawn(move || {
+                                let logged_in =
+                                    slim_core::provider::probe_qoder_cli_status_cached()
+                                        .is_ok_and(|s| s.logged_in);
+                                let _ = tx.send(logged_in);
+                                crate::agent::wake();
+                            })
+                            .is_err()
+                        {
+                            self.qoder_probe_rx = None;
+                        }
+                    }
+                }
             }
             Err(e) => {
                 self.connected = [false; PROVIDER_COUNT];
@@ -1062,11 +1175,12 @@ impl Accounts {
         let old = self.runtime.take();
         let had_runtime = self.runtime_spawning.take().is_some() | old.is_some();
         if had_runtime {
-            if self
-                .flow
-                .as_ref()
-                .is_some_and(|f| f.provider != LoginProvider::AntigravityCli)
-            {
+            if self.flow.as_ref().is_some_and(|f| {
+                !matches!(
+                    f.provider,
+                    LoginProvider::AntigravityCli | LoginProvider::QoderCli
+                )
+            }) {
                 if let Some(flow) = self.flow.take()
                     && matches!(flow.stage, Stage::Starting | Stage::Browser { .. })
                     && let Some(old_rt) = old.as_ref()
@@ -1076,7 +1190,12 @@ impl Accounts {
                 self.key_form = None;
             }
             if let Some((p, _)) = self.loading
-                && !matches!(p, LoginProvider::Anthropic | LoginProvider::AntigravityCli)
+                && !matches!(
+                    p,
+                    LoginProvider::Anthropic
+                        | LoginProvider::AntigravityCli
+                        | LoginProvider::QoderCli
+                )
             {
                 self.loading = None;
                 if self.lacks_account_list(p) {
@@ -1112,6 +1231,17 @@ impl Accounts {
                 });
                 if !self.offline {
                     self.start_antigravity_login();
+                }
+            }
+            Method::Browser if p == LoginProvider::QoderCli => {
+                self.qoder_disconnected_locally = false;
+                self.flow = Some(Flow {
+                    provider: p,
+                    stage: Stage::Starting,
+                    note: "Verificando ou abrindo login do Qoder CLI (qodercli)…".into(),
+                });
+                if !self.offline {
+                    self.start_qoder_login();
                 }
             }
             Method::Browser => {
@@ -1229,9 +1359,58 @@ impl Accounts {
         }
     }
 
+    fn start_qoder_login(&mut self) {
+        let (ev_tx, ev_rx) = channel::<QoderLoginEvent>();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        self.qoder_login = Some(QoderLoginTask {
+            cancel_tx,
+            events_rx: ev_rx,
+        });
+        let started = std::thread::Builder::new()
+            .name("login-qoder-cli".into())
+            .spawn(move || {
+                let res = match slim_core::provider::probe_qoder_cli_status_sync() {
+                    Ok(status) if status.logged_in => slim_cli::save_api_key(
+                        ProviderKind::QoderCli,
+                        slim_core::provider::QODER_LOCAL_CLI_SENTINEL,
+                    )
+                    .map_err(|e| e.to_string()),
+                    _ => {
+                        let _ = ev_tx.send(QoderLoginEvent::Progress(
+                            "Abrindo navegador para login do Qoder CLI…".into(),
+                        ));
+                        crate::agent::wake();
+                        match slim_cli::shared_runtime() {
+                            Ok(rt) => rt.block_on(async move {
+                                slim_core::provider::run_qoder_cli_login(cancel_rx).await?;
+                                slim_cli::save_api_key(
+                                    ProviderKind::QoderCli,
+                                    slim_core::provider::QODER_LOCAL_CLI_SENTINEL,
+                                )
+                                .map_err(|e| e.to_string())
+                            }),
+                            Err(e) => Err(format!("Runtime assíncrono indisponível: {e}")),
+                        }
+                    }
+                };
+                let _ = ev_tx.send(QoderLoginEvent::Done(res));
+                crate::agent::wake();
+            });
+        if started.is_err() {
+            self.qoder_login = None;
+            self.fail(
+                LoginProvider::QoderCli,
+                "Não consegui iniciar o login do Qoder CLI.".into(),
+            );
+        }
+    }
+
     /// Fecha o login ou o formulário em andamento.
     pub fn cancel(&mut self) {
         if let Some(task) = self.agy_login.take() {
+            let _ = task.cancel_tx.send(true);
+        }
+        if let Some(task) = self.qoder_login.take() {
             let _ = task.cancel_tx.send(true);
         }
         if let Some(flow) = self.flow.take()
@@ -1265,6 +1444,10 @@ impl Accounts {
         }
         if self.offline {
             self.connected[index(p)] = false;
+            if p == LoginProvider::QoderCli {
+                self.qoder_cli_logged_in = false;
+                self.qoder_disconnected_locally = true;
+            }
             if self.run_override == Some(p) {
                 self.run_override = None;
             }
@@ -1272,6 +1455,12 @@ impl Accounts {
                 self.active = None;
             }
         } else {
+            if p == LoginProvider::QoderCli {
+                slim_core::provider::shutdown_qoder_cli_pool();
+                slim_core::provider::invalidate_qoder_cli_status_cache();
+                self.qoder_cli_logged_in = false;
+                self.qoder_disconnected_locally = true;
+            }
             let removed = self.service().and_then(|s| {
                 if let Some(o) = m.oauth {
                     s.logout(o).map_err(|e| e.to_string())?;
@@ -1311,6 +1500,8 @@ impl Accounts {
                     "{}: o login guardado foi apagado, mas há uma chave numa variável de ambiente.",
                     m.name
                 )
+            } else if p == LoginProvider::QoderCli {
+                "Desconectado: Qoder CLI. Se ainda estiver autenticado no qodercli local, execute /logout no qodercli.".into()
             } else {
                 format!("Desconectado: {}", m.name)
             },
@@ -1326,6 +1517,7 @@ impl Accounts {
                 Store,
                 Env,
             }
+            let qoder_logged_in = self.qoder_cli_logged_in;
             let activated = self.service().and_then(|s| {
                 if let Some(o) = m.oauth
                     && let Some(credential) = s.credential(o).map_err(|e| e.to_string())?
@@ -1341,6 +1533,19 @@ impl Accounts {
                         .is_some()
                 {
                     return Ok(Activated::Store);
+                }
+                if p == LoginProvider::QoderCli && qoder_logged_in {
+                    slim_cli::save_api_key(
+                        ProviderKind::QoderCli,
+                        slim_core::provider::QODER_LOCAL_CLI_SENTINEL,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if s.activate_api_key(m.store_key)
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                    {
+                        return Ok(Activated::Store);
+                    }
                 }
                 if slim_cli::resolve_provider_credential(m.kind)
                     .map_err(|e| e.to_string())?
@@ -1445,6 +1650,10 @@ impl Accounts {
                 self.spawn_catalog_fetch(p, "modelos-antigravity", fetch_antigravity_models);
                 return;
             }
+            LoginProvider::QoderCli => {
+                self.spawn_catalog_fetch(p, "modelos-qoder", fetch_qoder_models);
+                return;
+            }
             LoginProvider::OpenAiCodex => UiCommand::RefreshCodexModels,
             LoginProvider::OpenCodeGo => UiCommand::RefreshOpenCodeModels,
             LoginProvider::OpenCodeZen => UiCommand::RefreshZenModels,
@@ -1516,15 +1725,19 @@ impl Accounts {
     }
 
     fn clear_runtime_backed_startup_state(&mut self) {
-        if self
-            .flow
-            .as_ref()
-            .is_some_and(|f| f.provider != LoginProvider::AntigravityCli)
-        {
+        if self.flow.as_ref().is_some_and(|f| {
+            !matches!(
+                f.provider,
+                LoginProvider::AntigravityCli | LoginProvider::QoderCli
+            )
+        }) {
             self.flow = None;
         }
         if self.loading.is_some_and(|(p, _)| {
-            !matches!(p, LoginProvider::Anthropic | LoginProvider::AntigravityCli)
+            !matches!(
+                p,
+                LoginProvider::Anthropic | LoginProvider::AntigravityCli | LoginProvider::QoderCli
+            )
         }) {
             self.loading = None;
         }
@@ -1612,6 +1825,53 @@ impl Accounts {
                 }
             }
         }
+        let qoder_probe = self
+            .qoder_probe_rx
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(val) => Some(Some(val)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            });
+        if let Some(logged_in_opt) = qoder_probe {
+            self.qoder_probe_rx = None;
+            if let Some(logged_in) = logged_in_opt {
+                self.qoder_cli_logged_in = logged_in;
+                if logged_in && !self.qoder_disconnected_locally {
+                    self.connected[index(LoginProvider::QoderCli)] = true;
+                }
+            }
+        }
+        let mut qoder_done: Option<Result<(), String>> = None;
+        if let Some(task) = self.qoder_login.as_ref() {
+            while let Ok(ev) = task.events_rx.try_recv() {
+                match ev {
+                    QoderLoginEvent::Progress(msg) => {
+                        if let Some(flow) = &mut self.flow {
+                            flow.note = msg;
+                        }
+                    }
+                    QoderLoginEvent::Done(res) => qoder_done = Some(res),
+                }
+            }
+        }
+        if let Some(res) = qoder_done {
+            self.qoder_login = None;
+            let p = LoginProvider::QoderCli;
+            match res {
+                Ok(()) => {
+                    self.qoder_disconnected_locally = false;
+                    self.qoder_cli_logged_in = true;
+                    self.complete_login(p, true, true);
+                    self.refresh_models(p);
+                }
+                Err(msg) => {
+                    if self.flow.as_ref().is_some_and(|f| f.provider == p) {
+                        self.fail(p, msg);
+                    }
+                }
+            }
+        }
         while let Ok((p, generation, result)) = self.fetched.1.try_recv() {
             if generation != self.fetch_gen[index(p)] {
                 continue;
@@ -1638,11 +1898,12 @@ impl Accounts {
         }
         if gone {
             self.runtime = None;
-            if self
-                .flow
-                .as_ref()
-                .is_some_and(|f| f.provider != LoginProvider::AntigravityCli)
-                && let Some(flow) = self.flow.take()
+            if self.flow.as_ref().is_some_and(|f| {
+                !matches!(
+                    f.provider,
+                    LoginProvider::AntigravityCli | LoginProvider::QoderCli
+                )
+            }) && let Some(flow) = self.flow.take()
             {
                 self.error = Some((
                     flow.provider,
@@ -1650,7 +1911,12 @@ impl Accounts {
                 ));
             }
             if self.loading.is_some_and(|(p, _)| {
-                !matches!(p, LoginProvider::Anthropic | LoginProvider::AntigravityCli)
+                !matches!(
+                    p,
+                    LoginProvider::Anthropic
+                        | LoginProvider::AntigravityCli
+                        | LoginProvider::QoderCli
+                )
             }) {
                 self.loading = None;
             }
@@ -2565,6 +2831,7 @@ mod tests {
                 "OPEN_DESIGN_API_KEY",
                 "DEVIN_API_KEY",
                 "ANTIGRAVITY_CLI_TOKEN",
+                "QODER_PERSONAL_ACCESS_TOKEN",
             ] {
                 cmd.env_remove(key);
             }
@@ -2587,6 +2854,7 @@ mod tests {
                 ("OPENCODE_API_KEY", "sk-opencode-env"),
                 ("CLINEPASS_API_KEY", "sk-cline-env"),
                 ("ANTIGRAVITY_CLI_TOKEN", "tok-agy-env"),
+                ("QODER_PERSONAL_ACCESS_TOKEN", "pat-qoder-env"),
             ],
         );
         run_profile("global_env", &[("SLIM_API_KEY", "sk-global-env")]);
@@ -2626,6 +2894,7 @@ mod tests {
                     | LoginProvider::OpenCodeZen
                     | LoginProvider::ClinePass
                     | LoginProvider::AntigravityCli
+                    | LoginProvider::QoderCli
             )
         };
 
@@ -2972,11 +3241,12 @@ mod tests {
                         return Err("successful use_provider(Xai) did not cancel Agy flow".into());
                     }
                 } else {
-                    let flow_prov = if p == LoginProvider::AntigravityCli {
-                        LoginProvider::OpenAiCodex
-                    } else {
-                        p
-                    };
+                    let flow_prov =
+                        if matches!(p, LoginProvider::AntigravityCli | LoginProvider::QoderCli) {
+                            LoginProvider::OpenAiCodex
+                        } else {
+                            p
+                        };
                     a.flow = Some(Flow {
                         provider: flow_prov,
                         stage: if *browser_stage {
@@ -3055,8 +3325,12 @@ mod tests {
 
                 a.restart_runtime();
 
-                let is_thread_backed =
-                    matches!(p, LoginProvider::Anthropic | LoginProvider::AntigravityCli);
+                let is_thread_backed = matches!(
+                    p,
+                    LoginProvider::Anthropic
+                        | LoginProvider::AntigravityCli
+                        | LoginProvider::QoderCli
+                );
                 if is_thread_backed {
                     if !matches!(a.loading, Some((lp, _)) if lp == p) {
                         return Err(format!(
@@ -3594,5 +3868,43 @@ mod tests {
         let file_ws = dir.path().join("file-ws");
         std::fs::write(&file_ws, b"x").unwrap();
         assert!(prepare_accounts_workspace(&file_ws).is_err());
+    }
+
+    #[test]
+    fn qoder_cli_bundled_catalog_flow_and_offline_disconnect_behave_cleanly() {
+        let mut a = Accounts::new(true);
+        let q_idx = index(LoginProvider::QoderCli);
+        let catalog = a.catalogs[q_idx]
+            .as_ref()
+            .expect("Qoder CLI bundled catalog");
+        assert!(!catalog.models.is_empty());
+        assert!(catalog.models.iter().any(|m| m.id == "auto"));
+
+        a.connect(LoginProvider::QoderCli);
+        assert_eq!(
+            a.flow.as_ref().map(|f| f.provider),
+            Some(LoginProvider::QoderCli)
+        );
+        assert_eq!(a.flow.as_ref().map(|f| &f.stage), Some(&Stage::Starting));
+        a.restart_runtime();
+        assert!(
+            a.flow
+                .as_ref()
+                .is_some_and(|f| f.provider == LoginProvider::QoderCli),
+            "standalone QoderCli flow must survive runtime restart"
+        );
+        a.cancel();
+        assert!(a.flow.is_none());
+
+        a.connected[q_idx] = true;
+        a.active = Some(LoginProvider::QoderCli);
+        a.disconnect(LoginProvider::QoderCli);
+        assert!(!a.connected[q_idx]);
+        assert!(a.qoder_disconnected_locally);
+        assert!(
+            a.notices
+                .last()
+                .is_some_and(|(ok, msg)| !*ok && msg.contains("/logout no qodercli"))
+        );
     }
 }
