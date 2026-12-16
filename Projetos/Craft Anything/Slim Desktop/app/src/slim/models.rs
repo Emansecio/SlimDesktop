@@ -110,7 +110,9 @@ pub fn prewarm(req: RunRequest) {
     let model_for_warm = (!req.model.trim().is_empty()).then(|| req.model.clone());
     let effort_for_warm = (!req.effort.trim().is_empty())
         .then(|| req.effort.clone())
-        .or_else(|| (provider == "antigravity-cli").then(|| "high".to_owned()));
+        .or_else(|| {
+            matches!(provider.as_str(), "antigravity-cli" | "qoder-cli").then(|| "high".to_owned())
+        });
     let mode_for_warm = engine_mode(req.autonomy, req.swarm.is_some());
     let trigger_provider_prewarm = move |code_intel_enabled: bool, mcp_enabled: bool| {
         slim_cli::prewarm_provider_with_flags(

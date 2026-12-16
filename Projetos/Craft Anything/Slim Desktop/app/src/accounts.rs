@@ -1863,7 +1863,6 @@ impl Accounts {
                     self.qoder_disconnected_locally = false;
                     self.qoder_cli_logged_in = true;
                     self.complete_login(p, true, true);
-                    self.refresh_models(p);
                 }
                 Err(msg) => {
                     if self.flow.as_ref().is_some_and(|f| f.provider == p) {
@@ -3905,6 +3904,39 @@ mod tests {
             a.notices
                 .last()
                 .is_some_and(|(ok, msg)| !*ok && msg.contains("/logout no qodercli"))
+        );
+    }
+
+    #[test]
+    fn qoder_login_completion_triggers_single_catalog_refresh() {
+        let mut a = Accounts::new(true);
+        let q_idx = index(LoginProvider::QoderCli);
+        let gen_before = a.fetch_gen[q_idx];
+
+        let (ev_tx, ev_rx) = channel::<QoderLoginEvent>();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+        a.qoder_login = Some(QoderLoginTask {
+            cancel_tx,
+            events_rx: ev_rx,
+        });
+        a.flow = Some(Flow {
+            provider: LoginProvider::QoderCli,
+            stage: Stage::Starting,
+            note: String::new(),
+        });
+        ev_tx.send(QoderLoginEvent::Done(Ok(()))).unwrap();
+
+        a.pump();
+
+        assert!(a.qoder_login.is_none());
+        assert!(a.flow.is_none());
+        assert!(a.connected[q_idx]);
+        assert!(a.qoder_cli_logged_in);
+        assert_eq!(a.active, Some(LoginProvider::QoderCli));
+        assert_eq!(
+            a.fetch_gen[q_idx],
+            gen_before + 1,
+            "completing Qoder login must trigger exactly one catalog refresh"
         );
     }
 }
