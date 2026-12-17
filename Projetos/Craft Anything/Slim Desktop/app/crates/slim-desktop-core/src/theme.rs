@@ -438,11 +438,11 @@ pub fn sync_animation_time(ctx: &egui::Context, reduce: bool) {
 /// Fontes que vão junto com o app (licença OFL/ISC, ver CREDITS.md): Inter em pesos fixos
 /// (a fonte variável do sistema saía inclinada no egui), JetBrains Mono para código e um recorte
 /// dos ícones Lucide. A fonte do sistema fica só como reserva para símbolos (⌘, ⇧…).
-const INTER_400: &[u8] = include_bytes!("../assets/fonts/Inter-400.ttf");
-const INTER_500: &[u8] = include_bytes!("../assets/fonts/Inter-500.ttf");
-const INTER_600: &[u8] = include_bytes!("../assets/fonts/Inter-600.ttf");
-const MONO_400: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-400.ttf");
-const ICONS: &[u8] = include_bytes!("../assets/fonts/lucide-subset.ttf");
+const INTER_400: &[u8] = include_bytes!("../../../assets/fonts/Inter-400.ttf");
+const INTER_500: &[u8] = include_bytes!("../../../assets/fonts/Inter-500.ttf");
+const INTER_600: &[u8] = include_bytes!("../../../assets/fonts/Inter-600.ttf");
+const MONO_400: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-400.ttf");
+const ICONS: &[u8] = include_bytes!("../../../assets/fonts/lucide-subset.ttf");
 
 static FONT_MEDIUM: std::sync::LazyLock<FontFamily> =
     std::sync::LazyLock::new(|| FontFamily::Name("medium".into()));

@@ -158,7 +158,7 @@ fn git_output_err(out: &std::process::Output, fallback: &str) -> String {
     fallback.to_string()
 }
 
-pub(crate) fn run_git_stdout(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub fn run_git_stdout(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = git_cmd(dir)
         .args(args)
         .output()

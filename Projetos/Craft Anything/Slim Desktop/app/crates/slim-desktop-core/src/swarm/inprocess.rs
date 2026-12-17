@@ -89,7 +89,6 @@ pub fn has_pending_rpcs() -> bool {
     !lock(&PENDING_RPCS).is_empty() || !lock(&READY_RPCS).is_empty()
 }
 
-#[cfg(test)]
 pub fn has_pending_rpcs_for(dirs: &[PathBuf]) -> bool {
     !dirs.is_empty()
         && (lock(&PENDING_RPCS)

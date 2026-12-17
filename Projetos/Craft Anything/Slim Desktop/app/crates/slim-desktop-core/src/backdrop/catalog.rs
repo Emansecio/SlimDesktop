@@ -299,7 +299,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::LightFirst,
         kind: BackdropKind::Image {
-            bytes: include_bytes!("../../assets/wallpapers/ceu-halftone.jpg"),
+            bytes: include_bytes!("../../../../assets/wallpapers/ceu-halftone.jpg"),
             focal_point: [0.5, 0.45],
         },
     },
@@ -309,7 +309,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::DarkFirst,
         kind: BackdropKind::Image {
-            bytes: include_bytes!("../../assets/wallpapers/alvorada-orbital.jpg"),
+            bytes: include_bytes!("../../../../assets/wallpapers/alvorada-orbital.jpg"),
             focal_point: [0.5, 0.58],
         },
     },
@@ -319,7 +319,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::LightFirst,
         kind: BackdropKind::Image {
-            bytes: include_bytes!("../../assets/wallpapers/ceu-vermelhao.jpg"),
+            bytes: include_bytes!("../../../../assets/wallpapers/ceu-vermelhao.jpg"),
             focal_point: [0.55, 0.52],
         },
     },
@@ -329,7 +329,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::DarkFirst,
         kind: BackdropKind::Image {
-            bytes: include_bytes!("../../assets/wallpapers/nuvem-dourada.jpg"),
+            bytes: include_bytes!("../../../../assets/wallpapers/nuvem-dourada.jpg"),
             focal_point: [0.5, 0.50],
         },
     },
@@ -339,7 +339,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::LightFirst,
         kind: BackdropKind::Image {
-            bytes: include_bytes!("../../assets/wallpapers/gravura-dolar.jpg"),
+            bytes: include_bytes!("../../../../assets/wallpapers/gravura-dolar.jpg"),
             focal_point: [0.5, 0.48],
         },
     },
@@ -349,7 +349,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::LightFirst,
         kind: BackdropKind::Image {
-            bytes: include_bytes!("../../assets/wallpapers/mirante-solar.jpg"),
+            bytes: include_bytes!("../../../../assets/wallpapers/mirante-solar.jpg"),
             focal_point: [0.46, 0.52],
         },
     },
@@ -359,7 +359,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::DarkFirst,
         kind: BackdropKind::Image {
-            bytes: include_bytes!("../../assets/wallpapers/enseada-serena.jpg"),
+            bytes: include_bytes!("../../../../assets/wallpapers/enseada-serena.jpg"),
             focal_point: [0.5, 0.54],
         },
     },
@@ -369,7 +369,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::DarkFirst,
         kind: BackdropKind::Image {
-            bytes: include_bytes!("../../assets/wallpapers/luz-eterea.jpg"),
+            bytes: include_bytes!("../../../../assets/wallpapers/luz-eterea.jpg"),
             focal_point: [0.5, 0.58],
         },
     },
@@ -379,7 +379,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::DarkFirst,
         kind: BackdropKind::Image {
-            bytes: include_bytes!("../../assets/wallpapers/pulso-cobalto.jpg"),
+            bytes: include_bytes!("../../../../assets/wallpapers/pulso-cobalto.jpg"),
             focal_point: [0.5, 0.68],
         },
     },
@@ -389,7 +389,7 @@ pub const BUILTINS: &[BackdropSpec] = &[
         category: BackdropCategory::Static,
         tone: BackdropTone::DarkFirst,
         kind: BackdropKind::Image {
-            bytes: include_bytes!("../../assets/wallpapers/crepusculo-violeta.jpg"),
+            bytes: include_bytes!("../../../../assets/wallpapers/crepusculo-violeta.jpg"),
             focal_point: [0.52, 0.54],
         },
     },

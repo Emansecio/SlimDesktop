@@ -514,6 +514,12 @@ impl ShaderEngine {
     }
 }
 
+impl Default for ShaderEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 unsafe fn compile_program(gl: &glow::Context, frag_body: &str) -> Result<CompiledProgram, String> {
     let ver = ShaderVersion::get(gl);
     let iface = if ver.is_new_shader_interface() {

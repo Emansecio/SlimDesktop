@@ -181,6 +181,12 @@ impl ImageEngine {
     }
 }
 
+impl Default for ImageEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn decode_and_prepare(
     source: &ImageSource,
     blur: BackdropBlur,

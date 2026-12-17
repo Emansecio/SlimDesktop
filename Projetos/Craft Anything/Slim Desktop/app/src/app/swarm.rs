@@ -137,11 +137,16 @@ pub(super) const SWARM_COMMAND: &str = "/swarm";
 pub(super) const SWARM_POLL: Duration = Duration::from_secs(1);
 /// Nome do servidor MCP do quadro (as ferramentas viram `mcp__slim_swarm__board_post`…).
 const MCP_SERVER: &str = "slim_swarm";
-const COORDINATOR_PROMPT: &str = include_str!("../swarm/prompts/coordinator.md");
-const WORKER_PROMPT: &str = include_str!("../swarm/prompts/worker.md");
-const VERIFIER_PROMPT: &str = include_str!("../swarm/prompts/verifier.md");
-const MONITOR_PROMPT: &str = include_str!("../swarm/prompts/monitor.md");
-const NARRATOR_PROMPT: &str = include_str!("../swarm/prompts/narrator.md");
+const COORDINATOR_PROMPT: &str =
+    include_str!("../../crates/slim-desktop-core/src/swarm/prompts/coordinator.md");
+const WORKER_PROMPT: &str =
+    include_str!("../../crates/slim-desktop-core/src/swarm/prompts/worker.md");
+const VERIFIER_PROMPT: &str =
+    include_str!("../../crates/slim-desktop-core/src/swarm/prompts/verifier.md");
+const MONITOR_PROMPT: &str =
+    include_str!("../../crates/slim-desktop-core/src/swarm/prompts/monitor.md");
+const NARRATOR_PROMPT: &str =
+    include_str!("../../crates/slim-desktop-core/src/swarm/prompts/narrator.md");
 /// Modelos do agente de teste (o `--self-test` e os testes escolhem entre eles).
 const MOCK_MODELS: [&str; 2] = ["mock-small", "mock-large"];
 /// Quantos modelos do catálogo o `team models` lista (o resto pede o nome exato).

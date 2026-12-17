@@ -18,9 +18,9 @@ cargo clippy --all-targets -- -D warnings
 
 if [ "${1:-}" = "--fast" ]; then
   shift
-  cargo test --test repo_hygiene --test swarm_mcp "$@"
+  cargo test -p slim-desktop --test repo_hygiene --test swarm_mcp "$@"
 elif [ "$#" -gt 0 ]; then
-  cargo test --test repo_hygiene
+  cargo test -p slim-desktop --test repo_hygiene
   cargo test "$@"
 else
   cargo test

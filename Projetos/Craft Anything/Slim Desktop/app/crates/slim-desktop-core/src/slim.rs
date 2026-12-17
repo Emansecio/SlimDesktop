@@ -142,8 +142,8 @@ pub use pool::{
     subagents_arc, subagents_pulse, subagents_snapshot, take_adopted, take_notices,
     update_live_context_window, with_live_subagents,
 };
-pub(crate) use project::clip_ends;
-pub(crate) use project::is_routine_context_prune_notice;
+pub use project::clip_ends;
+pub use project::is_routine_context_prune_notice;
 
 use attachments::*;
 use control::*;

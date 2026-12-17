@@ -19,7 +19,7 @@ pub fn set_waker(f: impl Fn() + Send + Sync + 'static) {
 }
 
 /// Avisa a tela de que há eventos novos esperando.
-pub(crate) fn wake() {
+pub fn wake() {
     if let Some(f) = WAKER.get()
         && !WAKE_PENDING.swap(true, Ordering::SeqCst)
     {
@@ -28,7 +28,7 @@ pub(crate) fn wake() {
 }
 
 /// Limpa o sinal pendente antes de drenar os canais no início de `App::background()`.
-pub(crate) fn clear_wake() {
+pub fn clear_wake() {
     WAKE_PENDING.store(false, Ordering::SeqCst);
 }
 

@@ -77,7 +77,7 @@ impl Page {
 }
 
 /// Corta um texto longo guardando o começo e o fim.
-pub(crate) fn clip_ends(s: &str, max: usize) -> String {
+pub fn clip_ends(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
@@ -362,7 +362,7 @@ pub(super) fn done_summary(st: &State) -> String {
 
 /// Podas rotineiras de economia de contexto (observation masking / micro-prune) não são
 /// cortes de emergência por estouro de janela e nunca devem poluir o chat pós-tarefa.
-pub(crate) fn is_routine_context_prune_notice(message: &str) -> bool {
+pub fn is_routine_context_prune_notice(message: &str) -> bool {
     message
         .strip_prefix("Context trimmed to fit the window: ")
         .is_some_and(|rest| {

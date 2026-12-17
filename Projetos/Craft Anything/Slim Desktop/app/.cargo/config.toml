@@ -1,0 +1,4 @@
+[env]
+# Match scripts/bundle-macos.sh so manual `cargo build --release` and bundle builds
+# share the exact same C/ObjC dependency fingerprints instead of rebuilding native crates.
+MACOSX_DEPLOYMENT_TARGET = { value = "11.0", force = false }

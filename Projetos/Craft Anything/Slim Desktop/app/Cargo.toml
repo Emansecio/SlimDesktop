@@ -1,23 +1,45 @@
-[package]
-name = "slim-desktop"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+members = [".", "crates/slim-desktop-core"]
+resolver = "2"
 
-[dependencies]
+[workspace.dependencies]
 eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2"
 portable-pty = "0.9"
 # Já vêm com o Slim; aqui só para a lista de modelos da Anthropic, que o Slim não consulta.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
-# Harness nativo: o Slim roda dentro do processo do Slim Desktop (ver src/slim.rs).
+# Harness nativo: o Slim roda dentro do processo do Slim Desktop (ver crates/slim-desktop-core/src/slim.rs).
 slim-cli = { path = "/Users/thiagomacbookpro/Slim/crates/slim-cli" }
 slim-core = { path = "/Users/thiagomacbookpro/Slim/crates/slim-core" }
 slim-tui = { path = "/Users/thiagomacbookpro/Slim/crates/slim-tui" }
 tokio = { version = "1", features = ["rt"] }
 vt100 = "0.15"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[package]
+name = "slim-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { workspace = true }
+image = { workspace = true }
+rfd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+slim-cli = { workspace = true }
+slim-core = { workspace = true }
+slim-desktop-core = { path = "crates/slim-desktop-core" }
+slim-tui = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = { version = "0.30", default-features = false }
@@ -26,12 +48,22 @@ winit = { version = "0.30", default-features = false }
 eframe = { version = "0.37.0", default-features = false, features = ["wayland", "x11"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [profile.release]
-opt-level = 3
+opt-level = 2
+lto = "off"
+incremental = true
 strip = true
-lto = false
+
+# Skip DWARF emission in dev/test builds (panics keep file:line and backtraces keep symbol names,
+# while cutting dev compile/link time and target/debug disk footprint sharply).
+# Restore full DWARF types for a debugging session via `cargo build --config profile.dev.debug=2`.
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+debug = 0
 
 [profile.dev.package.egui]
 opt-level = 2
@@ -87,8 +119,5 @@ opt-level = 2
 [profile.dev.package.crypto-common]
 opt-level = 2
 
-[lints.clippy]
-all = { level = "deny", priority = -1 }
-dbg_macro = "deny"
-todo = "deny"
-unimplemented = "deny"
+[lints]
+workspace = true

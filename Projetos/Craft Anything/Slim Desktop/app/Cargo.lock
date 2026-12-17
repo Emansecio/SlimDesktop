@@ -3826,6 +3826,23 @@ dependencies = [
  "eframe",
  "image",
  "libc",
+ "rfd",
+ "serde",
+ "serde_json",
+ "slim-cli",
+ "slim-core",
+ "slim-desktop-core",
+ "slim-tui",
+ "winit",
+]
+
+[[package]]
+name = "slim-desktop-core"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "image",
+ "libc",
  "portable-pty",
  "reqwest",
  "rfd",
@@ -3836,7 +3853,6 @@ dependencies = [
  "slim-tui",
  "tokio",
  "vt100",
- "winit",
 ]
 
 [[package]]

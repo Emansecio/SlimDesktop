@@ -100,18 +100,29 @@ if [ "$install" = 1 ]; then out="$work/bundle"; else out="$root/target/release/b
 app="$out/$APP_NAME.app"
 
 # Ícone: o mesmo desenho de assets/icon.png, em todos os tamanhos que o macOS pede.
-iconset="$work/AppIcon.iconset"
-mkdir -p "$iconset"
-for s in 16 32 128 256 512; do
-  python3 -I "$root/scripts/make_icon.py" "$iconset/icon_${s}x${s}.png" "$s"
-  python3 -I "$root/scripts/make_icon.py" "$iconset/icon_${s}x${s}@2x.png" "$((s * 2))"
-done
-iconutil -c icns "$iconset" -o "$work/AppIcon.icns"
+# Fica em cache em target/release/AppIcon.icns e só é regenerado quando make_icon.py muda.
+cached_icns="$root/target/release/AppIcon.icns"
+if [ ! -f "$cached_icns" ] || [ "$root/scripts/make_icon.py" -nt "$cached_icns" ]; then
+  iconset="$work/AppIcon.iconset"
+  mkdir -p "$iconset"
+  pids=()
+  for s in 16 32 128 256 512; do
+    python3 -I "$root/scripts/make_icon.py" "$iconset/icon_${s}x${s}.png" "$s" &
+    pids+=("$!")
+    python3 -I "$root/scripts/make_icon.py" "$iconset/icon_${s}x${s}@2x.png" "$((s * 2))" &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid"
+  done
+  iconutil -c icns "$iconset" -o "$work/AppIcon.icns"
+  mv "$work/AppIcon.icns" "$cached_icns"
+fi
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -p "target/release/$BIN" "$app/Contents/MacOS/$BIN"
-cp "$work/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+cp "$cached_icns" "$app/Contents/Resources/AppIcon.icns"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

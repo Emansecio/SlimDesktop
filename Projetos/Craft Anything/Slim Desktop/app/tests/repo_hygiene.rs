@@ -41,7 +41,7 @@ fn root_ignore_hides_non_source_workspace_artifacts() {
 
 #[test]
 fn swarm_runtime_prompts_preserve_security_invariants() {
-    let prompts_dir = app_dir().join("src/swarm/prompts");
+    let prompts_dir = app_dir().join("crates/slim-desktop-core/src/swarm/prompts");
     for file in [
         "coordinator.md",
         "worker.md",
@@ -106,6 +106,11 @@ fn collect_files(dir: &Path, ext: Option<&str>, out: &mut Vec<PathBuf>) {
 fn production_code_avoids_panicking_mutex_locks() {
     let mut rs_files = Vec::new();
     collect_files(&app_dir().join("src"), Some("rs"), &mut rs_files);
+    collect_files(
+        &app_dir().join("crates/slim-desktop-core/src"),
+        Some("rs"),
+        &mut rs_files,
+    );
 
     let mut violations = Vec::new();
     for path in rs_files {
@@ -182,5 +187,28 @@ fn production_code_avoids_panicking_mutex_locks() {
         violations.is_empty(),
         "production code must use `crate::util::lock_unpoisoned(&m)` or handle poison explicitly instead of `.lock().unwrap()` / `.lock().expect(`:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn build_config_preserves_fast_compile_settings() {
+    let manifest = fs::read_to_string(app_dir().join("Cargo.toml")).expect("read app/Cargo.toml");
+    assert!(
+        manifest.contains("lto = \"off\""),
+        "release profile must keep `lto = \"off\"` (unlike `lto = false`, which runs ThinLocal LTO)"
+    );
+    assert!(
+        manifest.contains("incremental = true"),
+        "release profile must keep `incremental = true` for fast rebuilds"
+    );
+    assert!(
+        manifest.contains("debug = 0"),
+        "dev profile must keep `debug = 0` to avoid DWARF overhead"
+    );
+    let cargo_cfg = fs::read_to_string(app_dir().join(".cargo/config.toml"))
+        .expect("read app/.cargo/config.toml");
+    assert!(
+        cargo_cfg.contains("MACOSX_DEPLOYMENT_TARGET"),
+        ".cargo/config.toml must align MACOSX_DEPLOYMENT_TARGET with scripts/bundle-macos.sh"
     );
 }

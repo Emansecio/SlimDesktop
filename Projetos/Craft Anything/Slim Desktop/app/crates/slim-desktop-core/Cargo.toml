@@ -1,0 +1,27 @@
+[package]
+name = "slim-desktop-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { workspace = true }
+image = { workspace = true }
+portable-pty = { workspace = true }
+reqwest = { workspace = true }
+rfd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+slim-cli = { workspace = true }
+slim-core = { workspace = true }
+slim-tui = { workspace = true }
+tokio = { workspace = true }
+vt100 = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["wayland", "x11"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

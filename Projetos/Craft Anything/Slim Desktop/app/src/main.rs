@@ -1,22 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod accounts;
-mod agent;
 mod app;
-mod awake;
-mod backdrop;
-mod fmt;
-mod project_hub;
-mod skills;
-mod slim;
-mod store;
-mod swarm;
-mod terminal;
-mod text_util;
-mod theme;
-mod util;
-mod watchdog;
-mod workspace;
+
+pub use slim_desktop_core::{
+    accounts, agent, awake, backdrop, fmt, project_hub, skills, slim, store, swarm, terminal,
+    text_util, theme, util, watchdog, workspace,
+};
 
 use agent::{AgentKind, Autonomy};
 use app::App;
